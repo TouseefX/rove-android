@@ -49,6 +49,9 @@ fn hex(text: &str) -> Vec<u8> {
         .collect()
 }
 fn packet(timestamp: u32, lod: u8, records: &[(u32, u64, Vec<u8>)]) -> Vec<u8> {
+    packet_with_bits(timestamp, lod, 3, records)
+}
+fn packet_with_bits(timestamp: u32, lod: u8, bits: u16, records: &[(u32, u64, Vec<u8>)]) -> Vec<u8> {
     let mut out = vec![161];
     out.extend(timestamp.to_le_bytes());
     out.extend(1u32.to_le_bytes());
@@ -59,7 +62,7 @@ fn packet(timestamp: u32, lod: u8, records: &[(u32, u64, Vec<u8>)]) -> Vec<u8> {
         out.push(1);
         out.extend(id.to_le_bytes());
         out.extend(0u16.to_le_bytes());
-        out.extend(3u16.to_le_bytes());
+        out.extend(bits.to_le_bytes());
         out.extend(mask.to_le_bytes());
         out.extend((body.len() as u16).to_le_bytes());
         out.extend(body);
@@ -72,6 +75,76 @@ fn world() -> WorldStore {
         {"id":"1:43","class_name":"Part","created_sequence":1,"properties":{}}
     ]}))
     .unwrap()
+}
+
+fn scalar_schema(kinds: &[(&str, u8)]) -> Schema {
+    let mut schema = schema();
+    schema.classes[0].isr_properties = (0..kinds.len()).map(|i| i as u32).collect();
+    schema.properties = kinds.iter().enumerate().map(|(id, (name, type_id))| PropertyDesc {
+        id, class: 0, name: (*name).into(), type_id: *type_id, enum_id: None, lr_type: None,
+    }).collect();
+    schema
+}
+
+#[test]
+fn scalar_fields_consume_their_bytes_before_replication_pv_and_next_record() {
+    let schema = scalar_schema(&[
+        ("U", 13), ("U2", 14), ("Brick", 18), ("Color", 19), ("Color8", 20),
+        ("V2", 21), ("Size", 22), ("V3i", 36), ("Rect", 40), ("Time", 48),
+        ("ReplicationPV", 57),
+    ]);
+    let mut body = Vec::new();
+    body.extend(0.5f32.to_le_bytes()); body.extend((-7i32).to_le_bytes());
+    body.extend(0.25f32.to_le_bytes()); body.extend(10i32.to_le_bytes());
+    body.extend(0.75f32.to_le_bytes()); body.extend((-20i32).to_le_bytes());
+    body.extend(23u16.to_le_bytes());
+    for x in [0.25f32, 0.5, 0.75] { body.extend(x.to_le_bytes()); }
+    body.extend([255, 0, 128]);
+    for x in [6.0f32, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0] {
+        body.extend(x.to_le_bytes());
+    }
+    for x in [1.0f32, 2.0, 3.0, 4.0] { body.extend(x.to_le_bytes()); }
+    body.extend(1234i64.to_le_bytes());
+    body.push(0xe1);
+    let data = packet_with_bits(10, 0, 11, &[(42, 0x7ff, body), (43, 1 << 10, vec![0xe1])]);
+    let decoded = decode_packet(&data, &schema, true).unwrap();
+    assert_eq!(decoded.records.len(), 2);
+    let fields = &decoded.records[0].fields;
+    assert_eq!(fields["U"], json!({"$udim":[0.5,-7]}));
+    assert_eq!(fields["U2"], json!({"$udim2":[{"$udim":[0.25,10]},{"$udim":[0.75,-20]}]}));
+    assert_eq!(fields["Brick"], json!({"$brickcolor":23}));
+    assert_eq!(fields["Color"], json!({"$color3":[0.25,0.5,0.75]}));
+    assert_eq!(fields["Color8"], json!({"$color3":[1.0,0.0,128.0/255.0]}));
+    assert_eq!(fields["V2"], json!({"$vector2":[6.0,7.0]}));
+    assert_eq!(fields["Size"], json!({"$vector3":[8.0,9.0,10.0]}));
+    assert_eq!(fields["V3i"], json!([11.0,12.0,13.0]));
+    assert_eq!(fields["Rect"], json!({"$rect":[[1.0,2.0],[3.0,4.0]]}));
+    assert_eq!(fields["Time"], json!({"$datetime": 1234}));
+    assert!(fields["ReplicationPV"].is_object());
+    assert!(decoded.records[1].fields["ReplicationPV"].is_object());
+}
+
+#[test]
+fn truncated_isr_cframe_rotation_is_rejected() {
+    let schema = scalar_schema(&[("CFrame", 27)]);
+    let mut body = vec![0; 12];
+    body.extend([0, 1, 2, 3]); // selector zero requires six packed rotation bytes
+    assert!(decode_packet(&packet_with_bits(1, 0, 1, &[(42, 1, body)]), &schema, true).is_err());
+}
+
+#[test]
+fn unknown_field_does_not_fabricate_values_or_poison_following_record() {
+    let schema = scalar_schema(&[("Size", 22), ("Unknown", 250), ("ReplicationPV", 57)]);
+    let mut body = Vec::new();
+    for x in [1.0f32, 2.0, 3.0] { body.extend(x.to_le_bytes()); }
+    body.extend([0x55, 0xe1]);
+    let data = packet(10, 0, &[(42, 7, body), (43, 4, vec![0xe1])]);
+    let decoded = decode_packet(&data, &schema, true).unwrap();
+    assert_eq!(decoded.records.len(), 2);
+    assert_eq!(decoded.records[0].fields["Size"], json!({"$vector3":[1.0,2.0,3.0]}));
+    assert!(!decoded.records[0].fields.contains_key("Unknown"));
+    assert!(!decoded.records[0].fields.contains_key("ReplicationPV"));
+    assert!(decoded.records[1].fields["ReplicationPV"].is_object());
 }
 
 #[test]

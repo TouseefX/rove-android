@@ -137,7 +137,6 @@ fn decode_packet_mode(
             let body_reader = r.take(length)?;
             let mut body = Reader::new(body_reader);
             let mut fields = Map::new();
-            let mut unknown_tail = false;
             for i in 0..bits {
                 if mask[i / 64] & (1 << (i % 64)) == 0 {
                     continue;
@@ -153,7 +152,6 @@ fn decode_packet_mode(
                             .and_then(|pid| schema.properties.get(*pid as usize))
                     });
                 let Some(property) = property else {
-                    unknown_tail = true;
                     break;
                 };
                 let value = match property.type_id {
@@ -167,18 +165,11 @@ fn decode_packet_mode(
                     }
                     7 => json!(body.varuint(32)?),
                     10 => json!(body.signed(32)?),
-                    12 => finite_f32(body.f64()? as f32)?,
-                    13 | 14 | 18 | 19 | 20 | 21 | 22 | 36 | 40 | 48 => {
-                        // Compact scalar shapes are not needed for movement;
-                        // skip their bytes with the shared decoder.
-                        let (value, _) = match property.type_id {
-                            13 | 14 | 18 | 19 | 20 | 21 | 22 | 36 | 40 | 48 => {
-                                (Value::Null, ())
-                            }
-                            _ => (Value::Null, ()),
-                        };
-                        let _ = value;
-                        Value::Null
+                    12 => {
+                        let value = body.f64()?;
+                        value.is_finite().then(|| json!(value)).ok_or_else(|| {
+                            WireError::new("Non-finite ISR float")
+                        })?
                     }
                     11 => finite_f32(body.f32()?)?,
                     16 => {
@@ -198,17 +189,6 @@ fn decode_packet_mode(
                     }
                     // Numeric / vector families mirrored from the ordinary
                     // property decoder; these dominate movement records.
-                    7 => json!(body.varuint(32)?),
-                    9 => {
-                        let flag = body.u8()?;
-                        json!(flag != 0)
-                    }
-                    12 => {
-                        let value = body.f64()?;
-                        value.is_finite().then(|| json!(value)).ok_or_else(|| {
-                            WireError::new("Non-finite ISR float")
-                        })?
-                    }
                     18 => json!({"$brickcolor":body.u16()?}),
                     19 | 22 | 36 => {
                         let values = [
@@ -254,6 +234,18 @@ fn decode_packet_mode(
                         )?);
                         json!({"$udim2":[{"$udim":[sx,ox]},{"$udim":[sy,oy]}]})
                     }
+                    40 => json!({"$rect":[
+                        [finite_f32(body.f32()?)?, finite_f32(body.f32()?)?],
+                        [finite_f32(body.f32()?)?, finite_f32(body.f32()?)?]
+                    ]}),
+                    48 => {
+                        let n = i64::from_le_bytes(body.take(8)?.try_into()
+                            .map_err(|_| WireError::new("Invalid ISR DateTime timestamp"))?);
+                        if !(-17_987_443_200_000..=253_402_300_799_999).contains(&n) {
+                            return Err(WireError::new("ISR DateTime timestamp outside supported range"));
+                        }
+                        json!({"$datetime": n})
+                    }
                     27 => {
                         let position = [
                             finite_f32(body.f32()?)?,
@@ -261,8 +253,11 @@ fn decode_packet_mode(
                             finite_f32(body.f32()?)?,
                         ];
                         let rotation = body.u8()?;
-                        let packed = (rotation == 0)
-                            .then(|| crate::replication::hex(&body.take(6).unwrap_or_default()));
+                        let packed = if rotation == 0 {
+                            Some(crate::replication::hex(body.take(6)?))
+                        } else {
+                            None
+                        };
                         json!({"position":position,"rotation_id":rotation,"packed_rotation":packed})
                     }
                     28 | 69 => reference(&mut body)?.map_or(Value::Null, |id| json!({"$ref":id})),
@@ -272,16 +267,10 @@ fn decode_packet_mode(
                             "ISR PV format requires received DebugAdaptivePVCompressor=false",
                         ))
                     }
-                    // Value shapes we do not decode yet: swallow the rest of
-                    // the body so indices after them cannot misalign. Records
-                    // still apply and movement fields are usually first.
-                    _ => {
-                        let rest = body.remaining();
-                        if rest > 0 {
-                            let _ = body.take(rest)?;
-                        }
-                        Value::Null
-                    }
+                    // An unknown value has no known length. Preserve the
+                    // already decoded fields, but never fabricate nulls for it
+                    // or try to parse later fields from an unknown offset.
+                    _ => break,
                 };
                 if fields.insert(property.name.clone(), value).is_some() {
                     return Err(WireError::new("Duplicate ISR property"));

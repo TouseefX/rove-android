@@ -44,7 +44,7 @@ const CL_DISK = array<vec2<f32>, 27>(
     vec2<f32>(0.7390089, -0.67369562), vec2<f32>(0.9324722, -0.36124167));
 
 struct ClOut {
-    @builtin(position) pos: vec4<f32>,
+    @builtin(position) @invariant pos: vec4<f32>,
 };
 
 @vertex

@@ -296,7 +296,7 @@ fn sky_color_lod_k(dir: vec3<f32>, lod: f32, k: vec3<f32>) -> vec3<f32> {
 // ------------------------------------------------------------------ sky
 
 struct SkyOut {
-    @builtin(position) pos: vec4<f32>,
+    @builtin(position) @invariant pos: vec4<f32>,
     @location(0) ndc: vec2<f32>,
 };
 

@@ -9141,6 +9141,7 @@ mod tests {
         let rt = Runtime::new().unwrap();
         let mut w = World::new(doc, RunMode::Client);
         w.side = Side::Client;
+        w.loaded = false;
         rt.enter(w);
         rt.bind_globals().unwrap();
         let mut installed = rustudio_core::core_scripts::Installed::default();

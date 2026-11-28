@@ -44,6 +44,58 @@ mod hum_glue;
 #[path = "play_npc.rs"]
 mod npc;
 
+/// Give a newly created live camera a useful first frame. Only initialise a
+/// missing CFrame: an existing camera (including one intentionally at the
+/// origin) belongs to the place's camera scripts, not this fallback.
+fn seed_live_camera(doc: &mut Document, cam: Ref, character_pos: Vec3) -> bool {
+    let Some(camera) = doc.dom.get_by_ref(cam) else { return false };
+    if camera.properties.contains_key(&ustr("CFrame")) {
+        return false;
+    }
+    let target = character_pos + Vec3::Y * 2.0;
+    let pos = character_pos + Vec3::new(0.0, 5.0, 12.0);
+    let back = (pos - target).normalize();
+    let right = Vec3::Y.cross(back).normalize();
+    let up = back.cross(right);
+    let xf = Xform { pos, rot: Mat3::from_cols(right, up, back) };
+    if let Some(camera) = doc.dom.get_by_ref_mut(cam) {
+        camera.properties.insert(ustr("CFrame"), Variant::CFrame(xf.to_cframe()));
+    }
+    doc.mark_prop(cam, ustr("CFrame"));
+    true
+}
+
+#[cfg(test)]
+mod live_camera_seed_tests {
+    use super::*;
+
+    #[test]
+    fn seeds_missing_cframe_without_overwriting_a_camera_script() {
+        let mut doc = Document::empty();
+        let root = doc.dom.root_ref();
+        let cam = doc.dom.insert(root, InstanceBuilder::new("Camera"));
+        let spawn = Vec3::new(-68.0, 53.0, 153.0);
+        assert!(seed_live_camera(&mut doc, cam, spawn));
+        let Some(Variant::CFrame(cf)) = doc.prop(cam, "CFrame") else { panic!("missing camera CFrame") };
+        let xf = Xform::from_cframe(&cf);
+        assert!((xf.pos - (spawn + Vec3::new(0.0, 5.0, 12.0))).length() < 1e-4);
+        let to_subject = (spawn + Vec3::Y * 2.0 - xf.pos).normalize();
+        assert!((-xf.rot.z_axis - to_subject).length() < 1e-4);
+        assert!(!seed_live_camera(&mut doc, cam, Vec3::ZERO));
+        assert_eq!(doc.prop(cam, "CFrame"), Some(Variant::CFrame(cf)));
+    }
+
+    #[test]
+    fn preserves_explicit_origin() {
+        let mut doc = Document::empty();
+        let root = doc.dom.root_ref();
+        let cf = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe();
+        let cam = doc.dom.insert(root, InstanceBuilder::new("Camera").with_property("CFrame", cf.clone()));
+        assert!(!seed_live_camera(&mut doc, cam, Vec3::new(100.0, 20.0, 50.0)));
+        assert_eq!(doc.prop(cam, "CFrame"), Some(Variant::CFrame(cf)));
+    }
+}
+
 /// The player's character (refs are server-side).
 pub struct Character {
     pub model: Ref,
@@ -2255,30 +2307,13 @@ impl Game {
                 }
                 doc.mark_prop(cam, ustr("CameraType"));
                 doc.mark_prop(cam, ustr("CameraSubject"));
-                // Where the character stands, so the frame before the
-                // PlayerModule's first RenderStepped is already looking at it
-                // rather than at the last place the editor camera was.
-                //
-                // **Unless the replicated camera is at the origin.** A joined
-                // place's `Camera` often replicates with no `CFrame` at all,
-                // which reads as `(0, 0, 0)` — and this took it, so the first
-                // frame of every join was a camera at the world origin looking
-                // at the world origin: the report's "the map starts black and
-                // then the view is somewhere else". A camera with nothing to
-                // say falls back to the character, which is where a player
-                // looks from anyway.
-                let look = rustudio_render::scene::xform_of(doc, cam)
-                    .map(|xf| xf.pos)
-                    .filter(|p| p.x.abs() + p.y.abs() + p.z.abs() > 1e-3);
-                Some(look.unwrap_or(start))
-            } else {
-                Some(start)
+                // The renderer reads CurrentCamera.CFrame every tick, so
+                // seeding only self.cam would be immediately overwritten.
+                // PlayerModule remains responsible for subsequent movement.
+                seed_live_camera(doc, cam, start);
             }
+            cam
         };
-        if let Some(pos) = camera {
-            self.cam.pos = pos;
-            self.cam.focus = pos;
-        }
         // **`CharacterAdded`, and the character's own scripts.** The character
         // is replicated by the server and bound here, but nothing told the
         // client's Luau that it had arrived: `Player.Character` was set in the
