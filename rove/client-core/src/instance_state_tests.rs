@@ -125,6 +125,21 @@ fn scalar_fields_consume_their_bytes_before_replication_pv_and_next_record() {
 }
 
 #[test]
+fn ray_faces_and_axes_do_not_shift_following_isr_fields() {
+    let schema = scalar_schema(&[("Ray", 15), ("Faces", 16), ("Axes", 17), ("Size", 22)]);
+    let mut body = Vec::new();
+    for x in [1.0f32, 2.0, 3.0, 0.0, -1.0, 0.5] { body.extend(x.to_le_bytes()); }
+    body.extend(0xffff_ff2au32.to_le_bytes()); body.extend(0xffff_ff05u32.to_le_bytes());
+    for x in [4.0f32, 5.0, 6.0] { body.extend(x.to_le_bytes()); }
+    let decoded = decode_packet(&packet_with_bits(10, 0, 4, &[(42, 15, body)]), &schema, true).unwrap();
+    let fields = &decoded.records[0].fields;
+    assert_eq!(fields["Ray"], json!({"$ray":[{"$vector3":[1.0,2.0,3.0]},{"$vector3":[0.0,-1.0,0.5]}]}));
+    assert_eq!(fields["Faces"], json!({"$faces":42}));
+    assert_eq!(fields["Axes"], json!({"$axes":5}));
+    assert_eq!(fields["Size"], json!({"$vector3":[4.0,5.0,6.0]}));
+}
+
+#[test]
 fn truncated_isr_cframe_rotation_is_rejected() {
     let schema = scalar_schema(&[("CFrame", 27)]);
     let mut body = vec![0; 12];

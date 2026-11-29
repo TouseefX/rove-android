@@ -120,6 +120,7 @@ pub enum Xfer {
     Inst(Ref),
     V3(Vec3),
     V2(glam::Vec2),
+    Ray(LRay),
     CF(Xform),
     C3([f32; 3]),
     Brick(rbx_dom_weak::types::BrickColor),
@@ -8510,6 +8511,8 @@ pub fn export(v: &Value, depth: usize) -> Xfer {
                 Xfer::V3(x.0)
             } else if let Some(x) = opt_ud::<LVector2>(v) {
                 Xfer::V2(x.0)
+            } else if let Some(x) = opt_ud::<LRay>(v) {
+                Xfer::Ray(x)
             } else if let Some(x) = opt_ud::<LCFrame>(v) {
                 Xfer::CF(x.0)
             } else if let Some(x) = opt_ud::<LColor3>(v) {
@@ -8556,6 +8559,7 @@ pub fn import(lua: &Lua, x: &Xfer, map: &dyn Fn(Ref) -> Option<Ref>) -> mlua::Re
         },
         Xfer::V3(v) => LVector3(*v).into_value(),
         Xfer::V2(v) => ud(lua.create_userdata(LVector2(*v))?),
+        Xfer::Ray(ray) => ud(lua.create_userdata(*ray)?),
         Xfer::CF(c) => LCFrame(*c).into_lua(lua)?,
         Xfer::C3(c) => ud(lua.create_userdata(LColor3(*c))?),
         Xfer::Brick(b) => ud(lua.create_userdata(LBrickColor(*b))?),

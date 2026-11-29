@@ -1645,6 +1645,16 @@ impl PacketParser<'_> {
                 );
                 json!({"$udim2":[{"$udim":[sx,ox]},{"$udim":[sy,oy]}]})
             }
+            // Ray, Faces and Axes are fixed-width on the DATA wire. Using a
+            // byte for Faces (or a Vector3 for Axes) shifts the rest of the
+            // packet, discarding unrelated changes and remote events.
+            15 => {
+                let origin = [finite_f32(r.f32()?)?, finite_f32(r.f32()?)?, finite_f32(r.f32()?)?];
+                let direction = [finite_f32(r.f32()?)?, finite_f32(r.f32()?)?, finite_f32(r.f32()?)?];
+                json!({"$ray":[{"$vector3":origin},{"$vector3":direction}]})
+            }
+            16 => json!({"$faces": (r.i32()? as u32) & 0x3f}),
+            17 => json!({"$axes": (r.i32()? as u32) & 0x07}),
             18 => json!({"$brickcolor":r.u16()?}),
             19 | 22 | 36 => {
                 let items = [
@@ -1693,19 +1703,18 @@ impl PacketParser<'_> {
                 }
             }
             54 => {
-                let id = r.u16()?;
-                let kind = r.u8()?;
-                let first = r.u32()?;
-                if first > MAX_PACKET as u32 {
-                    return Err(WireError::new("Replicated data field exceeds limit"));
-                }
-                let a = r.take(first as usize)?;
-                let second = r.u32()?;
-                if second > MAX_PACKET as u32 {
-                    return Err(WireError::new("Replicated data field exceeds limit"));
-                }
-                let b = r.take(second as usize)?;
-                json!([id, kind, bytes_or_text(a), bytes_or_text(b)])
+                let weight = r.u16()?;
+                if weight >= 1001 { return Err(WireError::new("Invalid Font weight")); }
+                let style = r.u8()?;
+                if style > 1 { return Err(WireError::new("Invalid Font style")); }
+                let family_len = r.u32()? as usize;
+                if family_len > 65_536 { return Err(WireError::new("Font family exceeds limit")); }
+                let family = r.take(family_len)?.iter().map(|&b| if b == b'\\' { b'/' } else { b }).collect::<Vec<_>>();
+                let cached_len = r.u32()? as usize;
+                if cached_len > 65_536 { return Err(WireError::new("Font cachedFaceId exceeds limit")); }
+                let cached = r.take(cached_len)?;
+                json!({"$font":{"family":bytes_or_text(&family),"weight":weight,
+                    "style":style,"cached_face_id":bytes_or_text(cached)}})
             }
             28 | 69 => key_to_value(read_key(r)?),
             33 => bytes_or_text(read_content_id(r, self.schema, compressed)?),
@@ -1915,17 +1924,6 @@ impl PacketParser<'_> {
                 json!({"anim_track_weight":{"weight_target":weight,"weighted_fade_time":fade,"ref_step_id_for_weight":step}})
             }
             68 => json!([r.signed(64)?, r.varuint(32)?, r.signed(64)?, r.signed(64)?]),
-            16 => {
-                // Property wire type 16 = Faces/Axes-style single-byte bitmask.
-                let bits = r.u8()?;
-                json!({"$faces":bits})
-            }
-            17 => {
-                let x = finite_f32(r.f32()?)?;
-                let y = finite_f32(r.f32()?)?;
-                let z = finite_f32(r.f32()?)?;
-                json!({"$vector3":[x,y,z]})
-            }
             kind => return Err(WireError::new(format!("Unsupported property type {kind}"))),
         };
         Ok(v)
@@ -2466,6 +2464,43 @@ mod tests {
         if define {
             append_shared_entry(raw, out);
         }
+    }
+
+    #[test]
+    fn ray_faces_axes_and_font_preserve_packet_alignment() {
+        let value_schema = schema(false);
+        let mut bytes = Vec::new();
+        for n in [1.0f32, 2.0, 3.0, 0.0, -1.0, 0.5] { bytes.extend(n.to_le_bytes()); }
+        bytes.extend(0xffff_ff2au32.to_le_bytes());
+        bytes.extend(0xffff_ff05u32.to_le_bytes());
+        bytes.extend(700u16.to_le_bytes()); bytes.push(1);
+        let family = b"rbxasset:\\fonts\\family.json";
+        bytes.extend((family.len() as u32).to_le_bytes()); bytes.extend(family);
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(0.25f32.to_le_bytes());
+        let mut r = Reader::new(&bytes);
+        let mut parser = parser(&value_schema);
+        assert_eq!(parser.value(&mut r, 15, false, 0, false).unwrap(),
+            json!({"$ray":[{"$vector3":[1.0,2.0,3.0]},{"$vector3":[0.0,-1.0,0.5]}]}));
+        assert_eq!(parser.value(&mut r, 16, false, 0, false).unwrap(), json!({"$faces":42}));
+        assert_eq!(parser.value(&mut r, 17, false, 0, false).unwrap(), json!({"$axes":5}));
+        assert_eq!(parser.value(&mut r, 54, false, 0, false).unwrap(),
+            json!({"$font":{"family":"rbxasset:/fonts/family.json","weight":700,"style":1,"cached_face_id":""}}));
+        assert_eq!(parser.value(&mut r, 11, false, 0, false).unwrap(), json!(0.25));
+        assert_eq!(r.remaining(), 0);
+
+        let mut packet_schema = schema(true);
+        packet_schema.properties[0].type_id = 15;
+        packet_schema.properties[0].name = "RayValue".into();
+        let mut wire = vec![131, 3, 1];
+        wire.extend(7u32.to_le_bytes()); wire.extend(0u16.to_le_bytes()); wire.push(0);
+        for n in [1.0f32, 2.0, 3.0, 0.0, -1.0, 0.5] { wire.extend(n.to_le_bytes()); }
+        wire.extend([1, 1]); wire.extend(7u32.to_le_bytes()); wire.push(0);
+        let tx = ReplicationDecoder::new(packet_schema).packet(&wire).unwrap();
+        let actions = tx.world_delta["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0]["fields"]["RayValue"], json!({"$ray":[{"$vector3":[1.0,2.0,3.0]},{"$vector3":[0.0,-1.0,0.5]}]}));
+        assert_eq!(actions[1]["kind"], "remove");
     }
 
     #[test]

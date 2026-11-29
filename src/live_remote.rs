@@ -7,7 +7,7 @@ use std::collections::{HashSet, VecDeque};
 use glam::{Vec2, Vec3};
 use rbx_dom_weak::types::Ref;
 use rustudio_core::math::Xform;
-use rustudio_engine::ltypes::{LUDim, LUDim2};
+use rustudio_engine::ltypes::{LRay, LUDim, LUDim2};
 use rustudio_engine::runtime::Xfer;
 use serde_json::Value;
 
@@ -248,6 +248,13 @@ fn convert(value: &Value, resolve: &dyn Fn(&str) -> Option<Ref>, depth: usize) -
         }
         "$vector3" => { let v = components(data, 3)?; Ok(Xfer::V3(Vec3::new(v[0], v[1], v[2]))) }
         "$vector2" => { let v = components(data, 2)?; Ok(Xfer::V2(Vec2::new(v[0], v[1]))) }
+        "$ray" => {
+            let parts = data.as_array().filter(|a| a.len() == 2).ok_or("invalid remote Ray")?;
+            let origin = components(parts[0].get("$vector3").ok_or("invalid remote Ray")?, 3)?;
+            let direction = components(parts[1].get("$vector3").ok_or("invalid remote Ray")?, 3)?;
+            Ok(Xfer::Ray(LRay { origin: Vec3::new(origin[0], origin[1], origin[2]),
+                direction: Vec3::new(direction[0], direction[1], direction[2]) }))
+        }
         "$color3" => { let v = components(data, 3)?; Ok(Xfer::C3([v[0], v[1], v[2]])) }
         "$udim" => Ok(Xfer::UDim(udim(value)?)),
         "$udim2" => {
@@ -289,13 +296,14 @@ mod tests {
         let storage = doc.find_child(doc.dom.root_ref(), "ReplicatedStorage").unwrap();
         doc.dom.transfer_within(remote, storage);
         let script = doc.dom.insert(storage, InstanceBuilder::new("LocalScript").with_name("Listener")
-            .with_property("Source", r#"game.ReplicatedStorage.Wire.OnClientEvent:Connect(function(n, t, inst)
-                print("REMOTE_RECEIVED", n, t[1], inst.Name)
+            .with_property("Source", r#"game.ReplicatedStorage.Wire.OnClientEvent:Connect(function(n, t, inst, ray)
+                print("REMOTE_RECEIVED", n, t[1], inst.Name, typeof(ray), ray.Origin.X, ray.Direction.Y)
             end)"#));
         let event = Event::read(&json!({"kind":"event", "id":"1:2", "name":"OnClientEvent", "arguments":[[
             {"$remote_variant":{"type":12,"value":2.5}},
             {"$remote_variant":{"type":30,"value":[{"$remote_variant":{"type":2,"value":"nested"}}]}},
-            {"$remote_variant":{"type":28,"value":{"$ref":"1:2"}}}
+            {"$remote_variant":{"type":28,"value":{"$ref":"1:2"}}},
+            {"$remote_variant":{"type":15,"value":{"$ray":[{"$vector3":[1,2,3]},{"$vector3":[0,-1,0]}]}}}
         ]]}), &live, &doc).unwrap();
         let rt = Runtime::new().unwrap();
         let mut world = World::new(doc, RunMode::Client);
@@ -308,7 +316,8 @@ mod tests {
         let output = rt.leave().output;
         assert!(output.iter().all(|(level, _)| *level != rustudio_core::log::Level::Error), "{output:?}");
         assert!(output.iter().any(|(_, text)| text.contains("REMOTE_RECEIVED") && text.contains("2.5")
-            && text.contains("nested") && text.contains("Wire")), "{output:?}");
+            && text.contains("nested") && text.contains("Wire") && text.contains("Ray")
+            && text.contains("-1")), "{output:?}");
     }
 
     #[test]

@@ -775,7 +775,7 @@ pub fn normalize_remote_variant(value: &Value, depth: usize) -> Result<Value, St
                 .ok_or("remote Rect value is invalid")?;
             Ok(json!({"$rect":[{"$vector2":parts[0]},{"$vector2":parts[1]}]}))
         }
-        0 | 2 | 3 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 18 | 19 | 20 | 21 | 22 | 28 | 37 | 48 | 56
+        0 | 2 | 3 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 18 | 19 | 20 | 21 | 22 | 28 | 37 | 48 | 56
         | 69 => Ok(raw.clone()),
         // Truly unknown payloads keep the kind only, matching the documented
         // marker shape; the value is not required for scripts to run.

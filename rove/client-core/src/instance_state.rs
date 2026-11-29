@@ -172,16 +172,13 @@ fn decode_packet_mode(
                         })?
                     }
                     11 => finite_f32(body.f32()?)?,
-                    16 => {
-                        let _bits = body.u8()?;
-                        json!({"$faces":"?"})
+                    15 => {
+                        let origin = [finite_f32(body.f32()?)?, finite_f32(body.f32()?)?, finite_f32(body.f32()?)?];
+                        let direction = [finite_f32(body.f32()?)?, finite_f32(body.f32()?)?, finite_f32(body.f32()?)?];
+                        json!({"$ray":[{"$vector3":origin},{"$vector3":direction}]})
                     }
-                    17 => {
-                        let x = finite_f32(body.f32()?)?;
-                        let y = finite_f32(body.f32()?)?;
-                        let z = finite_f32(body.f32()?)?;
-                        json!({"$vector3":[x,y,z]})
-                    }
+                    16 => json!({"$faces": (body.i32()? as u32) & 0x3f}),
+                    17 => json!({"$axes": (body.i32()? as u32) & 0x07}),
                     2 | 8 => {
                         let len = body.count(1024 * 1024)?;
                         let raw = body.take(len)?;

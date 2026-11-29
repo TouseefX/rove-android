@@ -26,7 +26,7 @@
 //! counts as `default-only`.
 
 use rbx_dom_weak::types::{
-    Color3, Color3uint8, Enum, Faces, Rect, UDim, UDim2, Variant, Vector2, Vector3,
+    Axes, Color3, Color3uint8, Enum, Faces, Ray, Rect, UDim, UDim2, Variant, Vector2, Vector3,
 };
 use serde_json::{json, Value as J};
 
@@ -333,26 +333,32 @@ impl ValueConverter {
                     .ok_or_else(|| format!("$cframe: no position, or an unusable rotation {}", ctx()))?,
             ),
 
-            "$udim" => Variant::UDim(UDim::new(
-                inner.get("scale").and_then(J::as_f64).unwrap_or(0.0) as f32,
-                inner.get("offset").and_then(J::as_i64).unwrap_or(0) as i32,
-            )),
-            "$udim2" => {
-                let read = |key: &str| -> (f32, i32) {
-                    let part = inner.get(key);
-                    let scale = part
-                        .and_then(|u| u.get("scale"))
-                        .and_then(J::as_f64)
-                        .unwrap_or(0.0) as f32;
-                    let offset = part
-                        .and_then(|u| u.get("offset"))
-                        .and_then(J::as_i64)
-                        .unwrap_or(0) as i32;
-                    (scale, offset)
+            "$udim" | "$udim2" => {
+                // Rove's DATA decoder uses [scale,offset], and UDim2 nests
+                // two {$udim:[...]} values. Snapshots may use named fields or
+                // unwrapped pairs instead. Do not silently replace them by 0.
+                let read = |part: &J| -> Result<UDim, String> {
+                    let part = part.get("$udim").unwrap_or(part);
+                    let (scale, offset) = if let Some(a) = part.as_array().filter(|a| a.len() == 2) {
+                        (a[0].as_f64(), a[1].as_i64())
+                    } else {
+                        (part.get("scale").and_then(J::as_f64), part.get("offset").and_then(J::as_i64))
+                    };
+                    let scale = scale.filter(|n| n.is_finite() && (*n as f32).is_finite())
+                        .ok_or_else(|| format!("invalid UDim scale {}", ctx()))? as f32;
+                    let offset = offset.and_then(|n| i32::try_from(n).ok())
+                        .ok_or_else(|| format!("invalid UDim offset {}", ctx()))?;
+                    Ok(UDim::new(scale, offset))
                 };
-                let (xs, xo) = read("x");
-                let (ys, yo) = read("y");
-                Variant::UDim2(UDim2::new(UDim::new(xs, xo), UDim::new(ys, yo)))
+                if tag == "$udim" { Variant::UDim(read(inner)?) } else {
+                    let (x, y) = if let Some(a) = inner.as_array().filter(|a| a.len() == 2) {
+                        (&a[0], &a[1])
+                    } else {
+                        (inner.get("x").ok_or_else(|| format!("invalid UDim2 {}", ctx()))?,
+                         inner.get("y").ok_or_else(|| format!("invalid UDim2 {}", ctx()))?)
+                    };
+                    Variant::UDim2(UDim2::new(read(x)?, read(y)?))
+                }
             }
             "$color3" => {
                 let a = f32s(3)?;
@@ -372,8 +378,37 @@ impl ValueConverter {
                 Variant::Color3uint8(Color3uint8::new(byte(a[0]), byte(a[1]), byte(a[2])))
             }
             "$rect" => {
-                let a = f32s(4)?;
+                // DATA: [[min_x,min_y],[max_x,max_y]]; snapshots may use a
+                // flat four-component form.
+                let a = if let Some(rows) = inner.as_array().filter(|a| a.len() == 2) {
+                    let mut flat = Vec::with_capacity(4);
+                    for row in rows {
+                        let row = row.get("$vector2").unwrap_or(row);
+                        for n in row.as_array().filter(|a| a.len() == 2)
+                            .ok_or_else(|| format!("invalid Rect {}", ctx()))? {
+                            flat.push(n.as_f64().ok_or_else(|| format!("invalid Rect {}", ctx()))? as f32);
+                        }
+                    }
+                    flat
+                } else { f32s(4)? };
                 Variant::Rect(Rect::new(Vector2::new(a[0], a[1]), Vector2::new(a[2], a[3])))
+            }
+            "$ray" => {
+                let parts = inner.as_array().filter(|a| a.len() == 2)
+                    .ok_or_else(|| format!("invalid Ray {}", ctx()))?;
+                let vector = |v: &J| -> Result<Vector3, String> {
+                    let a = v.get("$vector3").and_then(J::as_array).filter(|a| a.len() == 3)
+                        .ok_or_else(|| format!("invalid Ray vector {}", ctx()))?;
+                    let n = |i: usize| a[i].as_f64().filter(|n| n.is_finite() && (*n as f32).is_finite())
+                        .map(|n| n as f32).ok_or_else(|| format!("invalid Ray component {}", ctx()));
+                    Ok(Vector3::new(n(0)?, n(1)?, n(2)?))
+                };
+                Variant::Ray(Ray::new(vector(&parts[0])?, vector(&parts[1])?))
+            }
+            "$axes" if inner.is_number() => {
+                let bits = inner.as_u64().and_then(|n| u8::try_from(n).ok())
+                    .and_then(Axes::from_bits).ok_or_else(|| format!("invalid Axes {}", ctx()))?;
+                Variant::Axes(bits)
             }
             // rove's replication writes `{"$brickcolor": number}`; a place
             // file and a snapshot's name form are read by the same reader

@@ -180,6 +180,26 @@ fn every_remaining_tag_converts_to_the_type_its_property_has() {
 }
 
 #[test]
+fn live_wire_gui_values_keep_their_actual_dimensions_and_font() {
+    use rbx_dom_weak::types::{Axes, Font, FontStyle, FontWeight, Rect, UDim, UDim2, Vector2};
+    let mut conv = snapshot::ValueConverter::default();
+    let size = json!({"$udim2":[{"$udim":[0.5,-7]},{"$udim":[0.25,42]}]});
+    assert_eq!(conv.value("Size", "Frame", &size).unwrap(),
+        Variant::UDim2(UDim2::new(UDim::new(0.5, -7), UDim::new(0.25, 42))));
+    assert_eq!(conv.value("Size", "Frame", &json!({"$udim2":[[1,2],[3,4]]})).unwrap(),
+        Variant::UDim2(UDim2::new(UDim::new(1.0, 2), UDim::new(3.0, 4))));
+    assert!(conv.value("Size", "Frame", &json!({"$udim2":[[1,2],[3]]})).is_err());
+    assert_eq!(conv.value("SliceCenter", "ImageLabel", &json!({"$rect":[[1,2],[3,4]]})).unwrap(),
+        Variant::Rect(Rect::new(Vector2::new(1.0, 2.0), Vector2::new(3.0, 4.0))));
+    assert_eq!(conv.value("FontFace", "TextLabel", &json!({"$font":{
+        "family":"rbxasset://fonts/families/Arial.json", "weight":700, "style":1, "cached_face_id":""}})).unwrap(),
+        Variant::Font(Font::new("rbxasset://fonts/families/Arial.json", FontWeight::Bold, FontStyle::Italic)));
+    assert_eq!(conv.value("Any", "Part", &json!({"$axes":5})).unwrap(), Variant::Axes(Axes::from_bits(5).unwrap()));
+    let ray = conv.value("Value", "Part", &json!({"$ray":[{"$vector3":[1,2,3]},{"$vector3":[0,-1,0]}]})).unwrap();
+    assert_eq!(ray, Variant::Ray(rbx_dom_weak::types::Ray::new(Vector3::new(1.0,2.0,3.0), Vector3::new(0.0,-1.0,0.0))));
+}
+
+#[test]
 fn an_unknown_tag_is_an_error_naming_the_property() {
     let mut conv = snapshot::ValueConverter::default();
     let err = conv.value("CFrame", "Part", &json!({"$quaternion": [1, 0, 0, 0]})).unwrap_err();
