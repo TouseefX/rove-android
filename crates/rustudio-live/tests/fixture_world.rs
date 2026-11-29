@@ -103,7 +103,7 @@ fn split_script_byte_blocks_are_bounded_and_concatenated() {
     assert_eq!(AsRef::<[u8]>::as_ref(&bytes), &[0, 255, 16, 32]);
     assert!(conv.value("Source", "LocalScript", &json!([{"$bytes_hex":"ff"}])).is_err());
     assert!(conv.value("Source", "LocalScript", &json!([{"$bytes_hex":"zz"},{"$bytes_hex":"aa"}])).is_err());
-    assert!(conv.value("Source", "LocalScript", &json!([{"$bytes_hex":"aa"},{"$bytes_hex":"00".repeat(128 * 1024)}])).is_err());
+    assert!(conv.value("Source", "LocalScript", &json!([{"$bytes_hex":"aa"},{"$bytes_hex":"00".repeat(4 * 1024 * 1024)}])).is_err());
 }
 
 #[test]
