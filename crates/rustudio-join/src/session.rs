@@ -914,11 +914,14 @@ impl Session {
         // streamer there is nobody to ask, and `request_focus` is where that is
         // decided.
         if let Some(position) = from_editor {
-            return self.request_focus(position, false);
+            if self.request_focus(position, false) {
+                return true;
+            }
         }
-        // Otherwise the timeout decides: a focus lapses (`FOCUS_TIMEOUT_MS`),
-        // and the last one is re-sent well inside that, so the region never
-        // stops streaming while the character stands still.
+        // An editor position that has not moved far enough still needs the
+        // periodic refresh. `request_focus` retained that latest position above;
+        // returning early on every stationary frame suppressed the keep-alive.
+        // Refresh before `FOCUS_TIMEOUT_MS`, even while standing still.
         let Some(sent_at) = self.focus_at else {
             return false;
         };

@@ -8023,6 +8023,32 @@ fn report(lua: &Lua, e: &mlua::Error) {
     report_frames(lua, e, Vec::new());
 }
 
+/// A bounded, content-free hint for Android logcat. Script error messages may
+/// contain game data, so the detailed message and stack remain in Output; this
+/// exposes only a fixed component/category and a line number.
+fn core_error_hint(frames: &[(String, u32, Option<String>)], msg: &str) -> Option<(&'static str, u32, &'static str)> {
+    let (path, line, _) = frames.iter().find(|(path, _, _)| {
+        path.starts_with("CoreGui.") || path.starts_with("CorePackages.") || path == "StarterScript"
+    })?;
+    let component = if path.contains("DevConsole") {
+        "DevConsole"
+    } else if path.starts_with("CorePackages.") {
+        "CorePackages"
+    } else {
+        "CoreGui"
+    };
+    let category = if msg.contains("attempt to index nil") {
+        "nil-index"
+    } else if msg.contains("attempt to call") {
+        "call-failed"
+    } else if msg.contains("not a valid member") {
+        "missing-member"
+    } else {
+        "other"
+    };
+    Some((component, *line, category))
+}
+
 /// Output for a script error, as Studio prints it: the error,
 /// then in blue "Stack Begin", one "Script '{}', Line {} - function {}" (or
 /// "Script '{}', Line {}" when the frame has no function name) per Luau
@@ -8035,6 +8061,14 @@ fn report_frames(lua: &Lua, e: &mlua::Error, mut frames: Vec<(String, u32, Optio
             frames.push((path.to_string(), line, None));
         } else if let Some((path, line)) = callback_origin(e) {
             frames.push((path, line, None));
+        }
+    }
+    if lua.app_data_ref::<World>().is_some_and(|w| w.mode == RunMode::Client) {
+        if let Some((component, line, category)) = core_error_hint(&frames, &msg) {
+            static CORE_ERRORS_LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if CORE_ERRORS_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+                log::warn!("Live CoreScript error: {component} line {line} ({category}); details in Output");
+            }
         }
     }
     let target = {
@@ -9152,6 +9186,14 @@ pub fn check_syntax(source: &str, name: &str) -> Option<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn core_error_hints_expose_only_fixed_categories() {
+        let frames = vec![("CorePackages.Packages.DevConsoleMaster".to_owned(), 42, None)];
+        assert_eq!(core_error_hint(&frames, "attempt to index nil with 'private text'"), Some(("DevConsole", 42, "nil-index")));
+        let game = vec![("Workspace.GameScript".to_owned(), 7, None)];
+        assert_eq!(core_error_hint(&game, "attempt to index nil"), None);
+    }
 
     #[test]
     fn live_bytecode_requires_authentication_and_size_bounds() {
