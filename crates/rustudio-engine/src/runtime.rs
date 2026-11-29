@@ -9631,22 +9631,39 @@ mod tests {
         let mut patch = rustudio_core::studio_content::install_verified_universal_app(&mut doc, std::path::Path::new(&path)).unwrap();
         println!("UniversalApp probe: model installed, checking entry");
         assert!(!patch.modules.is_empty());
-        // This experimental transformation is deliberately inside the probe:
-        // its source was just read and verified against the pinned model hash.
-        // Never apply it to a place-supplied Installed or general CoreScripts.
+        // Only this test owns bytes just installed from the pinned model hash.
+        // Every entry is also signature checked before its wrapper/opcodes are
+        // transformed. A general or place-supplied Installed is NOT provenance.
+        let trust = rustudio_join::program_check::PublicTrust::embedded().unwrap();
+        let prepare = |bytes: &[u8], label: &str| -> std::sync::Arc<[u8]> {
+            let body = bytes.strip_prefix(&[0x52, 0x7a, 0x10, 0x4a, 0x5b, 0x32, 0x09, 0xe0])
+                .unwrap_or_else(|| panic!("UniversalApp probe: {label}: unexpected wrapper"));
+            trust.verify_player_app_probe(body)
+                .unwrap_or_else(|e| panic!("UniversalApp probe: {label}: signature rejected: {e}"));
+            let normalized = rustudio_join::bytecode_format::normalize_player_app_probe(body)
+                .unwrap_or_else(|e| panic!("UniversalApp probe: {label}: normalization failed: {e}"));
+            assert_eq!(normalized.metadata["bytecode_version"], 14, "{label}");
+            assert_eq!(normalized.metadata["type_version"], 3, "{label}");
+            assert_eq!(normalized.metadata["trailer_bytes"], 24, "{label}");
+            assert_eq!(normalized.metadata["prototype_extension_bytes"], 0, "{label}");
+            std::sync::Arc::from(normalized.bytes)
+        };
         let entry = patch.scripts.get("LuaAppStarterScript").expect("app entry");
-        let body = entry.strip_prefix(&[0x52, 0x7a, 0x10, 0x4a, 0x5b, 0x32, 0x09, 0xe0])
-            .expect("the pinned Player entry has an unexpected wrapper");
-        let signature = rustudio_join::program_check::PublicTrust::embedded().unwrap().verify_live_script(body);
-        println!("UniversalApp probe: entry signature check: {:?}", signature.as_ref().err());
-        let normalized = rustudio_join::bytecode_format::normalize_live_script(body, Some(203))
-            .expect("the pinned Player entry could not be normalized");
-        assert_eq!(normalized.metadata["bytecode_version"], 14);
-        assert_eq!(normalized.metadata["type_version"], 3);
-        assert_eq!(normalized.metadata["trailer_bytes"], 24);
-        assert_eq!(normalized.metadata["prototype_extension_bytes"], 0);
-        patch.scripts.insert("LuaAppStarterScript".into(), std::sync::Arc::from(normalized.bytes));
-        println!("UniversalApp probe: normalized entry; modules remain unmodified");
+        let normalized_entry = prepare(entry, "LuaAppStarterScript");
+        patch.scripts.insert("LuaAppStarterScript".into(), normalized_entry);
+        // `requireChunk` loads LuauForge ModuleScripts, including the 22 MiB
+        // bundled chunk, not just the entry. Process largest first so failures
+        // identify the actual startup boundary before the thousands of smaller
+        // packaged modules. Nothing from this test is used by production VMs.
+        let mut modules: Vec<_> = patch.modules.keys().copied().collect();
+        modules.sort_unstable_by_key(|r| std::cmp::Reverse(patch.modules[r].len()));
+        for (i, r) in modules.iter().enumerate() {
+            let name = doc.dom.get_by_ref(*r).map(|inst| inst.name.as_str()).unwrap_or("missing module");
+            let prepared = prepare(&patch.modules[r], name);
+            patch.modules.insert(*r, prepared);
+            if (i + 1) % 500 == 0 { println!("UniversalApp probe: prepared {} modules", i + 1); }
+        }
+        println!("UniversalApp probe: entry and {} modules authenticated and normalized", modules.len());
         let rt = Runtime::new().unwrap();
         let mut w = World::new(doc, RunMode::Client);
         w.side = Side::Client;

@@ -56,3 +56,4 @@ rapier3d = { version = "0.36", features = ["parallel", "profiler"] }
 
 [dev-dependencies]
 rustudio-physics = { path = "../rustudio-physics", features = ["test-support"] }
+rustudio-join = { path = "../rustudio-join", features = ["player-app-probe"] }

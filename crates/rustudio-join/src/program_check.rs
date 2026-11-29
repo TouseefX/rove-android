@@ -205,16 +205,23 @@ impl PublicTrust {
     /// body cannot be replayed against a different trailer cheaply. Every check
     /// here is upstream's; none is relaxed.
     pub fn verify(&self, original: &[u8]) -> Result<()> {
-        self.verify_bounded(original, MAX_PROGRAM)
+        self.verify_bounded(original, 0x118, MAX_PROGRAM)
     }
 
     /// Apply the identical signature checks to a bounded replicated script.
     pub fn verify_live_script(&self, original: &[u8]) -> Result<()> {
-        self.verify_bounded(original, MAX_LIVE_SCRIPT_BYTES)
+        self.verify_bounded(original, 0x118, MAX_LIVE_SCRIPT_BYTES)
     }
 
-    fn verify_bounded(&self, original: &[u8], maximum: usize) -> Result<()> {
-        if !(0x118..=maximum).contains(&original.len()) {
+    /// Offline inspection only. The caller must first authenticate the entire
+    /// pinned Player model; this is not a live-session admission policy.
+    #[cfg(feature = "player-app-probe")]
+    pub fn verify_player_app_probe(&self, original: &[u8]) -> Result<()> {
+        self.verify_bounded(original, TRAILER + 1, 32 * 1024 * 1024)
+    }
+
+    fn verify_bounded(&self, original: &[u8], minimum: usize, maximum: usize) -> Result<()> {
+        if !(minimum..=maximum).contains(&original.len()) {
             return Err(ProgramError("signed-program-size-outside-bounds"));
         }
         if original[0] == 0 {

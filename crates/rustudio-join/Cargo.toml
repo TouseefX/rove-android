@@ -42,6 +42,9 @@ optional = true
 
 [features]
 default = []
+# Offline tests of the separately hash-pinned Player model only. This must not
+# be used for replicated/place bytecode or production privilege decisions.
+player-app-probe = []
 # The real session: rove's QUIC/WebTransport client (wtransport, quinn, rustls).
 transport = ["rove-client-core/transport", "dep:tokio"]
 # Signing in with a .ROBLOSECURITY cookie over HTTPS, and the join-game calls —
