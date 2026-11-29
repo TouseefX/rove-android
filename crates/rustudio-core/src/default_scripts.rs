@@ -394,6 +394,16 @@ pub fn insert_player_scripts(doc: &mut Document) -> Result<Vec<&'static str>, St
     insert_player_scripts_from(doc, &root_dir)
 }
 
+/// Prepare player templates for a live client's existing PlayerScripts. A
+/// same-named child already in that container wins, just as a place-provided
+/// template does. This only prepares templates; the live caller must decide
+/// when replication is sufficiently complete and handle subsequent arrivals.
+/// Unlike the solo fallback, missing Studio content is reported explicitly.
+pub fn insert_live_player_scripts(doc: &mut Document, target: Ref) -> Result<Vec<&'static str>, String> {
+    let root_dir = studio_dir().ok_or_else(|| "Studio player script content is unavailable".to_string())?;
+    insert_player_scripts_from_with_target(doc, &root_dir, Some(target))
+}
+
 /// Roblox's PlayerScriptsLoader in rustudio's words: the client puts this
 /// LocalScript next to PlayerModule, and all it does is require the module
 /// once, which starts its CameraModule and ControlModule. Used when Studio's
@@ -428,6 +438,10 @@ fn insert_own_loader(doc: &mut Document) -> Vec<&'static str> {
 }
 
 fn insert_player_scripts_from(doc: &mut Document, root_dir: &Path) -> Result<Vec<&'static str>, String> {
+    insert_player_scripts_from_with_target(doc, root_dir, None)
+}
+
+fn insert_player_scripts_from_with_target(doc: &mut Document, root_dir: &Path, target: Option<Ref>) -> Result<Vec<&'static str>, String> {
     let root = doc.dom.root_ref();
     let sp = doc.find_child(root, "StarterPlayer").unwrap_or_else(|| {
         doc.dom.insert(
@@ -459,13 +473,16 @@ fn insert_player_scripts_from(doc: &mut Document, root_dir: &Path) -> Result<Vec
                         if c.name == "RbxCharacterSounds" && own_character_sounds(doc, sp, sps) {
                             continue;
                         }
-                        if child_named(doc, sps, &c.name).is_none() {
+                        if child_named(doc, sps, &c.name).is_none()
+                            && target.is_none_or(|t| child_named(doc, t, &c.name).is_none())
+                        {
                             added.push(if c.name == "RbxCharacterSounds" { "RbxCharacterSounds" } else { "StarterPlayerScripts" });
                             let r = doc.dom.insert(sps, c.builder());
                             doc.mark_tree(r);
                         }
                     }
                 } else if child_named(doc, sp, &child.name).is_none()
+                    && target.is_none_or(|t| child_named(doc, t, &child.name).is_none())
                     && (create_default || child.name != "PlayerModule")
                 {
                     added.push(if child.name == "PlayerModule" { "PlayerModule" } else { "StarterPlayer" });
@@ -477,7 +494,9 @@ fn insert_player_scripts_from(doc: &mut Document, root_dir: &Path) -> Result<Vec
         }
     }
     let mut add = |doc: &mut Document, name: &'static str, b: Option<InstanceBuilder>| {
-        if child_named(doc, sps, name).is_some() {
+        if child_named(doc, sps, name).is_some()
+            || target.is_some_and(|t| child_named(doc, t, name).is_some())
+        {
             return;
         }
         if let Some(b) = b {
@@ -495,7 +514,9 @@ fn insert_player_scripts_from(doc: &mut Document, root_dir: &Path) -> Result<Vec
     add(doc, "PlayerModule", player_module(root_dir));
     // Studio's loader file missing (a partial content folder) with a
     // module to load: rustudio's own loader.
-    if child_named(doc, sps, "PlayerModule").is_some() {
+    if child_named(doc, sps, "PlayerModule").is_some()
+        || target.is_some_and(|t| child_named(doc, t, "PlayerModule").is_some())
+    {
         add(doc, "PlayerScriptsLoader", Some(script("LocalScript", "PlayerScriptsLoader", PLAYER_SCRIPTS_LOADER.to_string())));
     }
     let sounds = read(&base.join("StarterPlayerScriptsCommon/RbxCharacterSounds.lua")).map(|s| {
@@ -642,6 +663,27 @@ mod tests {
         own.dom.insert(sps, InstanceBuilder::new("ModuleScript").with_name("PlayerModule"));
         own.dom.insert(sps, InstanceBuilder::new("LocalScript").with_name("PlayerScriptsLoader"));
         assert!(insert_own_loader(&mut own).is_empty());
+    }
+
+    #[test]
+    fn live_existing_player_scripts_override_classic_and_ias_defaults() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("rustudio-live-overrides-{}-{unique}", std::process::id()));
+        install_with_both_layouts(&root);
+        for flag in [1, 2] {
+            let mut doc = place_with_flag(flag);
+            let dm = doc.dom.root_ref();
+            let target = doc.dom.insert(dm, InstanceBuilder::new("PlayerScripts"));
+            let existing = doc.dom.insert(target, InstanceBuilder::new("ModuleScript").with_name("PlayerModule"));
+            let added = insert_player_scripts_from_with_target(&mut doc, &root, Some(target)).unwrap();
+            let sp = doc.find_child(dm, "StarterPlayer").unwrap();
+            let sps = doc.find_child(sp, "StarterPlayerScripts").unwrap();
+            assert_eq!(child_named(&doc, target, "PlayerModule"), Some(existing));
+            assert!(child_named(&doc, sps, "PlayerModule").is_none());
+            assert!(child_named(&doc, sp, "PlayerModule").is_none());
+            assert!(!added.contains(&"PlayerModule"));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Which layout a place gets is Workspace.PlayerScriptsUseInputActionSystem:
