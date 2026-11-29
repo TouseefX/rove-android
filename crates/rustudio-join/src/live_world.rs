@@ -514,6 +514,14 @@ impl LiveWorld {
         }
     }
 
+    /// Revoke an earlier pose immediately when the editor no longer owns the
+    /// character; do not wait for the stale timeout before stopping sends.
+    pub fn clear_character_pose(&self) {
+        if let Ok(mut slot) = self.inner.pose.lock() {
+            *slot = None;
+        }
+    }
+
     /// The last pose, if one is younger than [`POSE_STALE_MS`].
     ///
     /// `None` before the editor has written one, and after it stops writing:
@@ -565,6 +573,19 @@ mod tests {
             instances,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn clearing_character_pose_revokes_it_immediately() {
+        let live = LiveWorld::new();
+        assert!(live.set_character_pose(
+            7, [1.0, 2.0, 3.0],
+            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            [0.0; 3], true,
+        ));
+        assert!(live.character_pose().is_some());
+        live.clear_character_pose();
+        assert!(live.character_pose().is_none());
     }
 
     #[test]

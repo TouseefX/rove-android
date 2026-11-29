@@ -323,7 +323,7 @@ pub struct JoinWindow {
     live_reported: bool,
     /// The live handover, kept here (and not on `Join`) so the editor can hold
     /// it after the join object is dropped: a stopped join still has a world.
-    live_world: Option<rustudio_join::live_world::LiveWorld>,
+    pub(crate) live_world: Option<rustudio_join::live_world::LiveWorld>,
     /// The editor's own half of a live session's world (M3): the same `Live`
     /// the session applies with, so a delta means the same thing on both sides.
     /// `None` until a live join starts, and dropped when one stops.
@@ -1015,76 +1015,37 @@ impl Editor {
     /// instance. A root with no id yet is a root the server has not admitted,
     /// and publishing a made-up id would be a physics frame about nothing.
     fn publish_character_pose(&self, live: &rustudio_join::live_world::LiveWorld) {
-        // **The solver's frame when a live client owns the character**, because
-        // that is the pose on screen and the one the server has to agree with; a
-        // character the server simulates gets no frame at all (`None`), rather
-        // than one built from the last delta it sent us. The document's root is
-        // the fallback for the frames before Play has bound a character — a
-        // joining client that has a `Character` model but no solver yet still
-        // has a position worth reporting.
-        let solved = self.game.play_owned_root();
-        let (root, position, rotation, velocity, grounded) = match solved {
-            Some(owned) => {
-                (
-                    owned.root,
-                    owned.position,
-                    owned.rotation,
-                    owned.velocity,
-                    owned.grounded,
-                )
-            }
-            None => {
-                if self.game.play.is_some() {
-                    // A session is running and does not own the character: the
-                    // server is moving it, and a root frame from us would be a
-                    // claim about an assembly that is not ours to move.
-                    return;
-                }
-                let Some((root, frame)) = character_root_frame(&self.game.doc) else {
-                    return;
-                };
-                let Some(applied) = self.join_win.live_local.as_ref() else {
-                    return;
-                };
-                if applied.id_of(root).is_none() {
-                    // The world has the model but the id map has not been given
-                    // it: the server has not admitted this instance, so a frame
-                    // naming it names nothing.
-                    return;
-                }
-                let p = frame.position;
-                // `rbx_dom_weak` stores the orientation as rows, which is the
-                // order `physics_rotation` takes: a copy, not a transpose.
-                let m = &frame.orientation;
-                (
-                    root,
-                    [p.x as f32, p.y as f32, p.z as f32],
-                    [
-                        m.x.x as f64, m.x.y as f64, m.x.z as f64,
-                        m.y.x as f64, m.y.y as f64, m.y.z as f64,
-                        m.z.x as f64, m.z.y as f64, m.z.z as f64,
-                    ],
-                    [0.0; 3],
-                    character_grounded_in(&self.game.doc),
-                )
-            }
+        // Only publish a fresh pose after the client runtime has established
+        // ownership and stepped the authoritative character. Clear old poses
+        // immediately when ownership is lost or play ends.
+        let Some(owned) = self.game.play_owned_root() else {
+            live.clear_character_pose();
+            return;
         };
+        let (root, position, rotation, velocity, grounded) = (
+            owned.root, owned.position, owned.rotation, owned.velocity, owned.grounded,
+        );
         let Some(applied) = self.join_win.live_local.as_ref() else {
+            live.clear_character_pose();
             return;
         };
         let Some(id) = applied.id_of(root) else {
+            live.clear_character_pose();
             return;
         };
         let Ok((scope, index)) = parse_wire_id(id) else {
+            live.clear_character_pose();
             return;
         };
-        live.set_character_pose(
+        if !live.set_character_pose(
             (u64::from(scope) << 32) | u64::from(index),
             position,
             rotation,
             velocity,
             grounded,
-        );
+        ) {
+            live.clear_character_pose();
+        }
     }
 
     /// The overlay's line while a session runs: packets, instances, rows.
@@ -1585,6 +1546,7 @@ impl Editor {
             self.request_stop();
         }
         self.restore_core_gui();
+        self.restore_place_context();
         self.info("join: cancelled");
     }
 
@@ -2114,6 +2076,11 @@ impl Editor {
         // selection — a join is not a file being opened, and the place it
         // replaces is a scratch one until the server's arrives.
         self.game.doc = rustudio_core::doc::Document::empty();
+        // Set this before the live world can request assets. Resolution is
+        // batched and keys requests by this context.
+        rustudio_account::session::set_place_context(place);
+        rustudio_core::assets::forget_refusals();
+        self.game.assets.retry_failed();
         self.join_win.join = Some(rustudio_join::join::start_live(
             place,
             seconds,
@@ -2276,54 +2243,6 @@ fn parse_wire_id(id: &str) -> Result<(u32, u32), ()> {
     }
     Ok((scope, index))
 }
-
-/// Whether the local character is standing on something, from the document.
-///
-/// The physics record carries a `Humanoid` state byte, and `Air` on the floor is
-/// what "in the air" means in the same terms the server's own solver uses —
-/// `Humanoid.FloorMaterial` is written by the humanoid simulation every frame
-/// precisely so that the answer is in the world and not only in the solver.
-fn character_grounded_in(doc: &rustudio_core::doc::Document) -> bool {
-    let Some(character) = local_character_in(doc) else {
-        return false;
-    };
-    let humanoid = doc.dom.get_by_ref(character).and_then(|i| {
-        i.children().iter().copied().find(|c| {
-            doc.dom
-                .get_by_ref(*c)
-                .is_some_and(|n| n.class.as_str() == "Humanoid")
-        })
-    });
-    let Some(humanoid) = humanoid else {
-        return false;
-    };
-    rustudio_core::doc::enum_u32(doc.prop(humanoid, "FloorMaterial"))
-        .is_some_and(|material| material != rustudio_core::mech::MATERIAL_AIR)
-}
-
-/// The local player's `Character` model, or `None` before one exists.
-fn local_character_in(doc: &rustudio_core::doc::Document) -> Option<rbx_dom_weak::types::Ref> {
-    let players = doc.dom.get_by_ref(doc.dom.root_ref()).and_then(|root| {
-        root.children()
-            .iter()
-            .find(|r| {
-                doc.dom
-                    .get_by_ref(**r)
-                    .is_some_and(|i| i.class.as_str() == "Players")
-            })
-            .copied()
-    })?;
-    let local = match doc.prop(players, "LocalPlayer") {
-        Some(Variant::Ref(r)) if !r.is_none() => r,
-        _ => return None,
-    };
-    match doc.prop(local, "Character") {
-        Some(Variant::Ref(r)) if !r.is_none() => Some(r),
-        _ => None,
-    }
-}
-
-
 
 #[cfg(test)]
 mod live_handover_tests {

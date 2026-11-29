@@ -1484,6 +1484,13 @@ pub fn cache_path(a: AssetRef) -> PathBuf {
 }
 
 impl AssetStore {
+    /// Retry previously failed assets after a change in authorization context.
+    /// `poll` also tells the decoded asset caches to retry these IDs.
+    pub fn retry_failed(&mut self) {
+        self.deferred.extend(self.failed.drain().map(|(a, _)| a));
+        self.auth_told = false;
+    }
+
     /// Gives the store the account's client (None when signed out).
     pub fn set_client(&mut self, client: Option<SharedClient>) {
         let had = self.client.is_some();
@@ -3280,6 +3287,16 @@ mod tests {
             first.join().unwrap();
             assert_eq!(second.join().unwrap().unwrap_err(), "download did not finish");
         });
+    }
+
+    #[test]
+    fn retry_failed_returns_ids_to_downstream_caches() {
+        let mut store = AssetStore::default();
+        let asset = AssetRef { id: 7_000_000_006, version: None };
+        store.failed.insert(asset, "refused".into());
+        store.retry_failed();
+        assert!(store.failed.is_empty());
+        assert_eq!(store.deferred, vec![asset]);
     }
 
     #[test]

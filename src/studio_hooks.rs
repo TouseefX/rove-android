@@ -242,10 +242,9 @@ impl Editor {
     }
 
     /// After a teleported session: asset delivery answers for the open place again.
-    fn restore_place_context(&self) {
-        if let Some(o) = self.game.doc.cloud.as_ref() {
-            rustudio_account::session::set_place_context(o.place_id);
-        }
+    pub(crate) fn restore_place_context(&self) {
+        let place = self.game.doc.cloud.as_ref().map_or(0, |o| o.place_id);
+        rustudio_account::session::set_place_context(place);
     }
 
     /// A play-testing teleport whose destination is ready: this session
