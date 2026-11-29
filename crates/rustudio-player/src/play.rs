@@ -200,7 +200,12 @@ fn prepare_live_camera(
         });
         let subject = doc.prop(cam, "CameraSubject");
         let subject_missing = subject.is_none() || matches!(subject, Some(Variant::Ref(r)) if r.is_none());
-        if custom && (subject_missing || old_fallback.is_some()) {
+        let frame_missing = doc.dom.get_by_ref(cam)
+            .is_some_and(|i| !i.properties.contains_key(&ustr("CFrame")));
+        // An explicit frame can be a script's camera even without a subject.
+        // Only assign a missing subject on an unseeded camera, or transfer one
+        // whose subject and frame still match our own previous fallback.
+        if custom && ((subject_missing && frame_missing) || old_fallback.is_some()) {
             doc.set_prop_live(cam, ustr("CameraSubject"), Variant::Ref(humanoid));
         }
         if custom && doc.prop(cam, "CameraSubject") == Some(Variant::Ref(humanoid)) {
@@ -384,6 +389,10 @@ mod live_camera_seed_tests {
         assert!(follow.is_none());
         assert_eq!(doc.prop(cam, "CFrame"), Some(Variant::CFrame(frame)));
         assert_eq!(doc.prop(cam, "CameraSubject"), Some(Variant::Ref(subject)));
+        doc.set_prop_live(cam, ustr("CameraSubject"), Variant::Ref(Ref::none()));
+        let (_, follow) = prepare_live_camera(&mut doc, root, candidate, Vec3::ZERO, true, None);
+        assert!(follow.is_none());
+        assert_eq!(doc.prop(cam, "CameraSubject"), Some(Variant::Ref(Ref::none())));
     }
 
     #[test]
