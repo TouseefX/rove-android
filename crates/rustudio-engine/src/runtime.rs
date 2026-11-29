@@ -8306,7 +8306,9 @@ fn function_label(f: &Function) -> String {
 }
 
 /// "Chunk:line" where a suspended thread is waiting (bench labels): the
-/// first frame outside rustudio's own chunks (wait / task.wait).
+/// first frame outside rustudio's own chunks (wait / task.wait). A thread
+/// not started yet (a signal's handler, a spawned function) has no frames:
+/// it is named by the function waiting on its stack, where it is defined.
 fn thread_label(lua: &Lua, th: &Thread) -> String {
     let Ok(info) = lua
         .globals()
@@ -8326,12 +8328,33 @@ fn thread_label(lua: &Lua, th: &Thread) -> String {
             _ => break,
         }
     }
-    "(resume) ?".to_string()
+    unstarted_label(th).unwrap_or_else(|| "(resume) ?".to_string())
+}
+
+/// The function at the bottom of a thread's stack, "chunk:line defined",
+/// when it is Lua outside rustudio's chunks.
+fn unstarted_label(th: &Thread) -> Option<String> {
+    // SAFETY: a Thread's pointer is its lua_State, alive while `th` is; the
+    // index stays within its stack and getinfo only reads.
+    unsafe {
+        let l = th.to_pointer() as *mut mlua::ffi::lua_State;
+        let n = mlua::ffi::lua_gettop(l);
+        if n < 1 {
+            return None;
+        }
+        let mut ar: mlua::ffi::lua_Debug = std::mem::zeroed();
+        if mlua::ffi::lua_getinfo(l, -n, c"sl".as_ptr(), &mut ar) == 0 || ar.source.is_null() {
+            return None;
+        }
+        let src = std::ffi::CStr::from_ptr(ar.source).to_string_lossy();
+        let src = src.trim_start_matches(['=', '@']);
+        (!src.starts_with('[') && !src.starts_with("rustudio.")).then(|| format!("(resume) {src}:{}", ar.linedefined))
+    }
 }
 
 /// `resume`, timed per thread while a bench runs. A new thread is labelled
 /// before it runs: once resumed it may have finished, and a finished
-/// thread's stack names nothing ("(resume) ?": the Lua run after a wait).
+/// thread's stack names nothing ("(resume) ?").
 fn resume_thread_timed(lua: &Lua, th: &Thread, args: Vec<Value>) {
     if rustudio_core::bench::lua_prof_on() && th.status() == ThreadStatus::Resumable {
         let key = th.to_pointer() as usize;
