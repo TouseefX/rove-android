@@ -51,9 +51,12 @@ when the character moves. It yields if the camera frame, subject, type, or
 CurrentCamera changes; it is not a substitute for PlayerModule's camera
 controls, and still needs device verification. Live OnClientEvent actions are
 replayed in receipt order with bounded conversion for common primitives,
-tables and datatypes; reliable events received before the runtime starts are
-buffered with an explicit limit, and unsupported calls are refused and logged.
-This needs live/device verification. Some remote datatypes, client-to-server
+tables and datatypes. While the runtime is active, preceding document changes
+are applied and replayed before each event, and later changes follow it. Reliable
+events received before the runtime starts are buffered with an explicit limit,
+but their listeners see the document at delivery time, not a historical snapshot.
+Unsupported calls are refused and logged. This needs live/device verification.
+Some remote datatypes, client-to-server
 remote transport, and RemoteFunction request/reply handling remain incomplete.
 Remote-character interpolation and
 animation, ownership behavior, and rendering still need implementation or
