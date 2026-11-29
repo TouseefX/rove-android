@@ -910,8 +910,12 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         }
         // We do not yet read or apply the platform's theme. Returning false
         // selects the app's own theme instead of pretending that it is synced.
-        ("SystemThemeService", "isSystemThemeAvailable") => ok(Value::Boolean(false)),
+        ("SystemThemeService", "isSystemThemeAvailable") => {
+            security::check_method_identity(lua, owner, name)?;
+            ok(Value::Boolean(false))
+        }
         ("SystemThemeService", "setAppIcon") => {
+            security::check_method_identity(lua, owner, name)?;
             // The mobile launcher icon cannot be changed here. Validate the
             // argument but do not claim that an icon change was applied.
             arg_str(args, 1, "string")?;
