@@ -26,7 +26,8 @@
 //! counts as `default-only`.
 
 use rbx_dom_weak::types::{
-    Axes, Color3, Color3uint8, Enum, Faces, Ray, Rect, UDim, UDim2, Variant, Vector2, Vector3,
+    Axes, Color3, Color3uint8, ColorSequence, ColorSequenceKeypoint, Enum, Faces,
+    NumberSequence, NumberSequenceKeypoint, Ray, Rect, UDim, UDim2, Variant, Vector2, Vector3,
 };
 use serde_json::{json, Value as J};
 
@@ -238,7 +239,9 @@ impl ValueConverter {
                 // Rove's script catalog also tries the concatenation of two
                 // byte blocks. This is a representation conversion only: the
                 // runtime must still authenticate the resulting bytes.
-                const MAX_CODE: usize = 128 * 1024;
+                // Match the engine's bounded live-script limit. This only
+                // converts a representation; the runtime still verifies trust.
+                const MAX_CODE: usize = 4 * 1024 * 1024;
                 if blocks.len() != 2 {
                     return Err(format!("{class}.{property} needs exactly two byte blocks"));
                 }
@@ -322,6 +325,38 @@ impl ValueConverter {
             }
         }
         via_place_value(class, property, v)
+    }
+
+    /// Decode a received attribute without pretending it is a reflected
+    /// property. Scalar attribute numbers are Lua numbers, not class fields.
+    pub fn attribute(&mut self, value: &J) -> Result<Variant, String> {
+        match value {
+            J::Bool(v) => Ok(Variant::Bool(*v)),
+            J::Number(v) => v.as_f64().filter(|n| n.is_finite()).map(Variant::Float64)
+                .ok_or_else(|| "invalid attribute number".into()),
+            J::String(v) => Ok(Variant::String(v.clone())),
+            J::Object(_) => {
+                let (tag, inner) = tagged(value).ok_or("invalid attribute value")?;
+                match tag {
+                    "$brickcolor" => {
+                        let number = inner.as_u64().and_then(|n| u16::try_from(n).ok())
+                            .and_then(rbx_dom_weak::types::BrickColor::from_number)
+                            .ok_or("invalid attribute BrickColor")?;
+                        Ok(Variant::BrickColor(number))
+                    }
+                    "$number_range" => {
+                        let a = inner.as_array().filter(|a| a.len() == 2).ok_or("invalid attribute NumberRange")?;
+                        let n = |v: &J| v.as_f64().filter(|n| n.is_finite() && (*n as f32).is_finite())
+                            .map(|n| n as f32).ok_or("invalid attribute NumberRange");
+                        Ok(Variant::NumberRange(rbx_dom_weak::types::NumberRange::new(n(&a[0])?, n(&a[1])?)))
+                    }
+                    "$udim" | "$udim2" | "$color3" | "$vector2" | "$vector3" | "$number_sequence" | "$color_sequence" | "$rect" | "$bytes_hex" =>
+                        self.tagged(tag, inner, "attribute", "Instance"),
+                    _ => Err("unsupported attribute type".into()),
+                }
+            }
+            _ => Err("invalid attribute value".into()),
+        }
     }
 
     fn tagged(&mut self, tag: &str, inner: &J, property: &str, class: &str) -> Result<Variant, String> {
@@ -440,7 +475,35 @@ impl ValueConverter {
             // rather than a second one here (`BrickColor` has no `to_number`,
             // and the number form is the one that arrives on the wire).
             "$brickcolor" => via_place_value(class, property, inner)?,
-            // Payload shapes a place file uses too: one reader, not two.
+            // Wire sequences contain tagged keypoints, not the place-file
+            // {keypoints:[...]} shape. Reject the entire malformed sequence;
+            // silently dropping a keypoint changes particle and UI gradients.
+            "$number_sequence" | "$color_sequence" if inner.is_array() => {
+                let points = inner.as_array().filter(|p| p.len() <= 20)
+                    .ok_or_else(|| format!("invalid sequence {}", ctx()))?;
+                let num = |v: &J| v.as_f64().filter(|n| n.is_finite() && (*n as f32).is_finite())
+                    .map(|n| n as f32).ok_or_else(|| format!("invalid sequence number {}", ctx()));
+                if tag == "$number_sequence" {
+                    let mut keypoints = Vec::with_capacity(points.len());
+                    for point in points {
+                        let p = point.get("$number_keypoint").and_then(J::as_array)
+                            .filter(|p| p.len() == 3).ok_or_else(|| format!("invalid number keypoint {}", ctx()))?;
+                        keypoints.push(NumberSequenceKeypoint::new(num(&p[0])?, num(&p[1])?, num(&p[2])?));
+                    }
+                    Variant::NumberSequence(NumberSequence { keypoints })
+                } else {
+                    let mut keypoints = Vec::with_capacity(points.len());
+                    for point in points {
+                        let p = point.get("$color_keypoint").and_then(J::as_array)
+                            .filter(|p| p.len() == 2).ok_or_else(|| format!("invalid color keypoint {}", ctx()))?;
+                        let rgb = p[1].get("$color3").and_then(J::as_array)
+                            .filter(|p| p.len() == 3).ok_or_else(|| format!("invalid keypoint color {}", ctx()))?;
+                        keypoints.push(ColorSequenceKeypoint::new(num(&p[0])?, Color3::new(num(&rgb[0])?, num(&rgb[1])?, num(&rgb[2])?)));
+                    }
+                    Variant::ColorSequence(ColorSequence { keypoints })
+                }
+            }
+            // Place-file shaped payloads remain supported by the shared reader.
             "$number_range" | "$number_sequence" | "$color_sequence" | "$font" | "$axes"
             | "$physical_properties" => via_place_value(class, property, inner)?,
             "$faces" => {

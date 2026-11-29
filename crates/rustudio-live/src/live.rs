@@ -107,6 +107,8 @@ pub enum LiveChange {
     Removed { child: Ref, old: Ref },
     /// A replicated property changed outside the client runtime.
     Property { instance: Ref, name: rbx_dom_weak::Ustr },
+    /// An attribute changed outside the client runtime.
+    Attribute { instance: Ref, name: rbx_dom_weak::Ustr },
     /// Humanoid health transition; bit representation keeps this record Copy.
     Health { instance: Ref, old_bits: u32, new_bits: u32 },
     /// A script received a code property after its create.
@@ -225,6 +227,9 @@ pub struct Live {
     /// PrimaryPart and a player with no character, on a world where every
     /// value arrived.
     pending_refs: std::collections::BTreeMap<(String, String), String>,
+    /// Names last received from the server; snapshots must not erase unrelated
+    /// client-local attributes. Removed instances discard this bookkeeping.
+    server_attributes: HashMap<Ref, HashSet<String>>,
     /// `$ref`s resolved by the batch that made their target, for the report.
     refs_bound: usize,
     /// A snapshot-derived world needs an initial membership reconciliation.
@@ -250,6 +255,7 @@ impl Live {
             refused_classes: std::collections::BTreeMap::new(),
             dangling_refs: std::collections::BTreeMap::new(),
             pending_refs: std::collections::BTreeMap::new(),
+            server_attributes: HashMap::new(),
             refs_bound: 0,
             teams_dirty: true,
             retain_removed: false,
@@ -271,6 +277,7 @@ impl Live {
             refused_classes: std::collections::BTreeMap::new(),
             dangling_refs: std::collections::BTreeMap::new(),
             pending_refs: std::collections::BTreeMap::new(),
+            server_attributes: HashMap::new(),
             refs_bound: 0,
             teams_dirty: true,
             retain_removed: false,
@@ -424,9 +431,9 @@ impl Live {
                 Some("create") => self.create(doc, action, conv, &mut stats),
                 Some("set") => self.set(doc, action, conv, &mut stats),
                 Some("remove") => self.remove(doc, action, &mut stats),
+                Some("attribute") => self.attribute_update(doc, action, conv, &mut stats),
                 Some("event") => stats.events += 1,
-                // rove's vocabulary has exactly these four; anything else is a
-                // version skew worth counting rather than ignoring.
+                // Unknown actions are version skew, worth counting.
                 _ => stats.unknown_ids += 1,
             }
         }
@@ -458,6 +465,7 @@ impl Live {
             // children, rather than being mistaken for a live duplicate.
             self.ids.remove(id);
             self.refs.remove(&old);
+            self.server_attributes.remove(&old);
             self.pending_refs.retain(|(owner, _), _| owner != id);
             self.waiting_for_parent.remove(id);
             doc.replicated_peer.remove(&old);
@@ -610,6 +618,7 @@ impl Live {
                 doc.mark_prop(r, key);
             }
         }
+        self.attribute_snapshot(doc, r, node, conv, stats);
     }
 
     fn set(&mut self, doc: &mut Document, action: &J, conv: &mut ValueConverter, stats: &mut ApplyStats) {
@@ -770,6 +779,71 @@ impl Live {
                 }
             }
         }
+        if let Some(snapshot) = action.get("attribute_snapshot") {
+            self.attribute_snapshot(doc, r, snapshot, conv, stats);
+        }
+    }
+
+    /// A bad/unknown snapshot cannot be treated as an authoritative empty map.
+    fn attribute_snapshot(&mut self, doc: &mut Document, r: Ref, snapshot: &J, conv: &mut ValueConverter, stats: &mut ApplyStats) {
+        if snapshot.get("attributes_known").and_then(J::as_bool) != Some(true) { return; }
+        let Some(values) = snapshot.get("attributes").and_then(J::as_object) else { return };
+        let mut converted = Vec::with_capacity(values.len());
+        for (name, value) in values {
+            let Ok(value) = conv.attribute(value) else { return };
+            converted.push((name.clone(), value));
+        }
+        let incoming: HashSet<String> = converted.iter().map(|(name, _)| name.clone()).collect();
+        let old = self.server_attributes.remove(&r).unwrap_or_default();
+        for name in old.difference(&incoming) {
+            Self::write_attribute(doc, r, name, None, stats);
+        }
+        for (name, value) in converted {
+            Self::write_attribute(doc, r, &name, Some(value), stats);
+        }
+        if !incoming.is_empty() { self.server_attributes.insert(r, incoming); }
+    }
+
+    fn attribute_update(&mut self, doc: &mut Document, action: &J, conv: &mut ValueConverter, stats: &mut ApplyStats) {
+        let Some(r) = action.get("id").and_then(J::as_str).and_then(|id| self.ids.get(id)).copied() else {
+            stats.unknown_ids += 1; return;
+        };
+        let Some(update) = action.get("attribute_update") else { return };
+        if update.get("known").and_then(J::as_bool) != Some(true) { return; }
+        let Some(name) = update.get("name").and_then(J::as_str).filter(|s| !s.is_empty() && s.len() <= 100) else { return };
+        let Some(value) = update.get("value") else { return };
+        let value = if value.is_null() { None } else {
+            let Ok(value) = conv.attribute(value) else { return };
+            Some(value)
+        };
+        if value.is_some() {
+            self.server_attributes.entry(r).or_default().insert(name.to_owned());
+        } else if let Some(names) = self.server_attributes.get_mut(&r) {
+            names.remove(name);
+            if names.is_empty() { self.server_attributes.remove(&r); }
+        }
+        Self::write_attribute(doc, r, name, value, stats);
+    }
+
+    fn write_attribute(doc: &mut Document, r: Ref, name: &str, value: Option<Variant>, stats: &mut ApplyStats) {
+        use rbx_dom_weak::types::Attributes;
+        let key = ustr("Attributes");
+        let Some(instance) = doc.dom.get_by_ref_mut(r) else { return };
+        let empty = Attributes::new();
+        let old = match instance.properties.get(&key) {
+            Some(Variant::Attributes(attrs)) => attrs,
+            _ => &empty,
+        };
+        if old.get(name) == value.as_ref() { return; }
+        let mut attributes = Attributes::new();
+        for (n, v) in old.iter() {
+            if n.as_str() != name { attributes.insert(n.clone(), v.clone()); }
+        }
+        if let Some(value) = value { attributes.insert(name.to_owned(), value); }
+        instance.properties.insert(key, Variant::Attributes(attributes));
+        doc.mark_prop(r, key);
+        stats.properties += 1;
+        stats.changes.push(LiveChange::Attribute { instance: r, name: ustr(name) });
     }
 
     fn remove(&mut self, doc: &mut Document, action: &J, stats: &mut ApplyStats) {
@@ -804,6 +878,7 @@ impl Live {
             }
         };
         for d in &doomed {
+            self.server_attributes.remove(d);
             for name in ["Source", "Bytecode", "ScriptBytecode"] {
                 doc.live_received_code.remove(&(*d, ustr(name)));
             }
@@ -1124,6 +1199,40 @@ pub fn stale_ids(world_ids: &HashSet<String>, live: &Live) -> usize {
 mod tests {
     use super::*;
     use rbx_dom_weak::types::Vector3;
+
+    #[test]
+    fn received_attributes_apply_without_erasing_client_local_values() {
+        let (mut doc, mut live) = empty_world();
+        let mut conv = ValueConverter::default();
+        let create = serde_json::json!({"kind":"create","id":"1:1","node":{
+            "id":"1:1","class_name":"Folder","parent":null,"properties":{},
+            "attributes_known":true,"attributes":{"phase":1,"tint":{"$color3":[1,0,0]}}}});
+        live.apply(&mut doc, &[create], &mut conv);
+        let r = live.referent("1:1").unwrap();
+        let attrs = |doc: &Document| match doc.prop(r, "Attributes") {
+            Some(Variant::Attributes(a)) => a,
+            _ => panic!("missing attributes"),
+        };
+        assert_eq!(attrs(&doc).get("phase"), Some(&Variant::Float64(1.0)));
+        let mut local = attrs(&doc);
+        local.insert("local".into(), Variant::Bool(true));
+        doc.dom.get_by_ref_mut(r).unwrap().properties.insert(ustr("Attributes"), Variant::Attributes(local));
+        let stats = live.apply(&mut doc, &[serde_json::json!({"kind":"attribute","id":"1:1",
+            "attribute_update":{"name":"phase","known":true,"value":2}})], &mut conv);
+        assert!(stats.changes.contains(&LiveChange::Attribute { instance:r, name:ustr("phase") }));
+        assert_eq!(attrs(&doc).get("phase"), Some(&Variant::Float64(2.0)));
+        live.apply(&mut doc, &[serde_json::json!({"kind":"set","id":"1:1","fields":{},
+            "attribute_snapshot":{"attributes_known":false,"attributes":{}}})], &mut conv);
+        assert_eq!(attrs(&doc).get("phase"), Some(&Variant::Float64(2.0)));
+        live.apply(&mut doc, &[serde_json::json!({"kind":"set","id":"1:1","fields":{},
+            "attribute_snapshot":{"attributes_known":true,"attributes":{"phase":3}}})], &mut conv);
+        assert_eq!(attrs(&doc).get("phase"), Some(&Variant::Float64(3.0)));
+        assert!(attrs(&doc).get("tint").is_none());
+        assert_eq!(attrs(&doc).get("local"), Some(&Variant::Bool(true)));
+        live.apply(&mut doc, &[serde_json::json!({"kind":"attribute","id":"1:1",
+            "attribute_update":{"name":"phase","known":true,"value":null}})], &mut conv);
+        assert!(attrs(&doc).get("phase").is_none());
+    }
 
     fn empty_world() -> (Document, Live) {
         let snapshot = crate::snapshot::parse(

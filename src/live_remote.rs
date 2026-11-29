@@ -169,10 +169,22 @@ pub(crate) fn apply_ordered(
         let kind = action.get("kind").and_then(Value::as_str);
         let event = kind == Some("event") && action.get("name").and_then(Value::as_str) == Some("OnClientEvent");
         let invoke_result = kind == Some("live_invoke_result");
-        if !event && !invoke_result { continue; }
+        // During play, dispatch each received attribute at its position, before
+        // later writes can overwrite the value observed by its signal handler.
+        let attribute = game.play.is_some() && (kind == Some("attribute")
+            || (kind == Some("set") && action.get("attribute_snapshot").is_some()));
+        if !event && !invoke_result && !attribute { continue; }
+        if attribute && start < index {
+            let stats = live.apply(&mut game.doc, &actions[start..index], converter);
+            written += stats.created + stats.properties + stats.removed;
+            changes.extend_from_slice(&stats.changes);
+            if !changes.is_empty() { crate::live_bridge::replay(game, changes); }
+            changes.clear();
+            start = index;
+        }
         // Synthetic invoke results are not world actions. Apply and replay all
         // preceding changes before resuming the waiting coroutine.
-        let end = if event { index + 1 } else { index };
+        let end = if invoke_result { index } else { index + 1 };
         let stats = live.apply(&mut game.doc, &actions[start..end], converter);
         written += stats.created + stats.properties + stats.removed;
         changes.extend_from_slice(&stats.changes);
@@ -185,7 +197,7 @@ pub(crate) fn apply_ordered(
                 Ok(event) => pending.send(game, event),
                 Err(reason) => pending.refuse(reason),
             }
-        } else {
+        } else if invoke_result {
             finish_live_invoke(game, live, action);
         }
         start = index + 1;
@@ -643,6 +655,40 @@ mod tests {
         assert_eq!(game.doc.prop(observed, "Value"), Some(Variant::Float64(17.0)),
             "listener must see the pre-event value, not the final set");
         assert_eq!(pending.refused, 0);
+    }
+
+    #[test]
+    fn replicated_attribute_signals_observe_each_ordered_value() {
+        use rbx_dom_weak::{InstanceBuilder, types::Variant};
+        use rustudio_engine::runtime::RunMode;
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let storage = game.doc.find_child(game.doc.dom.root_ref(), "ReplicatedStorage").unwrap();
+        let observed = game.doc.dom.insert(storage, InstanceBuilder::new("StringValue")
+            .with_name("Observed").with_property("Value", "".to_owned()));
+        let script = game.doc.dom.insert(storage, InstanceBuilder::new("LocalScript")
+            .with_property("Source", r#"
+                local storage = game:GetService("ReplicatedStorage")
+                storage.ChildAdded:Connect(function(child)
+                    if child.Name == "Item" then
+                        child:GetAttributeChangedSignal("Phase"):Connect(function()
+                            storage.Observed.Value ..= tostring(child:GetAttribute("Phase"))
+                        end)
+                    end
+                end)
+            "#));
+        game.with_live_client(|rt| { rt.run_script(script); rt.dispatch(); }).unwrap();
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        let mut pending = Pending::default();
+        let mut changes = Vec::new();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"create","id":"1:1","node":{"id":"1:1","class_name":"ReplicatedStorage","parent":null,"properties":{}}}),
+            json!({"kind":"create","id":"1:2","node":{"id":"1:2","class_name":"Folder","name":"Item","parent":"1:1","properties":{}}}),
+            json!({"kind":"attribute","id":"1:2","attribute_update":{"name":"Phase","known":true,"value":1}}),
+            json!({"kind":"attribute","id":"1:2","attribute_update":{"name":"Phase","known":true,"value":2}}),
+        ]);
+        assert_eq!(game.doc.prop(observed, "Value"), Some(Variant::String("12".into())));
     }
 
     #[test]

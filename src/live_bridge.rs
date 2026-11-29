@@ -126,6 +126,9 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                         rt.notify_prop(instance, name.as_str());
                     }
                 }
+                LiveChange::Attribute { instance, name } => {
+                    if rt.has(instance) { rt.notify_attribute(instance, name.as_str()); }
+                }
                 LiveChange::Health { instance, old_bits, new_bits } => {
                     if rt.has(instance) {
                         rt.notify_health(instance, f32::from_bits(old_bits), f32::from_bits(new_bits));

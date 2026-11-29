@@ -9197,6 +9197,15 @@ impl Runtime {
         notify_prop_in(&self.lua, r, name)
     }
 
+    /// Report an attribute already written by the live replication bridge.
+    pub fn notify_attribute(&self, r: Ref, name: &str) {
+        if let (Ok(name_value), Ok(mut w)) = (self.lua.create_string(name), world(&self.lua)) {
+            if !w.d().exists(r) { return; }
+            w.fire(r, "AttributeChanged", vec![Value::String(name_value)]);
+            w.fire(r, &format!("AttributeChanged:{name}"), vec![]);
+        }
+    }
+
     /// Report a replicated health transition already applied to the document.
     pub fn notify_health(&self, r: Ref, old: f32, new: f32) {
         if old == new { return; }

@@ -211,6 +211,34 @@ fn live_wire_gui_values_keep_their_actual_dimensions_and_font() {
 }
 
 #[test]
+fn wire_sequence_keypoints_are_not_place_file_shapes() {
+    use rbx_dom_weak::types::{Color3, ColorSequence, ColorSequenceKeypoint, NumberSequence, NumberSequenceKeypoint};
+    let mut conv = snapshot::ValueConverter::default();
+    let number = json!({"$number_sequence":[{"$number_keypoint":[0,1,0.25]}, {"$number_keypoint":[1,2,0]}]});
+    let color = json!({"$color_sequence":[{"$color_keypoint":[0,{"$color3":[1,0,0]}]}, {"$color_keypoint":[1,{"$color3":[0,0,1]}]}]});
+    assert_eq!(conv.value("Size", "ParticleEmitter", &number).unwrap(),
+        Variant::NumberSequence(NumberSequence { keypoints: vec![NumberSequenceKeypoint::new(0.0,1.0,0.25), NumberSequenceKeypoint::new(1.0,2.0,0.0)] }));
+    for (class, property) in [("ParticleEmitter", "Color"), ("UIGradient", "Color"), ("Beam", "Color")] {
+        assert_eq!(conv.value(property, class, &color).unwrap(), Variant::ColorSequence(ColorSequence { keypoints: vec![
+            ColorSequenceKeypoint::new(0.0,Color3::new(1.0,0.0,0.0)),
+            ColorSequenceKeypoint::new(1.0,Color3::new(0.0,0.0,1.0))] }));
+    }
+    assert!(conv.value("Size", "ParticleEmitter", &json!({"$number_sequence":[{"$number_keypoint":[0,1]}]})).is_err());
+    assert!(conv.value("Color", "UIGradient", &json!({"$color_sequence":[{"$color_keypoint":[0,{"$color3":[1,0]}]}]})).is_err());
+}
+
+#[test]
+fn split_script_blocks_allow_large_but_remain_bounded() {
+    let mut conv = snapshot::ValueConverter::default();
+    let first = "ff".repeat(128 * 1024);
+    let code = json!([{"$bytes_hex":first}, {"$bytes_hex":"01"}]);
+    let result = conv.value("Source", "LocalScript", &code).unwrap();
+    assert!(matches!(result, Variant::BinaryString(bytes) if AsRef::<[u8]>::as_ref(&bytes).len() == 128 * 1024 + 1));
+    let too_large = json!([{"$bytes_hex":"ff".repeat(4 * 1024 * 1024)}, {"$bytes_hex":"01"}]);
+    assert!(conv.value("Source", "LocalScript", &too_large).is_err());
+}
+
+#[test]
 fn an_unknown_tag_is_an_error_naming_the_property() {
     let mut conv = snapshot::ValueConverter::default();
     let err = conv.value("CFrame", "Part", &json!({"$quaternion": [1, 0, 0, 0]})).unwrap_err();
