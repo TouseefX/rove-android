@@ -2475,6 +2475,8 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal)
         || route.special != routes::Special::None
         || route.set_attachment
         || info.read_only
+        // (sets all four corner radii too: newindex_routed)
+        || class_u == "UICorner"
     {
         return None;
     }
@@ -2690,6 +2692,18 @@ fn index_routed(
     let api_alias = |c: &str| rustudio_core::api::get().map_or(true, |a| a.lookup(c, key).is_some());
     if let Some(cap) = capitalized(key).filter(|c| real_member(&class, c) && api_alias(&class)) {
         return index(lua, r, &cap);
+    }
+    // UICorner's per-corner radii (in the API dump; the reflection database
+    // predates them): a corner nothing set reads the corner radius.
+    if class == "UICorner" && UICORNER_RADII.contains(&key) {
+        let v = {
+            let w = world(lua)?;
+            w.d().prop(r, key).or_else(|| w.d().prop(r, "CornerRadius"))
+        };
+        return match v {
+            Some(v) => variant_to_lua(lua, &v, None),
+            None => Ok(Value::Nil),
+        };
     }
     // A member rustudio has no behaviour for yet still exists (crates/rustudio-engine/src/stubs.rs);
     // members come before children, as in Roblox.
@@ -3597,6 +3611,10 @@ pub fn fire_parent_signals_opts(
     Ok(())
 }
 
+/// UICorner's per-corner radii (API dump): top left, top right, bottom
+/// left, bottom right.
+pub const UICORNER_RADII: [&str; 4] = ["TopLeftRadius", "TopRightRadius", "BottomLeftRadius", "BottomRightRadius"];
+
 pub(crate) fn store_prop(lua: &Lua, r: Ref, name: &str, v: Variant) -> mlua::Result<()> {
     store_prop_key(lua, r, ustr(name), v)
 }
@@ -3991,6 +4009,20 @@ fn newindex_routed(
 ) -> mlua::Result<()> {
     let class: &str = class_u.as_str();
     rustudio_core::telemetry::touch(class, key);
+    // UICorner's per-corner radii are stored like any property (Foundation's
+    // StyleSheets round with them: `.radius-circle ::UICorner` sets all four
+    // to $RadiusCircle); CornerRadius sets all four (estimate: the API dump
+    // has it NotReplicated beside them, an alias).
+    if class == "UICorner" && (UICORNER_RADII.contains(&key) || key == "CornerRadius") {
+        let x = opt_ud::<LUDim>(&value).ok_or_else(|| bad_assign(key, "UDim", &value))?;
+        let u = Variant::UDim(UDim::new(x.scale, x.offset));
+        let keys: &[&str] = if key == "CornerRadius" { &["CornerRadius", "TopLeftRadius", "TopRightRadius", "BottomLeftRadius", "BottomRightRadius"] } else { std::slice::from_ref(&key) };
+        for k in keys {
+            store_prop(lua, r, k, u.clone())?;
+            fire_changed(lua, r, k)?;
+        }
+        return Ok(());
+    }
     if (rt.ni_domains != 0 || domains::route_check_on())
         && domains::newindex_masked(lua, r, class, key, &value, rt.ni_domains)?
     {
@@ -12675,6 +12707,24 @@ mod weld_offset_tests {
         "#);
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(line(&out, "LEGACY_SVC"), "ContentProvider", "{out:?}");
+    }
+
+    /// UICorner's per-corner radii are real properties: a corner nothing set
+    /// reads the corner radius, a set one keeps its value, and CornerRadius
+    /// sets all four (Foundation's `.radius-circle ::UICorner` sets them).
+    #[test]
+    fn ui_corner_radii_per_corner() {
+        let out = run(|_| {}, r#"
+            local c = Instance.new("UICorner")
+            local a = tostring(c.TopLeftRadius)
+            c.TopLeftRadius = UDim.new(0.5, 0)
+            local b = tostring(c.TopLeftRadius) .. "/" .. tostring(c.BottomRightRadius)
+            c.CornerRadius = UDim.new(0, 4)
+            local d = tostring(c.TopLeftRadius) .. "/" .. tostring(c.BottomRightRadius)
+            print("CORNERS", a, b, d)
+        "#);
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+        assert_eq!(line(&out, "CORNERS"), "0, 8 0.5, 0/0, 8 0, 4/0, 4", "{out:?}");
     }
 
     #[test]

@@ -2050,9 +2050,19 @@ impl Walk<'_, '_> {
         // UIBlur: what's behind, blurred, under the object's own background.
         self.blur(r, rect, &me);
         // Background (buttons darken while hovered / pressed: AutoButtonColor).
+        // (each corner's radius when set, else CornerRadius: Foundation's
+        // StyleSheets set the four; drawn with one radius, the corners'
+        // largest, as the rounded paths here take one)
         let mut corner = child_of_class(d, r, "UICorner").map(|c| {
-            let u = udim(d, c, "CornerRadius");
-            u[0] * rect.width().min(rect.height()) + u[1] * me.scale
+            let base = udim(d, c, "CornerRadius");
+            crate::runtime::UICORNER_RADII
+                .iter()
+                .map(|k| match d.prop(c, k) {
+                    Some(Variant::UDim(u)) => [u.scale, u.offset as f32],
+                    _ => base,
+                })
+                .map(|u| u[0] * rect.width().min(rect.height()) + u[1] * me.scale)
+                .fold(0.0f32, f32::max)
         });
         // Frame.Style RobloxSquare (2) / RobloxRound (3): Studio's
         // blackBkg_square/_round.png, black at 179/255 with an 8 px
