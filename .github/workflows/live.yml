@@ -78,7 +78,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev pkg-config
       - name: Verify system theme fallback and security
-        run: cargo test -p rustudio-engine --lib --locked system_theme_fallback_is_available_only_to_core_scripts
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p rustudio-engine --lib --locked system_theme_fallback_is_available_only_to_core_scripts -- --nocapture 2>&1 | tee /tmp/system-theme-test.log
       - name: Probe verified app in a signed-out isolated world
         shell: bash
         run: |
@@ -87,6 +90,11 @@ jobs:
       - name: Report probe output
         if: always()
         run: |
+          if [ -f /tmp/system-theme-test.log ]; then
+            { grep -E -A 4 'error\[|^error:|panicked at|^thread .*panicked|^test result:' /tmp/system-theme-test.log | tail -n 10 || true; } | while IFS= read -r line; do
+              printf '::notice::%s\n' "${line//%/%25}"
+            done
+          fi
           if [ -f /tmp/universal-probe.log ]; then
             # Actions retains only a few annotations. Put the failure first;
             # progress messages used to consume the entire allowance.

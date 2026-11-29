@@ -9632,8 +9632,12 @@ mod tests {
         security::with_main_identity(&rt.lua, security::CORE, || rt.lua.load(r#"
             local theme = game:GetService("SystemThemeService")
             assert(theme:isSystemThemeAvailable() == false)
+            theme:setAppIcon("")
+            theme:setAppIcon("alternate")
+            assert(not pcall(function() theme:setAppIcon(nil) end), "icon name must be a string")
             theme_probe_service = theme
             theme_probe_method = theme.isSystemThemeAvailable
+            theme_probe_icon = theme.setAppIcon
             theme_probe_connection = theme.OnLuaThemeUpdated:Connect(function() error("no theme provider") end)
             theme_probe_connection:Disconnect()
         "#).exec()).unwrap();
@@ -9642,6 +9646,10 @@ mod tests {
             rt.lua.load("return theme_probe_method(theme_probe_service)").eval::<bool>()
         });
         assert!(unprivileged.is_err(), "system theme method must remain RobloxScriptSecurity");
+        let unprivileged_icon = security::with_main_identity(&rt.lua, security::GAME, || {
+            rt.lua.load("theme_probe_icon(theme_probe_service, 'alternate')").exec()
+        });
+        assert!(unprivileged_icon.is_err(), "icon method must remain RobloxScriptSecurity");
     }
 
     #[test]

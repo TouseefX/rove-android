@@ -63,6 +63,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetNotificationTypeList", "GuiService"),
     // No native system-theme bridge yet; let CoreScripts choose their fallback.
     ("isSystemThemeAvailable", "SystemThemeService"),
+    ("setAppIcon", "SystemThemeService"),
     ("RegisterSetCore", "StarterGui"),
     ("RegisterGetCore", "StarterGui"),
     ("GetRobloxVersion", "RunService"),
@@ -910,6 +911,12 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         // We do not yet read or apply the platform's theme. Returning false
         // selects the app's own theme instead of pretending that it is synced.
         ("SystemThemeService", "isSystemThemeAvailable") => ok(Value::Boolean(false)),
+        ("SystemThemeService", "setAppIcon") => {
+            // The mobile launcher icon cannot be changed here. Validate the
+            // argument but do not claim that an icon change was applied.
+            arg_str(args, 1, "string")?;
+            Ok(MultiValue::new())
+        }
         ("DataModel", "DefineFastFlag" | "DefineFastInt" | "DefineFastString" | "GetFastFlag" | "GetFastInt" | "GetFastString" | "GetEngineFeature" | "SetFlagVersion" | "GetPlaySessionId")
         | ("ScriptContext", "AddCoreScriptLocal")
         | ("InsertService", "LoadLocalAsset" | "GetLocalFileContents")
