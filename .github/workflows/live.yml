@@ -45,7 +45,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: live-world-${{ github.ref }}
+  group: live-world-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.audit_player_content && 'player-audit' || 'acceptance' }}
   cancel-in-progress: true
 
 env:
@@ -58,10 +58,31 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.audit_player_content }}
     name: Audit Player app content
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 90
+    env:
+      RUSTUDIO_UNIVERSAL_APP_TEST_MODEL: /tmp/rustudio-universal-app-audit.rbxm
     steps:
       - uses: actions/checkout@v5
       - run: python3 tools/ci/audit_universal_app.py
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev pkg-config
+      - name: Probe verified app in a signed-out isolated world
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p rustudio-engine --lib --locked optional_verified_player_app_boot_probe -- --nocapture 2>&1 | tee /tmp/universal-probe.log
+      - name: Report probe output
+        if: always()
+        run: |
+          if [ -f /tmp/universal-probe.log ]; then
+            sed -n '/UniversalApp startup output (offline fixture):/,+20p' /tmp/universal-probe.log | head -20 | while IFS= read -r line; do
+              printf '::notice::%s\n' "${line//%/%25}"
+            done
+          fi
 
   fixture-world:
     if: ${{ github.event_name != 'workflow_dispatch' || !inputs.audit_player_content }}

@@ -413,6 +413,9 @@ fn internal_chunk(src: &[u8]) -> bool {
         // identity the screen it draws never comes down — a white sheet over a
         // world that has arrived.
         || s == b"StarterScript"
+        // The Player app is only exercised by the isolated offline probe;
+        // do not grant this chunk production privileges before integration.
+        || (cfg!(test) && s == b"LuaAppStarterScript")
         || s == b"LoadingScript"
         || s == b"StudioTestService"
         || s == b"geometry_ops"

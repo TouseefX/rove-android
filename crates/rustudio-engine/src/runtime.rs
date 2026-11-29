@@ -9565,6 +9565,28 @@ mod tests {
     }
 
     #[test]
+    fn optional_verified_player_app_boot_probe() {
+        let Some(path) = std::env::var_os("RUSTUDIO_UNIVERSAL_APP_TEST_MODEL") else { return };
+        let mut doc = Document::new_place();
+        let patch = rustudio_core::studio_content::install_verified_universal_app(&mut doc, std::path::Path::new(&path)).unwrap();
+        assert!(patch.scripts.contains_key("LuaAppStarterScript"));
+        assert!(!patch.modules.is_empty());
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(doc, RunMode::Client);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        world(&rt.lua).unwrap().core_scripts = patch;
+        start_core_script(&rt.lua, "LuaAppStarterScript", Ref::none()).unwrap().expect("app entry");
+        rt.dispatch();
+        let w = rt.leave();
+        // Diagnostic only. The signed-out, off-screen fixture cannot prove
+        // the UI rendered, authenticated, or can launch a game.
+        println!("UniversalApp startup output (offline fixture):");
+        for (_, text) in w.output.iter().take(20) { println!("{text}"); }
+    }
+
+    #[test]
     fn loading_core_script_only_starts_for_an_unloaded_world() {
         for loaded in [true, false] {
             let rt = Runtime::new().unwrap();

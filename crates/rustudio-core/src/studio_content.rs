@@ -51,6 +51,14 @@ const PACKAGES: &[(&str, &str)] = &[
 const SINGLE_FILES: &[(&str, &str)] = &[("RobloxStudio.zip", "ReflectionMetadata.xml")];
 
 const CDN: &str = "https://setup.rbxcdn.com";
+/// Player content is deliberately separate from the Studio deployment. The
+/// hashes were measured from the pinned Player CDN package, not from a file
+/// supplied by a user. Re-pin as one reviewed change when upgrading versions.
+pub const PLAYER_APP_DEPLOYMENT: &str = "version-2c6fd5e09aaf4cfa";
+const PLAYER_APP_ARCHIVE_SHA256: &str = "0496439a08a1c66cc212dedc8bfaa1ff193767c2e51192a87b73fac22b8c66fd";
+const PLAYER_APP_MODEL_SHA256: &str = "f67ad29ed3fc68bb872dfa059ad9cc7c329771c44d58a2a73865527947912003";
+const PLAYER_APP_MODEL_LIMIT: u64 = 32 * 1024 * 1024;
+const PLAYER_APP_ARCHIVE_LIMIT: u64 = 40 * 1024 * 1024;
 const MARKER: &str = ".rustudio-studio-version";
 // Bump when the installed content layout changes, even within one CDN version.
 const CONTENT_REVISION: &str = "legacy-textures-1";
@@ -63,6 +71,74 @@ pub fn install_dir() -> PathBuf {
         }
     }
     crate::paths::data().join("rustudio/studio")
+}
+
+/// Cache Player app content outside the Studio tree, so no in-experience
+/// CoreScripts or Studio checksums are overwritten.
+pub fn universal_app_path() -> PathBuf {
+    crate::paths::data().join("rustudio/player-app").join(PLAYER_APP_DEPLOYMENT).join("UniversalApp.rbxm")
+}
+
+fn verify_universal_model(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() as u64 > PLAYER_APP_MODEL_LIMIT || bytes.is_empty()
+        || crate::studio_target::sha256_hex(bytes) != PLAYER_APP_MODEL_SHA256
+    {
+        return Err("UniversalApp model does not match the pinned Player deployment".into());
+    }
+    Ok(())
+}
+
+/// Read and verify the model at the point of use. A checksum next to an
+/// untrusted model is not authentication; a replaced cache file must fail.
+pub fn read_verified_universal_app(path: &Path) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("UniversalApp cache: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(PLAYER_APP_MODEL_LIMIT + 1).read_to_end(&mut bytes)
+        .map_err(|e| format!("UniversalApp cache: {e}"))?;
+    verify_universal_model(&bytes)?;
+    Ok(bytes)
+}
+
+/// Download only the pinned Player archive and extract the verified model into
+/// a separate cache. This does not start it or change the current start page.
+/// Call on a worker thread, never the UI thread.
+pub fn install_universal_app() -> Result<PathBuf, String> {
+    static INSTALL_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = INSTALL_LOCK.lock().map_err(|_| "UniversalApp cache lock poisoned")?;
+    let path = universal_app_path();
+    if read_verified_universal_app(&path).is_ok() { return Ok(path); }
+    let url = format!("{CDN}/{PLAYER_APP_DEPLOYMENT}-extracontent-models.zip");
+    let mut response = agent().get(&url).call().map_err(|e| format!("Player app download: {e}"))?;
+    let archive = response.body_mut().with_config().limit(PLAYER_APP_ARCHIVE_LIMIT)
+        .read_to_vec().map_err(|e| format!("Player app download: {e}"))?;
+    if crate::studio_target::sha256_hex(&archive) != PLAYER_APP_ARCHIVE_SHA256 {
+        return Err("Player app archive does not match the pinned deployment".into());
+    }
+    let zip = Zip::parse(&archive).map_err(|e| format!("Player app archive: {e}"))?;
+    let mut matching = zip.entries.iter().filter(|e| e.name.replace('\\', "/") == "UniversalApp/UniversalApp.rbxm");
+    let entry = matching.next().ok_or("Player app model is missing")?;
+    if matching.next().is_some() || entry.size == 0 || entry.size > PLAYER_APP_MODEL_LIMIT {
+        return Err("Player app model entry is invalid or too large".into());
+    }
+    let bytes = zip.read(&archive, entry).map_err(|e| format!("Player app model: {e}"))?;
+    verify_universal_model(&bytes)?;
+    let parent = path.parent().ok_or("invalid UniversalApp cache path")?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("UniversalApp cache: {e}"))?;
+    let partial = parent.join(".UniversalApp.rbxm.partial");
+    std::fs::write(&partial, &bytes).map_err(|e| format!("UniversalApp cache: {e}"))?;
+    // Windows cannot rename over an existing invalid cache file. The verified
+    // replacement is already complete before we remove that stale file.
+    if path.exists() { std::fs::remove_file(&path).map_err(|e| format!("UniversalApp cache: {e}"))?; }
+    std::fs::rename(&partial, &path).map_err(|e| format!("UniversalApp cache: {e}"))?;
+    Ok(path)
+}
+
+/// Install only a verified model in a caller-owned app document. This is not a
+/// signature verifier, and must not be used with arbitrary downloaded code.
+pub fn install_verified_universal_app(doc: &mut crate::doc::Document, path: &Path) -> Result<crate::core_scripts::Installed, String> {
+    let bytes = read_verified_universal_app(path)?;
+    let patch = crate::core_scripts::decode(&bytes)?;
+    crate::core_scripts::install(doc, patch)
 }
 
 /// The downloaded Studio root, when a complete download is there.
@@ -776,6 +852,28 @@ impl Zip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn universal_app_rejects_untrusted_cache_before_touching_document() {
+        let path = std::env::temp_dir().join(format!("rs-universal-untrusted-{}.rbxm", std::process::id()));
+        std::fs::write(&path, b"<roblox! forged").unwrap();
+        assert!(read_verified_universal_app(&path).is_err());
+        let mut doc = crate::doc::Document::new_place();
+        let count = doc.dom.len();
+        assert!(install_verified_universal_app(&mut doc, &path).is_err());
+        assert_eq!(doc.dom.len(), count);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn universal_app_bounds_and_pinned_paths_are_separate() {
+        assert!(verify_universal_model(&[]).is_err());
+        assert!(verify_universal_model(&vec![0; PLAYER_APP_MODEL_LIMIT as usize + 1]).is_err());
+        assert!(universal_app_path().ends_with(format!("{PLAYER_APP_DEPLOYMENT}/UniversalApp.rbxm")));
+        assert!(!universal_app_path().starts_with(install_dir()));
+        assert_eq!(PLAYER_APP_MODEL_SHA256.len(), 64);
+        assert_eq!(PLAYER_APP_ARCHIVE_SHA256.len(), 64);
+    }
 
     #[test]
     fn refuses_escaping_paths() {
