@@ -4449,6 +4449,14 @@ impl Game {
                 .unwrap_or_default();
             (ch.model, parts)
         };
+        // A streamed character can be removed before a queued death is
+        // processed. Its cached model ref no longer supports a DOM traversal.
+        if !self.doc.exists(model) {
+            if let Some(s) = self.play.as_mut() {
+                s.physics.remove_humanoid(model);
+            }
+            return;
+        }
         let motors: Vec<Ref> = self
             .doc
             .dom
@@ -7199,6 +7207,18 @@ mod client_start_order_tests {
         for _ in 0..n {
             game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
         }
+    }
+
+    #[test]
+    fn death_after_character_model_was_removed_does_not_traverse_a_stale_ref() {
+        let mut game = Game::new(None);
+        game.play_shows_client = false;
+        game.start_play(RunMode::Play, &mut (), false, None);
+        tick(&mut game, 6);
+        let model = game.play.as_ref().unwrap().character.as_ref().unwrap().model;
+        game.doc.dom.destroy(model);
+        game.kill_character();
+        assert!(game.play.as_ref().unwrap().character.as_ref().unwrap().dead);
     }
 
     #[test]

@@ -166,17 +166,13 @@ fn nine(v: &J) -> Option<[f64; 9]> {
 pub fn frame(v: &J) -> Option<CFrame> {
     let position = position(v.get("position")?)?;
     let rotation = rotation_of(v)?;
-    // rove's rotation is row-major (`rotation[row * 3 + column]`, which
-    // `rpc.rs` validates as orthonormal that way). `rbx_types` stores a
-    // `Matrix3` as its three *columns* (`m.x` is the first column), and every
-    // reader in this workspace takes a CFrame's orientation as
-    // `Xform::from_cframe` does, so rove's rows are stored as this matrix's
-    // columns and the read below is the transpose. It is the same convention
-    // the 9-array `$cframe` form already used.
+    // Both rove and rbx_types use rows here. Xform::from_cframe reads
+    // those rows into glam's column-major Mat3; transposing here would invert
+    // every received rotation (including Motor6D offsets and ISR poses).
     let m = Matrix3::new(
-        Vector3::new(rotation[0] as f32, rotation[3] as f32, rotation[6] as f32),
-        Vector3::new(rotation[1] as f32, rotation[4] as f32, rotation[7] as f32),
-        Vector3::new(rotation[2] as f32, rotation[5] as f32, rotation[8] as f32),
+        Vector3::new(rotation[0] as f32, rotation[1] as f32, rotation[2] as f32),
+        Vector3::new(rotation[3] as f32, rotation[4] as f32, rotation[5] as f32),
+        Vector3::new(rotation[6] as f32, rotation[7] as f32, rotation[8] as f32),
     );
     Some(CFrame::new(
         Vector3::new(position[0] as f32, position[1] as f32, position[2] as f32),
@@ -232,31 +228,24 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// rove's own vector for selector 17 (`rpc.rs`'s
-    /// `received_cframes_decode_selectors_and_packed_quaternions`).
-    ///
-    /// `Matrix3`'s `x`, `y`, `z` are its **rows**, and the conversion stores
-    /// rove's rows as this matrix's columns (the transpose), which is what every
-    /// other CFrame reader here does (`Xform::from_cframe`). So the check is
-    /// that the stored matrix transposed is rove's matrix.
+    /// The actual transform used by rendering and physics must match rove's
+    /// row-major matrix, not its transpose. Selector 3 is non-symmetric.
     #[test]
     fn a_selector_decodes_to_rove_s_own_matrix() {
-        let expected = selector_matrix(17).expect("17 is a basis");
-        let frame = frame(&json!({"position": [0, 0, 0], "rotation_id": 17}))
+        let expected = selector_matrix(3).expect("3 is a basis");
+        assert_eq!(expected, [1., 0., 0., 0., 0., -1., 0., 1., 0.]);
+        let selected = frame(&json!({"position": [0, 0, 0], "rotation_id": 3}))
             .expect("a selector with a position is a CFrame");
-        let m = frame.orientation;
-        let stored = [
-            m.x.x, m.x.y, m.x.z,
-            m.y.x, m.y.y, m.y.z,
-            m.z.x, m.z.y, m.z.z,
-        ]
-        .map(f64::from);
-        let transposed: Vec<f64> = (0..3)
-            .flat_map(|r| (0..3).map(move |c| expected[c * 3 + r]))
-            .collect();
-        for (actual, wanted) in stored.iter().zip(&transposed) {
-            assert!((actual - wanted).abs() < 1e-6, "{stored:?} != {transposed:?}");
+        let m = rustudio_core::math::Xform::from_cframe(&selected).rot;
+        let actual = [m.x_axis.x, m.y_axis.x, m.z_axis.x,
+                      m.x_axis.y, m.y_axis.y, m.z_axis.y,
+                      m.x_axis.z, m.y_axis.z, m.z_axis.z].map(f64::from);
+        for (actual, wanted) in actual.iter().zip(&expected) {
+            assert!((actual - wanted).abs() < 1e-6, "{actual} != {wanted}");
         }
+        let decoded = frame(&json!({"position": [0, 0, 0], "rotation": expected}))
+            .expect("a decoded matrix is a CFrame");
+        assert_eq!(decoded, selected);
     }
 
     /// The identity selector is 2 in the compact wire (rove's `runtime_delta`
@@ -300,7 +289,7 @@ mod tests {
             .expect("a packed quaternion is a rotation");
         assert!((f.position.y - 2.0).abs() < 1e-6);
         // rove's matrix's row 0 is (cos θ, 0, sin θ) for a turn about +Y, and
-        // this side stores rove's rows as columns.
+        // rbx_types stores the same matrix as rows.
         let [x, y, z, w] = q;
         let reference = [
             1.0 - 2.0 * (y * y + z * z),
@@ -308,7 +297,7 @@ mod tests {
             2.0 * (x * z + y * w),
         ];
         let m = f.orientation;
-        let first_column = [m.x.x, m.y.x, m.z.x].map(f64::from);
+        let first_column = [m.x.x, m.x.y, m.x.z].map(f64::from);
         for (actual, wanted) in first_column.iter().zip(&reference) {
             assert!(
                 (actual - wanted).abs() < 2e-3,
