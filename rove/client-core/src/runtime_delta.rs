@@ -457,7 +457,19 @@ impl RuntimeDeltaNormalizer {
                         }
                     } else if client_event {
                         for argument in arguments {
-                            *argument = normalize_remote_variant(argument, 0)?;
+                            // The schema can describe the event's argument
+                            // tuple as a ValueArray (type 29). Its outer array
+                            // comes directly from `value`, not `variant`, so it
+                            // has no $remote_variant wrapper; its elements do.
+                            // A typed nested table must remain a table, not be
+                            // flattened into the event's argument list.
+                            if let Some(tuple) = argument.as_array_mut() {
+                                for item in tuple {
+                                    *item = normalize_remote_variant(item, 0)?;
+                                }
+                            } else {
+                                *argument = normalize_remote_variant(argument, 0)?;
+                            }
                         }
                     }
                 }
@@ -1729,6 +1741,41 @@ mod tests {
             normalized.worker_delta["actions"][0]["arguments"],
             json!([41, [2.0]])
         );
+    }
+
+    #[test]
+    fn remote_event_tuple_elements_are_normalized_without_flattening_tables() {
+        // A type-29 tuple has an untagged outer array, with tagged Variants
+        // inside it. This is the shape `ReplicationDecoder::value` emits.
+        let tuple = json!([
+            {"$remote_variant":{"type":12,"value":2.5}},
+            {"$remote_variant":{"type":30,"value":[
+                {"$remote_variant":{"type":9,"value":true}},
+                {"$remote_variant":{"type":2,"value":"ok"}}
+            ]}},
+            {"$remote_variant":{"type":28,"value":{"$ref":"1:9"}}}
+        ]);
+        let actions = json!([
+            {"sequence":1,"kind":"create","id":"remote","node":{
+                "id":"remote","class_name":"RemoteEvent","name":"Event","properties":{}}},
+            {"sequence":2,"kind":"event","id":"remote","name":"OnClientEvent",
+             "arguments":[tuple]}
+        ]);
+        let receipt = SessionRecord {
+            packet_kind: 131,
+            world_sequence: 2,
+            world_delta: json!({"version":1,"delta":true,"sequence":2,"actions":actions}).into(),
+            events: vec![json!({"key":"remote","name":"OnClientEvent","arguments":[tuple]})],
+            pings: vec![], tags: vec![], regions: vec![], metadata: vec![], property_changes: vec![],
+        };
+        let pre_store = WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]})).unwrap();
+        let pre = pre_store.view();
+        let mut post_store = pre_store;
+        post_store.apply_delta(&receipt.world_delta).unwrap();
+        let mut normalizer = RuntimeDeltaNormalizer::new(&schema()).unwrap();
+        let output = normalizer.normalize_for_shared_view_worker(&pre, &post_store.view(), &receipt, false).unwrap();
+        assert_eq!(output.worker_delta["actions"][1]["arguments"],
+            json!([[2.5, {"$remote_array":[true,"ok"]}, {"$ref":"1:9"}]]));
     }
 
     #[test]

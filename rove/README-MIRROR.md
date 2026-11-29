@@ -5,6 +5,7 @@ selective mirror, not a complete copy: the removals below and workspace-specific
 adaptations are deliberate. Most retained source files match that revision;
 exceptions include `client-core/Cargo.toml`, `client-core/src/session.rs`,
 `client-core/src/instance_state.rs` and its tests, `client-core/src/wire.rs`,
+`client-core/src/runtime_delta.rs` and `client-core/src/replication.rs`,
 `rust-client/src/lib.rs`, `rust-client/src/live_session.rs`
 and the reference-only `rust-client/Cargo.lock`. The reference-only files
 `rust-client/src/asset_crypto.rs`, `live_physics.rs` and `live_runtime.rs` also
@@ -38,6 +39,9 @@ history; use upstream's history and the pinned revision when citing changes.
 The ISR decoder also removes shadowing no-op value arms, decodes their known
 wire shapes before subsequent fields, and stops at unknown-sized fields rather
 than publishing fabricated nulls. Mixed-field packet tests cover its cursor.
+`runtime_delta.rs` also normalizes the typed elements inside an untagged
+OnClientEvent tuple, leaving nested tables intact; a decoder test covers the
+wire shape. This prepares the event handoff but does not itself dispatch it.
 
 The reference-only safety changes do not infer solid terrain from its size or
 teleport overlapping characters, use AES-192 for 192-bit keys, avoid treating

@@ -2958,6 +2958,31 @@ mod tests {
     }
 
     #[test]
+    fn remote_event_value_array_is_an_untagged_tuple_with_typed_elements() {
+        use crate::schema::EventArgument;
+        let mut event_schema = schema(false);
+        event_schema.classes[0].events.push(0);
+        event_schema.events.push(crate::schema::EventDesc {
+            id: 0, class: 0, name: "OnClientEvent".into(),
+            arguments: vec![EventArgument { type_id: 29, enum_id: 0 }],
+        });
+        let decoder = ReplicationDecoder::new(event_schema);
+        let mut wire = vec![131, 7];
+        append_instance_key(7, &mut wire);
+        wire.extend_from_slice(&0u16.to_le_bytes());
+        wire.push(2); // tuple length
+        wire.push(12); // double Variant
+        wire.extend_from_slice(&2.5f64.to_le_bytes());
+        wire.extend_from_slice(&[30, 1, 9, 1]); // nested ValueArray(true)
+        wire.push(0); // end of packet
+        let packet = decoder.packet(&wire).unwrap();
+        assert_eq!(packet.events[0]["arguments"], json!([[
+            {"$remote_variant":{"type":12,"value":2.5}},
+            {"$remote_variant":{"type":30,"value":[{"$remote_variant":{"type":9,"value":true}}]}}
+        ]]));
+    }
+
+    #[test]
     fn compact_path_keeps_remote_event_shared_values_eager() {
         use crate::schema::EventArgument;
 
