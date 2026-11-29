@@ -54,6 +54,9 @@ use serde_json::Value as J;
 pub struct Batch {
     pub actions: Vec<J>,
     pub counters: Counters,
+    /// Tag 13 followed this batch's actions in the session journal. It marks
+    /// the end of initial JoinData, not the end of later streaming updates.
+    pub initial_world_tag: bool,
 }
 
 /// What the overlay shows about the session, as opposed to the world.
@@ -366,7 +369,14 @@ impl LiveWorld {
     /// Called from the session's thread after each drain. Cheap: a `Vec` moves
     /// and the queue takes a lock for the length of a push.
     pub fn publish(&self, actions: Vec<J>, counters: Counters) {
-        if actions.is_empty() {
+        self.publish_with_initial_tag(actions, counters, false);
+    }
+
+    /// Publish a journal boundary in the same ordered queue as its actions.
+    /// A marker-only record must not be reduced to asynchronous counters:
+    /// those can be observed before earlier batches reach the editor.
+    pub fn publish_with_initial_tag(&self, actions: Vec<J>, counters: Counters, initial_world_tag: bool) {
+        if actions.is_empty() && !initial_world_tag {
             // Still republish the counters: the overlay must move even during a
             // second in which the world did not change, or a healthy session
             // looks stuck.
@@ -386,6 +396,7 @@ impl LiveWorld {
             queue.push_back(Batch {
                 actions,
                 counters: counters.clone(),
+                initial_world_tag,
             });
         }
         self.set_counters(counters);
@@ -565,6 +576,22 @@ mod tests {
         assert_eq!(taken.len(), 2);
         assert_eq!(taken[0].actions[0]["id"], "a");
         assert_eq!(taken[1].actions[0]["id"], "b");
+    }
+
+    #[test]
+    fn initial_world_tag_is_queued_after_prior_actions_even_without_its_own_actions() {
+        let live = LiveWorld::new();
+        live.publish(vec![create("a")], counters(1));
+        live.publish_with_initial_tag(Vec::new(), counters(1), true);
+        live.publish(vec![create("b")], counters(2));
+        let batches = live.take();
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].actions[0]["id"], "a");
+        assert!(!batches[0].initial_world_tag);
+        assert!(batches[1].actions.is_empty());
+        assert!(batches[1].initial_world_tag);
+        assert_eq!(batches[2].actions[0]["id"], "b");
+        assert!(!batches[2].initial_world_tag);
     }
 
     #[test]

@@ -390,6 +390,7 @@ impl JoinWindow {
             live_local: None,
             live_converter: Default::default(),
             live_applied: 0,
+            live_initial_tag: false,
             core_gui_was: None,
             play_next_tick: false,
             play_started_at: None,
@@ -528,12 +529,14 @@ impl Editor {
         let mut live_local = self.join_win.live_local.take().unwrap_or_default();
         let mut converter = std::mem::take(&mut self.join_win.live_converter);
         let mut written = 0usize;
+        let mut had_actions = false;
         // Everything the batch did, for the client's own runtime: `Live` writes
         // the document directly, and a document a runtime never hears about is
         // one where a late `LocalScript` never starts and no `ChildAdded` ever
         // fires.
         let mut changes: Vec<rustudio_live::live::LiveChange> = Vec::new();
         for batch in batches {
+            had_actions |= !batch.actions.is_empty();
             let stats = live_local.apply(&mut self.game.doc, &batch.actions, &mut converter);
             written += stats.created + stats.properties + stats.removed;
             changes.extend_from_slice(&stats.changes);
@@ -542,6 +545,13 @@ impl Editor {
         self.join_win.live_local = Some(live_local);
         self.join_win.live_converter = converter;
         self.join_win.live_applied += written;
+        // A marker-only batch is a boundary, not an arriving world. It must
+        // not install an empty document or restart the quiet-period timer.
+        if !had_actions {
+            self.advance_live_handover();
+            self.live_join_overlay();
+            return;
+        }
         // **The client's runtime is told what its document did.** Play Solo's
         // replication goes through `replicate::apply`, which is a `Runtime` call
         // and fires every hierarchy signal on the way; a live join wrote the

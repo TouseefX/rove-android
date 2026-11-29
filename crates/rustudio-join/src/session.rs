@@ -1716,7 +1716,8 @@ impl Session {
             // Tag 13 is rove's "the initial world has arrived". It is read from
             // the record, as upstream reads it, before the record is given to
             // the normaliser — records after it may emit compact creates.
-            self.initial_tag |= row.value.tags.contains(&13);
+            let initial_world_tag = !self.initial_tag && row.value.tags.contains(&13);
+            self.initial_tag |= initial_world_tag;
             let normalized = match &mut self.normalizer {
                 Some(normalizer) => {
                     match normalizer.normalize(&pre_view, &row.value, self.initial_tag) {
@@ -1827,6 +1828,11 @@ impl Session {
             }
             if actions.is_empty() {
                 self.ingested.without_actions += 1;
+                if initial_world_tag {
+                    if let Some(handover) = &self.handover {
+                        handover.publish_with_initial_tag(Vec::new(), self.overlay_counters(), true);
+                    }
+                }
                 continue;
             }
             let stats = self.live.apply(&mut self.document, &actions, &mut self.converter);
@@ -1839,7 +1845,7 @@ impl Session {
             // never sent as if it had been, and with the counters of the moment
             // so the overlay describes the world the batch is about to move.
             if let Some(handover) = &self.handover {
-                handover.publish(actions.clone(), self.overlay_counters());
+                handover.publish_with_initial_tag(actions.clone(), self.overlay_counters(), initial_world_tag);
             }
             log::debug!(
                 "session: applied {} action(s) at sequence {}: {:?}",
