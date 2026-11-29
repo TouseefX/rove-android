@@ -155,7 +155,22 @@ fetch() {
   case "$src" in
     http://*|https://*)
       echo "$name: downloading $src"
-      curl -fsSL --retry 3 -o "$zip" "$src"
+      if ! curl -fsSL --retry 3 -o "$zip" "$src"; then
+        # The pinned shim is a GitHub Actions artifact. If nightly.link is
+        # unavailable, an authenticated gh can download the same artifact
+        # directly; the pinned SHA-256 below still applies to its zip.
+        if [ "$name" = adrenotools ] && [ "$src" = "$ADRENOTOOLS_ZIP_DEFAULT" ] && command -v gh >/dev/null 2>&1; then
+          echo "adrenotools: nightly.link failed; trying the pinned GitHub artifact"
+          rm -f "$zip"
+          gh api repos/TouseefX/libadrenotools-native/actions/artifacts/14603592283/zip > "$zip" || {
+            echo "::error::adrenotools download failed from nightly.link and GitHub artifact API; no driver-enabled APK was built" >&2
+            return 1
+          }
+        else
+          echo "::error::$name download failed: $src; no driver-enabled APK was built" >&2
+          return 1
+        fi
+      fi
       ;;
     *)
       echo "$name: using $src"

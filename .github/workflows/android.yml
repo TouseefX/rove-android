@@ -207,6 +207,9 @@ jobs:
           ADRENOTOOLS_ZIP: ${{ github.event.inputs.adrenotools_zip || env.ADRENOTOOLS_ZIP_URL }}
           PANVK_ZIP: ${{ github.event.inputs.panvk_zip || env.PANVK_ZIP_URL }}
           PANVK: ${{ github.event.inputs.panvk == 'false' && '0' || '1' }}
+          # The script can try GitHub's artifact API if nightly.link fails.
+          # Cross-repository artifact access depends on the token's permissions.
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           echo "Turnip driver: $TURNIP_ZIP"
@@ -280,12 +283,18 @@ jobs:
           unzip -l "$apk" | grep -E "lib/|assets/|AndroidManifest" || true
           # The drivers the arm64 build fetched must have made it in.
           if [ "${{ matrix.arch }}" = "arm64" ] && [ "${{ github.event.inputs.turnip }}" != "false" ]; then
-            for f in libadrenotools.so libhook_impl.so libmain_hook.so libvulkan_freedreno.so; do
-              unzip -l "$apk" | grep -q "lib/arm64-v8a/$f" || { echo "::error::$f is not in the APK"; exit 1; }
-            done
+            libs=(libadrenotools.so libhook_impl.so libmain_hook.so libgsl_alloc_hook.so libfile_redirect_hook.so libbytehook.so libshadowhook.so libvulkan_freedreno.so)
             if [ "${{ github.event.inputs.panvk }}" != "false" ]; then
-              unzip -l "$apk" | grep -q "lib/arm64-v8a/libvulkan_panfrost.so" || { echo "::error::libvulkan_panfrost.so is not in the APK"; exit 1; }
+              libs+=(libvulkan_panfrost.so)
             fi
+            for f in "${libs[@]}"; do
+              # Inspect the packaged bytes, not just files in the build tree.
+              unzip -p "$apk" "lib/arm64-v8a/$f" > "/tmp/$f" || { echo "::error::$f is not in the APK"; exit 1; }
+              if ! readelf -h "/tmp/$f" | grep -q 'Machine:.*AArch64'; then
+                echo "::error::$f in the APK is not an AArch64 ELF library"; exit 1
+              fi
+              echo "::notice::APK contains arm64 $f"
+            done
           fi
 
       - name: Upload APK

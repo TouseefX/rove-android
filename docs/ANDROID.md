@@ -1263,6 +1263,7 @@ the script; `android.yml`'s `TURNIP_ZIP_URL` / `ADRENOTOOLS_ZIP_URL` /
 `panvk_zip` inputs name the same three):
 
 - libadrenotools: <https://nightly.link/TouseefX/libadrenotools-native/actions/runs/44679007919/libadrenotools-arm64-v8a.zip>
+  (if nightly.link fails, the fetch script also tries the same pinned GitHub Actions artifact via `gh`; cross-repository token permissions may be required, and the same checksum is enforced).
   (`libadrenotools.so`, `libhook_impl.so`, `libmain_hook.so`,
   `libfile_redirect_hook.so`, `libgsl_alloc_hook.so`, `libshadowhook.so`,
   `libshadowhook_nothing.so`, `libbytehook.so`) — the fork's CI build of
