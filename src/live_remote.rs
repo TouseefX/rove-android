@@ -268,6 +268,7 @@ mod tests {
         rt.dispatch();
         event.deliver(&rt);
         let output = rt.leave().output;
+        assert!(output.iter().all(|(level, _)| *level != rustudio_core::log::Level::Error), "{output:?}");
         assert!(output.iter().any(|(_, text)| text.contains("REMOTE_RECEIVED") && text.contains("2.5")
             && text.contains("nested") && text.contains("Wire")), "{output:?}");
     }

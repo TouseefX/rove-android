@@ -53,8 +53,9 @@ controls, and still needs device verification. Live OnClientEvent actions are
 replayed in receipt order with bounded conversion for common primitives,
 tables and datatypes; reliable events received before the runtime starts are
 buffered with an explicit limit, and unsupported calls are refused and logged.
-This needs live/device verification. Some remote datatypes and RemoteFunction
-request/reply handling remain incomplete. Remote-character interpolation and
+This needs live/device verification. Some remote datatypes, client-to-server
+remote transport, and RemoteFunction request/reply handling remain incomplete.
+Remote-character interpolation and
 animation, ownership behavior, and rendering still need implementation or
 verification. Shader invariance alone does not prove z-rendering is fixed.
 
