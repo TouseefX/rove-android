@@ -1617,8 +1617,8 @@ mod tests {
             let w = world(&rt.lua).unwrap();
             let d = w.d();
             let core = d.find_child(d.dom.root_ref(), "CoreGui").unwrap();
-            let chat = d.find_child(core, "ExperienceChat").expect("fallback chat");
-            let topbar = d.find_child(core, "TopBarApp").expect("fallback topbar");
+            let chat = d.find_named(core, "ExperienceChat").expect("fallback chat");
+            let topbar = d.find_named(core, "TopBarApp").expect("fallback topbar");
             (core, chat, topbar)
         };
         {
@@ -1629,15 +1629,15 @@ mod tests {
         {
             let w = world(&rt.lua).unwrap();
             let d = w.d();
-            assert_eq!(d.find_child(core, "ExperienceChat"), None);
-            assert_eq!(d.find_child(core, "RustudioFallbackExperienceChat"), Some(chat));
+            assert_eq!(d.find_named(core, "ExperienceChat"), None);
+            assert_eq!(d.find_named(core, "RustudioFallbackExperienceChat"), Some(chat));
             assert_eq!(d.prop(chat, "Enabled"), Some(Variant::Bool(false)));
             assert_eq!(d.prop(topbar, "Enabled"), Some(Variant::Bool(false)));
         }
         world(&rt.lua).unwrap().core_scripts.scripts.clear();
         step(&rt.lua, 1.0 / 60.0).unwrap();
         let w = world(&rt.lua).unwrap();
-        assert_eq!(w.d().find_child(core, "ExperienceChat"), Some(chat));
+        assert_eq!(w.d().find_named(core, "ExperienceChat"), Some(chat));
         assert_eq!(w.d().prop(chat, "Enabled"), Some(Variant::Bool(true)));
         assert_eq!(w.d().prop(topbar, "Enabled"), Some(Variant::Bool(true)));
     }
@@ -1660,9 +1660,9 @@ mod tests {
             let errors = format!("{:?}", w.output);
             let d = w.dm();
             let core = d.find_child(d.dom.root_ref(), "CoreGui").unwrap();
-            let fallback = d.find_child(core, "LegacyChat").unwrap_or_else(|| panic!("fallback legacy chat; errors: {errors}"));
+            let fallback = d.find_named(core, "LegacyChat").unwrap_or_else(|| panic!("fallback legacy chat; errors: {errors}"));
             assert_eq!(d.prop(fallback, "Enabled"), Some(Variant::Bool(true)));
-            assert_eq!(d.find_child(core, "TopBarApp"), None, "no duplicate fallback top bar");
+            assert_eq!(d.find_named(core, "TopBarApp"), None, "no duplicate fallback top bar");
             let other = d.dom.insert(core, rbx_dom_weak::InstanceBuilder::new("ScreenGui")
                 .with_name("Chat").with_property("Enabled", Variant::Bool(true)));
             (core, fallback, other)
@@ -1672,7 +1672,7 @@ mod tests {
         world(&rt.lua).unwrap().dm().set_prop_live(other, rbx_dom_weak::ustr("Enabled"), Variant::Bool(false));
         step(&rt.lua, 1.0 / 60.0).unwrap();
         let w = world(&rt.lua).unwrap();
-        assert_eq!(w.d().find_child(core, "LegacyChat"), Some(fallback));
+        assert_eq!(w.d().find_named(core, "LegacyChat"), Some(fallback));
         assert_eq!(w.d().prop(fallback, "Enabled"), Some(Variant::Bool(true)));
     }
 
