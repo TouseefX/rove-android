@@ -8043,6 +8043,8 @@ fn core_error_hint(frames: &[(String, u32, Option<String>)], msg: &str) -> Optio
         "call-failed"
     } else if msg.contains("not a valid member") {
         "missing-member"
+    } else if msg.contains("Instance that no longer exists") || msg.contains("the Instance no longer exists") {
+        "removed-instance"
     } else {
         "other"
     };
@@ -9200,6 +9202,25 @@ impl Runtime {
         }
     }
 
+    /// Replay a streamed-out subtree already detached by the live bridge.
+    /// Keep it available to callbacks and scripts holding Lua references, and
+    /// let the usual orphan collector free it when it is no longer reachable.
+    pub fn notify_streamed_out(&self, r: Ref, old: Ref) {
+        let (descendants, stopped) = match world(&self.lua) {
+            Ok(mut w) if w.d().exists(r) => {
+                let descendants: Vec<Ref> = w.d().dom.descendants_of(r).map(|i| i.referent()).collect();
+                let stopped: HashSet<Ref> = descendants.iter().copied()
+                    .filter(|d| w.started.contains(d) && !w.runs_here(*d)).collect();
+                w.structure_changed = true;
+                (descendants, stopped)
+            }
+            _ => return,
+        };
+        self.notify_parent(r, old, Ref::none(), descendants);
+        stop_code_of(&self.lua, &stopped);
+        self.note_orphan(r);
+    }
+
     /// Ends a running script as disabling it does: its connections go and
     /// its threads never resume (plugin unload).
     pub fn stop_script(&self, r: Ref) {
@@ -9255,6 +9276,7 @@ mod tests {
     fn core_error_hints_expose_only_fixed_categories() {
         let frames = vec![("CorePackages.Packages.DevConsoleMaster".to_owned(), 42, None)];
         assert_eq!(core_error_hint(&frames, "attempt to index nil with 'private text'"), Some(("DevConsole", 42, "nil-index")));
+        assert_eq!(core_error_hint(&frames, "attempt to use an Instance that no longer exists"), Some(("DevConsole", 42, "removed-instance")));
         let game = vec![("Workspace.GameScript".to_owned(), 7, None)];
         assert_eq!(core_error_hint(&game, "attempt to index nil"), None);
     }

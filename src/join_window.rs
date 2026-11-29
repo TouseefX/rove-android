@@ -518,6 +518,9 @@ impl Editor {
         // A runtime can be created on a quiet frame after earlier events were
         // received. Drain the reliable startup buffer before any newer packet.
         self.join_win.live_remote_pending.flush(&mut self.game);
+        if let Some(local) = self.join_win.live_local.as_ref() {
+            crate::live_remote::flush_outgoing_events(&mut self.game, local, &live);
+        }
         // Nothing waiting: the common case, and the reason this is cheap enough
         // to ask every frame.
         if live.pending() == 0 {

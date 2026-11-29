@@ -3381,12 +3381,9 @@ impl RustudioApp {
         let ed = &mut self.ed;
         let mut stop = false;
         let mut dock = false;
-        // **A joined game is not a Studio playtest.** Studio's Stop square and
-        // its "Studio around the game" button are the editor's way out of a
-        // session the editor started; over a live Roblox place they are two
-        // buttons no Roblox client has, sitting where its own top bar is. The
-        // way out of a join is Roblox's (the Esc menu's Leave, which CoreGui
-        // draws), or the joining cover's Cancel before the game is in.
+        // Keep a Stop escape hatch even in a live game: the real CoreGui menu
+        // may fail to start, and phones otherwise have no reliable way out.
+        // The separate Studio-dock button remains hidden over live games.
         let live_client = ed
             .game
             .play
@@ -3397,8 +3394,8 @@ impl RustudioApp {
             .show(ui, |ui| {
                 let _p = rustudio_core::bench::scope("viewport");
                 ed.viewport_ui(ui);
+                stop = ed.play_stop_button(ui);
                 if !live_client {
-                    stop = ed.play_stop_button(ui);
                     dock = ed.play_full_button(ui, true);
                 }
             });

@@ -3620,6 +3620,11 @@ impl Game {
     /// Carries remote calls across: client → server first (so replies can
     /// come back in the same frame), then server → client.
     fn deliver_remotes(&mut self) {
+        // Live clients have no in-process server: draining here silently lost
+        // every client call. Their network handover consumes the outbox.
+        if self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client) {
+            return;
+        }
         let Some(player) = self.play.as_ref().map(|p| p.player) else {
             return;
         };

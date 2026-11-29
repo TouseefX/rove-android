@@ -2522,6 +2522,10 @@ pub async fn run(
                 if session.refocus(from_editor) {
                     flush_outbound(&mut session, &sender).await;
                 }
+                // Game RemoteEvents use the same received-schema encoder as
+                // rove. Reliable events go on 4/1, unreliable on the existing
+                // 4/3 datagram writer. Socket acceptance is not server receipt.
+                flush_remote_events(&mut session, &sender, &connection, &mut unreliable_writer).await;
                 // The 20 ms tick is the other place replies go out: a request
                 // queued by a record is answered here when the read loop is
                 // quiet, which is most of a joined session.
@@ -2807,6 +2811,46 @@ impl UnreliableWriter {
             payload,
         )
         .map_err(|_| "the datagram was not written")
+    }
+}
+
+/// Send events queued by the live VM. Schema and the session's canonical
+/// received world are the authority, not the editor's possibly stale copy.
+#[cfg(feature = "transport")]
+async fn flush_remote_events(
+    session: &mut Session,
+    sender: &ReliableSender,
+    connection: &Connection,
+    unreliable: &mut UnreliableWriter,
+) {
+    let Some(handover) = session.handover.clone() else { return };
+    let events = handover.take_remote_events();
+    if events.is_empty() { return; }
+    let mut sent = 0usize;
+    let mut refused = 0usize;
+    for event in events {
+        let encoded = session.core.schema().zip(session.core.world_view()).and_then(|(schema, view)| {
+            rove_client_core::rpc::encode_server_event(schema, &view, &event).ok()
+        });
+        let Some((channel, payload)) = encoded else { refused += 1; continue };
+        let ok = match channel {
+            1 => send_bounded(session, sender, 4, 1, &payload).await.is_ok(),
+            3 => unreliable.send(session, sender, connection, 4, 3, 6, &payload).await.is_ok(),
+            _ => false,
+        };
+        if ok { sent += 1; } else { refused += 1; }
+    }
+    // Bounded, content-free counters: never log remote names or arguments.
+    static SENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static REFUSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let old_sent = SENT.fetch_add(sent, std::sync::atomic::Ordering::Relaxed);
+    let old_refused = REFUSED.fetch_add(refused, std::sync::atomic::Ordering::Relaxed);
+    let total_sent = old_sent.saturating_add(sent);
+    let total_refused = old_refused.saturating_add(refused);
+    if (sent != 0 && (old_sent == 0 || total_sent.checked_next_power_of_two() != old_sent.checked_next_power_of_two()))
+        || (refused != 0 && (old_refused == 0 || total_refused.checked_next_power_of_two() != old_refused.checked_next_power_of_two()))
+    {
+        log::info!("session: client remote events: {total_sent} written, {total_refused} refused");
     }
 }
 

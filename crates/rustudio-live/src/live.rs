@@ -229,6 +229,9 @@ pub struct Live {
     refs_bound: usize,
     /// A snapshot-derived world needs an initial membership reconciliation.
     teams_dirty: bool,
+    /// During Play, keep streamed-out instances alive for Lua references and
+    /// removal callbacks. The runtime garbage-collects the detached subtree.
+    retain_removed: bool,
     /// The network peer these deltas came from (the server's session id), stamped
     /// onto every instance created here (`Document::replicated_peer`).
     peer: u64,
@@ -249,6 +252,7 @@ impl Live {
             pending_refs: std::collections::BTreeMap::new(),
             refs_bound: 0,
             teams_dirty: true,
+            retain_removed: false,
             peer: SERVER_PEER,
         }
     }
@@ -269,8 +273,15 @@ impl Live {
             pending_refs: std::collections::BTreeMap::new(),
             refs_bound: 0,
             teams_dirty: true,
+            retain_removed: false,
             peer: SERVER_PEER,
         }
+    }
+
+    /// Enable only when the consumer will replay removals into a running
+    /// runtime and hand detached instances to its orphan collector.
+    pub fn retain_removed_for_runtime(&mut self, retain: bool) {
+        self.retain_removed = retain;
     }
 
     /// The `Ref` rove's id means in this world, if it has arrived.
@@ -796,10 +807,12 @@ impl Live {
             for name in ["Source", "Bytecode", "ScriptBytecode"] {
                 doc.live_received_code.remove(&(*d, ustr(name)));
             }
-            // Its parent while the document still has it: after `destroy` there
-            // is nothing left to ask.
-            if let Some(old) = doc.dom.get_by_ref(*d).map(|i| i.parent()) {
-                stats.changes.push(LiveChange::Removed { child: *d, old });
+            // Retained stream-outs replay the whole subtree as one parent
+            // change. The old destructive path reports each former edge.
+            if !self.retain_removed || *d == r {
+                if let Some(old) = doc.dom.get_by_ref(*d).map(|i| i.parent()) {
+                    stats.changes.push(LiveChange::Removed { child: *d, old });
+                }
             }
             if let Some(id) = self.refs.remove(d) {
                 self.ids.remove(&id);
@@ -815,7 +828,14 @@ impl Live {
             // find out what was there finds nothing once it is gone, so the
             // scene is told first and re-checks the subtree while it can.
             doc.mark_tree(r);
-            doc.dom.destroy(r);
+            if self.retain_removed {
+                // A normalized remove does not distinguish streaming out from
+                // a server Destroy. Do not invent locked-Parent semantics;
+                // detach and let the client runtime retire unreachable refs.
+                doc.dom.transfer_within(r, Ref::none());
+            } else {
+                doc.dom.destroy(r);
+            }
         }
     }
 
@@ -1412,6 +1432,29 @@ mod tests {
         assert!(live.referent("3:1").is_none());
         assert!(live.referent("3:2").is_none(), "no dead refs stay in the map");
         assert_eq!(live.len(), 0);
+    }
+
+    #[test]
+    fn runtime_removal_detaches_subtree_and_forgets_wire_ids() {
+        let (mut doc, mut live) = empty_world();
+        let mut conv = ValueConverter::default();
+        live.retain_removed_for_runtime(true);
+        live.apply(&mut doc, &[
+            action(serde_json::json!({"kind":"create", "id":"3:1", "node":{
+                "id":"3:1", "class_name":"Model", "name":"Gone", "properties":{}}})),
+            action(serde_json::json!({"kind":"create", "id":"3:2", "node":{
+                "id":"3:2", "class_name":"Part", "parent":"3:1", "properties":{}}})),
+        ], &mut conv);
+        let root = live.referent("3:1").unwrap();
+        let child = live.referent("3:2").unwrap();
+        let old = doc.dom.get_by_ref(root).unwrap().parent();
+        let stats = live.apply(&mut doc, &[action(serde_json::json!({"kind":"remove", "id":"3:1"}))], &mut conv);
+        assert_eq!(live.referent("3:1"), None);
+        assert_eq!(live.referent("3:2"), None);
+        assert!(doc.exists(root) && doc.exists(child));
+        assert_eq!(doc.dom.get_by_ref(root).unwrap().parent(), Ref::none());
+        assert_eq!(doc.dom.get_by_ref(child).unwrap().parent(), root);
+        assert_eq!(stats.changes, vec![LiveChange::Removed { child: root, old }]);
     }
 
     /// A remove for an instance a previous remove already destroyed must be

@@ -43,6 +43,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value as J;
+pub use rove_client_core::rpc::ServerEvent;
 
 /// One batch of rove's journal actions, with the counters of the moment.
 ///
@@ -289,6 +290,8 @@ struct LiveWorldInner {
     /// that has stopped cannot grow it without limit — what is dropped is
     /// counted, and a non-zero count means the editor fell behind.
     pending: Mutex<std::collections::VecDeque<Batch>>,
+    /// Client-to-server game events, bounded independently of world updates.
+    remote_events: Mutex<std::collections::VecDeque<(rove_client_core::rpc::ServerEvent, usize)>>,
     counters: Mutex<Counters>,
     /// Set by the editor to end the session.
     stop: AtomicBool,
@@ -441,6 +444,30 @@ impl LiveWorld {
             .lock()
             .map(|queue| queue.len())
             .unwrap_or(0)
+    }
+
+    /// Queue an event for this handover only. No payload is logged; the
+    /// session validates the target and arguments against its received world.
+    pub fn queue_remote_event(&self, event: rove_client_core::rpc::ServerEvent) -> Result<(), &'static str> {
+        if self.stop_requested() { return Err("session stopped"); }
+        let bytes = serde_json::to_vec(&event.arguments).map_err(|_| "invalid remote arguments")?.len();
+        if bytes > 65_536 { return Err("remote arguments too large"); }
+        let mut queue = self.inner.remote_events.lock().map_err(|_| "remote queue unavailable")?;
+        if queue.len() >= 256 || queue.iter().map(|(_, size)| *size).sum::<usize>() + bytes > 1_048_576 {
+            return Err("remote queue full");
+        }
+        queue.push_back((event, bytes));
+        Ok(())
+    }
+
+    pub fn pending_remote_events(&self) -> usize {
+        self.inner.remote_events.lock().map(|q| q.len()).unwrap_or(0)
+    }
+
+    pub(crate) fn take_remote_events(&self) -> Vec<rove_client_core::rpc::ServerEvent> {
+        let Ok(mut queue) = self.inner.remote_events.lock() else { return Vec::new() };
+        let count = queue.len().min(64);
+        queue.drain(..count).map(|(event, _)| event).collect()
     }
 
     pub fn counters(&self) -> Counters {
@@ -670,6 +697,22 @@ mod tests {
         other_thread.authorize_pinned_session_code();
         assert!(first.pinned_session_code());
         assert!(!second.pinned_session_code());
+    }
+
+    #[test]
+    fn remote_event_queue_is_session_scoped_bounded_and_fifo() {
+        let first = LiveWorld::new();
+        let second = LiveWorld::new();
+        let event = |n| ServerEvent { node: "1:2".into(), arguments: vec![serde_json::json!(n)], unreliable: false };
+        for n in 0..256 { first.queue_remote_event(event(n)).unwrap(); }
+        assert!(first.queue_remote_event(event(256)).is_err());
+        assert_eq!(second.pending_remote_events(), 0);
+        let batch = first.take_remote_events();
+        assert_eq!(batch.len(), 64);
+        assert_eq!(batch[0].arguments, vec![serde_json::json!(0)]);
+        assert_eq!(batch[63].arguments, vec![serde_json::json!(63)]);
+        first.request_stop();
+        assert!(first.queue_remote_event(event(999)).is_err());
     }
 
     #[test]

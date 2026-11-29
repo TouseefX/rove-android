@@ -66,6 +66,16 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
             _ => None,
         });
     }
+    // A create followed by removal in this batch is no longer in the tree.
+    // Do not start it or synthesize an arrival against its final detached state.
+    let mut departing = std::collections::HashSet::new();
+    for change in changes {
+        if let LiveChange::Removed { child, .. } = *change {
+            if game.doc.exists(child) {
+                departing.extend(game.doc.dom.descendants_of(child).map(|i| i.referent()));
+            }
+        }
+    }
     let local_player = game.play.as_ref().map(|s| s.player);
     let local_character_present = local_player.is_some_and(|p| {
         matches!(game.doc.prop(p, "Character"), Some(rbx_dom_weak::types::Variant::Ref(r)) if r.is_some())
@@ -85,7 +95,7 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                     // Destroyed again later in the same batch: nothing to
                     // report, and `notify_parent` would name a ref the document
                     // no longer has.
-                    if rt.has(child) {
+                    if rt.has(child) && !departing.contains(&child) {
                         rt.notify_parent(child, Ref::none(), parent, vec![child]);
                         // A `LocalScript` that arrived with the world starts on
                         // the next dispatch, as it does when Play Solo's server
@@ -94,17 +104,19 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                     }
                 }
                 LiveChange::Reparented { child, old, new } => {
-                    if rt.has(child) {
+                    if rt.has(child) && !departing.contains(&child) {
                         rt.notify_parent(child, old, new, vec![child]);
                         rt.start_scripts_in(child);
                     }
                 }
-                // The instance is gone from the document already (`Live`
-                // destroyed it). The signals still have to fire, with the parent
-                // it had, so a script's `ChildRemoved` / `AncestryChanged` runs.
-                // `notify_parent` with `new` = none is exactly that.
+                // A live removal detaches the subtree rather than freeing it
+                // before callbacks can inspect their ChildRemoved argument.
+                // The runtime fires the hierarchy signals, stops departing
+                // scripts, and tracks the subtree for normal Lua-aware GC.
                 LiveChange::Removed { child, old } => {
-                    rt.notify_parent(child, old, Ref::none(), Vec::new());
+                    if rt.has(child) {
+                        rt.notify_streamed_out(child, old);
+                    }
                 }
                 LiveChange::Property { instance, name } => {
                     // Local Character's lifecycle is delivered by the player binding

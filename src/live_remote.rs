@@ -18,6 +18,103 @@ const MAX_DEPTH: usize = 16;
 
 type Result<T> = std::result::Result<T, &'static str>;
 
+/// Convert supported VM values without inventing wire IDs for local objects.
+/// Reject a whole tuple when any part cannot be represented faithfully.
+fn outbound_value(value: &Xfer, live: &rustudio_live::live::Live, depth: usize, budget: &mut usize) -> Result<Value> {
+    if depth > MAX_DEPTH || *budget == 0 { return Err("remote value limit"); }
+    *budget -= 1;
+    use serde_json::json as j;
+    Ok(match value {
+        Xfer::Nil => Value::Null,
+        Xfer::Bool(b) => j!(*b),
+        Xfer::Num(n) if n.is_finite() => j!(*n),
+        Xfer::Str(bytes) if bytes.len() <= MAX_BYTES => match std::str::from_utf8(bytes) {
+            Ok(s) => j!(s),
+            Err(_) => j!({"$bytes_hex": bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()}),
+        },
+        Xfer::Buffer(bytes) if bytes.len() <= MAX_BYTES => j!({"$buffer_hex": bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()}),
+        Xfer::Inst(r) if r.is_none() => j!({"$ref":null}),
+        Xfer::Inst(r) => j!({"$ref":live.id_of(*r).ok_or("remote reference is not received")?}),
+        Xfer::V2(v) if v.is_finite() => j!({"$vector2":[v.x,v.y]}),
+        Xfer::V3(v) if v.is_finite() => j!({"$vector3":[v.x,v.y,v.z]}),
+        Xfer::C3(v) if v.iter().all(|n| n.is_finite()) => j!({"$color3":v}),
+        Xfer::UDim(v) if v.scale.is_finite() => j!({"$udim":[v.scale,v.offset]}),
+        Xfer::UDim2(v) if v.x.scale.is_finite() && v.y.scale.is_finite() => j!({"$udim2":[
+            {"$udim":[v.x.scale,v.x.offset]}, {"$udim":[v.y.scale,v.y.offset]}]}),
+        Xfer::Table(entries) => {
+            if entries.len() > *budget { return Err("remote value limit"); }
+            if entries.is_empty() { j!({"$remote_array":[]}) }
+            else if entries.iter().all(|(k, _)| matches!(k, Xfer::Num(n) if n.is_finite() && n.fract() == 0.0 && *n >= 1.0 && *n <= entries.len() as f64)) {
+                let mut values = vec![Value::Null; entries.len()];
+                let mut seen = vec![false; entries.len()];
+                for (key, item) in entries {
+                    let Xfer::Num(n) = key else { unreachable!() };
+                    let i = *n as usize - 1;
+                    if seen[i] { return Err("duplicate remote array key"); }
+                    seen[i] = true;
+                    values[i] = outbound_value(item, live, depth + 1, budget)?;
+                }
+                j!({"$remote_array":values})
+            } else {
+                let mut keys = HashSet::new();
+                let mut values = Vec::with_capacity(entries.len());
+                for (key, item) in entries {
+                    let Xfer::Str(bytes) = key else { return Err("unsupported remote table key") };
+                    let key = std::str::from_utf8(bytes).map_err(|_| "unsupported remote table key")?;
+                    if !keys.insert(key) { return Err("duplicate remote table key"); }
+                    values.push(j!([key, outbound_value(item, live, depth + 1, budget)?]));
+                }
+                j!({"$remote_map":values})
+            }
+        }
+        _ => return Err("unsupported remote datatype"),
+    })
+}
+
+/// Transfer FireServer calls to the session worker. InvokeServer is not yet
+/// wired: fail it locally rather than inventing a reply or leaking its waiter.
+pub(crate) fn flush_outgoing_events(game: &mut crate::game::Game, live: &rustudio_live::live::Live, handover: &rustudio_join::live_world::LiveWorld) {
+    use rustudio_engine::runtime::RemoteKind;
+    let messages = game.with_live_client(|rt| rt.world_mut().map(|mut w| std::mem::take(&mut w.outbox)).unwrap_or_default()).unwrap_or_default();
+    let mut invokes = Vec::new();
+    let mut rejected = 0usize;
+    for message in messages {
+        match message.kind {
+            RemoteKind::Invoke(id) => { invokes.push(id); continue; }
+            RemoteKind::Reply(..) => { rejected += 1; continue; }
+            RemoteKind::Event => {}
+        }
+        let send = || -> Result<()> {
+            let node = live.id_of(message.inst).ok_or("remote receiver is not received")?.to_owned();
+            let unreliable = match game.doc.class_of(message.inst).as_deref() {
+                Some("RemoteEvent") => false,
+                Some("UnreliableRemoteEvent") => true,
+                _ => return Err("remote receiver has wrong class"),
+            };
+            if message.args.len() > MAX_ARGS { return Err("remote tuple limit"); }
+            let mut budget = MAX_ITEMS;
+            let arguments = message.args.iter().map(|v| outbound_value(v, live, 0, &mut budget)).collect::<Result<Vec<_>>>()?;
+            handover.queue_remote_event(rustudio_join::live_world::ServerEvent { node, arguments, unreliable })
+        };
+        if send().is_err() { rejected += 1; }
+    }
+    if !invokes.is_empty() {
+        game.with_live_client(|rt| {
+            let error = [Xfer::Str(b"Live RemoteFunction:InvokeServer is not supported yet".to_vec())];
+            for id in invokes { rt.finish_invoke(id, false, &error, &|_| None); }
+            rt.dispatch();
+        });
+    }
+    if rejected != 0 {
+        static REFUSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let before = REFUSED.fetch_add(rejected, std::sync::atomic::Ordering::Relaxed);
+        let total = before.saturating_add(rejected);
+        if before == 0 || total.checked_next_power_of_two() != before.checked_next_power_of_two() {
+            log::warn!("Live: {total} client remote event(s) refused before send");
+        }
+    }
+}
+
 /// Apply each interval through a remote event before dispatching it. `changes`
 /// also carries unsignalled changes from earlier batches in the same frame;
 /// the caller replays any remaining changes after the final batch.
@@ -29,6 +126,11 @@ pub(crate) fn apply_ordered(
     changes: &mut Vec<rustudio_live::live::LiveChange>,
     actions: &[Value],
 ) -> usize {
+    // Only a running client can replay removal callbacks and collect detached
+    // subtrees. Before handover the join document still uses eager removal.
+    live.retain_removed_for_runtime(game.play.as_ref().is_some_and(|s| {
+        s.mode == rustudio_engine::runtime::RunMode::Client
+    }));
     let mut written = 0;
     let mut start = 0;
     for (index, action) in actions.iter().enumerate() {
@@ -283,6 +385,46 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn client_fire_server_is_queued_without_guessing_a_remote() {
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_engine::runtime::RunMode;
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        live.apply(&mut game.doc, &[
+            json!({"kind":"create", "id":"1:1", "node":{"id":"1:1", "class_name":"ReplicatedStorage", "parent":null, "properties":{}}}),
+            json!({"kind":"create", "id":"1:2", "node":{"id":"1:2", "class_name":"RemoteEvent", "name":"Wire", "parent":"1:1", "properties":{}}}),
+        ], &mut converter);
+        let storage = game.doc.find_child(game.doc.dom.root_ref(), "ReplicatedStorage").unwrap();
+        let script = game.doc.dom.insert(storage, InstanceBuilder::new("LocalScript").with_property("Source", r#"
+            game:GetService("ReplicatedStorage").Wire:FireServer("join", 2, {true, false})
+        "#));
+        game.with_live_client(|rt| { rt.run_script(script); rt.dispatch(); }).unwrap();
+        let handover = rustudio_join::live_world::LiveWorld::new();
+        flush_outgoing_events(&mut game, &live, &handover);
+        assert_eq!(handover.pending_remote_events(), 1);
+        flush_outgoing_events(&mut game, &live, &handover);
+        assert_eq!(handover.pending_remote_events(), 1, "the VM outbox was drained only once");
+    }
+
+    #[test]
+    fn outgoing_values_are_bounded_and_keep_wire_references() {
+        let mut live = rustudio_live::live::Live::new();
+        let mut doc = rustudio_core::doc::Document::new_place();
+        live.apply(&mut doc, &[json!({"kind":"create", "id":"1:9", "node":{
+            "id":"1:9", "class_name":"Folder", "parent":null, "properties":{}}})],
+            &mut rustudio_live::snapshot::ValueConverter::default());
+        let r = live.referent("1:9").unwrap();
+        let mut budget = MAX_ITEMS;
+        assert_eq!(outbound_value(&Xfer::Inst(r), &live, 0, &mut budget).unwrap(), json!({"$ref":"1:9"}));
+        assert!(outbound_value(&Xfer::Inst(Ref::new()), &live, 0, &mut budget).is_err());
+        let table = Xfer::Table(vec![(Xfer::Num(2.0), Xfer::Bool(false)), (Xfer::Num(1.0), Xfer::Bool(true))]);
+        assert_eq!(outbound_value(&table, &live, 0, &mut budget).unwrap(), json!({"$remote_array":[true,false]}));
+        assert!(outbound_value(&Xfer::Num(f64::NAN), &live, 0, &mut budget).is_err());
+    }
+
+    #[test]
     fn replicated_event_reaches_client_listener_with_typed_arguments() {
         use rbx_dom_weak::InstanceBuilder;
         use rustudio_core::doc::Document;
@@ -367,6 +509,48 @@ mod tests {
         assert_eq!(game.doc.prop(observed, "Value"), Some(Variant::Float64(17.0)),
             "listener must see the pre-event value, not the final set");
         assert_eq!(pending.refused, 0);
+    }
+
+    #[test]
+    fn streamed_out_instance_is_readable_in_removal_callback() {
+        use rbx_dom_weak::{InstanceBuilder, types::Variant};
+        use rustudio_engine::runtime::RunMode;
+
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let storage = game.doc.find_child(game.doc.dom.root_ref(), "ReplicatedStorage").unwrap();
+        let observed = game.doc.dom.insert(storage, InstanceBuilder::new("StringValue")
+            .with_name("Observed").with_property("Value", "waiting".to_owned()));
+        let script = game.doc.dom.insert(storage, InstanceBuilder::new("LocalScript")
+            .with_name("RemovedListener").with_property("Source", r#"
+                local storage = game:GetService("ReplicatedStorage")
+                storage.ChildRemoved:Connect(function(child)
+                    if child.Name == "Departing" then
+                        storage.Observed.Value = child.Name .. ":" .. tostring(child.Parent == nil)
+                    end
+                end)
+            "#));
+        game.with_live_client(|rt| { rt.run_script(script); rt.dispatch(); }).unwrap();
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        let mut pending = Pending::default();
+        let mut changes = Vec::new();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"create", "id":"1:1", "node":{
+                "id":"1:1", "class_name":"ReplicatedStorage", "parent":null, "properties":{}}}),
+            json!({"kind":"create", "id":"1:2", "node":{
+                "id":"1:2", "class_name":"Folder", "name":"Departing", "parent":"1:1", "properties":{}}}),
+        ]);
+        crate::live_bridge::replay(&mut game, &changes);
+        changes.clear();
+        let child = live.referent("1:2").unwrap();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"remove", "id":"1:2"}),
+        ]);
+        assert!(live.referent("1:2").is_none(), "wire id must no longer resolve");
+        assert!(game.doc.exists(child), "callback still needs the instance");
+        crate::live_bridge::replay(&mut game, &changes);
+        assert_eq!(game.doc.prop(observed, "Value"), Some(Variant::String("Departing:true".into())));
     }
 
     #[test]
