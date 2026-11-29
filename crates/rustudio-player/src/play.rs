@@ -65,6 +65,45 @@ fn seed_live_camera(doc: &mut Document, cam: Ref, character_pos: Vec3) -> bool {
     true
 }
 
+/// A camera we created and seeded locally, until a game camera takes over.
+/// This is a translational fallback, not a replacement for PlayerModule.
+struct LiveCameraFollow {
+    camera: Ref,
+    humanoid: Ref,
+    character_pos: Vec3,
+    camera_frame: rbx_dom_weak::types::CFrame,
+}
+
+/// Follow a moved character only while the camera is still exactly the frame
+/// this fallback last wrote. A place script, different camera subject, or
+/// Scriptable camera immediately takes precedence.
+fn follow_seeded_live_camera(doc: &mut Document, follow: &mut LiveCameraFollow, pos: Vec3) -> bool {
+    if !pos.is_finite() || !doc.exists(follow.camera)
+        || doc.workspace().and_then(|ws| doc.prop(ws, "CurrentCamera")) != Some(Variant::Ref(follow.camera))
+    {
+        return false;
+    }
+    if rustudio_render::scene::enum_u32(doc.prop(follow.camera, "CameraType")) != Some(mech::CAMERA_TYPE_CUSTOM)
+        || doc.prop(follow.camera, "CameraSubject") != Some(Variant::Ref(follow.humanoid))
+    {
+        return false;
+    }
+    let Some(Variant::CFrame(frame)) = doc.prop(follow.camera, "CFrame") else { return false };
+    if frame != follow.camera_frame {
+        return false;
+    }
+    let delta = pos - follow.character_pos;
+    follow.character_pos = pos;
+    if delta != Vec3::ZERO {
+        let mut next = Xform::from_cframe(&frame);
+        next.pos += delta;
+        let next = next.to_cframe();
+        doc.set_prop_live(follow.camera, ustr("CFrame"), Variant::CFrame(next.clone()));
+        follow.camera_frame = next;
+    }
+    true
+}
+
 #[cfg(test)]
 mod live_camera_seed_tests {
     use super::*;
@@ -83,6 +122,54 @@ mod live_camera_seed_tests {
         assert!((-xf.rot.z_axis - to_subject).length() < 1e-4);
         assert!(!seed_live_camera(&mut doc, cam, Vec3::ZERO));
         assert_eq!(doc.prop(cam, "CFrame"), Some(Variant::CFrame(cf)));
+    }
+
+    #[test]
+    fn seeded_camera_follows_motion_and_yields_to_game_camera() {
+        let mut doc = Document::empty();
+        let root = doc.dom.root_ref();
+        let ws = doc.dom.insert(root, InstanceBuilder::new("Workspace"));
+        let humanoid = doc.dom.insert(root, InstanceBuilder::new("Humanoid"));
+        let cam = doc.dom.insert(ws, InstanceBuilder::new("Camera")
+            .with_property("CameraType", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(mech::CAMERA_TYPE_CUSTOM)))
+            .with_property("CameraSubject", Variant::Ref(humanoid)));
+        doc.set_prop_live(ws, ustr("CurrentCamera"), Variant::Ref(cam));
+        let start = Vec3::new(10.0, 20.0, 30.0);
+        assert!(seed_live_camera(&mut doc, cam, start));
+        let Some(Variant::CFrame(frame)) = doc.prop(cam, "CFrame") else { panic!("missing frame") };
+        let mut follow = LiveCameraFollow { camera: cam, humanoid, character_pos: start, camera_frame: frame };
+        assert!(follow_seeded_live_camera(&mut doc, &mut follow, start + Vec3::new(3.0, -1.0, 7.0)));
+        let Some(Variant::CFrame(moved)) = doc.prop(cam, "CFrame") else { panic!("missing frame") };
+        assert!((Xform::from_cframe(&moved).pos - (start + Vec3::new(3.0, 4.0, 19.0))).length() < 1e-4);
+        let game_frame = Xform { pos: Vec3::new(100.0, 50.0, 4.0), rot: Mat3::IDENTITY }.to_cframe();
+        doc.set_prop_live(cam, ustr("CFrame"), Variant::CFrame(game_frame.clone()));
+        assert!(!follow_seeded_live_camera(&mut doc, &mut follow, start + Vec3::X * 9.0));
+        assert_eq!(doc.prop(cam, "CFrame"), Some(Variant::CFrame(game_frame)));
+    }
+
+    #[test]
+    fn seeded_camera_yields_to_changed_subject_type_or_current_camera() {
+        let mut doc = Document::empty();
+        let root = doc.dom.root_ref();
+        let ws = doc.dom.insert(root, InstanceBuilder::new("Workspace"));
+        let humanoid = doc.dom.insert(root, InstanceBuilder::new("Humanoid"));
+        let cam = doc.dom.insert(ws, InstanceBuilder::new("Camera")
+            .with_property("CameraType", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(mech::CAMERA_TYPE_CUSTOM)))
+            .with_property("CameraSubject", Variant::Ref(humanoid)));
+        doc.set_prop_live(ws, ustr("CurrentCamera"), Variant::Ref(cam));
+        assert!(seed_live_camera(&mut doc, cam, Vec3::ZERO));
+        let Some(Variant::CFrame(frame)) = doc.prop(cam, "CFrame") else { panic!("missing frame") };
+        let mut follow = LiveCameraFollow { camera: cam, humanoid, character_pos: Vec3::ZERO, camera_frame: frame.clone() };
+        doc.set_prop_live(cam, ustr("CameraSubject"), Variant::Ref(Ref::none()));
+        assert!(!follow_seeded_live_camera(&mut doc, &mut follow, Vec3::X));
+        doc.set_prop_live(cam, ustr("CameraSubject"), Variant::Ref(humanoid));
+        doc.set_prop_live(cam, ustr("CameraType"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(6)));
+        assert!(!follow_seeded_live_camera(&mut doc, &mut follow, Vec3::X));
+        doc.set_prop_live(cam, ustr("CameraType"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(mech::CAMERA_TYPE_CUSTOM)));
+        let other = doc.dom.insert(ws, InstanceBuilder::new("Camera"));
+        doc.set_prop_live(ws, ustr("CurrentCamera"), Variant::Ref(other));
+        assert!(!follow_seeded_live_camera(&mut doc, &mut follow, Vec3::X));
+        assert_eq!(doc.prop(cam, "CFrame"), Some(Variant::CFrame(frame)));
     }
 
     #[test]
@@ -533,6 +620,8 @@ pub struct PlaySession {
     live_bound: bool,
     /// The "LocalPlayer has no character to bind" line was printed once.
     live_character_wait_logged: bool,
+    /// Transitional follow while the locally seeded camera has no controller.
+    live_camera_follow: Option<LiveCameraFollow>,
     /// The "our Player is not in the world yet" line was printed once.
     live_wait_logged: bool,
     /// Seconds since `Players.LocalPlayer` bound, so the ownership line (and
@@ -648,6 +737,7 @@ impl PlaySession {
             live_core: None,
             live_bound: false,
             live_character_wait_logged: false,
+            live_camera_follow: None,
             live_wait_logged: false,
             live_ownership_at: None,
             live_ownership_logged: false,
@@ -2266,7 +2356,7 @@ impl Game {
             p.character = Some(ch);
             p.initial_spawn_frames = None;
         }
-        // **Workspace.CurrentCamera, Custom, subject = the Humanoid.** The
+        // **Workspace.CurrentCamera, if absent.** The
         // camera the frame is drawn through is read from
         // `Workspace.CurrentCamera` (step 7 of the tick), and a joined place's
         // replicated `Workspace` often has none — Roblox's own client makes one
@@ -2274,7 +2364,8 @@ impl Game {
         // the editor's camera was, which over a streamed place is a camera
         // floating far from the spawn: the report of "lighting and a few moving
         // parts, no map" is exactly a view standing where the character is not.
-        let camera = {
+        let previous_follow = self.play.as_mut().and_then(|s| s.live_camera_follow.take());
+        let (camera, follow) = {
             let doc = &mut self.doc;
             // (`and_then`, not `map`: the closure already answers "no camera at
             // all" with `None`, and `map` would nest the two.)
@@ -2288,7 +2379,8 @@ impl Game {
                         ws,
                         InstanceBuilder::new("Camera")
                             .with_name("Camera")
-                            .with_property("FieldOfView", mech::FOV_DEG),
+                            .with_property("FieldOfView", mech::FOV_DEG)
+                            .with_property("CameraType", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(mech::CAMERA_TYPE_CUSTOM))),
                     );
                     if let Some(i) = doc.dom.get_by_ref_mut(ws) {
                         i.properties.insert(ustr("CurrentCamera"), Variant::Ref(c));
@@ -2297,23 +2389,38 @@ impl Game {
                     Some(c)
                 })
             });
+            let mut follow = None;
             if let Some(cam) = cam {
-                if let Some(i) = doc.dom.get_by_ref_mut(cam) {
-                    i.properties.insert(
-                        ustr("CameraType"),
-                        Variant::Enum(rbx_dom_weak::types::Enum::from_u32(mech::CAMERA_TYPE_CUSTOM)),
-                    );
-                    i.properties.insert(ustr("CameraSubject"), Variant::Ref(humanoid));
+                let custom = rustudio_render::scene::enum_u32(doc.prop(cam, "CameraType"))
+                    == Some(mech::CAMERA_TYPE_CUSTOM);
+                let old_fallback = previous_follow.as_ref().filter(|f| {
+                    custom && f.camera == cam
+                        && doc.prop(cam, "CFrame") == Some(Variant::CFrame(f.camera_frame.clone()))
+                        && doc.prop(cam, "CameraSubject") == Some(Variant::Ref(f.humanoid))
+                });
+                let subject = doc.prop(cam, "CameraSubject");
+                let subject_missing = subject.is_none() || matches!(subject, Some(Variant::Ref(r)) if r.is_none());
+                if custom && (subject_missing || old_fallback.is_some()) {
+                    doc.set_prop_live(cam, ustr("CameraSubject"), Variant::Ref(humanoid));
                 }
-                doc.mark_prop(cam, ustr("CameraType"));
-                doc.mark_prop(cam, ustr("CameraSubject"));
-                // The renderer reads CurrentCamera.CFrame every tick, so
-                // seeding only self.cam would be immediately overwritten.
-                // PlayerModule remains responsible for subsequent movement.
-                seed_live_camera(doc, cam, start);
+                if custom && doc.prop(cam, "CameraSubject") == Some(Variant::Ref(humanoid)) {
+                    let seeded = seed_live_camera(doc, cam, start);
+                    if seeded || old_fallback.is_some() {
+                        if let Some(Variant::CFrame(frame)) = doc.prop(cam, "CFrame") {
+                            let initial_pos = old_fallback.map_or(start, |f| f.character_pos);
+                            let mut next = LiveCameraFollow { camera: cam, humanoid, character_pos: initial_pos, camera_frame: frame };
+                            if follow_seeded_live_camera(doc, &mut next, start) {
+                                follow = Some(next);
+                            }
+                        }
+                    }
+                }
             }
-            cam
+            (cam, follow)
         };
+        if let Some(s) = self.play.as_mut() {
+            s.live_camera_follow = follow;
+        }
         // **`CharacterAdded`, and the character's own scripts.** The character
         // is replicated by the server and bound here, but nothing told the
         // client's Luau that it had arrived: `Player.Character` was set in the
@@ -2375,9 +2482,7 @@ impl Game {
             start.z,
             if camera.is_some() { "bound" } else { "none" },
         );
-        self.info(format!(
-            "Live: bound to the server's character ({rig_label}); Workspace.CurrentCamera is Custom on its Humanoid",
-        ));
+        self.info(format!("Live: bound to the server's character ({rig_label})"));
     }
 
     /// `Workspace` as it stands: parts, how many have a `CFrame`, and what the
@@ -2695,7 +2800,8 @@ impl Game {
                     ws,
                     InstanceBuilder::new("Camera")
                         .with_name("Camera")
-                        .with_property("FieldOfView", mech::FOV_DEG),
+                        .with_property("FieldOfView", mech::FOV_DEG)
+                        .with_property("CameraType", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(mech::CAMERA_TYPE_CUSTOM))),
                 ))
             };
             if let Some(cam) = cam {
@@ -2704,16 +2810,8 @@ impl Game {
                         i.properties
                             .insert(ustr("CurrentCamera"), Variant::Ref(cam));
                     }
+                    doc.mark_prop(ws, ustr("CurrentCamera"));
                 }
-                if let Some(i) = doc.dom.get_by_ref_mut(cam) {
-                    i.properties.insert(
-                        ustr("CameraType"),
-                        Variant::Enum(rbx_dom_weak::types::Enum::from_u32(
-                            mech::CAMERA_TYPE_CUSTOM,
-                        )),
-                    );
-                }
-                doc.mark_prop(cam, ustr("CameraType"));
             }
         }
         // The scripts to start: LocalScripts and Client RunContext Scripts,
@@ -6494,6 +6592,26 @@ impl Game {
         self.replicate();
 
         self.game_tick_end();
+
+        // Only the camera we seeded is eligible for this temporary follow. A
+        // script that moved or replaced it wins before this frame is rendered.
+        if mode == RunMode::Client {
+            let follow = self.play.as_mut().and_then(|s| s.live_camera_follow.take());
+            if let Some(mut follow) = follow {
+                let model = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model);
+                let pos = model.and_then(|m| {
+                    self.doc.find_named(m, "HumanoidRootPart")
+                        .or_else(|| self.doc.find_named(m, "Torso"))
+                }).and_then(|root| rustudio_render::scene::xform_of(&self.doc, root))
+                    .map(|xf| xf.pos);
+                let keep = pos.map_or(true, |pos| follow_seeded_live_camera(&mut self.doc, &mut follow, pos));
+                if keep {
+                    if let Some(s) = self.play.as_mut() {
+                        s.live_camera_follow = Some(follow);
+                    }
+                }
+            }
+        }
 
         // 7. The view is the client's Workspace.CurrentCamera, whatever its
         // CameraType: Roblox's CameraModule (or the place's own camera

@@ -43,9 +43,13 @@ passed to the editor in replication order, including marker-only records; it
 ends initial JoinData but does not prove that subsequent updates cannot arrive.
 Missing or partial Studio content also needs complete diagnostics.
 
-Inbound live remotes, ongoing camera follow, remote-character interpolation and
-animation, and ownership behavior still need implementation or verification.
-The camera seed and shader invariance changes alone do not prove these fixed.
+A locally seeded live Custom camera has a temporary translation-only follow
+when the character moves. It yields if the camera frame, subject, type, or
+CurrentCamera changes; it is not a substitute for PlayerModule's camera
+controls, and still needs device verification. Inbound live remotes,
+remote-character interpolation and animation, ownership behavior, and rendering
+still need implementation or verification. Shader invariance alone does not
+prove z-rendering is fixed.
 
 ## EditableMesh / EditableImage / Content (Place A's skinned guns)
 
