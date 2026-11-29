@@ -79,37 +79,52 @@ fn outbound_value(value: &Xfer, live: &rustudio_live::live::Live, depth: usize, 
     })
 }
 
-/// Transfer FireServer calls to the session worker. InvokeServer is not yet
-/// wired: fail it locally rather than inventing a reply or leaking its waiter.
+/// Transfer client events and invocations to the session worker in VM order.
+/// A call stays yielded until a correlated server reply or an explicit failure.
 pub(crate) fn flush_outgoing_events(game: &mut crate::game::Game, live: &rustudio_live::live::Live, handover: &rustudio_join::live_world::LiveWorld) {
     use rustudio_engine::runtime::RemoteKind;
-    let messages = game.with_live_client(|rt| rt.world_mut().map(|mut w| std::mem::take(&mut w.outbox)).unwrap_or_default()).unwrap_or_default();
-    let mut invokes = Vec::new();
+    let (messages, active) = game.with_live_client(|rt| {
+        let messages = rt.world_mut().map(|mut w| std::mem::take(&mut w.outbox)).unwrap_or_default();
+        (messages, rt.active_invoke_ids())
+    }).unwrap_or_default();
+    handover.set_active_invokes(active);
+    let mut failed_invokes = Vec::new();
     let mut rejected = 0usize;
     for message in messages {
-        match message.kind {
-            RemoteKind::Invoke(id) => { invokes.push(id); continue; }
-            RemoteKind::Reply(..) => { rejected += 1; continue; }
-            RemoteKind::Event => {}
-        }
         let send = || -> Result<()> {
             let node = live.id_of(message.inst).ok_or("remote receiver is not received")?.to_owned();
-            let unreliable = match game.doc.class_of(message.inst).as_deref() {
-                Some("RemoteEvent") => false,
-                Some("UnreliableRemoteEvent") => true,
-                _ => return Err("remote receiver has wrong class"),
-            };
             if message.args.len() > MAX_ARGS { return Err("remote tuple limit"); }
             let mut budget = MAX_ITEMS;
             let arguments = message.args.iter().map(|v| outbound_value(v, live, 0, &mut budget)).collect::<Result<Vec<_>>>()?;
-            handover.queue_remote_event(rustudio_join::live_world::ServerEvent { node, arguments, unreliable })
+            match &message.kind {
+                RemoteKind::Event => {
+                    let unreliable = match game.doc.class_of(message.inst).as_deref() {
+                        Some("RemoteEvent") => false,
+                        Some("UnreliableRemoteEvent") => true,
+                        _ => return Err("remote receiver has wrong class"),
+                    };
+                    handover.queue_remote_event(rustudio_join::live_world::ServerEvent { node, arguments, unreliable })
+                }
+                RemoteKind::Invoke(id) => {
+                    if game.doc.class_of(message.inst).as_deref() != Some("RemoteFunction") {
+                        return Err("remote receiver has wrong class");
+                    }
+                    handover.queue_server_call(rustudio_join::live_world::ServerCall { node, request_id: *id, arguments })
+                }
+                RemoteKind::Reply(..) => Err("live OnClientInvoke is not supported"),
+            }
         };
-        if send().is_err() { rejected += 1; }
+        if let Err(reason) = send() {
+            if let RemoteKind::Invoke(id) = message.kind { failed_invokes.push((id, reason)); }
+            else { rejected += 1; }
+        }
     }
-    if !invokes.is_empty() {
+    if !failed_invokes.is_empty() {
         game.with_live_client(|rt| {
-            let error = [Xfer::Str(b"Live RemoteFunction:InvokeServer is not supported yet".to_vec())];
-            for id in invokes { rt.finish_invoke(id, false, &error, &|_| None); }
+            for (id, reason) in failed_invokes {
+                let error = [Xfer::Str(format!("Live InvokeServer failed: {reason}").into_bytes())];
+                rt.finish_invoke(id, false, &error, &|_| None);
+            }
             rt.dispatch();
         });
     }
@@ -121,6 +136,15 @@ pub(crate) fn flush_outgoing_events(game: &mut crate::game::Game, live: &rustudi
             log::warn!("Live: {total} client remote event(s) refused before send");
         }
     }
+}
+
+/// Unblock live calls if the session ended or its world stream lost ordering.
+pub(crate) fn fail_active_invokes(game: &mut crate::game::Game, reason: &'static str) {
+    game.with_live_client(|rt| {
+        let error = [Xfer::Str(reason.as_bytes().to_vec())];
+        for id in rt.active_invoke_ids() { rt.finish_invoke(id, false, &error, &|_| None); }
+        rt.dispatch();
+    });
 }
 
 /// Apply each interval through a remote event before dispatching it. `changes`
@@ -142,21 +166,27 @@ pub(crate) fn apply_ordered(
     let mut written = 0;
     let mut start = 0;
     for (index, action) in actions.iter().enumerate() {
-        if action.get("kind").and_then(Value::as_str) != Some("event")
-            || action.get("name").and_then(Value::as_str) != Some("OnClientEvent")
-        {
-            continue;
-        }
-        let stats = live.apply(&mut game.doc, &actions[start..=index], converter);
+        let kind = action.get("kind").and_then(Value::as_str);
+        let event = kind == Some("event") && action.get("name").and_then(Value::as_str) == Some("OnClientEvent");
+        let invoke_result = kind == Some("live_invoke_result");
+        if !event && !invoke_result { continue; }
+        // Synthetic invoke results are not world actions. Apply and replay all
+        // preceding changes before resuming the waiting coroutine.
+        let end = if event { index + 1 } else { index };
+        let stats = live.apply(&mut game.doc, &actions[start..end], converter);
         written += stats.created + stats.properties + stats.removed;
         changes.extend_from_slice(&stats.changes);
         if !changes.is_empty() && game.play.is_some() {
             crate::live_bridge::replay(game, changes);
         }
         changes.clear();
-        match Event::read(action, live, &game.doc) {
-            Ok(event) => pending.send(game, event),
-            Err(reason) => pending.refuse(reason),
+        if event {
+            match Event::read(action, live, &game.doc) {
+                Ok(event) => pending.send(game, event),
+                Err(reason) => pending.refuse(reason),
+            }
+        } else {
+            finish_live_invoke(game, live, action);
         }
         start = index + 1;
     }
@@ -164,6 +194,27 @@ pub(crate) fn apply_ordered(
     written += stats.created + stats.properties + stats.removed;
     changes.extend_from_slice(&stats.changes);
     written
+}
+
+/// Finish only a VM token the worker correlated to the active session. A bad
+/// tuple fails the call instead of shifting arguments or leaving it suspended.
+fn finish_live_invoke(game: &mut crate::game::Game, live: &rustudio_live::live::Live, action: &Value) {
+    let Some(id) = action.get("request_id").and_then(Value::as_u64).filter(|id| *id != 0) else { return };
+    let result = if action.get("ok").and_then(Value::as_bool) == Some(true) {
+        action.get("values").and_then(Value::as_array)
+            .ok_or("invalid remote result")
+            .and_then(|values| arguments(&serde_json::json!([values]), &|id| live.referent(id).filter(|r| game.doc.exists(*r))))
+    } else {
+        Err(action.get("error").and_then(Value::as_str).unwrap_or("remote invocation failed"))
+    };
+    let (ok, values) = match result {
+        Ok(values) => (true, values),
+        Err(error) => (false, vec![Xfer::Str(error.as_bytes().iter().copied().take(4096).collect())]),
+    };
+    game.with_live_client(|rt| {
+        rt.finish_invoke(id, ok, &values, &|r| rt.has(r).then_some(r));
+        rt.dispatch();
+    });
 }
 
 pub(crate) struct Event {
@@ -419,7 +470,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_live_invoke_returns_an_explicit_local_error() {
+    fn live_invoke_yields_until_a_correlated_result_and_preserves_nil() {
         use rbx_dom_weak::{InstanceBuilder, types::Variant};
         use rustudio_engine::runtime::RunMode;
         let mut game = crate::game::Game::new(None);
@@ -429,17 +480,57 @@ mod tests {
         live.apply(&mut game.doc, &[
             json!({"kind":"create", "id":"1:1", "node":{"id":"1:1", "class_name":"ReplicatedStorage", "parent":null, "properties":{}}}),
             json!({"kind":"create", "id":"1:2", "node":{"id":"1:2", "class_name":"RemoteFunction", "name":"Call", "parent":"1:1", "properties":{}}}),
+            json!({"kind":"create", "id":"1:3", "node":{"id":"1:3", "class_name":"NumberValue", "name":"State", "parent":"1:1", "properties":{}}}),
         ], &mut converter);
+        let storage = game.doc.find_child(game.doc.dom.root_ref(), "ReplicatedStorage").unwrap();
+        let observed = game.doc.dom.insert(storage, InstanceBuilder::new("StringValue").with_name("Observed").with_property("Value", "waiting".to_string()));
+        let script = game.doc.dom.insert(storage, InstanceBuilder::new("LocalScript").with_property("Source", r#"
+            local storage = game:GetService("ReplicatedStorage")
+            local a, b, c = storage.Call:InvokeServer("ask")
+            storage.Observed.Value = tostring(a) .. ":" .. tostring(b) .. ":" .. tostring(c) .. ":" .. tostring(storage.State.Value)
+        "#));
+        game.with_live_client(|rt| { rt.run_script(script); rt.dispatch(); }).unwrap();
+        let id = game.with_live_client(|rt| *rt.active_invoke_ids().iter().next().unwrap()).unwrap();
+        let handover = rustudio_join::live_world::LiveWorld::new();
+        flush_outgoing_events(&mut game, &live, &handover);
+        assert_eq!(handover.pending_server_calls(), 1);
+        assert_eq!(game.doc.prop(observed, "Value"), Some(Variant::String("waiting".into())));
+        // A result for a different token must not resume this coroutine.
+        finish_live_invoke(&mut game, &live, &json!({"request_id":id+1,"ok":true,"values":[1]}));
+        assert_eq!(game.doc.prop(observed, "Value"), Some(Variant::String("waiting".into())));
+        let action = json!({"kind":"live_invoke_result", "request_id":id, "ok":true, "values":[7,null,"done"]});
+        let mut pending = Pending::default();
+        let mut changes = Vec::new();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"set", "id":"1:3", "fields":{"Value":1.0}}),
+            action,
+            json!({"kind":"set", "id":"1:3", "fields":{"Value":2.0}}),
+        ]);
+        assert_eq!(game.doc.prop(observed, "Value"), Some(Variant::String("7:nil:done:1".into())));
+        let state = live.referent("1:3").unwrap();
+        assert_eq!(game.doc.prop(state, "Value"), Some(Variant::Float64(2.0)));
+        assert!(game.with_live_client(|rt| rt.active_invoke_ids().is_empty()).unwrap());
+    }
+
+    #[test]
+    fn live_invoke_to_local_only_remote_fails_without_leaking_waiter() {
+        use rbx_dom_weak::{InstanceBuilder, types::Variant};
+        use rustudio_engine::runtime::RunMode;
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
         let storage = game.doc.find_child(game.doc.dom.root_ref(), "ReplicatedStorage").unwrap();
         let observed = game.doc.dom.insert(storage, InstanceBuilder::new("StringValue").with_name("Observed"));
         let script = game.doc.dom.insert(storage, InstanceBuilder::new("LocalScript").with_property("Source", r#"
-            local storage = game:GetService("ReplicatedStorage")
-            local ok, err = pcall(function() storage.Call:InvokeServer() end)
-            storage.Observed.Value = ok and "unexpected success" or tostring(err)
+            local remote = Instance.new("RemoteFunction", game.ReplicatedStorage)
+            local ok, err = pcall(function() remote:InvokeServer() end)
+            game.ReplicatedStorage.Observed.Value = ok and "unexpected" or tostring(err)
         "#));
         game.with_live_client(|rt| { rt.run_script(script); rt.dispatch(); }).unwrap();
-        flush_outgoing_events(&mut game, &live, &rustudio_join::live_world::LiveWorld::new());
-        assert!(matches!(game.doc.prop(observed, "Value"), Some(Variant::String(s)) if s.contains("not supported yet")));
+        let handover = rustudio_join::live_world::LiveWorld::new();
+        flush_outgoing_events(&mut game, &rustudio_live::live::Live::new(), &handover);
+        assert_eq!(handover.pending_server_calls(), 0);
+        assert!(matches!(game.doc.prop(observed, "Value"), Some(Variant::String(s)) if s.contains("not received")));
+        assert!(game.with_live_client(|rt| rt.active_invoke_ids().is_empty()).unwrap());
     }
 
     #[test]

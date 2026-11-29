@@ -556,6 +556,14 @@ impl RpcSession {
             .map(|pending| failed(&pending, &message.chars().take(4096).collect::<String>())))
     }
 
+    /// End every outstanding asynchronous call when the session can no longer
+    /// correlate replies. Wire counters stay reserved for this session.
+    pub fn fail_all_prepared_calls(&mut self, scope: u64, message: &str) -> Result<Vec<RemoteResult>, RpcError> {
+        self.check_scope(scope)?;
+        let message: String = message.chars().take(4096).collect();
+        Ok(self.pending.drain().map(|(_, pending)| failed(&pending, &message)).collect())
+    }
+
     pub fn queue_server_event(&mut self, scope: u64, event: ServerEvent) -> Result<(), RpcError> {
         self.check_scope(scope)?;
         if event.arguments.len() > MAX_ARGS {
@@ -641,28 +649,21 @@ impl RpcSession {
                 if !view.contains(target) || view.class_name(target) != Some("RemoteFunction") {
                     results.push(failed(&pending, "RemoteFunction receiver was removed"));
                 } else {
-                    let tuple = args[1].as_array().ok_or_else(|| {
-                        RpcError::Invalid("Invalid RemoteFunction success tuple".into())
-                    })?;
-                    if tuple.len() > MAX_ARGS {
-                        return Err(RpcError::Invalid(
-                            "Invalid RemoteFunction success tuple".into(),
-                        ));
+                    let values = args[1].as_array().filter(|tuple| tuple.len() <= MAX_ARGS)
+                        .ok_or(())
+                        .and_then(|tuple| tuple.iter()
+                            .map(|value| crate::runtime_delta::normalize_remote_variant(value, 0).map_err(|_| ()))
+                            .collect::<Result<Vec<_>, _>>());
+                    match values {
+                        Ok(values) => results.push(RemoteResult {
+                            node: pending.node.clone(),
+                            request_id: pending.token,
+                            ok: true,
+                            values: Some(values),
+                            error: None,
+                        }),
+                        Err(()) => results.push(failed(&pending, "Invalid RemoteFunction success tuple")),
                     }
-                    let values = tuple
-                        .iter()
-                        .map(|value| {
-                            crate::runtime_delta::normalize_remote_variant(value, 0)
-                                .map_err(RpcError::Invalid)
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    results.push(RemoteResult {
-                        node: pending.node.clone(),
-                        request_id: pending.token,
-                        ok: true,
-                        values: Some(values),
-                        error: None,
-                    });
                 }
                 self.pending.remove(&key);
             } else if event_id == pending.error_event {
@@ -2046,6 +2047,38 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].request_id, 89);
         assert_eq!(results[0].values, Some(vec![json!(222)]));
+    }
+
+    #[test]
+    fn malformed_success_fails_the_waiter_instead_of_leaking_it() {
+        let schema = test_schema();
+        let view = test_world();
+        let mut rpc = RpcSession::new(9, 7, (1, 2), 0x100000).unwrap();
+        let call = ServerCall { node: "1:3".into(), request_id: 88, arguments: vec![] };
+        rpc.prepare_server_call(9, &schema, &view, 1, &call).unwrap();
+        let reply = record(2, vec![json!({"key":"1:3","event":1,"arguments":[1,"not a tuple"]})]);
+        let results = rpc.observe_record(9, &schema, &view, &reply, &HashSet::from([88])).unwrap();
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].ok);
+        assert_eq!(results[0].request_id, 88);
+        assert_eq!(rpc.pending_len(), 0);
+    }
+
+    #[test]
+    fn fail_all_is_scoped_and_does_not_leave_waiters() {
+        let schema = test_schema();
+        let view = test_world();
+        let mut rpc = RpcSession::new(9, 7, (1, 2), 0x100000).unwrap();
+        for request_id in [10, 11] {
+            rpc.prepare_server_call(9, &schema, &view, 1,
+                &ServerCall { node: "1:3".into(), request_id, arguments: vec![] }).unwrap();
+        }
+        assert!(rpc.fail_all_prepared_calls(10, "closed").is_err());
+        assert_eq!(rpc.pending_len(), 2);
+        let failures = rpc.fail_all_prepared_calls(9, "closed").unwrap();
+        assert_eq!(failures.len(), 2);
+        assert!(failures.iter().all(|failure| !failure.ok && failure.error.as_deref() == Some("closed")));
+        assert_eq!(rpc.pending_len(), 0);
     }
 
     #[test]

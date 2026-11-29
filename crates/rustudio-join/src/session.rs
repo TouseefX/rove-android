@@ -282,6 +282,9 @@ pub struct Session {
     pub rows_applied: u64,
     /// Remote replication events seen; the live RPC runtime bridge is not yet wired.
     pub remote_events_seen: u64,
+    /// Correlation is bound to this allocation, received Player and schema.
+    rpc: Option<rove_client_core::rpc::RpcSession>,
+    announced_players: Option<rove_client_core::rpc::AnnouncedPlayers>,
     pub acknowledged_errors: usize,
     /// A region has arrived (`note_regions`). Focus also requires explicit opt-in.
     pub streamer_seen: bool,
@@ -532,6 +535,8 @@ impl Session {
             logged_in_at: None,
             rows_applied: 0,
             remote_events_seen: 0,
+            rpc: None,
+            announced_players: None,
             streamer_seen: false,
             focus_enabled,
             last_packet_at: None,
@@ -1120,6 +1125,46 @@ impl Session {
         self.local_player_in(&view).cloned()
     }
 
+    /// Retain the received top-level Players provenance before subsequent
+    /// updates can replace its transport-only metadata.
+    fn note_rpc_ingest(&mut self, outcome: IngestOutcome) {
+        match outcome {
+            IngestOutcome::SchemaInstalled { .. } => self.core.set_remote_success_variants_preserved(true),
+            IngestOutcome::GlobalsCommitted { .. } => {
+                if let (Some(scope), Some(view)) = (self.core.scope(), self.core.world_view()) {
+                    match rove_client_core::rpc::AnnouncedPlayers::from_globals(scope, &view) {
+                        Ok(proof) => self.announced_players = proof,
+                        Err(_) => log::warn!("session: invalid Players provenance for live RPC"),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Initialise RPC only for this pinned allocation's uniquely received Player.
+    fn ensure_rpc(&mut self) -> Result<(), &'static str> {
+        if self.rpc.is_some() { return Ok(()); }
+        if self.negotiated & BYTECODE_RANGE_CAPABILITY == 0 { return Err("session capabilities unavailable"); }
+        let scope = self.core.scope().ok_or("session scope unavailable")?;
+        let uid = self.account_user_id.ok_or("session user unavailable")?;
+        let view = self.core.world_view().ok_or("session world unavailable")?;
+        let mut matches = self.player_ids.iter().filter(|id| {
+            view.class_name(id) == Some("Player")
+                && view.get_property(id, "UserId").and_then(|v| v.as_f64()) == Some(uid as f64)
+        });
+        let player = matches.next().ok_or("local Player unavailable")?;
+        if matches.next().is_some() { return Err("ambiguous local Player"); }
+        let guid = parse_instance_guid(player).map_err(|_| "invalid local Player id")?;
+        let mut rpc = rove_client_core::rpc::RpcSession::new(scope, uid, guid, BYTECODE_RANGE_CAPABILITY as u32)
+            .map_err(|_| "invalid RPC session")?;
+        if let Some(proof) = self.announced_players.clone() {
+            rpc.retain_announced_players(proof).map_err(|_| "invalid Players provenance")?;
+        }
+        self.rpc = Some(rpc);
+        Ok(())
+    }
+
     /// Whether **our** Player has a `Character` that is in the world.
     ///
     /// Any `Player` with a character is not the same question: the server sends
@@ -1464,6 +1509,7 @@ impl Session {
                     IngestOutcome::GlobalsCommitted { .. } => self.ingested.globals += 1,
                     IngestOutcome::ReplicationCommitted { .. } => self.ingested.replication += 1,
                 }
+                self.note_rpc_ingest(outcome);
                 self.drain();
                 if self.stage == Stage::LoggedIn {
                     self.stage = Stage::Receiving;
@@ -1544,6 +1590,7 @@ impl Session {
                     IngestOutcome::GlobalsCommitted { .. } => self.ingested.globals += 1,
                     IngestOutcome::ReplicationCommitted { .. } => self.ingested.replication += 1,
                 }
+                self.note_rpc_ingest(outcome);
                 if matches!(outcome, IngestOutcome::SchemaInstalled { .. }) {
                     // A schema installs the decoder and journals no world delta.
                     self.ingested.without_actions += 1;
@@ -1662,6 +1709,58 @@ impl Session {
         }
     }
 
+    /// Publish correlated completions at their event boundary in the same FIFO
+    /// as world changes. No remote arguments or results are written to logs.
+    fn observe_rpc_record(&mut self, record: &rove_client_core::session::SessionRecord, actions: &mut Vec<serde_json::Value>) {
+        let (Some(scope), Some(view), Some(schema), Some(rpc), Some(handover)) = (
+            self.core.scope(), self.core.world_view(), self.core.schema(), self.rpc.as_mut(), self.handover.as_ref(),
+        ) else { return };
+        let active = handover.active_invokes();
+        let mut events = record.events.iter();
+        let mut ordered = Vec::with_capacity(actions.len());
+        for action in std::mem::take(actions) {
+            let is_event = action.get("kind").and_then(serde_json::Value::as_str) == Some("event");
+            let name = action.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
+            let is_result = is_event && matches!(name, "RemoteOnInvokeSuccess" | "RemoteOnInvokeError");
+            let received = if is_event { events.next() } else { None };
+            let seq = action.get("sequence").and_then(serde_json::Value::as_u64);
+            let matches_received = received.is_some_and(|event| {
+                event.get("name") == action.get("name") && event.get("key") == action.get("id")
+            });
+            ordered.push(action);
+            if !is_result { continue; }
+            let Some((event, seq)) = received.zip(seq).filter(|_| matches_received) else {
+                if let Ok(failed) = rpc.fail_all_prepared_calls(scope, "Live RPC event ordering was lost") {
+                    ordered.extend(failed.into_iter().map(rpc_result_action));
+                }
+                continue;
+            };
+            let mut event = event.clone();
+            event["sequence"] = serde_json::json!(seq);
+            let observation = rpc_record(seq, vec![event]);
+            match rpc.observe_record(scope, schema, &view, &observation, &active) {
+                Ok(results) => ordered.extend(results.into_iter().map(rpc_result_action)),
+                Err(_) => {
+                    if let Ok(failed) = rpc.fail_all_prepared_calls(scope, "Live RPC reply could not be processed") {
+                        ordered.extend(failed.into_iter().map(rpc_result_action));
+                    }
+                }
+            }
+        }
+        // Even a record without a reply can remove a receiver or cancel a
+        // script. This also advances the cursor to the receipt's boundary.
+        let observation = rpc_record(record.world_sequence, Vec::new());
+        match rpc.observe_record(scope, schema, &view, &observation, &active) {
+            Ok(results) => ordered.extend(results.into_iter().map(rpc_result_action)),
+            Err(_) => {
+                if let Ok(failed) = rpc.fail_all_prepared_calls(scope, "Live RPC session is no longer valid") {
+                    ordered.extend(failed.into_iter().map(rpc_result_action));
+                }
+            }
+        }
+        *actions = ordered;
+    }
+
     /// One read of up to [`DRAIN_BATCH`] rows; returns how many were read.
     fn drain_batch(&mut self) -> usize {
         let rows = match self.core.read_after(self.reader, self.cursor, DRAIN_BATCH) {
@@ -1753,7 +1852,7 @@ impl Session {
             };
             // The normalized actions, not the raw ones. The raw shape is what
             // left a live `Workspace` with 954 instances and zero `CFrame`s.
-            let actions = normalized
+            let mut actions = normalized
                 .as_ref()
                 .and_then(|delta| delta["actions"].as_array().cloned())
                 .or_else(|| {
@@ -1766,15 +1865,14 @@ impl Session {
             self.cursor = row.sequence;
             through = row.sequence;
             self.rows_applied += 1;
-            // Count protocol events, not arguments or instance IDs. The editor
-            // receives OnClientEvent in the ordered action stream; RemoteFunction
-            // request/reply transport remains unwired.
+            // Count protocol events, not arguments or instance IDs. Incoming
+            // server-to-client RemoteFunction callbacks are still unsupported.
             for event in &row.value.events {
                 let name = event.get("name").and_then(serde_json::Value::as_str).unwrap_or("unknown");
                 if matches!(name, "RemoteOnInvokeClient" | "OnClientEvent" | "RemoteOnInvokeSuccess" | "RemoteOnInvokeError") {
                     self.remote_events_seen = self.remote_events_seen.saturating_add(1);
-                    if self.remote_events_seen <= 3 && name != "OnClientEvent" {
-                        log::warn!("session: remote event {name} received; live RemoteFunction RPC is not wired ({} seen)", self.remote_events_seen);
+                    if self.remote_events_seen <= 3 && name == "RemoteOnInvokeClient" {
+                        log::warn!("session: server-to-client RemoteFunction callback is not yet supported");
                     }
                 }
             }
@@ -1840,8 +1938,11 @@ impl Session {
             if self.prepare_streaming_resume() {
                 log::info!("session: spawn region acknowledged; the server will stream the character");
             }
+            if actions.is_empty() { self.ingested.without_actions += 1; }
+            let stats = self.live.apply(&mut self.document, &actions, &mut self.converter);
+            self.applied.add(&stats);
+            self.observe_rpc_record(&row.value, &mut actions);
             if actions.is_empty() {
-                self.ingested.without_actions += 1;
                 if initial_world_tag {
                     if let Some(handover) = &self.handover {
                         handover.publish_with_initial_tag(Vec::new(), self.overlay_counters(), true);
@@ -1849,8 +1950,6 @@ impl Session {
                 }
                 continue;
             }
-            let stats = self.live.apply(&mut self.document, &actions, &mut self.converter);
-            self.applied.add(&stats);
             // The editor draws its own document, and this is what keeps the two
             // in step: the same actions, in the same order, applied by the same
             // `Live` on the other side of the thread boundary (M3).
@@ -2824,21 +2923,56 @@ async fn flush_remote_events(
     unreliable: &mut UnreliableWriter,
 ) {
     let Some(handover) = session.handover.clone() else { return };
-    let events = handover.take_remote_events();
-    if events.is_empty() { return; }
+    let messages = handover.take_client_remotes();
+    if messages.is_empty() { return; }
     let mut sent = 0usize;
     let mut refused = 0usize;
-    for event in events {
-        let encoded = session.core.schema().zip(session.core.world_view()).and_then(|(schema, view)| {
-            rove_client_core::rpc::encode_server_event(schema, &view, &event).ok()
-        });
-        let Some((channel, payload)) = encoded else { refused += 1; continue };
-        let ok = match channel {
-            1 => send_bounded(session, sender, 4, 1, &payload).await.is_ok(),
-            3 => unreliable.send(session, sender, connection, 4, 3, 6, &payload).await.is_ok(),
-            _ => false,
-        };
-        if ok { sent += 1; } else { refused += 1; }
+    for message in messages {
+        match message {
+            crate::live_world::ClientRemote::Event(event) => {
+                let encoded = session.core.schema().zip(session.core.world_view()).and_then(|(schema, view)| {
+                    rove_client_core::rpc::encode_server_event(schema, &view, &event).ok()
+                });
+                let Some((channel, payload)) = encoded else { refused += 1; continue };
+                let ok = match channel {
+                    1 => send_bounded(session, sender, 4, 1, &payload).await.is_ok(),
+                    3 => unreliable.send(session, sender, connection, 4, 3, 6, &payload).await.is_ok(),
+                    _ => false,
+                };
+                if ok { sent += 1; } else { refused += 1; }
+            }
+            crate::live_world::ClientRemote::Call(call) => {
+                // A cancelled script must never cause a network call later.
+                if !handover.active_invokes().contains(&call.request_id) { continue; }
+                let prepared = session.ensure_rpc().and_then(|()| {
+                    let scope = session.core.scope().ok_or("session scope unavailable")?;
+                    let schema = session.core.schema().ok_or("session schema unavailable")?;
+                    let view = session.core.world_view().ok_or("session world unavailable")?;
+                    let sequence = session.core.world_sequence().ok_or("session sequence unavailable")?;
+                    session.rpc.as_mut().ok_or("RPC unavailable")?
+                        .prepare_server_call(scope, schema, &view, sequence, &call)
+                        .map_err(|_| "RPC call rejected")
+                });
+                match prepared {
+                    Err(reason) => {
+                        publish_rpc_failure(session, &call, reason);
+                        refused += 1;
+                    }
+                    Ok(payload) => {
+                        if send_bounded(session, sender, 4, 1, &payload).await.is_ok() {
+                            sent += 1;
+                        } else {
+                            // The write may have reached the peer: fail locally,
+                            // but never retry or reuse its reserved wire counter.
+                            let failure = session.core.scope().and_then(|scope| session.rpc.as_mut()
+                                .and_then(|rpc| rpc.fail_prepared_server_call(scope, call.request_id, "Live RPC write failed").ok().flatten()));
+                            if let Some(failure) = failure { publish_rpc_result(session, failure); }
+                            refused += 1;
+                        }
+                    }
+                }
+            }
+        }
     }
     // Bounded, content-free counters: never log remote names or arguments.
     static SENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -2850,8 +2984,23 @@ async fn flush_remote_events(
     if (sent != 0 && (old_sent == 0 || total_sent.checked_next_power_of_two() != old_sent.checked_next_power_of_two()))
         || (refused != 0 && (old_refused == 0 || total_refused.checked_next_power_of_two() != old_refused.checked_next_power_of_two()))
     {
-        log::info!("session: client remote events: {total_sent} written, {total_refused} refused");
+        log::info!("session: client remote messages: {total_sent} written, {total_refused} refused");
     }
+}
+
+#[cfg(feature = "transport")]
+fn publish_rpc_result(session: &Session, result: rove_client_core::rpc::RemoteResult) {
+    if let Some(handover) = &session.handover {
+        handover.publish(vec![rpc_result_action(result)], session.overlay_counters());
+    }
+}
+
+#[cfg(feature = "transport")]
+fn publish_rpc_failure(session: &Session, call: &rove_client_core::rpc::ServerCall, reason: &str) {
+    publish_rpc_result(session, rove_client_core::rpc::RemoteResult {
+        node: call.node.clone(), request_id: call.request_id, ok: false,
+        values: None, error: Some(reason.to_owned()),
+    });
 }
 
 /// **Write every reply the session is waiting to answer, on the route asked.**
@@ -3159,6 +3308,27 @@ fn parse_instance_guid(id: &str) -> Result<(u32, u32), ()> {
         return Err(());
     }
     Ok((scope, index))
+}
+
+/// A minimal journal observation for a single ordered remote event.
+fn rpc_record(sequence: u64, events: Vec<serde_json::Value>) -> rove_client_core::session::SessionRecord {
+    rove_client_core::session::SessionRecord {
+        packet_kind: 131,
+        world_sequence: sequence,
+        world_delta: serde_json::json!({}).into(),
+        events,
+        pings: Vec::new(),
+        tags: Vec::new(),
+        regions: Vec::new(),
+        metadata: Vec::new(),
+        property_changes: Vec::new(),
+    }
+}
+
+/// Internal handover marker; never originated by an untrusted wire action.
+fn rpc_result_action(result: rove_client_core::rpc::RemoteResult) -> serde_json::Value {
+    serde_json::json!({"kind":"live_invoke_result", "request_id":result.request_id,
+        "ok":result.ok, "values":result.values, "error":result.error})
 }
 
 /// The world before the first packet: no nodes, sequence zero.

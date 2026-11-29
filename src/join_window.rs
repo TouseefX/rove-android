@@ -586,12 +586,18 @@ impl Editor {
         // A runtime can be created on a quiet frame after earlier events were
         // received. Drain the reliable startup buffer before any newer packet.
         self.join_win.live_remote_pending.flush(&mut self.game);
-        if let Some(local) = self.join_win.live_local.as_ref() {
-            crate::live_remote::flush_outgoing_events(&mut self.game, local, &live);
+        let rpc_unavailable = !self.join_win.running() || live.dropped() != 0;
+        if !rpc_unavailable {
+            if let Some(local) = self.join_win.live_local.as_ref() {
+                crate::live_remote::flush_outgoing_events(&mut self.game, local, &live);
+            }
         }
         // Nothing waiting: the common case, and the reason this is cheap enough
         // to ask every frame.
         if live.pending() == 0 {
+            if rpc_unavailable {
+                crate::live_remote::fail_active_invokes(&mut self.game, "Live RPC session ended or lost world updates");
+            }
             self.join_win.live = Some(live.counters());
             // **The overlay still runs.** This used to return here, and the
             // overlay — the once-a-second `join live:` line, the `Replication
@@ -641,6 +647,9 @@ impl Editor {
         }
         self.join_win.live_local = Some(live_local);
         self.join_win.live_converter = converter;
+        if rpc_unavailable {
+            crate::live_remote::fail_active_invokes(&mut self.game, "Live RPC session ended or lost world updates");
+        }
         self.join_win.live_applied += written;
         // A marker-only batch is a boundary, not an arriving world. It must
         // not install an empty document or restart the quiet-period timer.

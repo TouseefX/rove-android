@@ -36,6 +36,9 @@ use serde_json::{json, Value};
 use std::fmt;
 
 const MAX_PROGRAM: usize = 128 * 1024;
+/// Replicated place scripts can be much larger than integrity challenges.
+/// This larger bound does not relax signatures or the challenge's own limit.
+pub const MAX_LIVE_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
 const TRAILER: usize = 24;
 const COEFFICIENTS: usize = 8257;
 /// The pinned public trust table's SHA-256, and the binary it was dumped from.
@@ -202,7 +205,16 @@ impl PublicTrust {
     /// body cannot be replayed against a different trailer cheaply. Every check
     /// here is upstream's; none is relaxed.
     pub fn verify(&self, original: &[u8]) -> Result<()> {
-        if !(0x118..=MAX_PROGRAM).contains(&original.len()) {
+        self.verify_bounded(original, MAX_PROGRAM)
+    }
+
+    /// Apply the identical signature checks to a bounded replicated script.
+    pub fn verify_live_script(&self, original: &[u8]) -> Result<()> {
+        self.verify_bounded(original, MAX_LIVE_SCRIPT_BYTES)
+    }
+
+    fn verify_bounded(&self, original: &[u8], maximum: usize) -> Result<()> {
+        if !(0x118..=maximum).contains(&original.len()) {
             return Err(ProgramError("signed-program-size-outside-bounds"));
         }
         if original[0] == 0 {
@@ -401,8 +413,17 @@ pub fn unpack_container(blob: &[u8]) -> Result<Vec<u8>> {
     unpack_container_observed(blob, None)
 }
 
+/// The same checksum and decompression rules with the separate script bound.
+pub fn unpack_live_script_container(blob: &[u8]) -> Result<Vec<u8>> {
+    unpack_container_bounded(blob, None, MAX_LIVE_SCRIPT_BYTES)
+}
+
 fn unpack_container_observed(blob: &[u8], observer: Option<&SessionIntegrity>) -> Result<Vec<u8>> {
-    if !(9..=MAX_PROGRAM).contains(&blob.len()) {
+    unpack_container_bounded(blob, observer, MAX_PROGRAM)
+}
+
+fn unpack_container_bounded(blob: &[u8], observer: Option<&SessionIntegrity>, maximum: usize) -> Result<Vec<u8>> {
+    if !(9..=maximum).contains(&blob.len()) {
         return Err(ProgramError("invalid-bytecode-container-size"));
     }
     let key: Vec<u8> = (0..4)
@@ -428,10 +449,10 @@ fn unpack_container_observed(blob: &[u8], observer: Option<&SessionIntegrity>) -
         // Zero means "stored uncompressed": the body follows the header.
         return Ok(raw[8..].to_vec());
     }
-    if expanded > MAX_PROGRAM {
+    if expanded > maximum {
         return Err(ProgramError("bytecode-container-expansion-exceeds-limit"));
     }
-    decompress_bytes(&raw[8..], expanded, MAX_PROGRAM)
+    decompress_bytes(&raw[8..], expanded, maximum)
         .map_err(|_| ProgramError("invalid-compressed-bytecode-frame"))
 }
 
@@ -544,6 +565,25 @@ mod tests {
             unpack_container(&blob).unwrap_err().reason(),
             "bytecode-container-checksum-mismatch"
         );
+    }
+
+    #[test]
+    fn live_script_container_has_separate_bounded_limit() {
+        let body = vec![42; MAX_PROGRAM + 1];
+        let blob = container(&body);
+        assert!(unpack_container(&blob).is_err());
+        assert_eq!(unpack_live_script_container(&blob).unwrap(), body);
+        assert!(unpack_live_script_container(&container(&vec![42; MAX_LIVE_SCRIPT_BYTES])).is_err());
+
+        // A forged expansion length is rejected before allocating its output.
+        let mut raw = b"RSB1".to_vec();
+        raw.extend_from_slice(&((MAX_LIVE_SCRIPT_BYTES + 1) as u32).to_le_bytes());
+        raw.push(1);
+        let key = ticket_hash(&raw, 42).to_le_bytes();
+        let forged: Vec<u8> = raw.iter().enumerate()
+            .map(|(i, b)| b ^ key[i % 4].wrapping_add((i * 41) as u8)).collect();
+        assert_eq!(unpack_live_script_container(&forged).unwrap_err().reason(),
+            "bytecode-container-expansion-exceeds-limit");
     }
 
     #[test]

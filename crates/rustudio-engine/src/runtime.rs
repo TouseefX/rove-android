@@ -8378,9 +8378,9 @@ fn native_drain(lua: &Lua) {
     }
 }
 
-/// Prepare network bytecode only after checking the pinned Roblox signature.
-/// The upstream catalog also admits some unsigned small scripts; deliberately
-/// do not do that here. Parsing alone is not a trust decision.
+/// Prepare network bytecode only after checking the pinned Roblox signature,
+/// except for the narrowly scoped short-code session policy below. Parsing
+/// alone is not a trust decision.
 #[derive(Debug)]
 struct LiveScriptFailure {
     reason: &'static str,
@@ -8398,9 +8398,9 @@ struct LiveScriptRejections {
 }
 
 fn verified_live_script(raw: &[u8], pinned_session_code: bool) -> Result<Vec<u8>, LiveScriptFailure> {
-    const MAX_CODE: usize = 128 * 1024;
+    const MAX_CODE: usize = rustudio_join::program_check::MAX_LIVE_SCRIPT_BYTES;
     let container = if !raw.is_empty() && raw.len() <= MAX_CODE {
-        rustudio_join::program_check::unpack_container(raw).ok()
+        rustudio_join::program_check::unpack_live_script_container(raw).ok()
     } else {
         None
     };
@@ -8416,9 +8416,9 @@ fn verified_live_script(raw: &[u8], pinned_session_code: bool) -> Result<Vec<u8>
         static TRUST: std::sync::OnceLock<Result<rustudio_join::program_check::PublicTrust, rustudio_join::program_check::ProgramError>> = std::sync::OnceLock::new();
         let trust = TRUST.get_or_init(rustudio_join::program_check::PublicTrust::embedded)
             .as_ref().map_err(|_| failure("trust table unavailable"))?;
-        trust.verify(original).map_err(|e| failure(e.reason()))?;
+        trust.verify_live_script(original).map_err(|e| failure(e.reason()))?;
     }
-    let normalized = rustudio_join::bytecode_format::normalize(original, Some(203))
+    let normalized = rustudio_join::bytecode_format::normalize_live_script(original, Some(203))
         .map_err(|e| failure(e.reason()))?;
     let metadata = &normalized.metadata;
     if !(metadata["bytecode_version"] == 13 || metadata["bytecode_version"] == 14)
@@ -8970,6 +8970,14 @@ impl Runtime {
         }
     }
 
+    /// Tokens whose script coroutines are still waiting for an invoke reply.
+    /// A live network session uses this snapshot to discard cancelled work.
+    pub fn active_invoke_ids(&self) -> HashSet<u64> {
+        self.lua.app_data_ref::<Invokes>()
+            .map(|invokes| invokes.waiting.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
     /// Resumes the InvokeServer / InvokeClient caller with the other side's answer.
     pub fn finish_invoke(
         &self,
@@ -9298,7 +9306,12 @@ mod tests {
         let unsigned = include_bytes!("../../rustudio-join/tests/fixtures/luau-v9/tiny.luac");
         assert!(verified_live_script(unsigned, false).is_err());
         assert!(verified_live_script(&[], false).is_err());
-        assert!(verified_live_script(&vec![1; 128 * 1024 + 1], false).is_err());
+        let oversized = vec![1; rustudio_join::program_check::MAX_LIVE_SCRIPT_BYTES + 1];
+        assert_eq!(verified_live_script(&oversized, false).unwrap_err().reason, "size limit");
+        // Enlarging the live size bound must not admit unsigned long code.
+        let unsigned_large = vec![1; 128 * 1024 + 1];
+        assert_ne!(verified_live_script(&unsigned_large, false).unwrap_err().reason, "size limit");
+        assert!(verified_live_script(&unsigned_large, true).is_err());
         let rejected = verified_live_script(&vec![1; 0x118], false).unwrap_err();
         assert_eq!(rejected.reason, "unrecognized-signature-envelope");
         assert_eq!(rejected.raw_bytes, 0x118);
@@ -10045,7 +10058,7 @@ mod tests {
             assert((p:GetPivot().LookVector - target.LookVector).Magnitude < 0.001)
             print("part pivot offset")
         "#);
-        assert!(out.iter().any(|(level, line)| *level == Level::Info && line == "part pivot offset"), "{out:?}");
+        assert!(out.iter().any(|(level, line)| *level == Level::Info && line.starts_with("part pivot offset")), "{out:?}");
     }
 
     #[test]

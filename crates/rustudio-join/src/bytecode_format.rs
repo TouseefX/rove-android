@@ -116,8 +116,12 @@ struct Module {
 }
 
 fn parse(data: &[u8]) -> Result<Module> {
+    parse_bounded(data, MAX_BYTES)
+}
+
+fn parse_bounded(data: &[u8], maximum: usize) -> Result<Module> {
     require(
-        !data.is_empty() && data.len() <= MAX_BYTES,
+        !data.is_empty() && data.len() <= maximum,
         "invalid-bytecode-size",
     )?;
     let mut r = Reader {
@@ -560,7 +564,16 @@ pub struct Normalized {
 /// An explicit multiplier is useful for owned format fixtures. Auto mode
 /// accepts standard opcodes first, otherwise demands exactly one valid odd map.
 pub fn normalize(data: &[u8], requested: Option<u8>) -> Result<Normalized> {
-    let module = parse(data)?;
+    normalize_module(data, requested, parse(data)?)
+}
+
+/// For authenticated replicated scripts, still subject to a finite size bound.
+/// This does not perform authentication; the caller must do so before loading.
+pub fn normalize_live_script(data: &[u8], requested: Option<u8>) -> Result<Normalized> {
+    normalize_module(data, requested, parse_bounded(data, crate::program_check::MAX_LIVE_SCRIPT_BYTES)?)
+}
+
+fn normalize_module(data: &[u8], requested: Option<u8>, module: Module) -> Result<Normalized> {
     let (multiplier, patches) = if let Some(multiplier) = requested {
         require(multiplier & 1 == 1, "invalid-opcode-multiplier")?;
         (multiplier, decode(&module, multiplier)?)
@@ -633,6 +646,16 @@ mod tests {
         assert!(normalize(TINY, Some(0)).is_err());
         assert!(normalize(TINY, Some(2)).is_err());
     }
+    #[test]
+    fn live_normalizer_has_a_separate_bounded_limit() {
+        let mut large = TINY.to_vec();
+        large.resize(MAX_BYTES + 1, 0);
+        assert_eq!(normalize(&large, Some(1)).err().unwrap().reason(), "invalid-bytecode-size");
+        assert!(normalize_live_script(&large, Some(1)).is_ok());
+        large.resize(crate::program_check::MAX_LIVE_SCRIPT_BYTES + 1, 0);
+        assert_eq!(normalize_live_script(&large, Some(1)).err().unwrap().reason(), "invalid-bytecode-size");
+    }
+
     #[test]
     fn jump_into_auxiliary_word_and_orphan_capture_are_rejected() {
         let op = |name| catalogue().iter().position(|v| v.name == name).unwrap() as u32;

@@ -43,7 +43,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value as J;
-pub use rove_client_core::rpc::ServerEvent;
+pub use rove_client_core::rpc::{ServerCall, ServerEvent};
+
+#[derive(Debug, Clone)]
+pub(crate) enum ClientRemote {
+    Event(ServerEvent),
+    Call(ServerCall),
+}
 
 /// One batch of rove's journal actions, with the counters of the moment.
 ///
@@ -290,8 +296,10 @@ struct LiveWorldInner {
     /// that has stopped cannot grow it without limit — what is dropped is
     /// counted, and a non-zero count means the editor fell behind.
     pending: Mutex<std::collections::VecDeque<Batch>>,
-    /// Client-to-server game events, bounded independently of world updates.
-    remote_events: Mutex<std::collections::VecDeque<(rove_client_core::rpc::ServerEvent, usize)>>,
+    /// Calls and events share a FIFO so reliable calls do not overtake events.
+    remote_outgoing: Mutex<std::collections::VecDeque<(ClientRemote, usize)>>,
+    /// Active coroutine tokens belong only to this handover/session.
+    active_invokes: Mutex<std::collections::HashSet<u64>>,
     counters: Mutex<Counters>,
     /// Set by the editor to end the session.
     stop: AtomicBool,
@@ -446,28 +454,49 @@ impl LiveWorld {
             .unwrap_or(0)
     }
 
-    /// Queue an event for this handover only. No payload is logged; the
-    /// session validates the target and arguments against its received world.
-    pub fn queue_remote_event(&self, event: rove_client_core::rpc::ServerEvent) -> Result<(), &'static str> {
+    /// Queue a remote message for this handover only. The worker validates the
+    /// target and arguments against the received world and schema before send.
+    fn queue_remote(&self, message: ClientRemote) -> Result<(), &'static str> {
         if self.stop_requested() { return Err("session stopped"); }
-        let bytes = serde_json::to_vec(&event.arguments).map_err(|_| "invalid remote arguments")?.len();
+        let arguments = match &message { ClientRemote::Event(event) => &event.arguments, ClientRemote::Call(call) => &call.arguments };
+        let bytes = serde_json::to_vec(arguments).map_err(|_| "invalid remote arguments")?.len();
         if bytes > 65_536 { return Err("remote arguments too large"); }
-        let mut queue = self.inner.remote_events.lock().map_err(|_| "remote queue unavailable")?;
+        let mut queue = self.inner.remote_outgoing.lock().map_err(|_| "remote queue unavailable")?;
         if queue.len() >= 256 || queue.iter().map(|(_, size)| *size).sum::<usize>() + bytes > 1_048_576 {
             return Err("remote queue full");
         }
-        queue.push_back((event, bytes));
+        queue.push_back((message, bytes));
         Ok(())
     }
 
-    pub fn pending_remote_events(&self) -> usize {
-        self.inner.remote_events.lock().map(|q| q.len()).unwrap_or(0)
+    pub fn queue_remote_event(&self, event: ServerEvent) -> Result<(), &'static str> {
+        self.queue_remote(ClientRemote::Event(event))
     }
 
-    pub(crate) fn take_remote_events(&self) -> Vec<rove_client_core::rpc::ServerEvent> {
-        let Ok(mut queue) = self.inner.remote_events.lock() else { return Vec::new() };
+    pub fn queue_server_call(&self, call: ServerCall) -> Result<(), &'static str> {
+        self.queue_remote(ClientRemote::Call(call))
+    }
+
+    pub fn set_active_invokes(&self, active: std::collections::HashSet<u64>) {
+        if let Ok(mut slot) = self.inner.active_invokes.lock() { *slot = active; }
+    }
+
+    pub(crate) fn active_invokes(&self) -> std::collections::HashSet<u64> {
+        self.inner.active_invokes.lock().map(|slot| slot.clone()).unwrap_or_default()
+    }
+
+    pub fn pending_remote_events(&self) -> usize {
+        self.inner.remote_outgoing.lock().map(|q| q.iter().filter(|(m, _)| matches!(m, ClientRemote::Event(_))).count()).unwrap_or(0)
+    }
+
+    pub fn pending_server_calls(&self) -> usize {
+        self.inner.remote_outgoing.lock().map(|q| q.iter().filter(|(m, _)| matches!(m, ClientRemote::Call(_))).count()).unwrap_or(0)
+    }
+
+    pub(crate) fn take_client_remotes(&self) -> Vec<ClientRemote> {
+        let Ok(mut queue) = self.inner.remote_outgoing.lock() else { return Vec::new() };
         let count = queue.len().min(64);
-        queue.drain(..count).map(|(event, _)| event).collect()
+        queue.drain(..count).map(|(message, _)| message).collect()
     }
 
     pub fn counters(&self) -> Counters {
@@ -707,12 +736,27 @@ mod tests {
         for n in 0..256 { first.queue_remote_event(event(n)).unwrap(); }
         assert!(first.queue_remote_event(event(256)).is_err());
         assert_eq!(second.pending_remote_events(), 0);
-        let batch = first.take_remote_events();
+        let batch = first.take_client_remotes();
         assert_eq!(batch.len(), 64);
-        assert_eq!(batch[0].arguments, vec![serde_json::json!(0)]);
-        assert_eq!(batch[63].arguments, vec![serde_json::json!(63)]);
+        assert!(matches!(&batch[0], ClientRemote::Event(e) if e.arguments == vec![serde_json::json!(0)]));
+        assert!(matches!(&batch[63], ClientRemote::Event(e) if e.arguments == vec![serde_json::json!(63)]));
         first.request_stop();
         assert!(first.queue_remote_event(event(999)).is_err());
+    }
+
+    #[test]
+    fn calls_and_events_keep_fifo_and_have_session_local_active_tokens() {
+        let first = LiveWorld::new();
+        let second = LiveWorld::new();
+        first.set_active_invokes(std::collections::HashSet::from([12]));
+        assert!(first.active_invokes().contains(&12));
+        assert!(second.active_invokes().is_empty());
+        first.queue_server_call(ServerCall { node: "1:3".into(), request_id: 12, arguments: vec![] }).unwrap();
+        first.queue_remote_event(ServerEvent { node: "1:4".into(), arguments: vec![], unreliable: false }).unwrap();
+        let batch = first.take_client_remotes();
+        assert!(matches!(&batch[0], ClientRemote::Call(call) if call.request_id == 12));
+        assert!(matches!(&batch[1], ClientRemote::Event(_)));
+        assert!(second.take_client_remotes().is_empty());
     }
 
     #[test]
