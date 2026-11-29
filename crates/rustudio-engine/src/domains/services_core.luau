@@ -535,6 +535,20 @@ end
 ------------------------------------------------------------ HttpService / HttpRequest (CoreScript internal)
 local http_req_cancelled = setmetatable({}, { __mode = "k" })
 local http_req_opts = setmetatable({}, { __mode = "k" })
+-- The transport does not expose phase timings or retries. These zeroes are
+-- placeholders, not measurements. RoundTripTime is an elapsed-time estimate.
+local function http_stats(roundTripTime)
+	return {
+		WasRequestRetried = false,
+		RoundTripTime = roundTripTime,
+		DurationInQueue = 0,
+		DurationNameLookup = 0,
+		DurationConnect = 0,
+		DurationSSLHandshake = 0,
+		DurationMakeRequest = 0,
+		DurationReceiveResponse = 0,
+	}
+end
 M["HttpService.RequestInternal"] = function(_, options)
 	local req = rs.new_object("HttpRequest")
 	if type(options) == "table" then
@@ -566,10 +580,13 @@ M["HttpRequest.Start"] = function(self, cb)
 	if not opts or type(opts.Url) ~= "string" then
 		task.defer(function()
 			if http_req_cancelled[self] then return end
+			local duration = elapsed()
+			if rs.http_debug then print("[HTTP-INT] invalid URL; callback failure") end
 			cb(false, {
 				StatusCode = 0,
 				StatusMessage = "InvalidUrl",
-				RoundTripTime = elapsed(),
+				RoundTripTime = duration,
+				Stats = http_stats(duration),
 				Body = "",
 				Headers = {},
 				HttpError = Enum.HttpError.InvalidUrl,
@@ -577,18 +594,18 @@ M["HttpRequest.Start"] = function(self, cb)
 		end)
 		return
 	end
+	if rs.http_debug then print("[HTTP-INT] starting internal request") end
 	local id, err = rs.http_internal_start(tostring(opts.Method or "GET"), opts.Url, opts.Headers, opts.Body)
 	if not id then
-		if rs.http_debug then
-			print(string.format("[HTTP-INT-ERR] %s %s -> %s",
-				tostring(opts.Method or "GET"), tostring(opts.Url), tostring(err)))
-		end
 		task.defer(function()
 			if http_req_cancelled[self] then return end
+			local duration = elapsed()
+			if rs.http_debug then print("[HTTP-INT-ERR] request could not start; callback failure") end
 			cb(false, {
 				StatusCode = 0,
 				StatusMessage = tostring(err or "ConnectFail"),
-				RoundTripTime = elapsed(),
+				RoundTripTime = duration,
+				Stats = http_stats(duration),
 				Body = "",
 				Headers = {},
 				HttpError = Enum.HttpError.ConnectFail,
@@ -604,36 +621,30 @@ M["HttpRequest.Start"] = function(self, cb)
 			if r.n > 0 then
 				local okk, status, msg, headers, body = r[1], r[2], r[3], r[4], r[5]
 				if http_req_cancelled[self] then return end
+				local duration = elapsed()
 				if rs.http_debug then
-					print(string.format("[HTTP-INT] %s %s -> ok=%s status=%s len=%d",
-						tostring(opts.Method or "GET"), tostring(opts.Url), tostring(okk), tostring(status),
-						type(body) == "string" and #body or 0))
+					-- No URL, headers, body, or transport error text in debug logs.
+					print(string.format("[HTTP-INT] callback ok=%s status=%s elapsed=%.3fs",
+						tostring(okk), okk and tostring(status) or "transport-error", duration))
 				end
 				if okk then
 					cb(true, {
 						Success = status >= 200 and status < 300,
 						StatusCode = status,
 						StatusMessage = msg or "",
-						RoundTripTime = elapsed(),
+						RoundTripTime = duration,
 						Body = body or "",
 						Headers = headers or {},
 						HttpError = Enum.HttpError.OK,
-						Stats = {
-							WasRequestRetried = false,
-							DurationInQueue = 0,
-							DurationNameLookup = 0,
-							DurationConnect = 0,
-							DurationSSLHandshake = 0,
-							DurationMakeRequest = 0,
-							DurationReceiveResponse = 0,
-						},
+						Stats = http_stats(duration),
 					})
 				else
 					cb(false, {
 						Success = false,
 						StatusCode = 0,
 						StatusMessage = tostring(status or "ConnectFail"),
-						RoundTripTime = elapsed(),
+						RoundTripTime = duration,
+						Stats = http_stats(duration),
 						Body = "",
 						Headers = {},
 						HttpError = Enum.HttpError.ConnectFail,

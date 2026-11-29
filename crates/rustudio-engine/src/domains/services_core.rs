@@ -82,6 +82,29 @@ fn one(lua: &Lua, f: Fast) -> mlua::Result<MultiValue> {
     }]))
 }
 
+fn is_http_flag_diagnostic_candidate(flag: &str) -> bool {
+    if flag.is_empty() || flag.len() > 128 || !flag.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        return false;
+    }
+    let lower = flag.to_ascii_lowercase();
+    ["http", "retry", "timeout", "delay"].iter().any(|s| lower.contains(*s))
+}
+
+/// Opt-in, bounded diagnostics for missing HTTP-related flags. Flag *values*,
+/// URLs and response bodies are never printed; invalid names are ignored.
+fn log_missing_http_flag(method: &'static str, flag: &str) {
+    if std::env::var_os("RUSTUDIO_HTTP_DEBUG").is_none() || !is_http_flag_diagnostic_candidate(flag) {
+        return;
+    }
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashSet<(&'static str, String)>>> = OnceLock::new();
+    let Ok(mut seen) = SEEN.get_or_init(|| Mutex::new(HashSet::new())).lock() else { return };
+    if seen.len() < 128 && seen.insert((method, flag.to_owned())) {
+        eprintln!("[HTTP-FLAG-MISS] {method} {flag} (using fallback)");
+    }
+}
+
 fn studio_fast_flag(flag: &str) -> Option<bool> {
     match flag {
         // Measured live in Studio 0.747/0.748 (StudioAppSettings.json + StudioIxpSettings.json):
@@ -235,7 +258,10 @@ pub(super) fn get_global_flag(lua: &Lua, method: &str, flag: &str) -> mlua::Resu
                 "NewDevConsoleMaxLogCount" | "NewDevConsoleMaxHttpCount" => "500".to_string(),
                 "StudioSearchWithoutInsertionTimeSeconds" => "60".to_string(),
                 "FileMaxSizeBytes" => "20971520".to_string(),
-                _ => String::new(),
+                _ => {
+                    log_missing_http_flag("GetFVariable", flag);
+                    String::new()
+                },
             }
         },
     };
@@ -428,7 +454,10 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
                 | ("GetFastInt", Some(v @ Fast::Int(_)))
                 | ("GetFastString", Some(v @ Fast::Str(_))) => v,
                 ("GetFastFlag", _) => Fast::Flag(studio_fast_flag(&flag).unwrap_or(false)),
-                ("GetFastInt", _) => Fast::Int(studio_fast_int(&flag).unwrap_or(0)),
+                ("GetFastInt", _) => Fast::Int(studio_fast_int(&flag).unwrap_or_else(|| {
+                    log_missing_http_flag("GetFastInt", &flag);
+                    0
+                })),
                 _ => Fast::Str(String::new()),
             };
             one(lua, v)
@@ -486,11 +515,21 @@ mod internal_http_tests {
     use mlua::{Lua, Table};
 
     #[test]
+    fn http_flag_diagnostic_filters_unrelated_or_unsafe_names() {
+        use super::is_http_flag_diagnostic_candidate as candidate;
+        assert!(candidate("LuaAppHttpRetryDelay"));
+        assert!(candidate("NetworkTIMEOUT"));
+        assert!(!candidate("InGameGlobalGuiInset"));
+        assert!(!candidate("Http?token=secret"));
+        assert!(!candidate(&format!("Http{}", "x".repeat(125))));
+    }
+
+    #[test]
     fn request_internal_exposes_elapsed_seconds_on_all_completion_paths() {
         let lua = Lua::new();
         lua.load(r#"
             now = 10
-            os = { clock = function() return now end }
+            os = { clock = function() return now end, time = function() return 0 end }
             Enum = { HttpError = { OK = 'ok', InvalidUrl = 'invalid', ConnectFail = 'fail' } }
             local deferred = {}
             task = {
@@ -529,11 +568,25 @@ mod internal_http_tests {
                 flush()
                 assert(result and type(result.RoundTripTime) == 'number')
                 assert(result.RoundTripTime >= 0)
-                -- The LuaApp HTTP wrapper consumes seconds converted to ms.
+                local stats = result.Stats
+                assert(type(stats) == 'table' and stats.WasRequestRetried == false)
+                assert(stats.RoundTripTime == result.RoundTripTime)
+                for _, field in {
+                    'DurationInQueue', 'DurationNameLookup', 'DurationConnect',
+                    'DurationSSLHandshake', 'DurationMakeRequest', 'DurationReceiveResponse',
+                } do
+                    assert(type(stats[field]) == 'number' and stats[field] >= 0)
+                end
+                -- Recent CorePackages reads Stats; older wrappers read the
+                -- top-level value. Both convert seconds to milliseconds.
+                assert(type(stats.RoundTripTime * 1000) == 'number')
                 assert(type(result.RoundTripTime * 1000) == 'number')
                 return result
             end
-            assert(run('https://example.com', true).RoundTripTime == 0.25)
+            local first = run('https://example.com', true)
+            assert(first.Stats.RoundTripTime == 0.25)
+            first.Stats.DurationConnect = 123
+            assert(run('https://example.com', true).Stats.DurationConnect == 0)
             mode = 'status_failure'
             assert(run('https://example.com', true).StatusCode == 503)
             mode = 'failure'

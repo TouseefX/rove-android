@@ -126,8 +126,6 @@ pub fn start_internal(req: Request) -> u64 {
 
 fn run_internal(req: Request) -> Result<Response, String> {
     let dbg = std::env::var_os("RUSTUDIO_HTTP_DEBUG").is_some();
-    let method = req.method.clone();
-    let url = req.url.clone();
     let res = if is_roblox_domain(&req.url) {
         let _ = rustudio_core::assets::wait_for_session(Duration::from_secs(10));
         let session = rustudio_core::assets::session_client()
@@ -144,12 +142,11 @@ fn run_internal(req: Request) -> Result<Response, String> {
         run(req)
     };
     if dbg {
+        // URLs, responses and transport error strings can contain account or
+        // session data. Diagnostic logs deliberately omit them.
         match &res {
-            Ok(r) => {
-                let preview: String = String::from_utf8_lossy(&r.body).chars().take(180).collect();
-                eprintln!("[HTTP-INT] {method} {url} -> {} ({}B) {}", r.status, r.body.len(), preview);
-            }
-            Err(e) => eprintln!("[HTTP-INT] {method} {url} -> ERR {e}"),
+            Ok(r) => eprintln!("[HTTP-INT] transport complete status={} ({} bytes)", r.status, r.body.len()),
+            Err(_) => eprintln!("[HTTP-INT] transport failed"),
         }
     }
     res
