@@ -163,6 +163,9 @@ pub const METHODS: &[(&str, &str)] = &[
     ("RegisterForExperienceLeave", "ExperienceService"),
     ("StartCrossExperience", "ExperienceService"),
     ("StopCrossExperience", "ExperienceService"),
+    // AppUpdateService
+    ("CheckForUpdate", "AppUpdateService"),
+    ("CanPerformBinaryUpdate", "AppUpdateService"),
     // PolicyService / SafetyService / PermissionsService / UserGameSettings
     ("GetPolicyInfoForServerRobloxOnlyAsync", "PolicyService"),
     ("DecodeAvatarMovementProto", "SafetyService"),
@@ -954,7 +957,7 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         | ("RunService", "GetRobloxVersion" | "GetCoreScriptVersion" | "SetRobloxGuiFocused" | "GetRobloxGuiFocused")
         | ("MessageBusService" | "MessageBusConnection" | "LocalStorageService"
             | "IXPService" | "MemStorageService" | "MemStorageConnection"
-            | "RbxAnalyticsService" | "SessionService" | "ExperienceService"
+            | "RbxAnalyticsService" | "SessionService" | "ExperienceService" | "AppUpdateService"
             | "PolicyService" | "SafetyService" | "PermissionsService"
             | "ThirdPartyUserService" | "NotificationService" | "AdService"
             | "AchievementService" | "Animator" | "CaptureService" | "HttpRequest"

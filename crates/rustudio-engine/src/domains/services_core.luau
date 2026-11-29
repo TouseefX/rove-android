@@ -433,6 +433,17 @@ M["ExperienceService.StopCrossExperience"] = function() end
 M["ExperienceService.RegisterForExperienceJoin"] = function() return dummy_conn() end
 M["ExperienceService.RegisterForExperienceLeave"] = function() return dummy_conn() end
 
+------------------------------------------------------------ AppUpdateService
+-- CoreScripts ask before launching a game and launch when the handler
+-- hears there's no update (a handler never called left Play doing
+-- nothing). This build is the one in use: NotAvailable.
+M["AppUpdateService.CheckForUpdate"] = function(_, handler)
+	if type(handler) == "function" then
+		task.spawn(handler, Enum.AppUpdateStatus.NotAvailable)
+	end
+end
+M["AppUpdateService.CanPerformBinaryUpdate"] = function() return false end
+
 ------------------------------------------------------------ PolicyService / SafetyService / PermissionsService / UserGameSettings
 M["PolicyService.GetPolicyInfoForServerRobloxOnlyAsync"] = function()
 	return { ArePaidRandomItemsRestricted = false, IsSubjectToChinaPolicies = false }
