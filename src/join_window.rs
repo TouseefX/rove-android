@@ -486,6 +486,12 @@ impl Editor {
         else {
             return;
         };
+        // Stop can restore the editor's document before the network worker has
+        // finished shutting down. Never apply that worker's queued world to the
+        // restored document or restart the handover after the user left.
+        if live.stop_requested() {
+            return;
+        }
         // **Whose simulation is whose.** The join's own session scope — rove's
         // `self.core.scope()`, published with every batch — is the id the server
         // writes into a part's `NetworkOwnerV3` when it hands that assembly to

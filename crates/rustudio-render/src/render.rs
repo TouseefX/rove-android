@@ -1130,19 +1130,29 @@ pub struct RenderStats {
     pub rebuilds: u64,
 }
 
-/// A small, stable depth nudge per part so exactly coplanar faces of two
-/// parts always resolve the same way instead of flickering. From the part's
-/// own size and placement, not its Ref (Refs are random per run: which of
-/// two coplanar floors showed changed from run to run).
-fn bias_of(draws: &[PartDraw]) -> f32 {
+/// A bounded, session-stable depth nudge per part. Geometry alone gives
+/// identical overlapping parts exactly the same bias; include their identity
+/// so duplicates can separate too. Equal quantized buckets can still collide.
+fn bias_of(r: Ref, draws: &[PartDraw]) -> f32 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    r.hash(&mut h);
     if let Some(d) = draws.first() {
         for v in d.size.to_array().into_iter().chain(d.xf.pos.to_array()) {
             v.to_bits().hash(&mut h);
         }
     }
-    (h.finish() % 16) as f32 * rustudio_core::mech::DEPTH_BIAS_STEP
+    (h.finish() % 64) as f32 * (rustudio_core::mech::DEPTH_BIAS_STEP * 0.25)
+}
+
+#[test]
+fn depth_bias_is_stable_bounded_and_distinguishes_identical_geometry() {
+    let parts: Vec<_> = (0..128).map(|_| Ref::new()).collect();
+    let biases: Vec<_> = parts.iter().map(|r| bias_of(*r, &[])).collect();
+    assert_eq!(biases[0], bias_of(parts[0], &[]));
+    assert!(biases.iter().all(|b| *b >= 0.0 && *b <= 16.0 * rustudio_core::mech::DEPTH_BIAS_STEP));
+    let distinct: std::collections::HashSet<_> = biases.iter().map(|b| b.to_bits()).collect();
+    assert!(distinct.len() > 16, "identical shapes must not all share one bias");
 }
 
 fn spread(v: u64) -> u64 {
@@ -7229,7 +7239,7 @@ impl Renderer {
         }
         if let Some(layer) = self.vf.layer_of.get(&r).copied() {
             // A ViewportFrame's part: drawn by its frame's pass only.
-            let bias = bias_of(&draws);
+            let bias = bias_of(r, &draws);
             self.vf.touch(layer);
             self.vf.prepare(layer, r, &draws, bias);
             self.items.insert(r, Item { draws, bias, state: ItemState::Dynamic, moved: Instant::now() });
@@ -7253,7 +7263,7 @@ impl Renderer {
         });
         let static_ok = draws.iter().all(|d| !shows(d) || pass_of(d).is_some());
         let Some(item) = items.get_mut(&r) else {
-            let bias = bias_of(&draws);
+            let bias = bias_of(r, &draws);
             items.insert(
                 r,
                 Item {
