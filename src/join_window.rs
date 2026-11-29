@@ -812,6 +812,33 @@ impl Editor {
             // phone shows "the world arrived and I cannot see it", which the
             // top-ten lists below cannot tell apart.
             lines.push(workspace_summary(doc));
+            // Counts only: do not log game source, bytecode, or account data.
+            // A received script instance is not necessarily executable code.
+            let (mut scripts, mut text, mut binary, mut missing, mut player_modules, mut screens) = (0, 0, 0, 0, 0, 0);
+            for instance in doc.dom.descendants_of(root) {
+                if instance.class == "ScreenGui" { screens += 1; }
+                if instance.name == "PlayerModule" && instance.class == "ModuleScript" { player_modules += 1; }
+                if !matches!(instance.class.as_str(), "LocalScript" | "ModuleScript") { continue; }
+                scripts += 1;
+                let source = instance.properties.get(&rbx_dom_weak::ustr("Source"));
+                let source_text = match source {
+                    Some(rbx_dom_weak::types::Variant::String(s)) => !s.is_empty(),
+                    Some(rbx_dom_weak::types::Variant::BinaryString(b)) => {
+                        let bytes: &[u8] = b.as_ref();
+                        std::str::from_utf8(bytes).ok().is_some_and(|s| !s.is_empty() && s.chars().all(|c| c >= ' ' || matches!(c, '\n' | '\r' | '\t')))
+                    }
+                    _ => false,
+                };
+                let other_code = ["Source", "Bytecode", "ScriptBytecode"].iter().any(|name| {
+                    match instance.properties.get(&rbx_dom_weak::ustr(name)) {
+                        Some(rbx_dom_weak::types::Variant::BinaryString(b)) => !AsRef::<[u8]>::as_ref(b).is_empty(),
+                        Some(rbx_dom_weak::types::Variant::String(s)) if *name != "Source" => !s.is_empty(),
+                        _ => false,
+                    }
+                });
+                if source_text { text += 1; } else if other_code { binary += 1; } else { missing += 1; }
+            }
+            lines.push(format!("join scripts: {scripts} LocalScript/ModuleScript instance(s), {text} with text Source, {binary} with non-text code, {missing} awaiting/without code; PlayerModule {player_modules}; ScreenGui {screens}"));
             lines.push(format!(
                 "join handover: initial_tag={} local_player={} play={} loaded={}",
                 self.join_win.live_initial_tag,

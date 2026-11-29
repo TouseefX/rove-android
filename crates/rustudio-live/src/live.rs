@@ -107,6 +107,8 @@ pub enum LiveChange {
     Removed { child: Ref, old: Ref },
     /// A replicated property changed outside the client runtime.
     Property { instance: Ref, name: rbx_dom_weak::Ustr },
+    /// Humanoid health transition; bit representation keeps this record Copy.
+    Health { instance: Ref, old_bits: u32, new_bits: u32 },
     /// A script received a code property after its create.
     ScriptCode { script: Ref },
 }
@@ -625,12 +627,21 @@ impl Live {
             match self.convert(property, &class, value, conv) {
                 Ok(v) => {
                     let key = ustr(property);
-                    let changed = doc.prop(r, property) != Some(v.clone());
+                    let old = if !physics { doc.prop(r, property) } else { None };
+                    let changed = !physics && old != Some(v.clone());
+                    let health = match (&old, &v) {
+                        (Some(Variant::Float32(old)), Variant::Float32(new))
+                            if changed && class == "Humanoid" && property == "Health" => Some((*old, *new)),
+                        _ => None,
+                    };
                     if let Some(instance) = doc.dom.get_by_ref_mut(r) {
                         instance.properties.insert(key, v);
                         stats.properties += 1;
-                        if changed && !physics {
+                        if changed {
                             stats.changes.push(LiveChange::Property { instance: r, name: key });
+                            if let Some((old, new)) = health {
+                                stats.changes.push(LiveChange::Health { instance: r, old_bits: old.to_bits(), new_bits: new.to_bits() });
+                            }
                         }
                         *self
                             .written_properties
@@ -654,7 +665,7 @@ impl Live {
                 Err(ConvertError::Ref(target)) => match self.ids.get(&target).copied() {
                     Some(target_ref) if doc.dom.get_by_ref(target_ref).is_some() => {
                         let key = ustr(property);
-                        let changed = doc.prop(r, property) != Some(Variant::Ref(target_ref));
+                        let changed = !physics && doc.prop(r, property) != Some(Variant::Ref(target_ref));
                         if let Some(instance) = doc.dom.get_by_ref_mut(r) {
                             instance.properties.insert(key, Variant::Ref(target_ref));
                             stats.properties += 1;
@@ -684,7 +695,7 @@ impl Live {
                         // follow one) and not nil-as-a-real-target either — it
                         // is what an unset reference is in this DOM.
                         let key = ustr(property);
-                        let changed = doc.prop(r, property) != Some(Variant::Ref(Ref::none()));
+                        let changed = !physics && doc.prop(r, property) != Some(Variant::Ref(Ref::none()));
                         if let Some(instance) = doc.dom.get_by_ref_mut(r) {
                             instance.properties.insert(key, Variant::Ref(Ref::none()));
                             if changed && !physics {
@@ -695,8 +706,20 @@ impl Live {
                     }
                 }
                 Err(ConvertError::Value(_)) => {
-                    // `class` is owned here (it is the value read from the
-                    // document above), so the ledger takes a borrow of it.
+                    // Diagnose the repeated Vector3Value refusals without logging
+                    // game data. The shape is enough to distinguish a vector
+                    // from a schema/type mismatch on the next device run.
+                    if class == "Vector3Value" && property == "Value"
+                        && self.refused_properties.get("Vector3Value.Value").copied().unwrap_or(0) < 3
+                    {
+                        let shape = match value {
+                            J::Null => "null", J::Bool(_) => "bool", J::Number(_) => "number",
+                            J::String(_) => "string", J::Array(_) => "array",
+                            J::Object(o) if o.contains_key("$vector3") => "tagged vector3",
+                            J::Object(_) => "object",
+                        };
+                        log::info!("join: Vector3Value.Value refused, wire shape={shape}");
+                    }
                     self.refuse(&class, property, stats);
                 }
             }
@@ -1452,6 +1475,23 @@ mod tests {
         assert_eq!(doc.dom.get_by_ref(child).unwrap().parent(), parent);
         live.apply(&mut doc, &[action(serde_json::json!({"kind":"set","id":"3:2","fields":{"Parent":{"$ref":"3:1"}}}))], &mut conv);
         assert_ne!(doc.dom.get_by_ref(parent).unwrap().parent(), child);
+    }
+
+    #[test]
+    fn humanoid_health_transitions_capture_intermediate_values() {
+        let (mut doc, mut live) = empty_world();
+        let mut conv = ValueConverter::default();
+        live.apply(&mut doc, &[action(serde_json::json!({"kind":"create","id":"3:1","node":{"id":"3:1","class_name":"Humanoid","properties":{"Health":100}}}))], &mut conv);
+        let humanoid = live.referent("3:1").unwrap();
+        let stats = live.apply(&mut doc, &[
+            action(serde_json::json!({"kind":"set","id":"3:1","fields":{"Health":50}})),
+            action(serde_json::json!({"kind":"set","id":"3:1","fields":{"Health":0}})),
+        ], &mut conv);
+        let transitions: Vec<_> = stats.changes.iter().filter_map(|change| match change {
+            LiveChange::Health { instance, old_bits, new_bits } if *instance == humanoid => Some((f32::from_bits(*old_bits), f32::from_bits(*new_bits))),
+            _ => None,
+        }).collect();
+        assert_eq!(transitions, vec![(100.0, 50.0), (50.0, 0.0)]);
     }
 
     #[test]

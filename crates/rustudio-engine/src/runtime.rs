@@ -9040,6 +9040,16 @@ impl Runtime {
         notify_prop_in(&self.lua, r, name)
     }
 
+    /// Report a replicated health transition already applied to the document.
+    pub fn notify_health(&self, r: Ref, old: f32, new: f32) {
+        if old == new { return; }
+        if let Ok(mut w) = world(&self.lua) {
+            if w.d().class_of(r).as_deref() != Some("Humanoid") { return; }
+            w.fire(r, "HealthChanged", vec![Value::Number(new as f64)]);
+            if new <= 0.0 && old > 0.0 { w.fire(r, "Died", vec![]); }
+        }
+    }
+
     /// An instance the editor moved, created (`old` none) or removed (`new`
     /// none) outside Lua, already done in the document: the hierarchy
     /// signals fire as for a script's Parent write. `descendants`: the

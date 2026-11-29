@@ -67,6 +67,9 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
         });
     }
     let local_player = game.play.as_ref().map(|s| s.player);
+    let local_character_present = local_player.is_some_and(|p| {
+        matches!(game.doc.prop(p, "Character"), Some(rbx_dom_weak::types::Variant::Ref(r)) if r.is_some())
+    });
     game.with_live_client(|rt| {
         for (change, copied) in changes.iter().zip(copied_children) {
             match *change {
@@ -106,9 +109,14 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                 LiveChange::Property { instance, name } => {
                     // Local Character's lifecycle is delivered by the player binding
                     // path, which also starts its scripts and sets up the camera.
-                    let local_character = name.as_str() == "Character" && Some(instance) == local_player;
+                    let local_character = name.as_str() == "Character" && Some(instance) == local_player && local_character_present;
                     if rt.has(instance) && !local_character {
                         rt.notify_prop(instance, name.as_str());
+                    }
+                }
+                LiveChange::Health { instance, old_bits, new_bits } => {
+                    if rt.has(instance) {
+                        rt.notify_health(instance, f32::from_bits(old_bits), f32::from_bits(new_bits));
                     }
                 }
                 LiveChange::ScriptCode { script } => {
