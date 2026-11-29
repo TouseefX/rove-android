@@ -18,6 +18,44 @@ const MAX_DEPTH: usize = 16;
 
 type Result<T> = std::result::Result<T, &'static str>;
 
+/// Apply each interval through a remote event before dispatching it. `changes`
+/// also carries unsignalled changes from earlier batches in the same frame;
+/// the caller replays any remaining changes after the final batch.
+pub(crate) fn apply_ordered(
+    game: &mut crate::game::Game,
+    live: &mut rustudio_live::live::Live,
+    converter: &mut rustudio_live::snapshot::ValueConverter,
+    pending: &mut Pending,
+    changes: &mut Vec<rustudio_live::live::LiveChange>,
+    actions: &[Value],
+) -> usize {
+    let mut written = 0;
+    let mut start = 0;
+    for (index, action) in actions.iter().enumerate() {
+        if action.get("kind").and_then(Value::as_str) != Some("event")
+            || action.get("name").and_then(Value::as_str) != Some("OnClientEvent")
+        {
+            continue;
+        }
+        let stats = live.apply(&mut game.doc, &actions[start..=index], converter);
+        written += stats.created + stats.properties + stats.removed;
+        changes.extend_from_slice(&stats.changes);
+        if !changes.is_empty() && game.play.is_some() {
+            crate::live_bridge::replay(game, changes);
+        }
+        changes.clear();
+        match Event::read(action, live, &game.doc) {
+            Ok(event) => pending.send(game, event),
+            Err(reason) => pending.refuse(reason),
+        }
+        start = index + 1;
+    }
+    let stats = live.apply(&mut game.doc, &actions[start..], converter);
+    written += stats.created + stats.properties + stats.removed;
+    changes.extend_from_slice(&stats.changes);
+    written
+}
+
 pub(crate) struct Event {
     remote: Ref,
     args: Vec<Xfer>,
@@ -271,6 +309,55 @@ mod tests {
         assert!(output.iter().all(|(level, _)| *level != rustudio_core::log::Level::Error), "{output:?}");
         assert!(output.iter().any(|(_, text)| text.contains("REMOTE_RECEIVED") && text.contains("2.5")
             && text.contains("nested") && text.contains("Wire")), "{output:?}");
+    }
+
+    #[test]
+    fn ordered_batch_replays_creates_before_event_and_applies_later_set_after_it() {
+        use rbx_dom_weak::{InstanceBuilder, types::Variant};
+        use rustudio_engine::runtime::RunMode;
+
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let storage = game.doc.find_child(game.doc.dom.root_ref(), "ReplicatedStorage").unwrap();
+        let observed = game.doc.dom.insert(storage, InstanceBuilder::new("NumberValue")
+            .with_name("Observed").with_property("Value", -1.0_f64));
+        // Register before the replicated remote exists. ChildAdded must be
+        // replayed before the event so the callback can connect in time.
+        let script = game.doc.dom.insert(storage, InstanceBuilder::new("LocalScript")
+            .with_name("OrderedListener").with_property("Source", r#"
+                local storage = game:GetService("ReplicatedStorage")
+                storage.ChildAdded:Connect(function(child)
+                    if child.Name == "Wire" then
+                        child.OnClientEvent:Connect(function(n)
+                            storage.Observed.Value = storage.State.Value * 10 + n
+                        end)
+                    end
+                end)
+            "#));
+        assert!(game.with_live_client(|rt| { rt.run_script(script); rt.dispatch(); }).is_some());
+
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        let mut pending = Pending::default();
+        let mut changes = Vec::new();
+        let actions = vec![
+            json!({"kind":"create", "id":"1:1", "node":{
+                "id":"1:1", "class_name":"ReplicatedStorage", "parent":null, "properties":{}}}),
+            json!({"kind":"create", "id":"1:2", "node":{
+                "id":"1:2", "class_name":"NumberValue", "name":"State", "parent":"1:1", "properties":{}}}),
+            json!({"kind":"create", "id":"1:3", "node":{
+                "id":"1:3", "class_name":"RemoteEvent", "name":"Wire", "parent":"1:1", "properties":{}}}),
+            json!({"kind":"set", "id":"1:2", "fields":{"Value":1.0}}),
+            json!({"kind":"event", "id":"1:3", "name":"OnClientEvent", "arguments":[[7]]}),
+            json!({"kind":"set", "id":"1:2", "fields":{"Value":2.0}}),
+        ];
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &actions);
+        crate::live_bridge::replay(&mut game, &changes);
+        let state = live.referent("1:2").unwrap();
+        assert_eq!(game.doc.prop(state, "Value"), Some(Variant::Float64(2.0)));
+        assert_eq!(game.doc.prop(observed, "Value"), Some(Variant::Float64(17.0)),
+            "listener must see the pre-event value, not the final set");
+        assert_eq!(pending.refused, 0);
     }
 
     #[test]

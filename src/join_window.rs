@@ -546,32 +546,10 @@ impl Editor {
         let mut changes: Vec<rustudio_live::live::LiveChange> = Vec::new();
         for batch in batches {
             had_actions |= !batch.actions.is_empty();
-            let mut start = 0;
-            for (index, action) in batch.actions.iter().enumerate() {
-                if action.get("kind").and_then(serde_json::Value::as_str) != Some("event")
-                    || action.get("name").and_then(serde_json::Value::as_str) != Some("OnClientEvent")
-                {
-                    continue;
-                }
-                // Commit and replay everything through the event before the
-                // following mutations: its listener must observe this point in
-                // the receipt, not the final state of the entire frame batch.
-                let stats = live_local.apply(&mut self.game.doc, &batch.actions[start..=index], &mut converter);
-                written += stats.created + stats.properties + stats.removed;
-                changes.extend_from_slice(&stats.changes);
-                if !changes.is_empty() && self.game.play.is_some() {
-                    crate::live_bridge::replay(&mut self.game, &changes);
-                }
-                changes.clear();
-                match crate::live_remote::Event::read(action, &live_local, &self.game.doc) {
-                    Ok(event) => self.join_win.live_remote_pending.send(&mut self.game, event),
-                    Err(reason) => self.join_win.live_remote_pending.refuse(reason),
-                }
-                start = index + 1;
-            }
-            let stats = live_local.apply(&mut self.game.doc, &batch.actions[start..], &mut converter);
-            written += stats.created + stats.properties + stats.removed;
-            changes.extend_from_slice(&stats.changes);
+            written += crate::live_remote::apply_ordered(
+                &mut self.game, &mut live_local, &mut converter,
+                &mut self.join_win.live_remote_pending, &mut changes, &batch.actions,
+            );
             if batch.initial_world_tag {
                 self.join_win.live_initial_tag = true;
                 log::info!("join: initial JoinData tag applied; dropped editor batches={} (later updates may still arrive)", live.dropped());
