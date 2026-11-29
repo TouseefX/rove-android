@@ -66,6 +66,7 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
             _ => None,
         });
     }
+    let local_player = game.play.as_ref().map(|s| s.player);
     game.with_live_client(|rt| {
         for (change, copied) in changes.iter().zip(copied_children) {
             match *change {
@@ -101,6 +102,14 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                 // `notify_parent` with `new` = none is exactly that.
                 LiveChange::Removed { child, old } => {
                     rt.notify_parent(child, old, Ref::none(), Vec::new());
+                }
+                LiveChange::Property { instance, name } => {
+                    // Local Character's lifecycle is delivered by the player binding
+                    // path, which also starts its scripts and sets up the camera.
+                    let local_character = name.as_str() == "Character" && Some(instance) == local_player;
+                    if rt.has(instance) && !local_character {
+                        rt.notify_prop(instance, name.as_str());
+                    }
                 }
                 LiveChange::ScriptCode { script } => {
                     if rt.has(script) {

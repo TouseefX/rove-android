@@ -1529,6 +1529,9 @@ impl Editor {
     /// A join the person cancelled must leave nothing half-made — no cover, no
     /// session, and Stop taken so the world it had started building is gone.
     pub fn abandon_join(&mut self) {
+        if let Some(live) = self.join_win.live_world.as_ref() {
+            live.request_stop();
+        }
         self.join_win.join = None;
         self.join_win.metadata_rx = None;
         self.join_win.direct_place = None;

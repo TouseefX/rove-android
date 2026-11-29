@@ -232,6 +232,9 @@ impl Editor {
         // the join in it has a window to remember it in.)
         #[cfg(feature = "live")]
         if was_live {
+            if let Some(live) = self.join_win.live_world.as_ref() {
+                live.request_stop();
+            }
             self.restore_core_gui();
         }
         #[cfg(not(feature = "live"))]

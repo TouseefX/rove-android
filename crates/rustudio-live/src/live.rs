@@ -105,6 +105,8 @@ pub enum LiveChange {
     Reparented { child: Ref, old: Ref, new: Ref },
     /// An instance was destroyed (the subtree went with it).
     Removed { child: Ref, old: Ref },
+    /// A replicated property changed outside the client runtime.
+    Property { instance: Ref, name: rbx_dom_weak::Ustr },
     /// A script received a code property after its create.
     ScriptCode { script: Ref },
 }
@@ -423,6 +425,8 @@ impl Live {
             // children, rather than being mistaken for a live duplicate.
             self.ids.remove(id);
             self.refs.remove(&old);
+            self.pending_refs.retain(|(owner, _), _| owner != id);
+            self.waiting_for_parent.remove(id);
             doc.replicated_peer.remove(&old);
         }
         let Some(node) = action.get("node") else {
@@ -578,25 +582,56 @@ impl Live {
             stats.sets += 1;
             return;
         };
-        let class = doc
-            .dom
-            .get_by_ref(r)
-            .map(|i| i.class.to_string())
-            .unwrap_or_else(|| "Instance".to_string());
+        let Some(class) = doc.dom.get_by_ref(r).map(|i| i.class.to_string()) else {
+            stats.unknown_ids += 1;
+            return;
+        };
         stats.sets += 1;
         for (property, value) in fields {
             if property == "Parent" {
                 if let Some(parent) = parent_id(value) {
                     self.reparent(doc, id, &parent, stats);
+                } else if value.is_null() || value.get("$ref").is_some_and(J::is_null) {
+                    self.waiting_for_parent.remove(id);
+                    if let Some(old) = doc.dom.get_by_ref(r).map(|i| i.parent()).filter(|p| p.is_some()) {
+                        if r != doc.dom.root_ref() {
+                            doc.dom.transfer_within(r, Ref::none());
+                            doc.mark_tree(r);
+                            stats.parents += 1;
+                            stats.changes.push(LiveChange::Reparented { child: r, old, new: Ref::none() });
+                        }
+                    }
                 }
+                continue;
+            }
+            // A newer write supersedes any old unresolved reference, including
+            // null and references to a different target.
+            self.pending_refs.remove(&(id.to_string(), property.to_string()));
+            let physics = action.get("_physics_fields").and_then(J::as_array)
+                .is_some_and(|names| names.iter().any(|n| n.as_str() == Some(property.as_str())));
+            if property == "Name" {
+                if let Some(name) = name_of(value) {
+                    if let Some(instance) = doc.dom.get_by_ref_mut(r) {
+                        if instance.name != name {
+                            instance.name = name;
+                            doc.mark_prop(r, ustr("Name"));
+                            stats.changes.push(LiveChange::Property { instance: r, name: ustr("Name") });
+                        }
+                        stats.properties += 1;
+                    }
+                } else { self.refuse(&class, property, stats); }
                 continue;
             }
             match self.convert(property, &class, value, conv) {
                 Ok(v) => {
                     let key = ustr(property);
+                    let changed = doc.prop(r, property) != Some(v.clone());
                     if let Some(instance) = doc.dom.get_by_ref_mut(r) {
                         instance.properties.insert(key, v);
                         stats.properties += 1;
+                        if changed && !physics {
+                            stats.changes.push(LiveChange::Property { instance: r, name: key });
+                        }
                         *self
                             .written_properties
                             .entry(format!("{class}.{property}"))
@@ -617,11 +652,15 @@ impl Live {
                 // the id map is, and dropped — counted — when the target is
                 // not in the world yet.
                 Err(ConvertError::Ref(target)) => match self.ids.get(&target).copied() {
-                    Some(target_ref) => {
+                    Some(target_ref) if doc.dom.get_by_ref(target_ref).is_some() => {
                         let key = ustr(property);
+                        let changed = doc.prop(r, property) != Some(Variant::Ref(target_ref));
                         if let Some(instance) = doc.dom.get_by_ref_mut(r) {
                             instance.properties.insert(key, Variant::Ref(target_ref));
                             stats.properties += 1;
+                            if changed && !physics {
+                                stats.changes.push(LiveChange::Property { instance: r, name: key });
+                            }
                             // A late resolution of something held earlier is a
                             // property written now, and the report's positive
                             // count should say so.
@@ -638,17 +677,21 @@ impl Live {
                     // the part. Held, not dropped — dropping it is what leaves a
                     // Model with no PrimaryPart and a player with no character
                     // on a world where every value arrived.
-                    None => {
+                    _ => {
                         self.hold_ref(id, property, &target);
                         // `Ref::none()` while it waits: not a ref into
                         // nowhere (the scene walk and the physics reader would
                         // follow one) and not nil-as-a-real-target either — it
                         // is what an unset reference is in this DOM.
+                        let key = ustr(property);
+                        let changed = doc.prop(r, property) != Some(Variant::Ref(Ref::none()));
                         if let Some(instance) = doc.dom.get_by_ref_mut(r) {
-                            instance
-                                .properties
-                                .insert(ustr(property.as_str()), Variant::Ref(Ref::none()));
+                            instance.properties.insert(key, Variant::Ref(Ref::none()));
+                            if changed && !physics {
+                                stats.changes.push(LiveChange::Property { instance: r, name: key });
+                            }
                         }
+                        doc.mark_prop(r, key);
                     }
                 }
                 Err(ConvertError::Value(_)) => {
@@ -700,6 +743,7 @@ impl Live {
             if let Some(id) = self.refs.remove(d) {
                 self.ids.remove(&id);
                 self.waiting_for_parent.remove(&id);
+                self.pending_refs.retain(|(owner, _), _| owner != &id);
             }
         }
         stats.removed += 1;
@@ -730,8 +774,23 @@ impl Live {
                 if doc.dom.get_by_ref(parent_ref).is_some()
                     && doc.dom.get_by_ref(r).is_some() =>
             {
-                if r != parent_ref && r != doc.dom.root_ref() {
+                // Reject a cycle before mutating the tree, including a pending
+                // edge that becomes resolvable after its child has arrived.
+                let mut cursor = parent_ref;
+                while cursor.is_some() {
+                    if cursor == r {
+                        self.waiting_for_parent.remove(id);
+                        stats.unknown_ids += 1;
+                        return;
+                    }
+                    cursor = doc.dom.get_by_ref(cursor).map(|i| i.parent()).unwrap_or(Ref::none());
+                }
+                if r != doc.dom.root_ref() {
                     let old_parent = doc.dom.get_by_ref(r).map(|i| i.parent());
+                    if old_parent == Some(parent_ref) {
+                        self.waiting_for_parent.remove(id);
+                        return;
+                    }
                     doc.dom.transfer_within(r, parent_ref);
                     if let Some(old) = old_parent {
                         stats.changes.push(LiveChange::Reparented {
@@ -842,6 +901,7 @@ impl Live {
                     instance.properties.insert(ustr(&property), Variant::Ref(target_ref));
                 }
                 doc.mark_prop(owner_ref, ustr(&property));
+                stats.changes.push(LiveChange::Property { instance: owner_ref, name: ustr(&property) });
                 let class = doc
                     .dom
                     .get_by_ref(owner_ref)
@@ -875,6 +935,12 @@ impl Live {
         // left the property at its default (a player still pointing at the
         // character that no longer exists). `Ref::none()` is what Roblox means by
         // it, and it is a value, not a refusal.
+        if value.is_null()
+            && rustudio_core::project_values::descriptor(class, property)
+                .is_some_and(|(_, ty)| ty.ty() == rbx_dom_weak::types::VariantType::Ref)
+        {
+            return Ok(Variant::Ref(Ref::none()));
+        }
         match value.get("$ref") {
             Some(J::Null) => return Ok(Variant::Ref(Ref::none())),
             Some(v) => {
@@ -1348,6 +1414,59 @@ mod tests {
             }
             other => panic!("the part has the CFrame: {other:?}"),
         }
+    }
+
+    #[test]
+    fn newer_reference_and_null_supersede_late_pending_target() {
+        for replacement in [serde_json::json!({"$ref":"3:3"}), serde_json::Value::Null] {
+            let (mut doc, mut live) = empty_world();
+            let mut conv = ValueConverter::default();
+            let create = |id: &str, class: &str| action(serde_json::json!({
+                "kind":"create", "id":id, "node":{"id":id,"class_name":class,"properties":{}}
+            }));
+            live.apply(&mut doc, &[create("3:1", "Model"), create("3:3", "Part")], &mut conv);
+            live.apply(&mut doc, &[action(serde_json::json!({"kind":"set","id":"3:1","fields":{"PrimaryPart":{"$ref":"3:2"}}}))], &mut conv);
+            assert_eq!(live.refs_pending(), 1);
+            live.apply(&mut doc, &[action(serde_json::json!({"kind":"set","id":"3:1","fields":{"PrimaryPart":replacement.clone()}}))], &mut conv);
+            assert_eq!(live.refs_pending(), 0);
+            live.apply(&mut doc, &[create("3:2", "Part")], &mut conv);
+            let expected = if replacement.is_null() { Ref::none() } else { live.referent("3:3").unwrap() };
+            assert_eq!(doc.prop(live.referent("3:1").unwrap(), "PrimaryPart"), Some(Variant::Ref(expected)));
+        }
+    }
+
+    #[test]
+    fn parent_null_detaches_cancels_waiting_and_can_reattach() {
+        let (mut doc, mut live) = empty_world();
+        let mut conv = ValueConverter::default();
+        let create = |id: &str, parent: serde_json::Value| action(serde_json::json!({
+            "kind":"create", "id":id, "node":{"id":id,"class_name":"Folder","parent":parent,"properties":{}}
+        }));
+        let set_parent = |parent: serde_json::Value| action(serde_json::json!({"kind":"set","id":"3:1","fields":{"Parent":parent}}));
+        live.apply(&mut doc, &[create("3:1", serde_json::json!("3:2"))], &mut conv);
+        live.apply(&mut doc, &[set_parent(serde_json::Value::Null), create("3:2", serde_json::Value::Null)], &mut conv);
+        let child = live.referent("3:1").unwrap();
+        let parent = live.referent("3:2").unwrap();
+        assert!(doc.dom.get_by_ref(child).unwrap().parent().is_none());
+        live.apply(&mut doc, &[set_parent(serde_json::json!({"$ref":"3:2"}))], &mut conv);
+        assert_eq!(doc.dom.get_by_ref(child).unwrap().parent(), parent);
+        live.apply(&mut doc, &[action(serde_json::json!({"kind":"set","id":"3:2","fields":{"Parent":{"$ref":"3:1"}}}))], &mut conv);
+        assert_ne!(doc.dom.get_by_ref(parent).unwrap().parent(), child);
+    }
+
+    #[test]
+    fn property_notifications_exclude_physics_and_include_late_refs() {
+        let (mut doc, mut live) = empty_world();
+        let mut conv = ValueConverter::default();
+        live.apply(&mut doc, &[action(serde_json::json!({"kind":"create","id":"3:1","node":{"id":"3:1","class_name":"Model","properties":{}}}))], &mut conv);
+        let model = live.referent("3:1").unwrap();
+        let stats = live.apply(&mut doc, &[action(serde_json::json!({"kind":"set","id":"3:1","_physics_fields":["WorldPivot"],"fields":{"Name":"New","PrimaryPart":{"$ref":"3:2"}}}))], &mut conv);
+        assert!(stats.changes.contains(&LiveChange::Property { instance:model, name:ustr("Name") }));
+        let stats = live.apply(&mut doc, &[action(serde_json::json!({"kind":"create","id":"3:2","node":{"id":"3:2","class_name":"Part","properties":{}}}))], &mut conv);
+        assert!(stats.changes.contains(&LiveChange::Property { instance:model, name:ustr("PrimaryPart") }));
+        let part = live.referent("3:2").unwrap();
+        let stats = live.apply(&mut doc, &[action(serde_json::json!({"kind":"set","id":"3:2","_physics_fields":["Anchored"],"fields":{"Anchored":true}}))], &mut conv);
+        assert!(!stats.changes.contains(&LiveChange::Property { instance:part, name:ustr("Anchored") }));
     }
 
     /// A `Model.PrimaryPart` naming a part created later in the same batch is
