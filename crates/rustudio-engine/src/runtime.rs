@@ -9625,6 +9625,26 @@ mod tests {
     }
 
     #[test]
+    fn system_theme_fallback_is_available_only_to_core_scripts() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Client));
+        rt.bind_globals().unwrap();
+        security::with_main_identity(&rt.lua, security::CORE, || rt.lua.load(r#"
+            local theme = game:GetService("SystemThemeService")
+            assert(theme:isSystemThemeAvailable() == false)
+            theme_probe_service = theme
+            theme_probe_method = theme.isSystemThemeAvailable
+            theme_probe_connection = theme.OnLuaThemeUpdated:Connect(function() error("no theme provider") end)
+            theme_probe_connection:Disconnect()
+        "#).exec()).unwrap();
+        // A cached method must not confer the CoreScript's capabilities.
+        let unprivileged = security::with_main_identity(&rt.lua, security::GAME, || {
+            rt.lua.load("return theme_probe_method(theme_probe_service)").eval::<bool>()
+        });
+        assert!(unprivileged.is_err(), "system theme method must remain RobloxScriptSecurity");
+    }
+
+    #[test]
     fn core_dialog_lookup_finds_nearest_workspace_part() {
         let rt = Runtime::new().unwrap();
         rt.enter(World::new(Document::new_place(), RunMode::Client));

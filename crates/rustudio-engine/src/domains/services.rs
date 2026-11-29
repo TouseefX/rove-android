@@ -61,6 +61,8 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetLocalFileContents", "InsertService"),
     ("GetPlatform", "UserInputService"),
     ("GetNotificationTypeList", "GuiService"),
+    // No native system-theme bridge yet; let CoreScripts choose their fallback.
+    ("isSystemThemeAvailable", "SystemThemeService"),
     ("RegisterSetCore", "StarterGui"),
     ("RegisterGetCore", "StarterGui"),
     ("GetRobloxVersion", "RunService"),
@@ -578,6 +580,9 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("ItemWasSet", "LocalStorageService"),
     // StarterGui:SetCoreGuiEnabled (runtime_ext.rs).
     ("CoreGuiChangedSignal", "StarterGui"),
+    // Connectable for CoreScripts even without a native theme provider; it
+    // does not fire until such a provider is implemented.
+    ("OnLuaThemeUpdated", "SystemThemeService"),
     ("OnUserLayerLoadingStatusChanged", "IXPService"),
     ("OnBrowserTrackerLayerLoadingStatusChanged", "IXPService"),
     ("OnCreatorLayerLoadingStatusChanged", "IXPService"),
@@ -902,6 +907,9 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
             enum_arg(args, 1, "GearType")?;
             ok(Value::Boolean(false))
         }
+        // We do not yet read or apply the platform's theme. Returning false
+        // selects the app's own theme instead of pretending that it is synced.
+        ("SystemThemeService", "isSystemThemeAvailable") => ok(Value::Boolean(false)),
         ("DataModel", "DefineFastFlag" | "DefineFastInt" | "DefineFastString" | "GetFastFlag" | "GetFastInt" | "GetFastString" | "GetEngineFeature" | "SetFlagVersion" | "GetPlaySessionId")
         | ("ScriptContext", "AddCoreScriptLocal")
         | ("InsertService", "LoadLocalAsset" | "GetLocalFileContents")

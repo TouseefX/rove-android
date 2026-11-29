@@ -77,6 +77,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev pkg-config
+      - name: Verify system theme fallback and security
+        run: cargo test -p rustudio-engine --lib --locked system_theme_fallback_is_available_only_to_core_scripts
       - name: Probe verified app in a signed-out isolated world
         shell: bash
         run: |
