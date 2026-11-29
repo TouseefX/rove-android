@@ -7396,9 +7396,10 @@ impl Runtime {
             let gui = w.d().dom.get_by_ref(core_gui)?.children().iter().copied().find(|&r| {
                 w.d().dom.get_by_ref(r).is_some_and(|i| {
                     i.name == "RobloxLoadingGui" && i.class == "ScreenGui"
+                        && !matches!(w.d().prop(r, "Enabled"), Some(Variant::Bool(false)))
                 })
             })?;
-            (!matches!(w.d().prop(gui, "Enabled"), Some(Variant::Bool(false)))).then_some(gui)
+            Some(gui)
         });
         let Some(gui) = loading_gui else { return false };
         self.set(gui, "Enabled", Value::Boolean(false));
@@ -9255,6 +9256,23 @@ mod tests {
         assert_eq!(w.d().prop(loading, "Enabled"), Some(Variant::Bool(false)));
         assert_eq!(w.d().prop(other, "Enabled"), Some(Variant::Bool(true)));
         assert_eq!(w.d().prop(nested, "Enabled"), Some(Variant::Bool(true)));
+    }
+
+    #[test]
+    fn loading_fallback_handles_screen_created_after_first_check() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let core = doc.dom.insert(root, InstanceBuilder::new("CoreGui"));
+        doc.dom.insert(core, InstanceBuilder::new("ScreenGui")
+            .with_name("RobloxLoadingGui").with_property("Enabled", false));
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(doc, RunMode::Client));
+        rt.bind_globals().unwrap();
+        assert!(!rt.dismiss_stuck_loading_screen());
+        let late = world(&rt.lua).unwrap().dm().dom.insert(core, InstanceBuilder::new("ScreenGui")
+            .with_name("RobloxLoadingGui").with_property("Enabled", true));
+        assert!(rt.dismiss_stuck_loading_screen());
+        assert_eq!(world(&rt.lua).unwrap().d().prop(late, "Enabled"), Some(Variant::Bool(false)));
     }
 
     #[test]

@@ -161,6 +161,10 @@ const LIVE_SETTLE_BOUND: Duration = Duration::from_secs(8);
 /// Give the default loading script time to animate away before the fallback.
 const LOADING_SCREEN_GRACE: Duration = Duration::from_secs(3);
 
+fn loading_guard_due(age: Option<Duration>) -> bool {
+    age.is_some_and(|age| age >= LOADING_SCREEN_GRACE)
+}
+
 /// Decide using elapsed time, including on a frame where no batch arrived.
 fn live_settled(
     first_age: Option<Duration>,
@@ -348,7 +352,7 @@ pub struct JoinWindow {
     play_started_at: Option<Instant>,
     /// `DataModel.Loaded` has fired on the joined client (group 4).
     pub loaded: bool,
-    /// Time of Loaded, until the default-loading-screen fallback has run.
+    /// Next periodic check after Loaded, including for a late CoreGui patch.
     loading_guard_at: Option<Instant>,
     /// The last time a replication batch was applied, for the settle rule: Play
     /// must start *between* bursts of the initial world, not in the middle of
@@ -660,9 +664,12 @@ impl Editor {
         // The right moment is a gap: the initial patch arrives as bursts, and
         // the quiet between two of them is the cheapest place to do seconds of
         // synchronous work. See `live_world_settled`.
-        if self.join_win.loading_guard_at.is_some_and(|at| at.elapsed() >= LOADING_SCREEN_GRACE) {
+        if loading_guard_due(self.join_win.loading_guard_at.map(|at| at.elapsed())) {
             if let Some(hidden) = self.game.with_live_client(|rt| rt.dismiss_stuck_loading_screen()) {
-                self.join_win.loading_guard_at = None;
+                // CoreScripts/GUI can arrive *after* the first check. Keep a
+                // low-frequency guard for this loaded session, but only ever
+                // hide RobloxLoadingGui itself, not a game's loading UI.
+                self.join_win.loading_guard_at = Some(Instant::now());
                 if hidden {
                     self.warn("join: default loading screen was still enabled after Loaded; hid it");
                 }
@@ -805,6 +812,12 @@ impl Editor {
             // phone shows "the world arrived and I cannot see it", which the
             // top-ten lists below cannot tell apart.
             lines.push(workspace_summary(doc));
+            lines.push(format!(
+                "join handover: initial_tag={} local_player={} play={} loaded={}",
+                self.join_win.live_initial_tag,
+                replicated_local_player(doc, self.game.account.user_id()).is_some(),
+                self.game.play.is_some(), self.join_win.loaded,
+            ));
             // What *is* arriving, not only what is not. A report that lists
             // refusals and nothing else cannot tell "properties are being
             // written" from "nothing has been written since the world came".
@@ -2278,6 +2291,17 @@ fn local_character_in(doc: &rustudio_core::doc::Document) -> Option<rbx_dom_weak
 
 #[cfg(test)]
 mod live_handover_tests {
+    #[test]
+    fn loaded_screen_guard_rechecks_after_each_grace_period() {
+        use std::time::Duration;
+        assert!(!super::loading_guard_due(None));
+        assert!(!super::loading_guard_due(Some(Duration::from_secs(2))));
+        assert!(super::loading_guard_due(Some(Duration::from_secs(3))));
+        // After a check, the timer is reset rather than permanently disarmed.
+        assert!(!super::loading_guard_due(Some(Duration::ZERO)));
+        assert!(super::loading_guard_due(Some(Duration::from_secs(3))));
+    }
+
     #[test]
     fn initial_replication_marker_starts_unseen() {
         assert!(!super::JoinWindow::new().live_initial_tag);
