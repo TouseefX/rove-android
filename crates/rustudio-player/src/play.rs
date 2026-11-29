@@ -898,6 +898,9 @@ pub struct PlaySession {
     live_bound: bool,
     /// The "LocalPlayer has no character to bind" line was printed once.
     live_character_wait_logged: bool,
+    /// Character whose local lifecycle was delivered, independently of when
+    /// its Humanoid and root finish streaming.
+    live_notified_character: Option<Ref>,
     /// Transitional follow while the locally seeded camera has no controller.
     live_camera_follow: Option<LiveCameraFollow>,
     /// The authoritative character is bound, but its camera awaits a root pose.
@@ -1019,6 +1022,7 @@ impl PlaySession {
             live_core: None,
             live_bound: false,
             live_character_wait_logged: false,
+            live_notified_character: None,
             live_camera_follow: None,
             live_camera_pending: None,
             live_templates: None,
@@ -2575,10 +2579,35 @@ impl Game {
         }) else {
             return;
         };
-        let Some(character) = (match self.doc.prop(local, "Character") {
+        let current = match self.doc.prop(local, "Character") {
             Some(Variant::Ref(c)) if self.doc.exists(c) => Some(c),
             _ => None,
-        }) else {
+        };
+        let notified = self.play.as_ref().and_then(|s| s.live_notified_character);
+        if current != notified {
+            // Stop driving the old rig immediately, including while the new
+            // rig's Humanoid streams in. A later model with the same Ref after
+            // a nil transition is a new lifecycle, not an already-bound rig.
+            if let Some(s) = self.play.as_mut() {
+                s.character = None;
+                s.live_notified_character = current;
+                s.live_camera_pending = None;
+                s.live_character_wait_logged = false;
+            }
+            self.with_live_client(|rt| {
+                if let Some(old) = notified {
+                    rt.fire(local, "CharacterRemoving", vec![rt.inst(old)]);
+                }
+                if let Some(character) = current {
+                    rt.fire(local, "CharacterAdded", vec![rt.inst(character)]);
+                    rt.spawn_global("__rs_character_appearance_loaded", vec![rt.inst(local), rt.inst(character)]);
+                    rt.start_scripts_in(character);
+                }
+                rt.dispatch();
+            });
+            log::info!("Live: LocalPlayer character transition: old={notified:?} new={current:?}");
+        }
+        let Some(character) = current else {
             // A same-name Workspace rig is only a camera hint. Do not set
             // Player.Character, fire CharacterAdded, simulate or send its pose:
             // a game can have NPCs/corpses with player names. The replicated
@@ -2706,41 +2735,8 @@ impl Game {
             log::info!("Live: character camera deferred: model={character:?}, root CFrame not received");
             (None, false)
         };
-        // **`CharacterAdded`, and the character's own scripts.** The character
-        // is replicated by the server and bound here, but nothing told the
-        // client's Luau that it had arrived: `Player.Character` was set in the
-        // document by the stream, so no signal fired, `PlayerModule` never
-        // re-bound the controls to the new body, and the `Animate` and `Health`
-        // scripts inside it — both `LocalScript`s, replicated with it — were
-        // never started. That is a joined character that stands in a T-pose and
-        // cannot be walked.
-        if let Some(player) = self
-            .play
-            .as_ref()
-            .filter(|s| s.mode == RunMode::Client)
-            .map(|s| s.player)
-            .filter(|p| !p.is_none() && self.doc.exists(*p))
-        {
-            // The property is the server's (`Live` wrote it); the signal is the
-            // client's, fired with the character the document already has.
-            self.doc.mark_prop(player, ustr("Character"));
-            self.with_live_client(|rt| {
-                // `CharacterAdded`, as the client fires it — the same three
-                // calls Play Solo's own spawn makes on its client side: the
-                // event, the property, and `CharacterAppearanceLoaded` for the
-                // scripts that wait on it (bevelled rigs, clothing).
-                rt.fire(player, "CharacterAdded", vec![rt.inst(character)]);
-                rt.notify_prop(player, "Character");
-                rt.spawn_global(
-                    "__rs_character_appearance_loaded",
-                    vec![rt.inst(player), rt.inst(character)],
-                );
-                // And explicitly, in case the property was already the same ref:
-                // `Animate` and `Health` are `LocalScript`s and they start here.
-                rt.start_scripts_in(character);
-                rt.dispatch();
-            });
-        }
+        // Lifecycle events were delivered as soon as the model arrived, above;
+        // they do not wait for this Humanoid/physics binding to become ready.
         let owner_root = self.doc.prop(humanoid, "RootPart")
             .and_then(|v| match v {
                 Variant::Ref(r) if !r.is_none() && self.doc.exists(r) => Some(r),
@@ -6895,12 +6891,17 @@ impl Game {
         if mode == RunMode::Client {
             let follow = self.play.as_mut().and_then(|s| s.live_camera_follow.take());
             if let Some(mut follow) = follow {
-                let bound = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model);
-                // If the authoritative character changed but its root has not
-                // arrived, hold the old frame rather than track the wrong rig.
-                // Retain it only while it remains entirely ours, so it can be
-                // handed over once the new pose is available.
-                let pos = if follow.provisional && bound.is_some_and(|m| m != follow.model) {
+                let notified = self.play.as_ref().and_then(|s| s.live_notified_character);
+                // During a replacement (or the nil gap), hold our last frame
+                // instead of following a detached old rig or dropping the
+                // fallback before the new root arrives. A provisional hint is
+                // allowed to follow while the server has not given a ref.
+                let waiting = if follow.provisional {
+                    notified.is_some_and(|m| m != follow.model)
+                } else {
+                    notified != Some(follow.model)
+                };
+                let pos = if waiting {
                     Some(follow.character_pos)
                 } else {
                     live_character_root_pose(&self.doc, follow.model).map(|xf| xf.pos)
@@ -8462,6 +8463,58 @@ mod character_set_tests {
         PLR.CharacterAdded:Connect(function(c) table.insert(_G.added, c) end)
         PLR.CharacterRemoving:Connect(function(c) table.insert(_G.removing, c) end)
     "#;
+
+    #[test]
+    fn live_manual_character_replacement_delivers_lifecycle_before_humanoid() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        assert!(game.is_playing());
+        let root = game.doc.dom.root_ref();
+        let players = game.doc.find_child(root, "Players").unwrap();
+        let ws = game.doc.workspace().unwrap();
+        let player = game.doc.dom.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+        let cam = game.doc.dom.insert(ws, InstanceBuilder::new("Camera")
+            .with_property("CameraType", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(rustudio_core::mech::CAMERA_TYPE_CUSTOM))));
+        game.doc.set_prop_live(ws, ustr("CurrentCamera"), Variant::Ref(cam));
+        game.doc.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        if let Some(session) = game.play.as_mut() {
+            session.player = player;
+            session.live_bound = true;
+        }
+        game.with_live_client(|rt| {
+            rt.lua.globals().set("PLR", rt.inst(player)).unwrap();
+            rt.lua.load(WATCH).exec().unwrap();
+        }).unwrap();
+        let first = game.doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("First"));
+        game.doc.mark_tree(first);
+        game.doc.set_prop_live(player, ustr("Character"), Variant::Ref(first));
+        game.bind_live_character();
+        game.bind_live_character();
+        game.with_live_client(|rt| rt.lua.load(r#"assert(#_G.added == 1 and _G.added[1] == PLR.Character); assert(#_G.removing == 0)"#).exec().unwrap()).unwrap();
+        assert!(game.play.as_ref().unwrap().character.is_none(), "physics waits for a Humanoid");
+        let hum = game.doc.dom.insert(first, InstanceBuilder::new("Humanoid"));
+        game.doc.dom.insert(first, InstanceBuilder::new("Part").with_name("HumanoidRootPart").with_property("CFrame", CFrame::new(Vector3::new(10.0, 5.0, 0.0), Matrix3::identity())));
+        game.doc.mark_tree(hum);
+        game.bind_live_character();
+        assert_eq!(game.play.as_ref().unwrap().character.as_ref().unwrap().model, first);
+        assert_eq!(game.doc.prop(cam, "CameraSubject"), Some(Variant::Ref(hum)));
+        game.doc.set_prop_live(player, ustr("Character"), Variant::Ref(Ref::none()));
+        game.bind_live_character();
+        assert!(game.play.as_ref().unwrap().character.is_none(), "no old character during respawn");
+        let second = game.doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Second"));
+        game.doc.mark_tree(second);
+        game.doc.set_prop_live(player, ustr("Character"), Variant::Ref(second));
+        game.bind_live_character();
+        game.bind_live_character();
+        game.with_live_client(|rt| rt.lua.load(r#"assert(#_G.removing == 1 and _G.removing[1].Name == "First"); assert(#_G.added == 2 and _G.added[2] == PLR.Character)"#).exec().unwrap()).unwrap();
+        let hum2 = game.doc.dom.insert(second, InstanceBuilder::new("Humanoid"));
+        game.doc.dom.insert(second, InstanceBuilder::new("Part").with_name("HumanoidRootPart").with_property("CFrame", CFrame::new(Vector3::new(50.0, 5.0, 0.0), Matrix3::identity())));
+        game.doc.mark_tree(hum2);
+        game.bind_live_character();
+        assert_eq!(game.play.as_ref().unwrap().character.as_ref().unwrap().model, second);
+        assert_eq!(game.doc.prop(cam, "CameraSubject"), Some(Variant::Ref(hum2)));
+        game.with_live_client(|rt| rt.lua.load(r#"assert(#_G.added == 2 and #_G.removing == 1)"#).exec().unwrap()).unwrap();
+    }
 
     /// A server script's `player.Character = rig` (a game's rig swap: the
     /// rig cloned from storage into Workspace, then the write), as Roblox
