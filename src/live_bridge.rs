@@ -48,26 +48,8 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
     if !live {
         return;
     }
-    // StarterPlayerScripts may continue streaming after their initial copy.
-    // Only touch tracked, unchanged copies; leave same-named overrides alone.
-    let mut copied_children = Vec::with_capacity(changes.len());
-    let mut copied_code = Vec::new();
-    for change in changes {
-        copied_children.push(match change {
-            LiveChange::Created { child, .. } | LiveChange::Reparented { child, .. } => {
-                game.sync_live_template_child(*child)
-            }
-            LiveChange::ScriptCode { script } => {
-                if let Some(copy) = game.sync_live_template_code(*script) {
-                    copied_code.push(copy);
-                }
-                None
-            }
-            _ => None,
-        });
-    }
     // A create followed by removal in this batch is no longer in the tree.
-    // Do not start it or synthesize an arrival against its final detached state.
+    // Do not copy it or synthesize an arrival against its final detached state.
     let mut departing = std::collections::HashSet::new();
     for change in changes {
         if let LiveChange::Removed { child, .. } = *change {
@@ -75,6 +57,24 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                 departing.extend(game.doc.dom.descendants_of(child).map(|i| i.referent()));
             }
         }
+    }
+    // StarterPlayerScripts may continue streaming after their initial copy.
+    // Only touch tracked, unchanged copies; leave same-named overrides alone.
+    let mut copied_children = Vec::with_capacity(changes.len());
+    let mut copied_code = Vec::new();
+    for change in changes {
+        copied_children.push(match change {
+            LiveChange::Created { child, .. } | LiveChange::Reparented { child, .. } if !departing.contains(child) => {
+                game.sync_live_template_child(*child)
+            }
+            LiveChange::ScriptCode { script } if !departing.contains(script) => {
+                if let Some(copy) = game.sync_live_template_code(*script) {
+                    copied_code.push(copy);
+                }
+                None
+            }
+            _ => None,
+        });
     }
     let local_player = game.play.as_ref().map(|s| s.player);
     let local_character_present = local_player.is_some_and(|p| {

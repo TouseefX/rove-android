@@ -401,11 +401,37 @@ mod tests {
             game:GetService("ReplicatedStorage").Wire:FireServer("join", 2, {true, false})
         "#));
         game.with_live_client(|rt| { rt.run_script(script); rt.dispatch(); }).unwrap();
+        // The Play Solo delivery loop used to drain and lose this in a live tick.
+        game.play_tick_hidden(1.0 / 60.0, &mut (), false);
         let handover = rustudio_join::live_world::LiveWorld::new();
         flush_outgoing_events(&mut game, &live, &handover);
         assert_eq!(handover.pending_remote_events(), 1);
         flush_outgoing_events(&mut game, &live, &handover);
         assert_eq!(handover.pending_remote_events(), 1, "the VM outbox was drained only once");
+    }
+
+    #[test]
+    fn unsupported_live_invoke_returns_an_explicit_local_error() {
+        use rbx_dom_weak::{InstanceBuilder, types::Variant};
+        use rustudio_engine::runtime::RunMode;
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        live.apply(&mut game.doc, &[
+            json!({"kind":"create", "id":"1:1", "node":{"id":"1:1", "class_name":"ReplicatedStorage", "parent":null, "properties":{}}}),
+            json!({"kind":"create", "id":"1:2", "node":{"id":"1:2", "class_name":"RemoteFunction", "name":"Call", "parent":"1:1", "properties":{}}}),
+        ], &mut converter);
+        let storage = game.doc.find_child(game.doc.dom.root_ref(), "ReplicatedStorage").unwrap();
+        let observed = game.doc.dom.insert(storage, InstanceBuilder::new("StringValue").with_name("Observed"));
+        let script = game.doc.dom.insert(storage, InstanceBuilder::new("LocalScript").with_property("Source", r#"
+            local storage = game:GetService("ReplicatedStorage")
+            local ok, err = pcall(function() storage.Call:InvokeServer() end)
+            storage.Observed.Value = ok and "unexpected success" or tostring(err)
+        "#));
+        game.with_live_client(|rt| { rt.run_script(script); rt.dispatch(); }).unwrap();
+        flush_outgoing_events(&mut game, &live, &rustudio_join::live_world::LiveWorld::new());
+        assert!(matches!(game.doc.prop(observed, "Value"), Some(Variant::String(s)) if s.contains("not supported yet")));
     }
 
     #[test]
