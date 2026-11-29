@@ -2956,8 +2956,12 @@ mod texture_tests {
         assert_eq!(e2.spread, Vec2::new(150.0, 150.0));
         assert_eq!(e2.life, (1.7, 1.7));
 
-        let mut st1 = EmitterState::default();
-        let mut st2 = EmitterState::default();
+        // Ref-based seeds vary across runs; a wide 100-degree spread can
+        // legitimately miss a near-vertical particle in this short sample.
+        // Fixed streams keep the actual spread while making the rise check
+        // reproducible (and still sensitive to broken motion/acceleration).
+        let mut st1 = EmitterState { rng: Some(Rng(42)), ..Default::default() };
+        let mut st2 = EmitterState { rng: Some(Rng(777)), ..Default::default() };
         let xf = Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY };
         for _ in 0..90 {
             st1.step(&e1, sp, &xf, Vec3::ONE, 1.0 / 60.0, 0, None, Vec3::ZERO);

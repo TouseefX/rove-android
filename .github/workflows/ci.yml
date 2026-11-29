@@ -76,7 +76,15 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cargo test -p rustudio-engine -p rustudio-player --locked --message-format=short 2>&1 | tee "$RUNNER_TEMP/test.log"
+          # Play starts and stops clear a process-wide teleport request. Run
+          # the teleport integration test in its own process so other parallel
+          # Play tests cannot consume or clear that request. It remains a gate.
+          cargo test -p rustudio-engine -p rustudio-player --locked --message-format=short \
+            -- --skip play_teleport::tests::teleport_to_the_open_place_restarts_play_with_join_data \
+            2>&1 | tee "$RUNNER_TEMP/test.log"
+          cargo test -p rustudio-player --lib --locked --message-format=short \
+            play_teleport::tests::teleport_to_the_open_place_restarts_play_with_join_data \
+            -- --exact 2>&1 | tee -a "$RUNNER_TEMP/test.log"
           cargo test -p rustudio --features live --lib --locked live_handover_tests --message-format=short 2>&1 | tee -a "$RUNNER_TEMP/test.log"
           cargo test -p rustudio --features live --lib --locked live_remote::tests --message-format=short 2>&1 | tee -a "$RUNNER_TEMP/test.log"
       # `tests/ui_glyphs.rs` is the only thing that catches a UI string no

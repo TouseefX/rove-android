@@ -169,7 +169,9 @@ mod tests {
             game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
             ready = game.poll_teleport();
         }
-        assert!(ready, "the destination never got ready");
+        assert!(ready, "the destination never got ready (loading={}, in_flight={}, recent output={:?})",
+            game.teleport_job.is_some(), play_teleport::in_flight(),
+            game.log.iter().rev().take(12).map(|line| &line.text).collect::<Vec<_>>());
         game.stop_play(&mut ());
         assert_eq!(game.doc.id, edit_id, "Stop of the old session brings the edit document back");
         game.start_play(RunMode::Play, &mut (), false, None);
