@@ -1152,8 +1152,9 @@ impl Session {
 
     /// Where to ask the streamer to focus: the last region the server sent.
     ///
-    /// Region coordinates arrive as 64-stud cell indices; a focus point is world
-    /// studs, so the cell centre is what to ask for — rove's own conversion.
+    /// Echoes the received region coordinates as the initial focus, matching
+    /// rove's live-session path. Once the editor has a camera or character,
+    /// `refocus` supplies its actual world position instead.
     /// Sent on `(4, 1)`, cycling the id the server echoes back.
     /// `note_regions` for a test: the region arithmetic and the focus gate are
     /// what the tests in `tests/focus_only_when_streaming.rs` are about, and
@@ -1173,9 +1174,7 @@ impl Session {
         else {
             return;
         };
-        let to_stud = |index: usize| {
-            (center[index].as_f64().unwrap_or(0.0) * 64.0 + 32.0) as f32
-        };
+        let to_stud = |index: usize| center[index].as_f64().unwrap_or(0.0) as f32;
         // All focus requests, including this region and later keep-alives,
         // go through the same policy and region gate in request_focus.
         self.streamer_seen = true;
