@@ -46,6 +46,24 @@ mod live_templates;
 #[path = "play_npc.rs"]
 mod npc;
 
+/// A locally created root belongs to this client; a replicated one needs an
+/// explicit grant recognised by the existing ownership policy. In particular,
+/// an absent owner is not permission to simulate or send a physics frame.
+fn live_root_is_owned(doc: &Document, part: Ref, root: Ref) -> bool {
+    doc.exists(part) && doc.exists(root)
+        && (rustudio_core::doc::Owner { self_peer: doc.self_peer }).owns(doc, part, root)
+}
+
+/// The pre-created local Terrain is not evidence of the server's owner. Only
+/// report a Terrain that the replication stream actually bound or created.
+fn live_terrain_owner(doc: &Document) -> Option<Variant> {
+    let workspace = doc.workspace()?;
+    let terrain = doc.dom.get_by_ref(workspace)?.children().iter().copied().find(|r| {
+        doc.replicated_peer.contains_key(r) && doc.class_of(*r).is_some_and(|class| class == "Terrain")
+    })?;
+    doc.prop(terrain, "NetworkOwnerV3")
+}
+
 /// Give a newly created live camera a useful first frame. Only initialise a
 /// missing CFrame: an existing camera (including one intentionally at the
 /// origin) belongs to the place's camera scripts, not this fallback.
@@ -104,6 +122,55 @@ fn follow_seeded_live_camera(doc: &mut Document, follow: &mut LiveCameraFollow, 
         follow.camera_frame = next;
     }
     true
+}
+
+#[cfg(test)]
+mod live_ownership_tests {
+    use super::*;
+    use rbx_dom_weak::InstanceBuilder;
+
+    #[test]
+    fn replicated_root_requires_a_known_matching_owner() {
+        let mut doc = Document::new_place();
+        let workspace = doc.workspace().unwrap();
+        let root = doc.dom.insert(workspace, InstanceBuilder::new("Part"));
+        doc.replicated_peer.insert(root, 1);
+        doc.self_peer = Some(42);
+        assert!(!live_root_is_owned(&doc, root, root), "missing owner is not a grant");
+        doc.set_prop_live(root, ustr("NetworkOwnerV3"), Variant::Int64(-1));
+        assert!(!live_root_is_owned(&doc, root, root), "nil owner is not a grant");
+        doc.set_prop_live(root, ustr("NetworkOwnerV3"), Variant::Int64(1));
+        assert!(!live_root_is_owned(&doc, root, root), "server owner is not the client");
+        doc.set_prop_live(root, ustr("NetworkOwnerV3"), Variant::Int64(99));
+        assert!(!live_root_is_owned(&doc, root, root), "another owner is not this client");
+        doc.set_prop_live(root, ustr("NetworkOwnerV3"), Variant::Int64(42));
+        assert!(live_root_is_owned(&doc, root, root));
+        doc.self_peer = None;
+        assert!(!live_root_is_owned(&doc, root, root), "unknown client id is not a grant");
+        let local_assembly_root = doc.dom.insert(workspace, InstanceBuilder::new("Part"));
+        assert!(!live_root_is_owned(&doc, root, local_assembly_root),
+            "a local assembly root does not make a replicated character local");
+    }
+
+    #[test]
+    fn terrain_owner_diagnostic_uses_only_a_replicated_terrain() {
+        let mut doc = Document::new_place();
+        let workspace = doc.workspace().unwrap();
+        let terrain = doc.find_child(workspace, "Terrain").unwrap();
+        doc.set_prop_live(terrain, ustr("NetworkOwnerV3"), Variant::Int64(1));
+        assert_eq!(live_terrain_owner(&doc), None);
+        doc.replicated_peer.insert(terrain, 1);
+        assert_eq!(live_terrain_owner(&doc), Some(Variant::Int64(1)));
+    }
+
+    #[test]
+    fn locally_created_root_does_not_need_a_server_grant() {
+        let mut doc = Document::new_place();
+        let workspace = doc.workspace().unwrap();
+        let root = doc.dom.insert(workspace, InstanceBuilder::new("Part"));
+        assert!(live_root_is_owned(&doc, root, root));
+        assert!(!live_root_is_owned(&doc, Ref::none(), Ref::none()));
+    }
 }
 
 #[cfg(test)]
@@ -2634,19 +2701,15 @@ impl Game {
     /// `HumanoidRootPart` / `Torso` when the Humanoid has not replicated its
     /// `RootPart` property yet — has a `NetworkOwnerV3` that names us.
     ///
-    /// `true` on anything that is not a joined client (Play Solo's character is
-    /// the local machine's by construction) and `true` for a character whose
-    /// ownership has not arrived yet, because the alternative is a client that
-    /// stands still for the first frames of every spawn: an absent
-    /// `NetworkOwnerV3` is not a *server* grant, and the client asked for this
-    /// character.
+    /// Play Solo's character is local by construction. In a joined client,
+    /// missing ownership is not a grant: integrating it could fight a server
+    /// pose, and sending that result would claim authority we have not seen.
     fn live_character_owned(&self) -> bool {
         let Some(s) = self.play.as_ref() else { return true };
         if s.mode != RunMode::Client {
             return true;
         }
-        let Some(owner) = self.doc.owner() else { return true };
-        let Some(ch) = s.character.as_ref() else { return true };
+        let Some(ch) = s.character.as_ref() else { return false };
         let root = self
             .doc
             .prop(ch.humanoid, "RootPart")
@@ -2659,22 +2722,11 @@ impl Game {
             .unwrap_or(ch.rig.root);
         // Ownership belongs to the assembly root, which can differ from the
         // humanoid root (and is also what the physics solver checks).
-        let root = match self.doc.prop(root, "AssemblyRootPart") {
+        let assembly_root = match self.doc.prop(root, "AssemblyRootPart") {
             Some(Variant::Ref(r)) if !r.is_none() && self.doc.exists(r) => r,
             _ => root,
         };
-        // `peer_of` reads the value once: `Some(peer)` is a grant (ours, or
-        // somebody else's) and `None` is the server's `nil`.
-        match rustudio_core::doc::peer_of(self.doc.prop(root, "NetworkOwnerV3")) {
-            // Not arrived: the client's own character, until the server says
-            // otherwise (`SetNetworkOwner(nil)` on a character is rare and
-            // always arrives with the character's first delta).
-            None => match self.doc.prop(root, "NetworkOwnerV3") {
-                None => true,
-                Some(_) => false,
-            },
-            Some(peer) => owner.self_peer == Some(peer),
-        }
+        live_root_is_owned(&self.doc, root, assembly_root)
     }
 
     /// The client half of a **live** session, on the replicated document.
@@ -5301,8 +5353,10 @@ impl Game {
                     .map_or("unknown".to_string(), |p| p.to_string());
                 self.info(format!(
                     "Live: network ownership now: {ours} part(s) simulated here, \
-                     {theirs} the server's (replicated); our scope is {scope}"
+                     {theirs} not simulated here; our scope is {scope}"
                 ));
+                log::info!("Live: received Terrain owner={:?}, character locally_owned={}",
+                    live_terrain_owner(&self.doc), self.live_character_owned());
                 if let Some(s) = self.play.as_mut() {
                     s.live_ownership_logged = true;
                 }

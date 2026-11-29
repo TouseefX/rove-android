@@ -58,9 +58,19 @@ but their listeners see the document at delivery time, not a historical snapshot
 Unsupported calls are refused and logged. This needs live/device verification.
 Some remote datatypes, client-to-server
 remote transport, and RemoteFunction request/reply handling remain incomplete.
-Remote-character interpolation and
-animation, ownership behavior, and rendering still need implementation or
-verification. Shader invariance alone does not prove z-rendering is fixed.
+Remote-character interpolation and animation, ownership behavior, and rendering
+still need implementation or verification. A replicated local-character root
+with no received owner is no longer presumed to be locally owned; it must match
+our current session-scope ownership policy before simulation or uplink. Rove's
+[replication notes](https://rove.wtf/docs/replication#ownership) describe a
+separate session-local owner ID and compare the local character's owner against
+Terrain's server owner; this project's scope comparison is not proven equivalent
+and may reject a valid grant. Do not extend the non-server-owner heuristic to
+arbitrary characters or assemblies: another client can own those. The newer
+upstream adaptive ISR decoder also needs a separately tested port; the current
+mirror does not support that format. Shader invariance alone does not prove
+z-rendering is fixed. Camera motion and replicated pose jumps can resemble
+depth flicker and need separate on-device evidence.
 
 ## EditableMesh / EditableImage / Content (Place A's skinned guns)
 

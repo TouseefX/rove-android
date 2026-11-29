@@ -473,51 +473,40 @@ impl Live {
         // "the id and the instance are the same thing" means here: the `set`
         // actions that follow name that id, and they must land on the service
         // the rest of the client reads.
-        if parent_ref == root_ref && rustudio_core::doc::is_service(class) {
-            if let Some(existing) = doc.find_child(root_ref, class) {
-                self.ids.insert(id.to_string(), existing);
-                self.refs.insert(existing, id.to_string());
-                // It is still created by the server, for ownership: another
-                // client's `Players` is not ours to move. Not `stats.created`,
-                // which counts instances this client added to its document.
-                doc.replicated_peer.insert(existing, self.peer);
-                stats.services_bound += 1;
-                // (no `Created`: the instance was already in this document, and
-                // a `ChildAdded` for it would be a lie the client's scripts act
-                // on — a second `Players.PlayerAdded` for a service that never
-                // moved.)
-                return;
-            }
-        }
-        let instance = InstanceBuilder::new(class);
-        let instance = if name.is_empty() {
-            instance
+        let existing = if parent_ref == root_ref && rustudio_core::doc::is_service(class) {
+            doc.find_child(root_ref, class)
+        } else if class == "Terrain" && doc.workspace() == Some(parent_ref) {
+            // Document::ensure_services also constructs Workspace.Terrain.
+            // Reuse it only when the received parent is already resolved and
+            // the local singleton has not been bound to a different wire id.
+            doc.find_child(parent_ref, "Terrain").filter(|r| !self.refs.contains_key(r))
         } else {
-            instance.with_name(name)
+            None
         };
-        let r = doc.dom.insert(parent_ref, instance);
+        let bound = existing.is_some();
+        let r = if let Some(existing) = existing {
+            stats.services_bound += 1;
+            existing
+        } else {
+            let instance = InstanceBuilder::new(class);
+            let instance = if name.is_empty() { instance } else { instance.with_name(name) };
+            let r = doc.dom.insert(parent_ref, instance);
+            stats.created += 1;
+            doc.mark_tree(r);
+            stats.changes.push(LiveChange::Created { child: r, parent: parent_ref });
+            if parent_ref != root_ref {
+                stats.parents += 1;
+            } else if let Some(parent) = wanted_parent {
+                self.waiting_for_parent.insert(id.to_string(), parent);
+            }
+            r
+        };
         self.ids.insert(id.to_string(), r);
         self.refs.insert(r, id.to_string());
-        // **Whose instance this is.** Every create that arrives here came over
-        // the wire, and the peer that sent it owns its physics unless it hands
-        // the assembly to us (`NetworkOwnerV3`). `Document::owner` reads this to
-        // decide what a local solver may integrate — the alternative is a client
-        // that simulates the whole of somebody else's place, where unanchored
-        // parts fall out of a world nobody dropped them in.
         doc.replicated_peer.insert(r, self.peer);
-        stats.created += 1;
-        // A new instance is new to every reader of the document, not only to the
-        // one that made it: `Scene::sync` learns about changes from the journal's
-        // marks, so a create without a mark is an instance in the world that
-        // nothing draws. One mark for one subtree — never `mark_all`, which
-        // rebuilds the whole place.
-        doc.mark_tree(r);
-        stats.changes.push(LiveChange::Created { child: r, parent: parent_ref });
-        if parent_ref != doc.dom.root_ref() {
-            stats.parents += 1;
-        } else if let Some(parent) = wanted_parent {
-            self.waiting_for_parent.insert(id.to_string(), parent);
-        }
+        // A bound singleton was already in the document, so it emits no
+        // Created signal. Its initial properties still belong to the server:
+        // skipping them loses e.g. Workspace.Gravity until a later set arrives.
 
         // The create's properties: the converter is the only reader of rove's
         // tagged values, and the class decides an untagged one's type.
@@ -541,6 +530,11 @@ impl Live {
                     }
                 }
             }
+            let bound_marks: Vec<_> = if bound {
+                values.iter().map(|(property, _)| ustr(property)).collect()
+            } else {
+                Vec::new()
+            };
             if let Some(instance) = doc.dom.get_by_ref_mut(r) {
                 for (property, value) in values {
                     instance.properties.insert(ustr(&property), value);
@@ -557,6 +551,9 @@ impl Live {
                         .entry(format!("{class}.{property}"))
                         .or_default() += 1;
                 }
+            }
+            for key in bound_marks {
+                doc.mark_prop(r, key);
             }
         }
     }
@@ -1051,6 +1048,35 @@ mod tests {
                 .is_some_and(|i| i.properties.contains_key(&ustr("RespawnTime"))),
             "the set reached the service, not a copy of it"
         );
+    }
+
+    #[test]
+    fn singleton_creates_keep_initial_properties_and_reuse_workspace_terrain() {
+        let (mut doc, mut live) = empty_world();
+        doc.ensure_services();
+        let workspace = doc.workspace().unwrap();
+        let terrain = doc.find_child(workspace, "Terrain").unwrap();
+        let before = doc.dom.get_by_ref(workspace).unwrap().children().len();
+        let mut conv = ValueConverter::default();
+        let actions = vec![
+            action(serde_json::json!({"kind":"create", "id":"7:1", "node":{
+                "class_name":"Workspace", "parent":null,
+                "properties":{"Gravity":100.0, "CurrentCamera":{"$ref":"7:3"}}}})),
+            action(serde_json::json!({"kind":"create", "id":"7:2", "node":{
+                "class_name":"Terrain", "parent":"7:1", "properties":{"NetworkOwnerV3":1}}})),
+            action(serde_json::json!({"kind":"create", "id":"7:3", "node":{
+                "class_name":"Camera", "parent":"7:1", "properties":{}}})),
+        ];
+        let stats = live.apply(&mut doc, &actions, &mut conv);
+        assert_eq!(live.referent("7:1"), Some(workspace));
+        assert_eq!(live.referent("7:2"), Some(terrain));
+        assert_eq!(stats.services_bound, 2);
+        assert_eq!(doc.prop(workspace, "Gravity"), Some(Variant::Float32(100.0)));
+        assert_eq!(doc.prop(workspace, "CurrentCamera"), Some(Variant::Ref(live.referent("7:3").unwrap())));
+        assert_eq!(doc.prop(terrain, "NetworkOwnerV3"), Some(Variant::Int64(1)));
+        assert_eq!(doc.dom.get_by_ref(workspace).unwrap().children().len(), before + 1);
+        assert!(!stats.changes.iter().any(|change| matches!(change,
+            LiveChange::Created { child, .. } if *child == workspace || *child == terrain)));
     }
 
     #[test]
