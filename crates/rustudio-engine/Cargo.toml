@@ -55,5 +55,7 @@ libc = "0.2"
 rapier3d = { version = "0.36", features = ["parallel", "profiler"] }
 
 [dev-dependencies]
+rove-client-core = { path = "../../rove/client-core" }
+rustudio-live = { path = "../rustudio-live" }
 rustudio-physics = { path = "../rustudio-physics", features = ["test-support"] }
 rustudio-join = { path = "../rustudio-join", features = ["player-app-probe"] }

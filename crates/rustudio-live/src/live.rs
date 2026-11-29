@@ -37,7 +37,7 @@ use std::collections::{HashMap, HashSet};
 
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder};
-use rustudio_core::doc::Document;
+use rustudio_core::doc::{default_instance_name, Document};
 use serde_json::Value as J;
 
 use crate::snapshot::ValueConverter;
@@ -515,7 +515,7 @@ impl Live {
             .and_then(|p| p.get("Name"))
             .and_then(name_of)
             .or_else(|| node.get("name").and_then(name_of))
-            .unwrap_or_default();
+            .unwrap_or_else(|| default_instance_name(class).to_string());
         // A class the reflection database does not know cannot be rendered,
         // simulated or edited — `Scene` has no geometry for it and the physics
         // has no shape. It is still inserted (the server said it exists, and a
@@ -556,8 +556,9 @@ impl Live {
             stats.services_bound += 1;
             existing
         } else {
-            let instance = InstanceBuilder::new(class);
-            let instance = if name.is_empty() { instance } else { instance.with_name(name) };
+            // A present empty name is meaningful; only an absent name gets
+            // the constructor default chosen above.
+            let instance = InstanceBuilder::new(class).with_name(name);
             let r = doc.dom.insert(parent_ref, instance);
             stats.created += 1;
             doc.mark_tree(r);
@@ -1179,15 +1180,24 @@ fn parent_id(v: &J) -> Option<String> {
     }
 }
 
-/// A name from a property value: a plain string or rove's `{"$string": …}`.
-fn name_of(v: &J) -> Option<String> {
+/// A name from a received value, including rove's non-UTF8 byte form.
+pub(crate) fn name_of(v: &J) -> Option<String> {
     match v {
         J::String(s) => Some(s.clone()),
-        J::Object(o) => o
-            .get("$string")
-            .or_else(|| o.get("$shared_string"))
-            .and_then(J::as_str)
-            .map(str::to_string),
+        J::Object(o) if o.len() == 1 => {
+            if let Some(s) = o.get("$string").or_else(|| o.get("$shared_string")).and_then(J::as_str) {
+                return Some(s.to_string());
+            }
+            let hex = o.get("$bytes_hex")?.as_str()?;
+            if hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            let bytes: Vec<u8> = hex.as_bytes().chunks_exact(2).map(|pair| {
+                (pair[0] as char).to_digit(16).unwrap() as u8 * 16
+                    + (pair[1] as char).to_digit(16).unwrap() as u8
+            }).collect();
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        }
         _ => None,
     }
 }
@@ -1202,6 +1212,33 @@ pub fn stale_ids(world_ids: &HashSet<String>, live: &Live) -> usize {
 mod tests {
     use super::*;
     use rbx_dom_weak::types::Vector3;
+
+    #[test]
+    fn live_create_names_default_mesh_and_preserves_explicit_and_renamed_values() {
+        use serde_json::json;
+        let (mut doc, mut live) = empty_world();
+        let mut conv = ValueConverter::default();
+        live.apply(&mut doc, &[
+            json!({"kind":"create","id":"ws","node":{"class_name":"Workspace","properties":{}}}),
+            json!({"kind":"create","id":"vfx","node":{"class_name":"Folder","parent":"ws","properties":{"Name":"VFX"}}}),
+            json!({"kind":"create","id":"ring","node":{"class_name":"Part","parent":"vfx","name":"ring","properties":{}}}),
+            json!({"kind":"create","id":"mesh","node":{"class_name":"SpecialMesh","parent":"ring","properties":{}}}),
+            json!({"kind":"create","id":"empty","node":{"class_name":"SpecialMesh","parent":"ring","name":"","properties":{}}}),
+            json!({"kind":"create","id":"custom","node":{"class_name":"SpecialMesh","parent":"ring","properties":{"Name":"Custom"}}}),
+        ], &mut conv);
+        let ws = doc.workspace().unwrap();
+        let vfx = doc.find_child(ws, "VFX").unwrap();
+        let ring = doc.find_child(vfx, "ring").unwrap();
+        let mesh = live.referent("mesh").unwrap();
+        assert_eq!(doc.find_child(ring, "Mesh"), Some(mesh));
+        assert_eq!(doc.dom.get_by_ref(live.referent("empty").unwrap()).unwrap().name, "");
+        assert_eq!(doc.find_child(ring, "Custom"), live.referent("custom"));
+        live.apply(&mut doc, &[json!({"kind":"set","id":"mesh","fields":{"Name":"Renamed"}})], &mut conv);
+        assert_eq!(doc.find_child(ring, "Mesh"), None);
+        assert_eq!(doc.find_child(ring, "Renamed"), Some(mesh));
+        live.apply(&mut doc, &[json!({"kind":"set","id":"mesh","fields":{"Name":{"$bytes_hex":"4d657368"}}})], &mut conv);
+        assert_eq!(doc.find_child(ring, "Mesh"), Some(mesh));
+    }
 
     #[test]
     fn received_attributes_apply_without_erasing_client_local_values() {

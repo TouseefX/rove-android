@@ -11194,6 +11194,45 @@ mod legacy_tests {
         assert!(has("found true true true true"), "{out:?}");
     }
 
+    #[test]
+    fn live_mesh_create_and_rename_are_visible_to_luau_after_normalization() {
+        use rove_client_core::{runtime_delta::RuntimeDeltaNormalizer, schema::Schema, session::SessionRecord, world::WorldStore};
+        use rustudio_live::{live::Live, snapshot::{self, ValueConverter}, world};
+        use serde_json::json;
+
+        for compact in [false, true] {
+            let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![], events: vec![], strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
+            let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]})).unwrap();
+            let built = world::build(snapshot::parse(r#"{"version":1,"sequence":0,"nodes":[]}"#).unwrap(), "Live".into()).unwrap();
+            let mut live = Live::from_world(&built.world);
+            let rt = Runtime::new().unwrap();
+            let mut w = World::new(built.world.doc, RunMode::Client);
+            w.side = Side::Client;
+            rt.enter(w);
+            rt.bind_globals().unwrap();
+            let mut conv = ValueConverter::default();
+            let mut normalizer = RuntimeDeltaNormalizer::new(&schema).unwrap();
+            let delta = json!({"version":1,"delta":true,"sequence":4,"actions":[
+                {"sequence":1,"kind":"create","id":"ws","node":{"id":"ws","class_name":"Workspace","parent":null,"properties":{}}},
+                {"sequence":2,"kind":"create","id":"vfx","node":{"id":"vfx","class_name":"Folder","parent":"ws","properties":{"Name":"VFX"}}},
+                {"sequence":3,"kind":"create","id":"ring","node":{"id":"ring","class_name":"Part","parent":"vfx","properties":{"Name":"ring"}}},
+                {"sequence":4,"kind":"create","id":"mesh","node":{"id":"mesh","class_name":"SpecialMesh","parent":"ring","properties":{}}}
+            ]});
+            let record = SessionRecord { packet_kind:131, world_sequence:4, world_delta:delta.into(), events:vec![], pings:vec![], tags:vec![], regions:vec![], metadata:vec![], property_changes:vec![] };
+            let pre = store.view();
+            store.apply_delta(&record.world_delta).unwrap();
+            let normalized = if compact { normalizer.normalize_for_shared_view(&pre, &store.view(), &record, false).unwrap() } else { normalizer.normalize(&pre, &record, false).unwrap() };
+            if compact { assert_eq!(normalized.compact_create_ids.len(), 4); }
+            let actions = normalized.worker_delta["actions"].as_array().unwrap();
+            live.apply(rt.world_mut().unwrap().dm(), actions, &mut conv);
+            rt.lua.load(r#"assert(workspace.VFX.ring.Mesh.ClassName == "SpecialMesh"); assert(workspace.VFX.ring:FindFirstChild("SpecialMesh") == nil)"#).exec().unwrap();
+            live.apply(rt.world_mut().unwrap().dm(), &[json!({"kind":"set","id":"mesh","fields":{"Name":"Renamed"}})], &mut conv);
+            rt.lua.load(r#"assert(workspace.VFX.ring:FindFirstChild("Mesh") == nil); assert(workspace.VFX.ring.Renamed.ClassName == "SpecialMesh")"#).exec().unwrap();
+            live.apply(rt.world_mut().unwrap().dm(), &[json!({"kind":"set","id":"mesh","fields":{"Name":"Mesh"}})], &mut conv);
+            rt.lua.load(r#"assert(workspace.VFX.ring.Mesh.ClassName == "SpecialMesh")"#).exec().unwrap();
+        }
+    }
+
     /// With Roblox's own CoreScripts running, their TopBar's
     /// GuiService:SetTopbarInset (the bar's widest strip clear of the
     /// unibar and the health bar) is where a TopbarSafeInsets ScreenGui

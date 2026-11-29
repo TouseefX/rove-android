@@ -99,10 +99,12 @@ pub fn build(snapshot: Snapshot, title: String) -> Result<Built, String> {
     let mut refs: std::collections::HashMap<Ref, String> =
         std::collections::HashMap::with_capacity(snapshot.nodes.len());
     for node in &snapshot.nodes {
-        let name = match &node.name {
-            Some(name) => name.clone(),
-            None => default_instance_name(&node.class_name).to_string(),
-        };
+        // A later Name set updates the snapshot's name slot without removing
+        // the initial Name property. The slot is authoritative when present;
+        // newly received creates may instead only have properties.Name.
+        let name = node.name.clone()
+            .or_else(|| node.properties.get("Name").and_then(crate::live::name_of))
+            .unwrap_or_else(|| default_instance_name(&node.class_name).to_string());
         let builder = InstanceBuilder::new(node.class_name.as_str()).with_name(name);
         let r = dom.insert(root_ref, builder);
         ids.insert(node.id.clone(), r);
@@ -115,6 +117,10 @@ pub fn build(snapshot: Snapshot, title: String) -> Result<Built, String> {
         let Some(object) = node.properties.as_object() else { continue };
         let mut values: Vec<(String, Variant)> = Vec::with_capacity(object.len());
         for (property, value) in object {
+            // Name lives in Instance.name, not in the ordinary property map.
+            if property == "Name" {
+                continue;
+            }
             // `$ref` is the bridge's, not the converter's: it needs the map.
             if let Some(target) = value.get("$ref").and_then(J::as_str) {
                 match ids.get(target) {

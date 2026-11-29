@@ -640,23 +640,27 @@ fn compact_create_action(
         return Err("create action id differs from node id".into());
     }
 
+    // Do not invent a class-name fallback: the engine knows the actual
+    // constructor names (e.g. SpecialMesh -> Mesh). Absence must survive
+    // both compact and full normalization, while explicit names (including
+    // the empty string) stay exactly as received.
     let name = match node.get("name") {
-        Some(Value::String(name)) => name.to_owned(),
+        Some(Value::String(name)) => Some(name.to_owned()),
         Some(_) => return Err("create node name must be text when present".into()),
         None => match node
             .get("properties")
             .and_then(|properties| properties.get("Name"))
         {
-            Some(Value::String(name)) => name.to_owned(),
+            Some(Value::String(name)) => Some(name.to_owned()),
             Some(Value::Object(value)) if value.len() == 1 && value.contains_key("$bytes_hex") => {
-                decode_name_hex(
+                Some(decode_name_hex(
                     value["$bytes_hex"]
                         .as_str()
                         .ok_or("encoded Name bytes must be hexadecimal text")?,
-                )?
+                )?)
             }
             Some(_) => return Err("create node Name property must be text when present".into()),
-            None => class_name.to_owned(),
+            None => None,
         },
     };
     let mut parent = match node.get("parent") {
@@ -705,7 +709,9 @@ fn compact_create_action(
             compact_node.insert(key.clone(), value.clone());
         }
     }
-    compact_node.insert("name".into(), json!(name));
+    if let Some(name) = name {
+        compact_node.insert("name".into(), json!(name));
+    }
     if let Some(parent) = parent {
         compact_node.insert("parent".into(), parent);
     }
@@ -843,35 +849,37 @@ fn normalize_create_node(
         .as_object_mut()
         .ok_or("create node must be an object")?;
     object.remove("top_container_flags");
-    let class_name = object
+    object
         .get("class_name")
         .and_then(Value::as_str)
-        .ok_or("create node class_name must be text")?
-        .to_owned();
+        .ok_or("create node class_name must be text")?;
     let id = object
         .get("id")
         .and_then(Value::as_str)
         .ok_or("create node id must be text")?
         .to_owned();
     let name = match object.get("name") {
-        Some(Value::String(name)) => name.clone(),
+        Some(Value::String(name)) => Some(name.clone()),
         Some(_) => return Err("create node name must be text when present".into()),
         None => match object
             .get("properties")
             .and_then(|properties| properties.get("Name"))
         {
-            Some(Value::String(name)) => name.clone(),
+            Some(Value::String(name)) => Some(name.clone()),
             Some(Value::Object(value)) if value.len() == 1 && value.contains_key("$bytes_hex") => {
                 let hex = value["$bytes_hex"]
                     .as_str()
                     .ok_or("encoded Name bytes must be hexadecimal text")?;
-                decode_name_hex(hex)?
+                Some(decode_name_hex(hex)?)
             }
             Some(_) => return Err("create node Name property must be text".into()),
-            None => class_name,
+            None => None,
         },
     };
-    object.insert("name".into(), Value::String(name));
+    // Let the engine supply constructor defaults, not the wire class name.
+    if let Some(name) = name {
+        object.insert("name".into(), Value::String(name));
+    }
     match object.get("parent") {
         None | Some(Value::Null | Value::String(_)) => {}
         Some(Value::Object(reference))
@@ -1374,6 +1382,33 @@ mod tests {
     }
 
     #[test]
+    fn create_name_absence_and_explicit_values_survive_both_normalizers() {
+        let schema = schema();
+        for (extra, expected) in [
+            (json!({"properties":{}}), None),
+            (json!({"properties":{"Name":""}}), Some("")),
+            (json!({"properties":{"Name":{"$bytes_hex":"4d657368"}}}), Some("Mesh")),
+            (json!({"name":"Custom","properties":{}}), Some("Custom")),
+        ] {
+            let mut node = json!({"id":"mesh","class_name":"SpecialMesh","parent":null});
+            node.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let receipt = record(json!({"version":1,"delta":true,"sequence":1,"actions":[
+                {"sequence":1,"kind":"create","id":"mesh","node":node}
+            ]}), 1);
+            let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]})).unwrap();
+            let pre = store.view();
+            store.apply_delta(&receipt.world_delta).unwrap();
+            let full = RuntimeDeltaNormalizer::new(&schema).unwrap().normalize(&pre, &receipt, false).unwrap();
+            let compact = RuntimeDeltaNormalizer::new(&schema).unwrap()
+                .normalize_for_shared_view(&pre, &store.view(), &receipt, false).unwrap();
+            assert_eq!(compact.compact_create_ids, ["mesh"]);
+            for output in [full, compact] {
+                assert_eq!(output.worker_delta["actions"][0]["node"].get("name").and_then(Value::as_str), expected);
+            }
+        }
+    }
+
+    #[test]
     fn create_projects_name_cframe_position_size_and_provenance() {
         let world =
             WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]})).unwrap();
@@ -1384,7 +1419,7 @@ mod tests {
         }]});
         let output = normalize_session_record(&schema(), &view, &record(input, 1), false).unwrap();
         let node = &output.worker_delta["actions"][0]["node"];
-        assert_eq!(node["name"], "Part");
+        assert!(node.get("name").is_none());
         assert_eq!(node["parent"], "1:1");
         assert_eq!(
             node["properties"]["CFrame"]["$cframe"]["rotation_mapping"],

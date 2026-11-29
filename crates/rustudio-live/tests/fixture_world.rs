@@ -468,12 +468,20 @@ fn an_absent_name_gets_the_class_default_and_a_empty_one_is_kept() {
             node("scope:workspace", "Workspace", None, json!({})),
             json!({"id": "scope:part", "class_name": "Part", "parent": "scope:workspace", "properties": {}}),
             json!({"id": "scope:named", "class_name": "Part", "name": "", "parent": "scope:workspace", "properties": {}}),
+            json!({"id": "scope:mesh", "class_name": "SpecialMesh", "parent": "scope:workspace", "properties": {}}),
+            json!({"id": "scope:property", "class_name": "SpecialMesh", "parent": "scope:workspace", "properties": {"Name":"Custom"}}),
+            json!({"id": "scope:renamed", "class_name": "SpecialMesh", "name":"New", "parent": "scope:workspace", "properties": {"Name":"Old"}}),
+            json!({"id": "scope:hex", "class_name": "SpecialMesh", "parent": "scope:workspace", "properties": {"Name":{"$bytes_hex":"4d657368"}}}),
         ],
         None,
     );
     let world = build_text(&text);
     assert_eq!(world.dom.get_by_ref(world.ids["scope:part"]).unwrap().name, "Part");
     assert_eq!(world.dom.get_by_ref(world.ids["scope:named"]).unwrap().name, "");
+    assert_eq!(world.dom.get_by_ref(world.ids["scope:mesh"]).unwrap().name, "Mesh");
+    assert_eq!(world.dom.get_by_ref(world.ids["scope:property"]).unwrap().name, "Custom");
+    assert_eq!(world.dom.get_by_ref(world.ids["scope:renamed"]).unwrap().name, "New");
+    assert_eq!(world.dom.get_by_ref(world.ids["scope:hex"]).unwrap().name, "Mesh");
 }
 
 #[test]

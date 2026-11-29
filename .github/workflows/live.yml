@@ -156,6 +156,12 @@ jobs:
           cp /tmp/live-tests.log out/live-tests.log 2>/dev/null || echo "could not copy the test log"
           exit "$status"
 
+      - name: Replicated constructor names through Luau
+        run: |
+          set -o pipefail
+          cargo test -p rove-client-core --lib --locked create_name_absence_and_explicit_values_survive_both_normalizers -- --nocapture 2>&1 | tee out/name-normalizer.log
+          cargo test -p rustudio-engine --lib --locked live_mesh_create_and_rename_are_visible_to_luau_after_normalization -- --nocapture 2>&1 | tee out/name-luau.log
+
       # Runs whatever happened above, and reads the logs back as annotations:
       # the job's own log cannot be fetched, and a step that both compiles and
       # annotates loses the annotations to output truncation.
@@ -164,7 +170,7 @@ jobs:
         run: |
           ls -l out/ || true
           found=0
-          for log in out/live-tests.log out/build.log; do
+          for log in out/live-tests.log out/name-normalizer.log out/name-luau.log out/build.log; do
             [ -f "$log" ] || continue
             found=$((found+1))
             echo "=== $log"
