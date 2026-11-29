@@ -10667,6 +10667,29 @@ mod legacy_tests {
         );
     }
 
+    /// UniversalApp's entry uses @game paths to reach its embedded chunks.
+    /// This exercises resolution from a CoreScript context; it does not grant
+    /// trust to any installed bytecode or prove that the app has booted.
+    #[test]
+    fn core_script_requires_game_alias_module() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let packages = doc.dom.insert(root, InstanceBuilder::new("CorePackages").with_name("CorePackages"));
+        let chunks = doc.dom.insert(packages, InstanceBuilder::new("Folder").with_name("LuauForgeChunks"));
+        doc.dom.insert(chunks, InstanceBuilder::new("ModuleScript").with_name("bundled")
+            .with_property("Source", "return 'fixture chunk'".to_string()));
+        let script = doc.dom.insert(root, InstanceBuilder::new("LocalScript").with_name("FixtureCore")
+            .with_property("Source", "print('GAME_ALIAS', require('@game/CorePackages/LuauForgeChunks/bundled'))".to_string()));
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(doc, RunMode::Client));
+        rt.bind_globals().unwrap();
+        rt.run_script_as(script, security::CORE);
+        rt.step(1.0 / 60.0);
+        let out = rt.leave().output;
+        assert!(!out.iter().any(|(level, _)| *level == Level::Error), "{out:?}");
+        assert!(out.iter().any(|(_, text)| text.starts_with("GAME_ALIAS fixture chunk")), "{out:?}");
+    }
+
     /// A disabled script starts when a script enables it (round 26:
     /// Place B Newer's music GUI Handler), once.
     #[test]
