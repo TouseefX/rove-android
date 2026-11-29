@@ -628,6 +628,25 @@ impl Game {
                     for m in list {
                         match m {
                             doc::Mark::Prop(r, name) => {
+                                // A joint can arrive before its endpoints, or an existing
+                                // weld can be reconfigured without any tree change. Refresh
+                                // the player's carried offsets for these structural edits;
+                                // ordinary pose/Transform writes must not trigger a walk.
+                                let key = name.as_str();
+                                // Live needs an ownership-aware assembly traversal before
+                                // this can safely pose newly connected replicated parts.
+                                if s.mode != RunMode::Client && !mine_dirty
+                                    && matches!(key, "Part0" | "Part1" | "Part0Internal" | "Part1Internal"
+                                        | "Attachment0" | "Attachment1" | "Enabled" | "C0" | "C1"
+                                        | "CFrame0" | "CFrame1" | "CFrame" | "Name")
+                                    && self.doc.class_of(r).is_some_and(|class| {
+                                        (rustudio_core::body::is_rigid_joint(&class) && key != "CFrame" && key != "Name")
+                                            || (class == "Attachment" && matches!(key, "CFrame" | "Name"))
+                                    })
+                                    && mine.is_some_and(|model| self.doc.is_ancestor(model, r))
+                                {
+                                    mine_dirty = true;
+                                }
                                 let Some(&(model, part)) = npcs.member_of.get(&r) else { continue };
                                 let relevant = if part { !motion.contains(&name) } else { name == name_key };
                                 if relevant {

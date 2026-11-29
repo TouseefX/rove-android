@@ -169,6 +169,11 @@ jobs:
           set -o pipefail
           cargo test -p rustudio-player --lib --locked live_manual_character_replacement_delivers_lifecycle_before_humanoid -- --nocapture 2>&1 | tee out/character-replacement.log
 
+      - name: Character weld property changes
+        run: |
+          set -o pipefail
+          cargo test -p rustudio-player --lib --locked character_attachment_refreshes_when_existing_weld_changes -- --nocapture 2>&1 | tee out/character-weld.log
+
       # Runs whatever happened above, and reads the logs back as annotations:
       # the job's own log cannot be fetched, and a step that both compiles and
       # annotates loses the annotations to output truncation.
@@ -177,7 +182,7 @@ jobs:
         run: |
           ls -l out/ || true
           found=0
-          for log in out/live-tests.log out/name-normalizer.log out/name-luau.log out/character-replacement.log out/build.log; do
+          for log in out/live-tests.log out/name-normalizer.log out/name-luau.log out/character-replacement.log out/character-weld.log out/build.log; do
             [ -f "$log" ] || continue
             found=$((found+1))
             echo "=== $log"

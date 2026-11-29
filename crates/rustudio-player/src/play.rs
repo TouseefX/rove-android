@@ -6652,7 +6652,12 @@ impl Game {
                         if let Some(mut w) = rt.world_mut() {
                             w.realtime = realtime;
                         }
-                        rt.step(dt as f64);
+                        {
+                            // This is the usual live path (RunService exists),
+                            // so include it in the same counter as the fallback.
+                            let _s = rustudio_core::bench::scope("p6b_rt_step");
+                            rt.step(dt as f64);
+                        }
                         if studio_path() {
                             if let Some(mut w) = rt.world_mut() {
                                 hum_glue::scriptable_camera_focus(w.dm());
@@ -7779,6 +7784,42 @@ mod character_weld_and_fall_tests {
             assert(p, "the welded part left the character")
             local d = (p.Position - ch.Head.Position).Magnitude
             assert(d < 0.5, "welded part " .. d .. " studs from the head")
+        "#), None);
+    }
+
+    /// Existing weld properties may replicate after the joint and part already
+    /// exist. A tree-only cache invalidation misses both the new connection and
+    /// later edits to its offset.
+    #[test]
+    fn character_attachment_refreshes_when_existing_weld_changes() {
+        let mut game = with_floor();
+        game.start_play(RunMode::Play, &mut (), false, None);
+        tick(&mut game, 60);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local ch = game:GetService("Players"):GetPlayers()[1].Character
+            local p = Instance.new("Part")
+            p.Name = "LateWeldPart"; p.CanCollide = false; p.Massless = true
+            p.CFrame = ch.Head.CFrame * CFrame.new(3, 0, 0); p.Parent = ch
+            local w = Instance.new("Weld"); w.Name = "LateWeld"; w.Parent = p
+        "#), None);
+        tick(&mut game, 5);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local ch = game:GetService("Players"):GetPlayers()[1].Character
+            local w = ch.LateWeldPart.LateWeld
+            w.Part0 = ch.Head; w.Part1 = ch.LateWeldPart; w.C0 = CFrame.new(0, 2, 0)
+        "#), None);
+        tick(&mut game, 5);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local ch = game:GetService("Players"):GetPlayers()[1].Character
+            local offset = ch.Head.CFrame:PointToObjectSpace(ch.LateWeldPart.Position)
+            assert((offset - Vector3.new(0, 2, 0)).Magnitude < 0.1, "late weld was not applied")
+            ch.LateWeldPart.LateWeld.C0 = CFrame.new(0, 3, 0)
+        "#), None);
+        tick(&mut game, 5);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local ch = game:GetService("Players"):GetPlayers()[1].Character
+            local offset = ch.Head.CFrame:PointToObjectSpace(ch.LateWeldPart.Position)
+            assert((offset - Vector3.new(0, 3, 0)).Magnitude < 0.1, "changed weld offset was not applied")
         "#), None);
     }
 

@@ -577,7 +577,13 @@ impl Editor {
             // The display thread can also receive gameplay-worker scopes.
             // Wall durations include waits and overlap when nested; they are
             // not GPU timings or additive CPU costs.
-            const SECTIONS: &[&str] = &["frame", "live_apply_ordered", "live_replay", "play_tick", "p6_client_lua", "p6b_rt_step", "scene_sync", "gui_draw", "viewport", "vp_render"];
+            const SECTIONS: &[&str] = &[
+                "frame", "live_apply_ordered", "live_replay", "play_tick",
+                "p2_character", "p3_physics_step", "p6_client_lua", "p6a_prep", "p6b_lua",
+                "p6b_rt_step", "rt_domains_step", "rt_dispatch1", "rt_timers", "rt_dispatch2",
+                "dstep_anim", "dstep_world", "dstep_gui_input", "dstep_media", "dstep_services",
+                "p6c_requests", "scene_sync", "gui_draw", "viewport", "vp_render",
+            ];
             let timing = &mut self.join_win.live_frame_timing;
             if timing.sections.is_none() {
                 timing.sections = Some(SECTIONS.iter().map(|&name| (name, rustudio_core::bench::section_total(name).0)).collect());
