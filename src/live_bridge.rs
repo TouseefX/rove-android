@@ -84,6 +84,11 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                 LiveChange::Removed { child, old } => {
                     rt.notify_parent(child, old, Ref::none(), Vec::new());
                 }
+                LiveChange::ScriptCode { script } => {
+                    if rt.has(script) {
+                        rt.start_scripts_in(script);
+                    }
+                }
             }
         }
         rt.dispatch();

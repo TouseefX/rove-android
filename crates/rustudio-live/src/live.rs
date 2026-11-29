@@ -105,6 +105,8 @@ pub enum LiveChange {
     Reparented { child: Ref, old: Ref, new: Ref },
     /// An instance was destroyed (the subtree went with it).
     Removed { child: Ref, old: Ref },
+    /// A script received a code property after its create.
+    ScriptCode { script: Ref },
 }
 
 impl ApplyStats {
@@ -600,6 +602,11 @@ impl Live {
                     // Properties panel that this instance changed. Without it a
                     // moving part is a part that never moves on screen.
                     doc.mark_prop(r, key);
+                    if matches!(class.as_str(), "Script" | "LocalScript" | "ModuleScript")
+                        && matches!(property.as_str(), "Source" | "Bytecode" | "ScriptBytecode")
+                    {
+                        stats.changes.push(LiveChange::ScriptCode { script: r });
+                    }
                 }
                 // `$ref`: a property that points at another instance (a
                 // Player's Character, a seat's Occupant). Resolved here, where
@@ -944,6 +951,27 @@ mod tests {
 
     fn action(v: J) -> J {
         v
+    }
+
+    #[test]
+    fn late_script_code_is_preserved_and_notified() {
+        let (mut doc, mut live) = empty_world();
+        let mut conv = ValueConverter::default();
+        live.apply(&mut doc, &[serde_json::json!({
+            "kind":"create", "id":"3:1", "node": {"id":"3:1", "class_name":"LocalScript", "parent":null, "properties":{}}
+        })], &mut conv);
+        let script = live.referent("3:1").unwrap();
+        let stats = live.apply(&mut doc, &[serde_json::json!({
+            "kind":"set", "id":"3:1", "fields":{"Source":{"$bytes_hex":"000102ff"}}
+        })], &mut conv);
+        assert!(stats.changes.contains(&LiveChange::ScriptCode { script }));
+        assert_eq!(doc.prop(script, "Source"), Some(Variant::BinaryString(
+            rbx_dom_weak::types::BinaryString::from(vec![0, 1, 2, 255]))));
+        let stats = live.apply(&mut doc, &[serde_json::json!({
+            "kind":"set", "id":"3:1", "fields":{"ScriptBytecode":"abc"}
+        })], &mut conv);
+        assert!(stats.changes.contains(&LiveChange::ScriptCode { script }));
+        assert_eq!(doc.prop(script, "ScriptBytecode"), Some(Variant::String("abc".into())));
     }
 
     #[test]

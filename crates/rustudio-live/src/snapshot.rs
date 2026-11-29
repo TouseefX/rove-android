@@ -226,6 +226,15 @@ impl ValueConverter {
                 _ => return Err(format!("NetworkOwnerV3 wants a peer id: {v}")),
             }));
         }
+        // Some replicated script code fields are absent from the API dump.
+        // Preserve text here; tagged binary values use the normal path below.
+        if matches!(class, "Script" | "LocalScript" | "ModuleScript")
+            && matches!(property, "Source" | "Bytecode" | "ScriptBytecode")
+        {
+            if let J::String(s) = v {
+                return Ok(Variant::String(s.clone()));
+            }
+        }
         // `Tags` is CollectionService's list, and rove sends it as the same
         // comma-separated string Roblox stores (`instance_state.rs` writes the
         // raw field). `api-dump.json` has no `Tags` member at all, so

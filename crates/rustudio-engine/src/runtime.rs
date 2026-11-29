@@ -6031,7 +6031,13 @@ local function require_impl(m, script)
         error("Requested module experienced an error while loading", 0)
     end
     loading[m] = running()
-    local f = rs_load_module(m)
+    -- Compiling a streamed module can fail while its code is still missing.
+    -- A failed load must not leave a permanent false recursive-require marker.
+    local compiled, f = pcall(rs_load_module, m)
+    if not compiled then
+        loading[m] = nil
+        error(f, 0)
+    end
     local memoryCategory = __ac_scene_mem_begin(m)
     local mod_tb = nil
     local res = table.pack(xpcall(f, function(err)
@@ -7445,6 +7451,22 @@ impl Runtime {
             }
             return;
         }
+        // A replicated create can precede its code property. Do not mark an
+        // empty placeholder as started; the live bridge retries on code updates.
+        if world(lua).is_ok_and(|w| {
+            w.mode == RunMode::Client && w.d().replicated_peer.contains_key(&r)
+                && w.d().dom.get_by_ref(r).is_some_and(|i| {
+                    ["Source", "Bytecode", "ScriptBytecode"].iter().all(|key| {
+                        match i.properties.get(&ustr(key)) {
+                            Some(Variant::String(s)) => s.is_empty(),
+                            Some(Variant::BinaryString(b)) => AsRef::<[u8]>::as_ref(b).is_empty(),
+                            _ => true,
+                        }
+                    })
+                })
+        }) {
+            return;
+        }
         if let Ok(mut w) = world(lua) {
             if !w.started.insert(r) {
                 return;
@@ -7478,7 +7500,15 @@ impl Runtime {
                 || (Some("(main chunk)".into()), None),
                 || resume(lua, &th, vec![]),
             ),
-            Err(e) => report(lua, &e),
+            Err(e) => {
+                // A later code update can repair an incomplete streamed script.
+                if let Ok(mut w) = world(lua) {
+                    if w.mode == RunMode::Client && w.d().replicated_peer.contains_key(&r) {
+                        w.started.remove(&r);
+                    }
+                }
+                report(lua, &e);
+            }
         }
     }
 
@@ -8297,15 +8327,34 @@ fn native_drain(lua: &Lua) {
 
 /// Compiles a script's Source with `script` bound in its own environment.
 fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
-    let (source, name, core) = {
+    let (mut source, name, core, live_code, awaiting_code) = {
         let w = world(lua)?;
-        let src = match w.d().prop(r, "Source") {
+        let source = match w.d().prop(r, "Source") {
             Some(Variant::String(s)) => s,
             _ => String::new(),
         };
-        // A name with a NUL in it (an Place B script) can't be a chunk
-        // name; Studio runs the script all the same.
-        (src, w.full_name(r).replace('\0', ""), w.core_scripts.modules.get(&r).cloned())
+        let live = w.mode == RunMode::Client;
+        let mut code = None;
+        if live {
+            if let Some(instance) = w.d().dom.get_by_ref(r) {
+                for key in ["Source", "Bytecode", "ScriptBytecode"] {
+                    match instance.properties.get(&ustr(key)) {
+                        Some(Variant::BinaryString(b)) if !AsRef::<[u8]>::as_ref(b).is_empty() => {
+                            code = Some((key, AsRef::<[u8]>::as_ref(b).to_vec()));
+                            break;
+                        }
+                        Some(Variant::String(s)) if key != "Source" && !s.is_empty() => {
+                            code = Some((key, s.as_bytes().to_vec()));
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let awaiting = live && w.d().replicated_peer.contains_key(&r)
+            && source.is_empty() && code.is_none();
+        (source, w.full_name(r).replace('\0', ""), w.core_scripts.modules.get(&r).cloned(), code, awaiting)
     };
     let memory_category=domains::assets_cloud::scene::begin(lua,r)?;
     let result=(|| {
@@ -8329,6 +8378,22 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
             .set_name(place_chunk_name(&name))
             .set_environment(env)
             .into_function();
+    }
+    if awaiting_code {
+        return Err(rt_err(format!("{name}: replicated script code has not arrived")));
+    }
+    if source.is_empty() {
+        if let Some((field, raw)) = live_code {
+            // Only Source bytes which are printable UTF-8 are treated as text.
+            // The game bytecode format and trust model are not yet verified;
+            // never pass network bytecode straight to the Luau VM.
+            let text = (field == "Source").then(|| std::str::from_utf8(&raw).ok()).flatten()
+                .filter(|s| s.chars().all(|c| c >= ' ' || matches!(c, '\n' | '\r' | '\t')));
+            match text {
+                Some(text) => source = text.to_owned(),
+                None => return Err(rt_err(format!("{name}: replicated bytecode is not supported safely"))),
+            }
+        }
     }
     // Big sources compile once (the other side of Play, the next run):
     // bytecode_cache.rs.
@@ -9024,6 +9089,68 @@ pub fn check_syntax(source: &str, name: &str) -> Option<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_binary_text_is_compiled_but_network_bytecode_is_rejected() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let module = doc.dom.insert(root, InstanceBuilder::new("ModuleScript").with_name("GameModule")
+            .with_property("Source", Variant::BinaryString(rbx_dom_weak::types::BinaryString::from(
+                b"return script.Name".to_vec()))));
+        doc.replicated_peer.insert(module, 1);
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(doc, RunMode::Client);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let f = compile_script(&rt.lua, module, &rt.shared).unwrap();
+        assert_eq!(f.call::<String>(()).unwrap(), "GameModule");
+        {
+            let mut w = world(&rt.lua).unwrap();
+            w.dm().set_prop_live(module, ustr("Source"), Variant::BinaryString(
+                rbx_dom_weak::types::BinaryString::from(
+                    include_bytes!("../../rustudio-join/tests/fixtures/luau-v9/tiny.luac").to_vec())));
+        }
+        assert!(compile_script(&rt.lua, module, &rt.shared).is_err());
+    }
+
+    #[test]
+    fn late_live_script_is_not_marked_started_before_source_arrives() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let script = doc.dom.insert(root, InstanceBuilder::new("LocalScript").with_name("Late"));
+        doc.replicated_peer.insert(script, 1);
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(doc, RunMode::Client);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.run_script(script);
+        assert!(!world(&rt.lua).unwrap().started.contains(&script));
+        rt.apply_prop(script, "Source", Variant::String("print('late-script-ran')".into()));
+        rt.run_script(script);
+        rt.run_script(script);
+        let w = rt.leave();
+        assert!(w.started.contains(&script));
+        assert_eq!(w.output.iter().filter(|(_, line)| line.contains("late-script-ran")).count(), 1);
+    }
+
+    #[test]
+    fn missing_live_module_code_can_be_required_after_it_arrives() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let storage = doc.find_child(root, "ReplicatedStorage").unwrap();
+        let module = doc.dom.insert(storage, InstanceBuilder::new("ModuleScript").with_name("LateModule"));
+        doc.replicated_peer.insert(module, 1);
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(doc, RunMode::Client);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load("local ok = pcall(require, game.ReplicatedStorage.LateModule); assert(not ok)").exec().unwrap();
+        rt.apply_prop(module, "Source", Variant::String("return 42".into()));
+        rt.lua.load("assert(require(game.ReplicatedStorage.LateModule) == 42)").exec().unwrap();
+    }
 
     #[test]
     fn live_loading_fires_loaded_once_after_world_is_entered() {
