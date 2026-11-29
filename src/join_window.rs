@@ -275,6 +275,14 @@ fn workspace_summary(doc: &rustudio_core::doc::Document) -> String {
 /// one with a soft keyboard over it.
 const PLACE_FIELD_ID: &str = "join_place_field";
 
+/// Bound the extra time spent waiting for experience identity when the world is
+/// otherwise ready. A failed or slow metadata service must not block the join.
+const UNIVERSE_LOOKUP_GRACE: Duration = Duration::from_secs(5);
+
+fn wait_for_universe(pending: bool, elapsed: Duration) -> bool {
+    pending && elapsed < UNIVERSE_LOOKUP_GRACE
+}
+
 /// Wall-clock frame spacing, not GPU time or server/network latency. A small
 /// periodic summary helps distinguish device jank from sparse replicated poses.
 #[derive(Default)]
@@ -316,6 +324,9 @@ pub struct JoinWindow {
     direct_place: Option<u64>,
     metadata_rx: Option<std::sync::mpsc::Receiver<JoinMetadataReply>>,
     metadata_universe: Option<u64>,
+    /// Wait only briefly for the place-to-universe lookup before starting scripts.
+    metadata_universe_pending: bool,
+    metadata_wait_started: Option<Instant>,
     metadata_name: String,
     metadata_creator: String,
     creator_identity: Option<JoinCreator>,
@@ -412,6 +423,8 @@ impl JoinWindow {
             direct_place: None,
             metadata_rx: None,
             metadata_universe: None,
+            metadata_universe_pending: false,
+            metadata_wait_started: None,
             metadata_name: String::new(),
             metadata_creator: String::new(),
             creator_identity: None,
@@ -452,6 +465,13 @@ impl JoinWindow {
     /// known immediately; universe resolution is asynchronous.
     pub(crate) fn direct_join_ids(&self) -> Option<(u64, u64)> {
         Some((self.metadata_universe.unwrap_or(0), self.direct_place?))
+    }
+
+    /// Wait from the first otherwise-ready frame, not from the join tap.
+    fn waiting_for_universe(&mut self, now: Instant) -> bool {
+        if !self.metadata_universe_pending { return false; }
+        let started = *self.metadata_wait_started.get_or_insert(now);
+        wait_for_universe(true, now.saturating_duration_since(started))
     }
 
     /// The place id typed into the window.
@@ -1605,6 +1625,8 @@ impl Editor {
         }
         self.join_win.join = None;
         self.join_win.metadata_rx = None;
+        self.join_win.metadata_universe_pending = false;
+        self.join_win.metadata_wait_started = None;
         self.join_win.direct_place = None;
         self.join_win.creator_identity = None;
         self.join_win.live_world = None;
@@ -1702,6 +1724,8 @@ impl Editor {
             match reply {
                 JoinMetadataReply::Universe(universe) => {
                     self.join_win.metadata_universe = Some(universe);
+                    self.join_win.metadata_universe_pending = false;
+                    self.join_win.metadata_wait_started = None;
                     // If Play started before the HTTP response, publish the
                     // identity through the runtime so property waiters wake.
                     let root = self.game.doc.dom.root_ref();
@@ -1720,7 +1744,11 @@ impl Editor {
                 JoinMetadataReply::Icon(image) => {
                     self.join_win.metadata_icon = Some(ctx.load_texture("join_experience_icon", image, egui::TextureOptions::LINEAR));
                 }
-                JoinMetadataReply::Error(error) => self.info(format!("join: experience details unavailable: {error}")),
+                JoinMetadataReply::Error(error) => {
+                    self.join_win.metadata_universe_pending = false;
+                    self.join_win.metadata_wait_started = None;
+                    self.info(format!("join: experience details unavailable: {error}"));
+                }
             }
         }
         // A joined world is installed on one frame and played on the next: F5
@@ -1738,7 +1766,15 @@ impl Editor {
                 // The scheduled handover runs a frame later; the Player may
                 // have disappeared in between. Recheck before starting scripts.
                 self.join_win.play_next_tick = true;
+            } else if self.join_win.waiting_for_universe(Instant::now()) {
+                // Early scripts may read game.GameId once and never retry.
+                // Give the independent lookup a bounded chance to finish.
+                self.join_win.play_next_tick = true;
+                ctx.request_repaint_after(Duration::from_millis(150));
             } else {
+                if self.join_win.metadata_universe.is_none() {
+                    self.warn("join: universe ID unavailable at client startup; game.GameId may be 0 until resolved");
+                }
                 // `RunMode::Client`, not `RunMode::Play`. `Play` is Play *Solo*:
                 // it clones the edit DataModel into a local server, runs that
                 // server's `Script`s and spawns a character from the place's own
@@ -2089,6 +2125,8 @@ impl Editor {
         self.join_win.place_text = place.to_string();
         self.join_win.direct_place = Some(place);
         self.join_win.metadata_universe = None;
+        self.join_win.metadata_universe_pending = true;
+        self.join_win.metadata_wait_started = None;
         self.join_win.metadata_name.clear();
         self.join_win.metadata_creator.clear();
         self.join_win.creator_identity = None;
@@ -2373,6 +2411,28 @@ mod live_handover_tests {
         assert_eq!(join.direct_join_ids(), Some((0, 123)));
         join.metadata_universe = Some(789);
         assert_eq!(join.direct_join_ids(), Some((789, 123)));
+    }
+
+    #[test]
+    fn universe_lookup_wait_is_bounded_and_identity_is_ready_before_play() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut join = super::JoinWindow::new();
+        join.direct_place = Some(123);
+        assert!(!join.waiting_for_universe(now));
+        join.metadata_universe_pending = true;
+        assert!(join.waiting_for_universe(now));
+        assert!(join.waiting_for_universe(now + Duration::from_millis(4_999)));
+        assert!(!join.waiting_for_universe(now + Duration::from_secs(5)));
+        // A late response is still usable, and the next Play sees it.
+        join.metadata_universe = Some(789);
+        join.metadata_universe_pending = false;
+        join.metadata_wait_started = None;
+        assert!(!join.waiting_for_universe(now + Duration::from_secs(6)));
+        assert_eq!(join.direct_join_ids(), Some((789, 123)));
+        // A failed lookup also releases the wait rather than blocking the join.
+        join.metadata_universe = None;
+        assert!(!join.waiting_for_universe(now + Duration::from_secs(7)));
     }
 
     #[test]
