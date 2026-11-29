@@ -10,6 +10,7 @@ local ui_ready = false
 -- Which answer `ui_ready` was set on: whether our own top bar is the one built
 -- (the CoreScripts' is, when they run). See `step_ui`.
 local ui_core_active = false
+local suppressed = false  -- real ExperienceChat has taken over
 local root_gui = nil       -- CoreGui.ExperienceChat
 local topbar_gui = nil     -- CoreGui.RobloxChatTopBar
 local topbar_enabled = true
@@ -1201,6 +1202,7 @@ local function build_ui()
 	-- 4. Keyboard shortcuts via UserInputService
 	local UIS = svc.UserInputService
 	UIS.InputBegan:Connect(function(input, gpe)
+		if suppressed then return end
 		if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
 		local kc = input.KeyCode
 		local tcs = is_tcs_mode()
@@ -1274,7 +1276,7 @@ local function sync_custom_textbox()
 	custom_textbox_bound = tb
 	if tb and typeof(tb) == "Instance" and tb:IsA("TextBox") then
 		table.insert(custom_textbox_conns, tb.FocusLost:Connect(function(enter)
-			if enter and tb.Text ~= "" then
+			if not suppressed and enter and tb.Text ~= "" then
 				local t = tb.Text
 				tb.Text = ""
 				submit_text(t)
@@ -2201,9 +2203,33 @@ function get_core(key)
 	return nil
 end
 
+-- Keep the fallback objects for a later return to legacy/fallback mode, but
+-- don't leave a second chat or top bar over Roblox's CoreScripts. Rename the
+-- hidden root too: CoreScripts' FindFirstChild("ExperienceChat") must find
+-- their own UI rather than our earlier, disabled one.
+local function set_suppressed(on)
+	on = not not on
+	if suppressed == on then return end
+	suppressed = on
+	if root_gui then
+		root_gui.Name = on and "RustudioFallbackExperienceChat" or "ExperienceChat"
+		root_gui.Enabled = not on
+	end
+	if topbar_gui then
+		topbar_gui.Name = on and "RustudioFallbackTopBar" or "TopBarApp"
+		topbar_gui.Enabled = not on and topbar_enabled
+	end
+	if legacy_gui and on then legacy_gui.Enabled = false end
+	if on then
+		if input_box and R.is_focused(input_box) then input_box:ReleaseFocus() end
+		if legacy_box and R.is_focused(legacy_box) then legacy_box:ReleaseFocus() end
+	end
+end
+
 return {
 	build = build_ui,
 	step = step_ui,
+	set_suppressed = set_suppressed,
 	add_line = add_window_line,
 	clear_lines = clear_window_lines,
 	add_legacy_line = add_legacy_line,

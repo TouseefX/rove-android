@@ -1604,6 +1604,45 @@ mod tests {
     }
 
     #[test]
+    fn live_core_scripts_suppress_preexisting_fallback_chat_and_restore_it() {
+        let mut doc = Document::new_place();
+        doc.ensure_services();
+        let rt = Runtime::new().expect("runtime");
+        let mut w = World::new(doc, RunMode::Client);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().expect("globals");
+        step(&rt.lua, 1.0 / 60.0).unwrap();
+        let (core, chat, topbar) = {
+            let w = world(&rt.lua).unwrap();
+            let d = w.d();
+            let core = d.find_child(d.dom.root_ref(), "CoreGui").unwrap();
+            let chat = d.find_child(core, "ExperienceChat").expect("fallback chat");
+            let topbar = d.find_child(core, "TopBarApp").expect("fallback topbar");
+            (core, chat, topbar)
+        };
+        {
+            let mut w = world(&rt.lua).unwrap();
+            w.core_scripts.scripts.insert("StarterScript".into(), std::sync::Arc::from([0u8].as_slice()));
+        }
+        step(&rt.lua, 1.0 / 60.0).unwrap();
+        {
+            let w = world(&rt.lua).unwrap();
+            let d = w.d();
+            assert_eq!(d.find_child(core, "ExperienceChat"), None);
+            assert_eq!(d.find_child(core, "RustudioFallbackExperienceChat"), Some(chat));
+            assert_eq!(d.prop(chat, "Enabled"), Some(Variant::Bool(false)));
+            assert_eq!(d.prop(topbar, "Enabled"), Some(Variant::Bool(false)));
+        }
+        world(&rt.lua).unwrap().core_scripts.scripts.clear();
+        step(&rt.lua, 1.0 / 60.0).unwrap();
+        let w = world(&rt.lua).unwrap();
+        assert_eq!(w.d().find_child(core, "ExperienceChat"), Some(chat));
+        assert_eq!(w.d().prop(chat, "Enabled"), Some(Variant::Bool(true)));
+        assert_eq!(w.d().prop(topbar, "Enabled"), Some(Variant::Bool(true)));
+    }
+
+    #[test]
     fn text_chat_defaults_and_callbacks_match_studio() {
         let mut doc = Document::new_place();
         doc.ensure_services();

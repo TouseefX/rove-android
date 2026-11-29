@@ -8341,9 +8341,12 @@ fn verified_live_script(raw: &[u8]) -> Result<Vec<u8>, &'static str> {
         .as_ref().map_err(|_| "trust table unavailable")?;
     let original = rustudio_join::program_check::unpack_container(raw).unwrap_or_else(|_| raw.to_vec());
     if original.len() > MAX_CODE { return Err("size limit"); }
-    trust.verify(&original).map_err(|_| "signature verification failed")?;
+    // Keep the bounded reason (missing envelope, unsupported version, bad
+    // signature, etc.) rather than collapsing every case into a bad signature.
+    // This never logs the bytecode or accepts an unverified body.
+    trust.verify(&original).map_err(|e| e.reason())?;
     let normalized = rustudio_join::bytecode_format::normalize(&original, Some(203))
-        .map_err(|_| "bytecode format rejected")?;
+        .map_err(|e| e.reason())?;
     let metadata = &normalized.metadata;
     if !(metadata["bytecode_version"] == 13 || metadata["bytecode_version"] == 14)
         || metadata["type_version"] != 3 || metadata["trailer_bytes"] != 24
@@ -8424,8 +8427,8 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
                 None => {
                     let bytes = verified_live_script(&raw).map_err(|reason| {
                         static REJECTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-                        if REJECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
-                            log::warn!("Live: replicated bytecode rejected: {reason}");
+                        if REJECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                            log::warn!("Live: replicated bytecode rejected for {name} ({field}): {reason}");
                         }
                         rt_err(format!("{name}: replicated bytecode rejected ({reason})"))
                     })?;
@@ -9156,7 +9159,7 @@ mod tests {
         assert!(verified_live_script(unsigned).is_err());
         assert!(verified_live_script(&[]).is_err());
         assert!(verified_live_script(&vec![1; 128 * 1024 + 1]).is_err());
-        assert!(verified_live_script(&vec![1; 0x118]).is_err());
+        assert_eq!(verified_live_script(&vec![1; 0x118]).unwrap_err(), "unrecognized-signature-envelope");
     }
 
     #[test]

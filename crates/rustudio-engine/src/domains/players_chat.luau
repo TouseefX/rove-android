@@ -333,7 +333,14 @@ local function tcs_enabled()
 end
 
 local function ensure_ui()
-	if R.core_scripts_active and R.core_scripts_active() and tcs_enabled() then return nil end
+	if R.core_scripts_active and R.core_scripts_active() and tcs_enabled() then
+		-- The fallback can have been built before a live join starts the
+		-- CoreScripts. Merely returning nil leaves its ScreenGuis and hotkey
+		-- listener alive alongside Roblox's ExperienceChat.
+		if UI then UI.set_suppressed(true) end
+		return nil
+	end
+	if UI then UI.set_suppressed(false) end
 	if UI == nil and side() == "Client" and R.load_ui then
 		UI = R.load_ui({
 			get_bubble_settings = function() return bubble_settings end,
