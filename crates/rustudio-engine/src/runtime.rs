@@ -9632,12 +9632,24 @@ mod tests {
         security::with_main_identity(&rt.lua, security::CORE, || rt.lua.load(r#"
             local theme = game:GetService("SystemThemeService")
             assert(theme:isSystemThemeAvailable() == false)
+            for _, name in {"error", "light", "dark", "systemLight", "systemDark"} do
+                local item = Enum.SystemThemeValue[name]
+                assert(typeof(item) == "EnumItem" and item.Name == name)
+                theme:setTheme(item)
+            end
+            assert(theme:getSystemTheme() == Enum.SystemThemeValue.error)
+            assert(theme:getSystemThemeAsync() == Enum.SystemThemeValue.error)
+            assert(not pcall(function() theme:setTheme(Enum.Material.Plastic) end), "wrong enum must fail")
+            theme:setClassicThemeActive(true)
+            assert(not pcall(function() theme:setClassicThemeActive(nil) end), "classic theme needs a boolean")
             theme:setAppIcon("")
             theme:setAppIcon("alternate")
             assert(not pcall(function() theme:setAppIcon(nil) end), "icon name must be a string")
             theme_probe_service = theme
             theme_probe_method = theme.isSystemThemeAvailable
             theme_probe_icon = theme.setAppIcon
+            theme_probe_get = theme.getSystemTheme
+            theme_probe_set = theme.setTheme
             theme_probe_connection = theme.OnLuaThemeUpdated:Connect(function() error("no theme provider") end)
             theme_probe_connection:Disconnect()
         "#).exec()).unwrap();
@@ -9650,6 +9662,14 @@ mod tests {
             rt.lua.load("theme_probe_icon(theme_probe_service, 'alternate')").exec()
         });
         assert!(unprivileged_icon.is_err(), "icon method must remain RobloxScriptSecurity");
+        let unprivileged_theme = security::with_main_identity(&rt.lua, security::GAME, || {
+            rt.lua.load("return theme_probe_get(theme_probe_service)").eval::<Value>()
+        });
+        assert!(unprivileged_theme.is_err(), "theme getter must remain RobloxScriptSecurity");
+        let unprivileged_set = security::with_main_identity(&rt.lua, security::GAME, || {
+            rt.lua.load("theme_probe_set(theme_probe_service, Enum.SystemThemeValue.dark)").exec()
+        });
+        assert!(unprivileged_set.is_err(), "theme setter must remain RobloxScriptSecurity");
     }
 
     #[test]

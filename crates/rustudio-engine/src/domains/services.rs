@@ -63,6 +63,10 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetNotificationTypeList", "GuiService"),
     // No native system-theme bridge yet; let CoreScripts choose their fallback.
     ("isSystemThemeAvailable", "SystemThemeService"),
+    ("getSystemTheme", "SystemThemeService"),
+    ("getSystemThemeAsync", "SystemThemeService"),
+    ("setTheme", "SystemThemeService"),
+    ("setClassicThemeActive", "SystemThemeService"),
     ("setAppIcon", "SystemThemeService"),
     ("RegisterSetCore", "StarterGui"),
     ("RegisterGetCore", "StarterGui"),
@@ -913,6 +917,26 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         ("SystemThemeService", "isSystemThemeAvailable") => {
             security::check_method_identity(lua, owner, name)?;
             ok(Value::Boolean(false))
+        }
+        ("SystemThemeService", "getSystemTheme" | "getSystemThemeAsync") => {
+            security::check_method_identity(lua, owner, name)?;
+            // There is no native theme provider. Return the API's error enum,
+            // not a fabricated light/dark preference. The async fallback has
+            // no OS work to wait for and resolves immediately.
+            ok(enum_val(lua, "SystemThemeValue", 0)?)
+        }
+        ("SystemThemeService", "setTheme") => {
+            security::check_method_identity(lua, owner, name)?;
+            enum_arg(args, 1, "SystemThemeValue")?;
+            // Accepted for API compatibility, but no native theme is applied.
+            Ok(MultiValue::new())
+        }
+        ("SystemThemeService", "setClassicThemeActive") => {
+            security::check_method_identity(lua, owner, name)?;
+            if !matches!(arg(args, 1), Value::Boolean(_)) {
+                return Err(rt_err("Argument 1 must be a boolean"));
+            }
+            Ok(MultiValue::new())
         }
         ("SystemThemeService", "setAppIcon") => {
             security::check_method_identity(lua, owner, name)?;
