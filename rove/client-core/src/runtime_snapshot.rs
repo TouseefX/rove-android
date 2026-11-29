@@ -125,24 +125,26 @@ pub fn build_runtime_snapshot(
                 return Err(format!("world node {field} must be an object when present"));
             }
         }
+        // Keep missing names missing so the host can use the class's true
+        // constructor default (SpecialMesh, for example, defaults to Mesh).
         let name = match object.get("name") {
-            Some(Value::String(name)) => name.clone(),
+            Some(Value::String(name)) => Some(name.clone()),
             Some(_) => return Err("world node name must be a string when present".into()),
             None => match properties.and_then(|fields| fields.get("Name")) {
-                None => class_name.to_owned(),
-                Some(Value::String(name)) => name.clone(),
+                None => None,
+                Some(Value::String(name)) => Some(name.clone()),
                 Some(Value::Object(encoded))
                     if encoded.len() == 1 && encoded.contains_key("$bytes_hex") =>
                 {
                     let hex = encoded["$bytes_hex"]
                         .as_str()
                         .ok_or("encoded Name bytes must be hexadecimal text")?;
-                    decode_name_hex(hex)?
+                    Some(decode_name_hex(hex)?)
                 }
                 Some(_) => return Err("world Name property must be a string when present".into()),
             },
         };
-        if name.len() > 256 {
+        if name.as_ref().is_some_and(|name| name.len() > 256) {
             return Err("world node name exceeds 256 bytes".into());
         }
         node_classes.insert(id, class_name);
@@ -173,7 +175,9 @@ pub fn build_runtime_snapshot(
         // representation expected by the existing native host.
         if let Some(node) = node.as_object_mut() {
             node.remove("top_container_flags");
-            node.insert("name".into(), Value::String(name));
+            if let Some(name) = name {
+                node.insert("name".into(), Value::String(name));
+            }
         }
         nodes.push(node);
     }
@@ -1000,19 +1004,23 @@ mod tests {
             {"id":"p","class_name":"Player"},
             {"id":"n","class_name":"Player","properties":{"Health":null}},
             {"id":"v","class_name":"Player","properties":{"Name":"Actual","Health":null},
-             "origins":{"Health":"received"},"property_revisions":{"Health":3}}
+             "origins":{"Health":"received"},"property_revisions":{"Health":3}},
+            {"id":"mesh","class_name":"SpecialMesh","properties":{}},
+            {"id":"empty","class_name":"SpecialMesh","name":"","properties":{}}
         ]});
         let output =
             build_runtime_snapshot(&fixture_schema(), &raw, &RuntimeSnapshotMetadata::default())
                 .unwrap();
-        assert_eq!(output["nodes"][0]["name"], "Player");
+        assert!(output["nodes"][0].get("name").is_none());
         assert!(output["nodes"][0].get("properties").is_none());
-        assert_eq!(output["nodes"][1]["name"], "Player");
+        assert!(output["nodes"][1].get("name").is_none());
         assert_eq!(output["nodes"][1]["properties"]["Health"], Value::Null);
         assert_eq!(output["nodes"][2]["name"], "Actual");
         assert_eq!(output["nodes"][2]["properties"]["Health"], Value::Null);
         assert_eq!(output["nodes"][2]["origins"]["Health"], "received");
         assert_eq!(output["nodes"][2]["property_revisions"]["Health"], 3);
+        assert!(output["nodes"][3].get("name").is_none());
+        assert_eq!(output["nodes"][4]["name"], "");
         assert!(output.get("local_player").is_none());
         assert!(output.get("job_id").is_none());
         assert!(output.get("defaults").is_none());
@@ -1060,10 +1068,10 @@ mod tests {
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0]["id"], "1:42");
         assert_eq!(nodes[0]["class_name"], "Workspace");
-        assert_eq!(nodes[0]["name"], "Workspace");
+        assert!(nodes[0].get("name").is_none());
         assert_eq!(output["services"]["Workspace"], "1:42");
         for node in nodes {
-            for field in ["id", "class_name", "name"] {
+            for field in ["id", "class_name"] {
                 assert!(
                     node[field].as_str().is_some(),
                     "missing native field {field}"

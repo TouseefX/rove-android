@@ -1227,17 +1227,17 @@ mod tests {
             json!({"kind":"create","id":"custom","node":{"class_name":"SpecialMesh","parent":"ring","properties":{"Name":"Custom"}}}),
         ], &mut conv);
         let ws = doc.workspace().unwrap();
-        let vfx = doc.find_child(ws, "VFX").unwrap();
-        let ring = doc.find_child(vfx, "ring").unwrap();
+        let vfx = doc.find_named(ws, "VFX").unwrap();
+        let ring = doc.find_named(vfx, "ring").unwrap();
         let mesh = live.referent("mesh").unwrap();
-        assert_eq!(doc.find_child(ring, "Mesh"), Some(mesh));
+        assert_eq!(doc.find_named(ring, "Mesh"), Some(mesh));
         assert_eq!(doc.dom.get_by_ref(live.referent("empty").unwrap()).unwrap().name, "");
-        assert_eq!(doc.find_child(ring, "Custom"), live.referent("custom"));
+        assert_eq!(doc.find_named(ring, "Custom"), live.referent("custom"));
         live.apply(&mut doc, &[json!({"kind":"set","id":"mesh","fields":{"Name":"Renamed"}})], &mut conv);
-        assert_eq!(doc.find_child(ring, "Mesh"), None);
-        assert_eq!(doc.find_child(ring, "Renamed"), Some(mesh));
+        assert_eq!(doc.find_named(ring, "Mesh"), None);
+        assert_eq!(doc.find_named(ring, "Renamed"), Some(mesh));
         live.apply(&mut doc, &[json!({"kind":"set","id":"mesh","fields":{"Name":{"$bytes_hex":"4d657368"}}})], &mut conv);
-        assert_eq!(doc.find_child(ring, "Mesh"), Some(mesh));
+        assert_eq!(doc.find_named(ring, "Mesh"), Some(mesh));
     }
 
     #[test]
