@@ -2974,6 +2974,16 @@ impl RustudioApp {
             if ed.game.account.busy() || ed.game.assets.busy() {
                 ctx.request_repaint();
             }
+            // The start page returns before finish_frame and the regular
+            // Android IME finalization. Without this, egui-winit controls the
+            // keyboard instead of our input-connection bridge, and its focus
+            // interruptions can close it as soon as a field is tapped.
+            #[cfg(target_os = "android")]
+            {
+                self.android_text_end_frame(&ctx);
+                crate::android::clipboard::after_frame(&ctx);
+                self.text_menu.end_frame(&ctx);
+            }
             self.watchdog.complete();
             return;
         }
@@ -3231,13 +3241,7 @@ impl RustudioApp {
         // gets no IME output (src/android/keyboard.rs). Over the keyboard,
         // the text bar (src/android/text_bar.rs).
         #[cfg(target_os = "android")]
-        {
-            let textbox = self.ed.textbox_focused();
-            let want = crate::android::keyboard::wanted(&ctx, textbox);
-            crate::android::ime::end_frame(&ctx, textbox);
-            self.text_bar.end_frame(&ctx, &self.keyboard, want);
-            self.keyboard.end_frame(&ctx, textbox);
-        }
+        self.android_text_end_frame(&ctx);
         // The memory, as it grows (src/android/memory.rs).
         #[cfg(target_os = "android")]
         {
@@ -3268,6 +3272,18 @@ impl RustudioApp {
 }
 
 impl RustudioApp {
+    /// Finalize the input-connection mirror before deciding whether to show
+    /// the keyboard. Every interactive frame path, including the start page,
+    /// must do this exactly once and suppress egui-winit's own IME handling.
+    #[cfg(target_os = "android")]
+    fn android_text_end_frame(&mut self, ctx: &egui::Context) {
+        let textbox = self.ed.textbox_focused();
+        let want = crate::android::keyboard::wanted(ctx, textbox);
+        crate::android::ime::end_frame(ctx, textbox);
+        self.text_bar.end_frame(ctx, &self.keyboard, want);
+        self.keyboard.end_frame(ctx, textbox);
+    }
+
     /// The end of every frame, the editor's and the no-UI mode's: the
     /// harness (shots, input, --luau), control, --bench, and repaints.
     fn finish_frame(&mut self, ctx: &egui::Context, frame_start: Instant, dt: f32) {
@@ -3428,11 +3444,7 @@ impl RustudioApp {
         // The soft keyboard over a game's TextBox (the chat), as in `frame`.
         #[cfg(target_os = "android")]
         {
-            let textbox = self.ed.textbox_focused();
-            let want = crate::android::keyboard::wanted(ctx, textbox);
-            crate::android::ime::end_frame(ctx, textbox);
-            self.text_bar.end_frame(ctx, &self.keyboard, want);
-            self.keyboard.end_frame(ctx, textbox);
+            self.android_text_end_frame(ctx);
             let doing = match &self.ed.game.doc.path {
                 Some(p) => format!("playing {}", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
                 None => String::new(),

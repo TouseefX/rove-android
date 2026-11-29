@@ -1660,7 +1660,7 @@ impl Session {
         // The overlay's numbers, whether or not anything was applied: a second
         // in which the world did not change is not a stuck session, and the
         // only way to tell those apart is for the counters to keep moving.
-        if let Some(handoover) = &self.handover {
+        if let Some(handover) = &self.handover {
             handover.set_counters(self.overlay_counters());
             self.worker_timing.report_if_due(std::time::Instant::now());
         }
