@@ -1231,11 +1231,10 @@ impl Game {
                         })
                     };
                     let (s, p) = (img(shirt), img(pants));
-                    let r15_tex = r15.and_then(|look| {
-                        // Both images settled (loaded, or absent) first.
-                        if (shirt.is_some() && s.is_none()) || (pants.is_some() && p.is_none()) {
-                            return None;
-                        }
+                    // Composites are made once both images settled (loaded, or
+                    // absent): one made before is kept without the late image.
+                    let settled = !(shirt.is_some() && s.is_none()) && !(pants.is_some() && p.is_none());
+                    let r15_tex = r15.filter(|_| settled).and_then(|look| {
                         let key = format!("r15|{shirt:?}|{pants:?}|{}", look.key());
                         if let Some(i) = textures.composite_index(&key) {
                             return Some(i);
@@ -1255,6 +1254,7 @@ impl Game {
                     let tex = if r15.is_some() { r15_tex } else { match role.layer {
                         ClothingLayer::Shirt => s.as_ref().map(|t| t.index),
                         ClothingLayer::Pants => p.as_ref().map(|t| t.index),
+                        ClothingLayer::Torso if !settled => None,
                         ClothingLayer::Torso => {
                             let key = format!("torso|{shirt:?}|{pants:?}");
                             let made = textures.composite_index(&key);
