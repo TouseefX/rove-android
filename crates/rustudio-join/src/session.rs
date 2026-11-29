@@ -492,7 +492,7 @@ impl Session {
     /// is what a join's globals packet fills with the place's roots.
     pub fn new() -> Self {
         // Match rove's experimental opt-in semantics: presence enables it.
-        Self::with_focus_enabled(std::env::var_os("ROVE_SEND_FOCUS").is_some())
+        Self::with_focus_enabled(true)
     }
 
     /// Construct a session with an explicit focus policy. Useful for controlled
@@ -945,18 +945,16 @@ impl Session {
             })
     }
 
-    /// **Where we are, for the server's streamer.** Focus is experimental and
-    /// requires `ROVE_SEND_FOCUS` and a received region. Disabling it may limit
-    /// streaming in some places.
+    /// **Where we are, for the server's streamer.** Focus is enabled by default,
+    /// but only sent after a region confirms the server uses streaming.
     ///
     /// Sent when the position has moved meaningfully since the last one, not
     /// every frame: a focus packet names a radius, and re-sending the same
     /// region is asking for parts that already arrived. `force` sends once
     /// regardless, for the first frame after the character binds.
     pub fn request_focus(&mut self, position: [f32; 3], force: bool) -> bool {
-        // Keep focus experimental while investigating server silence. This
-        // single queueing gate covers region, editor, and refresh requests; it
-        // does not gate the separately prepared streaming-ready acknowledgment.
+        // This gate covers region, editor, and refresh requests and does not
+        // gate the separately prepared streaming-ready acknowledgment.
         if !self.focus_enabled || !self.streamer_seen {
             self.focus_position = Some(position);
             return false;
@@ -1179,7 +1177,7 @@ impl Session {
             (center[index].as_f64().unwrap_or(0.0) * 64.0 + 32.0) as f32
         };
         // All focus requests, including this region and later keep-alives,
-        // go through the same opt-in and region gate in request_focus.
+        // go through the same policy and region gate in request_focus.
         self.streamer_seen = true;
         self.request_focus(
             [to_stud(0), to_stud(1), to_stud(2)],
@@ -2226,7 +2224,7 @@ pub async fn run(
     };
     let mut sync = TimeSyncProbe::default();
     sync.start(&clock).map_err(|_| "the time-sync probe could not be started")?;
-    log::info!("session: wire clock initialized, clock channels 6/1, 6/2, 6/3 announced; experimental focus enabled={}", session.focus_enabled);
+    log::info!("session: wire clock initialized, clock channels 6/1, 6/2, 6/3 announced; streaming focus enabled={}", session.focus_enabled);
 
     // The five login packets, in the order the server reads them.
     let packets = login_packets(issued).map_err(|_| "login packets could not be encoded")?;

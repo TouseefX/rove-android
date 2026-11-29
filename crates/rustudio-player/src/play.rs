@@ -51,7 +51,7 @@ mod npc;
 /// an absent owner is not permission to simulate or send a physics frame.
 fn live_root_is_owned(doc: &Document, part: Ref, root: Ref) -> bool {
     doc.exists(part) && doc.exists(root)
-        && (rustudio_core::doc::Owner { self_peer: doc.self_peer }).owns(doc, part, root)
+        && doc.owner().is_none_or(|owner| owner.owns(doc, part, root))
 }
 
 /// The pre-created local Terrain is not evidence of the server's owner. Only
@@ -250,6 +250,37 @@ mod live_ownership_tests {
         let local_assembly_root = doc.dom.insert(workspace, InstanceBuilder::new("Part"));
         assert!(!live_root_is_owned(&doc, root, local_assembly_root),
             "a local assembly root does not make a replicated character local");
+    }
+
+    #[test]
+    fn terrain_owner_infers_only_the_authoritative_local_character() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let terrain = doc.find_child(ws, "Terrain").unwrap();
+        doc.replicated_peer.insert(terrain, 1);
+        doc.set_prop_live(terrain, ustr("NetworkOwnerV3"), Variant::Int64(2));
+        doc.self_peer = Some(1914);
+        let players = doc.find_child(doc.dom.root_ref(), "Players").unwrap();
+        let player = doc.dom.insert(players, InstanceBuilder::new("Player"));
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model"));
+        let part = doc.dom.insert(model, InstanceBuilder::new("Part").with_name("HumanoidRootPart"));
+        let other = doc.dom.insert(ws, InstanceBuilder::new("Part"));
+        for r in [part, other] {
+            doc.replicated_peer.insert(r, 1);
+            doc.set_prop_live(r, ustr("NetworkOwnerV3"), Variant::Int64(1));
+        }
+        doc.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        assert!(!live_root_is_owned(&doc, part, part), "no Character ref, no inference");
+        doc.set_prop_live(player, ustr("Character"), Variant::Ref(model));
+        assert!(live_root_is_owned(&doc, part, part), "local character owner differs from Terrain");
+        assert!(!live_root_is_owned(&doc, other, other), "same non-server owner does not claim arbitrary parts");
+        doc.set_prop_live(part, ustr("NetworkOwnerV3"), Variant::Int64(2));
+        assert!(!live_root_is_owned(&doc, part, part), "server owns the character");
+        doc.set_prop_live(part, ustr("NetworkOwnerV3"), Variant::Int64(-1));
+        assert!(!live_root_is_owned(&doc, part, part), "unknown owner is not a grant");
+        doc.set_prop_live(part, ustr("NetworkOwnerV3"), Variant::Int64(1));
+        doc.replicated_peer.remove(&terrain);
+        assert!(!live_root_is_owned(&doc, part, part), "unreplicated Terrain is not evidence");
     }
 
     #[test]
@@ -3186,6 +3217,10 @@ impl Game {
             return;
         }
         if let Some(s) = self.play.as_mut() {
+            // In a real join this is the replicated client-side Player, not a
+            // Play Solo server-side player. Character binding and the live
+            // signal bridge both use this ref.
+            s.player = player_ref.expect("successful bind has a Player");
             s.live_templates = live_templates;
         }
         self.sync_view_size();

@@ -1,21 +1,21 @@
-//! Focus is experimental: only opt-in sessions with a received region queue it.
+//! Focus is enabled by default, but only sessions with a received region queue it.
 //! These tests use explicit policies rather than racing on process environment.
 
 use rustudio_join::session::{Outbound, Session, REPLICATION_APPLICATION, REPLICATION_CHANNEL};
 
 #[test]
-fn unset_environment_disables_focus_by_default() {
+fn focus_is_enabled_by_default_without_environment() {
     // Isolate the environment from the rest of the parallel test process.
     const CHILD: &str = "ROVE_FOCUS_DEFAULT_TEST_CHILD";
     if std::env::var_os(CHILD).is_some() {
         assert!(std::env::var_os("ROVE_SEND_FOCUS").is_none());
         let mut session = Session::new();
         session.note_regions_for_test(&[serde_json::json!({"coordinate": [0, 0, 0]})]);
-        assert_eq!(session.focus_sent, 0);
-        assert!(session.outbound.is_empty());
+        assert_eq!(session.focus_sent, 1);
+        assert_eq!(session.outbound.len(), 1);
     } else {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "unset_environment_disables_focus_by_default"])
+            .args(["--exact", "focus_is_enabled_by_default_without_environment"])
             .env(CHILD, "1")
             .env_remove("ROVE_SEND_FOCUS")
             .status()

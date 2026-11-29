@@ -243,6 +243,10 @@ pub struct Owner {
     /// until the join's globals have arrived, and until then nothing that came
     /// from the server is simulated here (ownership needs the id to say "ours").
     pub self_peer: Option<u64>,
+    /// Assembly root of the authoritative LocalPlayer.Character, if known.
+    pub local_character_root: Option<Ref>,
+    /// Terrain's received server-local owner id, not a replication scope.
+    pub server_owner: Option<u64>,
 }
 
 impl Owner {
@@ -253,9 +257,15 @@ impl Owner {
         if !doc.replicated_peer.contains_key(&r) && !doc.replicated_peer.contains_key(&root) {
             return true;
         }
-        // Rule 3: the server handed the assembly to us.
-        let Some(me) = self.self_peer else { return false };
-        peer_of(doc.prop(root, "NetworkOwnerV3")) == Some(me)
+        let Some(owner) = peer_of(doc.prop(root, "NetworkOwnerV3")) else { return false };
+        if self.server_owner == Some(owner) { return false; }
+        // Rove's Terrain comparison uses session-local owner ids, not instance
+        // scopes. Apply that inference only to the authoritative LocalPlayer's
+        // character root, never to arbitrary other players' assemblies.
+        if self.local_character_root == Some(root) && self.server_owner.is_some() {
+            return true;
+        }
+        self.self_peer == Some(owner)
     }
 }
 
@@ -1591,7 +1601,33 @@ impl Document {
         if self.replicated_peer.is_empty() {
             return None;
         }
-        Some(Owner { self_peer: self.self_peer })
+        let server_owner = self.workspace()
+            .and_then(|ws| self.find_child(ws, "Terrain"))
+            .filter(|terrain| self.replicated_peer.contains_key(terrain))
+            .and_then(|terrain| peer_of(self.prop(terrain, "NetworkOwnerV3")));
+        let local_character_root = self.find_child(self.dom.root_ref(), "Players")
+            .and_then(|players| match self.prop(players, "LocalPlayer") {
+                Some(Variant::Ref(player)) if self.exists(player) => Some(player),
+                _ => None,
+            })
+            .and_then(|player| match self.prop(player, "Character") {
+                Some(Variant::Ref(character)) if self.exists(character) => Some(character),
+                _ => None,
+            })
+            .and_then(|character| {
+                let humanoid = self.dom.descendants_of(character).find(|i| i.class == "Humanoid").map(|i| i.referent());
+                let root = humanoid.and_then(|h| match self.prop(h, "RootPart") {
+                    Some(Variant::Ref(r)) if self.exists(r) && self.is_ancestor(character, r) => Some(r),
+                    _ => None,
+                }).or_else(|| self.find_named(character, "HumanoidRootPart"))
+                  .or_else(|| self.find_named(character, "Torso"))?;
+                let assembly = match self.prop(root, "AssemblyRootPart") {
+                    Some(Variant::Ref(r)) if self.exists(r) && self.is_ancestor(character, r) => r,
+                    _ => root,
+                };
+                self.replicated_peer.contains_key(&assembly).then_some(assembly)
+            });
+        Some(Owner { self_peer: self.self_peer, local_character_root, server_owner })
     }
 
     /// Whether physics should integrate `r` (with `root` its assembly root):
