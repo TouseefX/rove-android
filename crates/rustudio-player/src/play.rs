@@ -6059,6 +6059,15 @@ impl Game {
         let remotes_after_adopt = !phase.server_out.2.is_empty()
             || self.play.as_ref().is_some_and(|s| s.character_client_pending.is_some());
         let sc = rustudio_core::bench::scope("p6_client_lua");
+        // Separately sample this thread's CPU time: the wall scope can also
+        // include preemption and waits. These counters follow the gameplay
+        // worker's normal scope handover to the display thread.
+        let client_sample = if mode == RunMode::Client && self.frame_no % 16 == 0 {
+            let cpu = rustudio_core::bench::thread_cpu_ms();
+            (cpu.is_finite() && cpu > 0.0).then(|| (std::time::Instant::now(), cpu))
+        } else {
+            None
+        };
         // **`RunMode::Client` too.** This whole block — CoreScripts' frame,
         // PlayerModule, RenderStepped / Heartbeat / Stepped, UserInputService,
         // GuiService, touch, and the place's own LocalScripts — was Play Solo's
@@ -6844,6 +6853,13 @@ impl Game {
             }
         }
         drop(sc);
+        if let Some((wall, cpu)) = client_sample {
+            let cpu_end = rustudio_core::bench::thread_cpu_ms();
+            if cpu_end.is_finite() && cpu_end >= cpu {
+                rustudio_core::bench::add("p6_client_sample_cpu", cpu_end - cpu, 1);
+                rustudio_core::bench::add("p6_client_sample_wall", wall.elapsed().as_secs_f64() * 1000.0, 1);
+            }
+        }
 
         self.collect_garbage(dt, host);
 

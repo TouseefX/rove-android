@@ -293,6 +293,7 @@ struct LiveFrameTiming {
     slow: u32,
     worst: Duration,
     sections: Option<Vec<(&'static str, f64)>>,
+    client_sample: Option<(f64, u64, f64)>,
     batch_count: u64,
     batch_age: Duration,
     batch_age_max: Duration,
@@ -582,11 +583,17 @@ impl Editor {
                 "p2_character", "p3_physics_step", "p6_client_lua", "p6a_prep", "p6b_lua",
                 "p6b_rt_step", "rt_domains_step", "rt_dispatch1", "rt_timers", "rt_dispatch2",
                 "dstep_anim", "dstep_world", "dstep_gui_input", "dstep_media", "dstep_services",
-                "p6c_requests", "scene_sync", "gui_draw", "viewport", "vp_render",
+                "p6c_requests", "p6d_client_joints", "p6e_client_physics",
+                "scene_sync", "gui_draw", "viewport", "vp_render",
             ];
             let timing = &mut self.join_win.live_frame_timing;
             if timing.sections.is_none() {
                 timing.sections = Some(SECTIONS.iter().map(|&name| (name, rustudio_core::bench::section_total(name).0)).collect());
+            }
+            let (cpu, samples) = rustudio_core::bench::section_total("p6_client_sample_cpu");
+            let wall = rustudio_core::bench::section_total("p6_client_sample_wall").0;
+            if timing.client_sample.is_none() {
+                timing.client_sample = Some((cpu, samples, wall));
             }
             if let Some((fps, worst_ms, slow, frames)) = timing.observe(Instant::now()) {
                 log::info!("Live: frame pacing: {fps:.1} frames/s, worst gap {worst_ms:.1} ms, {slow} gaps over 50 ms (10 s window)");
@@ -597,6 +604,13 @@ impl Editor {
                     timing.batch_count = 0;
                     timing.batch_age = Duration::ZERO;
                     timing.batch_age_max = Duration::ZERO;
+                }
+                if let Some((old_cpu, old_samples, old_wall)) = timing.client_sample.replace((cpu, samples, wall)) {
+                    if samples > old_samples && cpu >= old_cpu && wall >= old_wall {
+                        let n = samples - old_samples;
+                        log::info!("Live: sampled client update: {} frames, mean wall {:.1}ms, thread CPU {:.1}ms (1 in 16; not GPU)",
+                            n, (wall - old_wall) / n as f64, (cpu - old_cpu) / n as f64);
+                    }
                 }
                 if std::env::var_os("RUSTUDIO_BENCH_INSTR").is_none() {
                     let previous = timing.sections.take().unwrap_or_default();

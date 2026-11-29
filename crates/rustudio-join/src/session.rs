@@ -230,6 +230,13 @@ struct WorkerTiming {
     start: std::time::Instant,
     decode: std::time::Duration,
     decode_max: std::time::Duration,
+    sampled_decode_wall: std::time::Duration,
+    sampled_decode_cpu_ms: f64,
+    sampled_decode_count: u64,
+    reliable_age: std::time::Duration,
+    reliable_age_max: std::time::Duration,
+    reliable_count: u64,
+    reliable_backlog_max: usize,
     normalize: std::time::Duration,
     apply: std::time::Duration,
     packets: u64,
@@ -240,18 +247,52 @@ struct WorkerTiming {
 impl WorkerTiming {
     fn new() -> Self {
         Self { start: std::time::Instant::now(), decode: Default::default(), decode_max: Default::default(),
+            sampled_decode_wall: Default::default(), sampled_decode_cpu_ms: 0.0, sampled_decode_count: 0,
+            reliable_age: Default::default(), reliable_age_max: Default::default(), reliable_count: 0, reliable_backlog_max: 0,
             normalize: Default::default(), apply: Default::default(), packets: 0, rows: 0, actions: 0 }
     }
-    fn decode(&mut self, duration: std::time::Duration) {
+    // Sample one in sixteen ingests rather than two thread-clock syscalls per
+    // packet. The interval has no await, so both readings are on this thread.
+    fn decode_cpu_start(&self) -> Option<f64> {
+        if self.packets % 16 != 0 { return None; }
+        let cpu = rustudio_core::bench::thread_cpu_ms();
+        (cpu.is_finite() && cpu > 0.0).then_some(cpu)
+    }
+    fn decode(&mut self, duration: std::time::Duration, cpu_start: Option<f64>) {
         self.decode += duration;
         self.decode_max = self.decode_max.max(duration);
         self.packets += 1;
+        if let Some(start) = cpu_start {
+            let end = rustudio_core::bench::thread_cpu_ms();
+            if end.is_finite() && end >= start {
+                self.sampled_decode_count += 1;
+                self.sampled_decode_cpu_ms += end - start;
+                self.sampled_decode_wall += duration;
+            }
+        }
+    }
+    #[cfg(feature = "transport")]
+    fn reliable_received(&mut self, read_at: std::time::Instant, backlog: usize) {
+        let age = read_at.elapsed();
+        self.reliable_count += 1;
+        self.reliable_age += age;
+        self.reliable_age_max = self.reliable_age_max.max(age);
+        self.reliable_backlog_max = self.reliable_backlog_max.max(backlog);
     }
     fn report_if_due(&mut self, now: std::time::Instant) {
         if now.saturating_duration_since(self.start) < std::time::Duration::from_secs(10) { return; }
         let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
         log::info!("session: worker 10s wall: packets={} rows={} actions={} decode+commit={:.1}ms (max {:.1}ms/packet) normalize={:.1}ms worker-apply={:.1}ms; excludes editor and GPU",
             self.packets, self.rows, self.actions, ms(self.decode), ms(self.decode_max), ms(self.normalize), ms(self.apply));
+        if self.sampled_decode_count > 0 {
+            log::info!("session: sampled decode+commit: {} packets, wall {:.1}ms, thread CPU {:.1}ms (1 in 16; not total)",
+                self.sampled_decode_count, ms(self.sampled_decode_wall), self.sampled_decode_cpu_ms);
+        }
+        if self.reliable_count > 0 {
+            log::info!("session: reliable reader-to-feed: {} packets, mean {:.1}ms, max {:.1}ms, max queued {}; excludes time before stream read and datagrams",
+                self.reliable_count, ms(self.reliable_age) / self.reliable_count as f64,
+                ms(self.reliable_age_max), self.reliable_backlog_max);
+        }
         *self = Self { start: now, ..Self::new() };
     }
 }
@@ -1529,9 +1570,10 @@ impl Session {
         // not in the drain because by then the commit has moved the view past
         // the record's own sequence.)
         self.pre_view = self.core.world_view();
+        let cpu_start = self.worker_timing.decode_cpu_start();
         let started = std::time::Instant::now();
         let result = self.core.ingest_instance_state(payload);
-        self.worker_timing.decode(started.elapsed());
+        self.worker_timing.decode(started.elapsed(), cpu_start);
         // Rejections inside the ISR receiver return Ok(None), not an ingest
         // error. Without these counters a log can say "0 refused" while every
         // movement packet was rejected by the PV decoder.
@@ -1619,9 +1661,10 @@ impl Session {
     fn feed_inner_on(&mut self, _application: u8, _channel: u32, payload: &[u8]) -> bool {
         self.ingested.packets += 1;
         self.pre_view = self.core.world_view();
+        let cpu_start = self.worker_timing.decode_cpu_start();
         let started = std::time::Instant::now();
         let result = self.core.ingest(payload);
-        self.worker_timing.decode(started.elapsed());
+        self.worker_timing.decode(started.elapsed(), cpu_start);
         match result {
             Ok(outcome) => {
                 match outcome {
@@ -2452,7 +2495,7 @@ pub async fn run(
     } else {
         Some(std::time::Instant::now() + std::time::Duration::from_secs(seconds))
     };
-    let (packets_tx, mut packets_rx) = tokio::sync::mpsc::channel::<(u8, u32, Vec<u8>)>(READER_QUEUE);
+    let (packets_tx, mut packets_rx) = tokio::sync::mpsc::channel::<(u8, u32, Vec<u8>, std::time::Instant)>(READER_QUEUE);
     let mut readers = tokio::task::JoinSet::new();
     let mut fed = 0usize;
     // Why the loop stopped; `None` means the peer finished every stream.
@@ -2541,7 +2584,7 @@ pub async fn run(
                         let read = receiver.next().await;
                         match read {
                             Ok(Some(payload)) => {
-                                if packets.send((application, channel, payload)).await.is_err() {
+                                if packets.send((application, channel, payload, std::time::Instant::now())).await.is_err() {
                                     break;
                                 }
                             }
@@ -2560,10 +2603,11 @@ pub async fn run(
             // it to the world before the next packet is read, so the counters
             // and the document both move while the streams are open.
             packet = packets_rx.recv() => {
-                let Some((application, channel, payload)) = packet else {
+                let Some((application, channel, payload, read_at)) = packet else {
                     end = Some("every stream reader finished");
                     break;
                 };
+                session.worker_timing.reliable_received(read_at, packets_rx.len());
                 // An `0xe3` on application 4 is the extended packet family: once
                 // one is seen the legacy statistics are not this session's to
                 // report, and its ping replies stop carrying them.
@@ -2764,7 +2808,8 @@ pub async fn run(
     // normal case, not an error, and it is what stalled a join past its own
     // deadline before. Take what is already queued, then abort the readers.
     drop(packets_tx);
-    while let Ok((application, channel, payload)) = packets_rx.try_recv() {
+    while let Ok((application, channel, payload, read_at)) = packets_rx.try_recv() {
+        session.worker_timing.reliable_received(read_at, packets_rx.len());
         session.feed_on(application, channel, &payload);
     }
     readers.abort_all();
@@ -3393,4 +3438,33 @@ fn empty_world_view() -> rove_client_core::world::WorldView {
     }))
     .expect("the built-in empty world snapshot is valid")
     .view()
+}
+
+#[cfg(test)]
+mod worker_timing_tests {
+    use super::WorkerTiming;
+    use std::time::Duration;
+
+    #[test]
+    fn unsampled_ingests_keep_wall_totals_without_claiming_cpu() {
+        let mut timing = WorkerTiming::new();
+        timing.decode(Duration::from_millis(4), None);
+        timing.decode(Duration::from_millis(9), None);
+        assert_eq!(timing.packets, 2);
+        assert_eq!(timing.decode, Duration::from_millis(13));
+        assert_eq!(timing.decode_max, Duration::from_millis(9));
+        assert_eq!(timing.sampled_decode_count, 0);
+    }
+
+    #[cfg(feature = "transport")]
+    #[test]
+    fn reliable_reader_backlog_and_age_are_recorded() {
+        let mut timing = WorkerTiming::new();
+        let now = std::time::Instant::now();
+        timing.reliable_received(now, 7);
+        timing.reliable_received(now, 2);
+        assert_eq!(timing.reliable_count, 2);
+        assert_eq!(timing.reliable_backlog_max, 7);
+        assert!(timing.reliable_age >= timing.reliable_age_max);
+    }
 }
