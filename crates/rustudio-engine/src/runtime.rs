@@ -8329,10 +8329,14 @@ fn thread_label(lua: &Lua, th: &Thread) -> String {
     "(resume) ?".to_string()
 }
 
-/// `resume`, timed per thread while a bench runs.
+/// `resume`, timed per thread while a bench runs. A new thread is labelled
+/// before it runs: once resumed it may have finished, and a finished
+/// thread's stack names nothing ("(resume) ?": the Lua run after a wait).
 fn resume_thread_timed(lua: &Lua, th: &Thread, args: Vec<Value>) {
     if rustudio_core::bench::lua_prof_on() && th.status() == ThreadStatus::Resumable {
-        rustudio_core::bench::lua_timed(th.to_pointer() as usize, || thread_label(lua, th), || resume(lua, th, args))
+        let key = th.to_pointer() as usize;
+        let pre = (!rustudio_core::bench::lua_seen(key)).then(|| thread_label(lua, th));
+        rustudio_core::bench::lua_timed(key, || pre.filter(|l| l != "(resume) ?").unwrap_or_else(|| thread_label(lua, th)), || resume(lua, th, args))
     } else {
         resume(lua, th, args)
     }
