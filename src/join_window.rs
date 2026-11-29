@@ -293,9 +293,19 @@ struct LiveFrameTiming {
     slow: u32,
     worst: Duration,
     sections: Option<Vec<(&'static str, f64)>>,
+    batch_count: u64,
+    batch_age: Duration,
+    batch_age_max: Duration,
 }
 
 impl LiveFrameTiming {
+    fn observe_batch(&mut self, published: Instant, applied: Instant) {
+        let age = applied.saturating_duration_since(published);
+        self.batch_count += 1;
+        self.batch_age += age;
+        self.batch_age_max = self.batch_age_max.max(age);
+    }
+
     fn observe(&mut self, now: Instant) -> Option<(f64, f64, u32, u32)> {
         let Some(previous) = self.previous.replace(now) else {
             self.start = Some(now);
@@ -574,6 +584,14 @@ impl Editor {
             }
             if let Some((fps, worst_ms, slow, frames)) = timing.observe(Instant::now()) {
                 log::info!("Live: frame pacing: {fps:.1} frames/s, worst gap {worst_ms:.1} ms, {slow} gaps over 50 ms (10 s window)");
+                if timing.batch_count != 0 {
+                    log::info!("Live: worker-to-editor queue: {} batches, mean {:.1} ms, max {:.1} ms (not network latency)",
+                        timing.batch_count, timing.batch_age.as_secs_f64() * 1000.0 / timing.batch_count as f64,
+                        timing.batch_age_max.as_secs_f64() * 1000.0);
+                    timing.batch_count = 0;
+                    timing.batch_age = Duration::ZERO;
+                    timing.batch_age_max = Duration::ZERO;
+                }
                 if std::env::var_os("RUSTUDIO_BENCH_INSTR").is_none() {
                     let previous = timing.sections.take().unwrap_or_default();
                     let mut now = Vec::with_capacity(SECTIONS.len());
@@ -669,6 +687,9 @@ impl Editor {
         let apply_started = Instant::now();
         let mut initial_marker = false;
         for batch in batches {
+            if let Some(published) = batch.published_at {
+                self.join_win.live_frame_timing.observe_batch(published, Instant::now());
+            }
             had_actions |= !batch.actions.is_empty();
             written += crate::live_remote::apply_ordered(
                 &mut self.game, &mut live_local, &mut converter,
@@ -2432,6 +2453,11 @@ mod live_handover_tests {
         let start = Instant::now();
         let mut timing = super::LiveFrameTiming::default();
         assert!(timing.observe(start).is_none());
+        timing.observe_batch(start, start + Duration::from_millis(25));
+        timing.observe_batch(start, start + Duration::from_millis(40));
+        assert_eq!(timing.batch_count, 2);
+        assert_eq!(timing.batch_age, Duration::from_millis(65));
+        assert_eq!(timing.batch_age_max, Duration::from_millis(40));
         for i in 1..500 {
             assert!(timing.observe(start + Duration::from_millis(i * 20)).is_none());
         }

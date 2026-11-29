@@ -213,7 +213,9 @@ pub struct Live {
     /// evidence that properties *are* replicating: a report with `Part.CFrame
     /// ×1900` in it is a world being updated, and the same report without one
     /// is a world that arrived and stopped.
-    written_properties: std::collections::BTreeMap<String, usize>,
+    // Split keys let the hot update path look up borrowed strings. The old
+    // `format!("Class.Property")` allocated for every replicated property.
+    written_properties: std::collections::BTreeMap<String, std::collections::BTreeMap<String, usize>>,
     /// `$ref` targets that were not in the world when the property arrived and
     /// were dropped: a dangling reference, which is how a Model loses its
     /// PrimaryPart. Only a reference that *cannot* be kept is counted here —
@@ -357,13 +359,24 @@ impl Live {
     /// arriving at all" is answered by `Part.CFrame ×1900` being here, and by
     /// nothing else in the report.
     pub fn written_properties(&self) -> Vec<(String, usize)> {
-        let mut out: Vec<(String, usize)> = self
-            .written_properties
-            .iter()
-            .map(|(name, count)| (name.clone(), *count))
+        let mut out: Vec<(String, usize)> = self.written_properties.iter()
+            .flat_map(|(class, properties)| properties.iter()
+                .map(move |(property, count)| (format!("{class}.{property}"), *count)))
             .collect();
         out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         out
+    }
+
+    fn count_written(&mut self, class: &str, property: &str) {
+        if let Some(properties) = self.written_properties.get_mut(class) {
+            if let Some(count) = properties.get_mut(property) {
+                *count += 1;
+                return;
+            }
+            properties.insert(property.to_owned(), 1);
+        } else {
+            self.written_properties.insert(class.to_owned(), std::collections::BTreeMap::from([(property.to_owned(), 1)]));
+        }
     }
 
     /// Refusals by class, most-frequent first: "is this one property, or all of
@@ -608,10 +621,7 @@ impl Live {
                     // `Part.CFrame 0`, which reads as "the frames never
                     // arrived" when in fact every one did. That is the number
                     // the M3 report is read for.
-                    *self
-                        .written_properties
-                        .entry(format!("{class}.{property}"))
-                        .or_default() += 1;
+                    self.count_written(class, &property);
                 }
             }
             for key in bound_marks {
@@ -658,7 +668,9 @@ impl Live {
             }
             // A newer write supersedes any old unresolved reference, including
             // null and references to a different target.
-            self.pending_refs.remove(&(id.to_string(), property.to_string()));
+            if !self.pending_refs.is_empty() {
+                self.pending_refs.remove(&(id.to_string(), property.to_string()));
+            }
             let physics = action.get("_physics_fields").and_then(J::as_array)
                 .is_some_and(|names| names.iter().any(|n| n.as_str() == Some(property.as_str())));
             if property == "Name" {
@@ -698,10 +710,7 @@ impl Live {
                                 stats.changes.push(LiveChange::Health { instance: r, old_bits: old.to_bits(), new_bits: new.to_bits() });
                             }
                         }
-                        *self
-                            .written_properties
-                            .entry(format!("{class}.{property}"))
-                            .or_default() += 1;
+                        self.count_written(&class, property);
                     }
                     // The mark is what tells the scene, the physics and the
                     // Properties panel that this instance changed. Without it a
@@ -730,10 +739,7 @@ impl Live {
                             // A late resolution of something held earlier is a
                             // property written now, and the report's positive
                             // count should say so.
-                            *self
-                                .written_properties
-                                .entry(format!("{class}.{property}"))
-                                .or_default() += 1;
+                            self.count_written(&class, property);
                         }
                         doc.mark_prop(r, key);
                     }
@@ -1063,10 +1069,7 @@ impl Live {
                     .get_by_ref(owner_ref)
                     .map(|i| i.class.to_string())
                     .unwrap_or_else(|| "Instance".to_string());
-                *self
-                    .written_properties
-                    .entry(format!("{class}.{property}"))
-                    .or_default() += 1;
+                self.count_written(&class, &property);
                 stats.properties += 1;
                 self.refs_bound += 1;
             }
@@ -1655,6 +1658,20 @@ mod tests {
             written.iter().any(|(name, count)| name == "Part.CFrame" && *count == 1),
             "the write is attributed to Part.CFrame: {written:?}"
         );
+    }
+
+    #[test]
+    fn property_counts_still_accumulate_and_sort_by_frequency() {
+        let (_, mut live) = empty_world();
+        live.count_written("Part", "CFrame");
+        live.count_written("MeshPart", "CFrame");
+        live.count_written("Part", "CFrame");
+        live.count_written("Part", "Velocity");
+        assert_eq!(live.written_properties(), vec![
+            ("Part.CFrame".to_owned(), 2),
+            ("MeshPart.CFrame".to_owned(), 1),
+            ("Part.Velocity".to_owned(), 1),
+        ]);
     }
 
     /// A create whose `CFrame` is the *compact* wire form — a basis selector,

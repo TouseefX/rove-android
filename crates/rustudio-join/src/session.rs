@@ -224,12 +224,45 @@ impl Outbound {
     }
 }
 
+/// Content-free wall timings on the network worker. Decode includes rove's
+/// transactional world commit, not just parsing; stages are not CPU time.
+struct WorkerTiming {
+    start: std::time::Instant,
+    decode: std::time::Duration,
+    decode_max: std::time::Duration,
+    normalize: std::time::Duration,
+    apply: std::time::Duration,
+    packets: u64,
+    rows: u64,
+    actions: u64,
+}
+
+impl WorkerTiming {
+    fn new() -> Self {
+        Self { start: std::time::Instant::now(), decode: Default::default(), decode_max: Default::default(),
+            normalize: Default::default(), apply: Default::default(), packets: 0, rows: 0, actions: 0 }
+    }
+    fn decode(&mut self, duration: std::time::Duration) {
+        self.decode += duration;
+        self.decode_max = self.decode_max.max(duration);
+        self.packets += 1;
+    }
+    fn report_if_due(&mut self, now: std::time::Instant) {
+        if now.saturating_duration_since(self.start) < std::time::Duration::from_secs(10) { return; }
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+        log::info!("session: worker 10s wall: packets={} rows={} actions={} decode+commit={:.1}ms (max {:.1}ms/packet) normalize={:.1}ms worker-apply={:.1}ms; excludes editor and GPU",
+            self.packets, self.rows, self.actions, ms(self.decode), ms(self.decode_max), ms(self.normalize), ms(self.apply));
+        *self = Self { start: now, ..Self::new() };
+    }
+}
+
 /// The decoder, the journal reader and the bridge, together.
 ///
 /// Created once per session and fed for its whole life. The journal is read
 /// with a cursor rather than drained, so an acknowledgement can be added later
 /// without changing this shape.
 pub struct Session {
+    worker_timing: WorkerTiming,
     core: SessionCore,
     document: Document,
     /// rustudio's bridge: rove's journal actions become `Document` instances.
@@ -513,6 +546,7 @@ impl Session {
             .expect("a session with sane limits");
         let reader = core.retain(0).expect("a journal reader");
         Self {
+            worker_timing: WorkerTiming::new(),
             core,
             document: Document::empty(),
             live: Live::new(),
@@ -1495,7 +1529,9 @@ impl Session {
         // not in the drain because by then the commit has moved the view past
         // the record's own sequence.)
         self.pre_view = self.core.world_view();
+        let started = std::time::Instant::now();
         let result = self.core.ingest_instance_state(payload);
+        self.worker_timing.decode(started.elapsed());
         // Rejections inside the ISR receiver return Ok(None), not an ingest
         // error. Without these counters a log can say "0 refused" while every
         // movement packet was rejected by the PV decoder.
@@ -1583,7 +1619,10 @@ impl Session {
     fn feed_inner_on(&mut self, _application: u8, _channel: u32, payload: &[u8]) -> bool {
         self.ingested.packets += 1;
         self.pre_view = self.core.world_view();
-        match self.core.ingest(payload) {
+        let started = std::time::Instant::now();
+        let result = self.core.ingest(payload);
+        self.worker_timing.decode(started.elapsed());
+        match result {
             Ok(outcome) => {
                 match outcome {
                     IngestOutcome::SchemaInstalled { .. } => self.ingested.schema += 1,
@@ -1621,8 +1660,9 @@ impl Session {
         // The overlay's numbers, whether or not anything was applied: a second
         // in which the world did not change is not a stuck session, and the
         // only way to tell those apart is for the counters to keep moving.
-        if let Some(handover) = &self.handover {
+        if let Some(handoover) = &self.handover {
             handover.set_counters(self.overlay_counters());
+            self.worker_timing.report_if_due(std::time::Instant::now());
         }
     }
 
@@ -1831,9 +1871,10 @@ impl Session {
             // the normaliser — records after it may emit compact creates.
             let initial_world_tag = !self.initial_tag && row.value.tags.contains(&13);
             self.initial_tag |= initial_world_tag;
+            let normalization_started = std::time::Instant::now();
             let normalized = match &mut self.normalizer {
                 Some(normalizer) => {
-                    match normalizer.normalize(&pre_view, &row.value, self.initial_tag) {
+                    match normalizer.normalize_worker(&pre_view, &row.value, self.initial_tag) {
                         Ok(normalized) => Some(normalized.worker_delta),
                         Err(error) => {
                             self.normalize_refused += 1;
@@ -1852,9 +1893,11 @@ impl Session {
             };
             // The normalized actions, not the raw ones. The raw shape is what
             // left a live `Workspace` with 954 instances and zero `CFrame`s.
+            // The worker delta is already ours: take its action array instead
+            // of cloning every nested property a second time.
             let mut actions = normalized
-                .as_ref()
-                .and_then(|delta| delta["actions"].as_array().cloned())
+                .and_then(|mut delta| delta.get_mut("actions").map(std::mem::take))
+                .and_then(|actions| match actions { serde_json::Value::Array(actions) => Some(actions), _ => None })
                 .or_else(|| {
                     // No normaliser yet (no schema, or a view it could not
                     // use): the raw actions still build instances, and a world
@@ -1862,6 +1905,9 @@ impl Session {
                     row.value.world_delta["actions"].as_array().cloned()
                 })
                 .unwrap_or_default();
+            self.worker_timing.normalize += normalization_started.elapsed();
+            self.worker_timing.rows += 1;
+            self.worker_timing.actions += actions.len() as u64;
             self.cursor = row.sequence;
             through = row.sequence;
             self.rows_applied += 1;
@@ -1889,7 +1935,7 @@ impl Session {
             // `stream 0/0` for a whole session — no region was ever seen, so no
             // focus was ever sent, so the character never came and the cover
             // never came down.
-            self.note_regions(&row.value.regions.clone());
+            self.note_regions(&row.value.regions);
             // Our own Player — the one the account's id names — and whether a
             // character has been replicated for it. Both are read from the
             // ids this batch made, which is the only place the wire's names
@@ -1939,7 +1985,9 @@ impl Session {
                 log::info!("session: spawn region acknowledged; the server will stream the character");
             }
             if actions.is_empty() { self.ingested.without_actions += 1; }
+            let apply_started = std::time::Instant::now();
             let stats = self.live.apply(&mut self.document, &actions, &mut self.converter);
+            self.worker_timing.apply += apply_started.elapsed();
             self.applied.add(&stats);
             self.observe_rpc_record(&row.value, &mut actions);
             if actions.is_empty() {
@@ -1957,15 +2005,15 @@ impl Session {
             // Published *after* applying, so a batch this side could not use is
             // never sent as if it had been, and with the counters of the moment
             // so the overlay describes the world the batch is about to move.
-            if let Some(handover) = &self.handover {
-                handover.publish_with_initial_tag(actions.clone(), self.overlay_counters(), initial_world_tag);
-            }
             log::debug!(
                 "session: applied {} action(s) at sequence {}: {:?}",
                 actions.len(),
                 row.sequence,
                 stats
             );
+            if let Some(handover) = &self.handover {
+                handover.publish_with_initial_tag(actions, self.overlay_counters(), initial_world_tag);
+            }
         }
         if read > 0 {
             if let Err(error) = self.core.acknowledge(self.reader, through) {

@@ -266,7 +266,10 @@ impl RuntimeDeltaNormalizer {
         let mut normalized_actions = Vec::with_capacity(actions.len());
         let mut created_classes = HashMap::<String, String>::new();
         let mut removed = std::collections::HashSet::<String>::new();
-        let mut next_service_roots = self.service_roots.clone();
+        // Most receipts are movement/property updates. Keep the service map
+        // borrowed unless a top-level service actually changes; still stage a
+        // private copy before mutation so an invalid receipt is atomic.
+        let mut next_service_roots = std::borrow::Cow::Borrowed(&self.service_roots);
         let mut service_updates = Map::new();
         let mut last_sequence = None;
         for (action_index, source) in actions.iter().enumerate() {
@@ -385,11 +388,11 @@ impl RuntimeDeltaNormalizer {
                             );
                         }
                         if node.get("destroyed").and_then(Value::as_bool) == Some(true) {
-                            next_service_roots.remove(&node_id);
+                            next_service_roots.to_mut().remove(&node_id);
                             service_updates.insert(service_class, Value::Null);
                         } else {
                             node["parent"] = json!(parent);
-                            next_service_roots
+                            next_service_roots.to_mut()
                                 .insert(node_id.clone(), (service_class.clone(), parent));
                             service_updates.insert(service_class, json!(node_id));
                         }
@@ -431,8 +434,10 @@ impl RuntimeDeltaNormalizer {
                     if !id.is_empty() {
                         removed.insert(id.to_owned());
                         created_classes.remove(id);
-                        if let Some((class, _)) = next_service_roots.remove(id) {
-                            service_updates.insert(class, Value::Null);
+                        if next_service_roots.contains_key(id) {
+                            if let Some((class, _)) = next_service_roots.to_mut().remove(id) {
+                                service_updates.insert(class, Value::Null);
+                            }
                         }
                     }
                 }
@@ -485,7 +490,9 @@ impl RuntimeDeltaNormalizer {
             normalized_actions.push(action);
         }
 
-        self.service_roots = next_service_roots;
+        if let std::borrow::Cow::Owned(roots) = next_service_roots {
+            self.service_roots = roots;
+        }
         let mut worker_delta = json!({
             "version": 1,
             "delta": true,
@@ -1103,6 +1110,26 @@ mod tests {
     }
 
     #[test]
+    fn worker_only_normalization_matches_full_delta_without_consuming_side_channels() {
+        let schema = schema();
+        let view = WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]})).unwrap().view();
+        let mut receipt = record(json!({"version":1,"delta":true,"sequence":1,"actions":[
+            {"sequence":1,"kind":"create","id":"1:7","node":{"id":"1:7","class_name":"Part",
+             "received_creation_complete":true,"properties":{"Name":"Test","size":{"$vector3":[4,5,6]}}}}
+        ]}), 1);
+        receipt.pings.push(json!({"example":1}));
+        receipt.regions.push(json!({"example":2}));
+        receipt.tags.push(13);
+        let full = RuntimeDeltaNormalizer::new(&schema).unwrap().normalize(&view, &receipt, false).unwrap();
+        let worker = RuntimeDeltaNormalizer::new(&schema).unwrap().normalize_worker(&view, &receipt, false).unwrap();
+        assert_eq!(worker.worker_delta, full.worker_delta);
+        assert_eq!(worker.compact_create_ids, full.compact_create_ids);
+        assert_eq!(receipt.pings, full.pings);
+        assert_eq!(receipt.regions, full.regions);
+        assert_eq!(receipt.tags, full.tags);
+    }
+
+    #[test]
     fn physics_projection_marks_only_fields_derived_from_typed_pv() {
         let types = HashMap::from([("ReplicationPV".into(), 57)]);
         let pv = json!({"position":[10,0,0],"rotation":1,"decoded_velocities":[[3,0,0],[0,4,0]]});
@@ -1279,6 +1306,30 @@ mod tests {
             .normalize(&world.view(), &removed, false)
             .unwrap();
         assert_eq!(output.worker_delta["services"]["RunService"], Value::Null);
+    }
+
+    #[test]
+    fn invalid_batch_does_not_commit_staged_service_changes() {
+        let snapshot = json!({"version":1,"sequence":0,"services":{"Workspace":"ws"},"nodes":[
+            {"id":"game","class_name":"DataModel","parent":null,"properties":{}},
+            {"id":"ws","class_name":"Workspace","parent":null,"properties":{}}]});
+        let world = WorldStore::from_snapshot(&snapshot).unwrap();
+        let mut normalizer = RuntimeDeltaNormalizer::new(&schema()).unwrap();
+        normalizer.bind_snapshot_services(&snapshot).unwrap();
+        let bad = record(json!({"version":1,"delta":true,"sequence":2,"actions":[
+            {"sequence":1,"kind":"create","id":"rs","node":{"id":"rs","class_name":"RunService","top_container_flags":[true,true],"properties":{}}},
+            {"sequence":2,"kind":"not-a-real-action","id":"invalid"}
+        ]}), 2);
+        assert!(normalizer.normalize_worker(&world.view(), &bad, false).is_err());
+        // A failed RunService create must not reserve its class or change the
+        // existing Workspace projection for the following valid receipt.
+        let valid = record(json!({"version":1,"delta":true,"sequence":2,"actions":[
+            {"sequence":1,"kind":"create","id":"other","node":{"id":"other","class_name":"RunService","top_container_flags":[true,true],"properties":{}}},
+            {"sequence":2,"kind":"set","id":"ws","fields":{"Parent":null}}
+        ]}), 2);
+        let normalized = normalizer.normalize_worker(&world.view(), &valid, false).unwrap();
+        assert_eq!(normalized.worker_delta["services"]["RunService"], "other");
+        assert_eq!(normalized.worker_delta["actions"][1]["fields"]["Parent"], json!({"$ref":"game"}));
     }
 
     #[test]

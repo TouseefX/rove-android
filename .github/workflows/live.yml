@@ -79,8 +79,11 @@ jobs:
         if: always()
         run: |
           if [ -f /tmp/universal-probe.log ]; then
-            { grep -E -A 4 'error\[|^error:|panicked at|^thread .*panicked|^test result:|^UniversalApp probe:' /tmp/universal-probe.log || true;
-              sed -n '/UniversalApp startup output (offline fixture):/,+20p' /tmp/universal-probe.log; } | head -60 | while IFS= read -r line; do
+            # Actions retains only a few annotations. Put the failure first;
+            # progress messages used to consume the entire allowance.
+            { grep -E -A 4 'error\[|^error:|panicked at|^thread .*panicked|^test result:' /tmp/universal-probe.log | tail -n 7 || true;
+              grep '^UniversalApp probe:' /tmp/universal-probe.log | tail -n 2 || true;
+              sed -n '/UniversalApp startup output (offline fixture):/,+1p' /tmp/universal-probe.log; } | head -10 | while IFS= read -r line; do
               printf '::notice::%s\n' "${line//%/%25}"
             done
           fi

@@ -64,6 +64,8 @@ pub struct Batch {
     /// Tag 13 followed this batch's actions in the session journal. It marks
     /// the end of initial JoinData, not the end of later streaming updates.
     pub initial_world_tag: bool,
+    /// Local monotonic publication time, for measuring handover queue age.
+    pub published_at: Option<std::time::Instant>,
 }
 
 /// What the overlay shows about the session, as opposed to the world.
@@ -421,6 +423,7 @@ impl LiveWorld {
                 actions,
                 counters: counters.clone(),
                 initial_world_tag,
+                published_at: Some(std::time::Instant::now()),
             });
         }
         self.set_counters(counters);
@@ -666,6 +669,7 @@ mod tests {
         assert_eq!(taken.len(), 2);
         assert_eq!(taken[0].actions[0]["id"], "a");
         assert_eq!(taken[1].actions[0]["id"], "b");
+        assert!(taken[0].published_at.unwrap() <= taken[1].published_at.unwrap());
     }
 
     #[test]
