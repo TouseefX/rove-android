@@ -1073,9 +1073,10 @@ impl Editor {
             .map(|live| live.dropped())
             .unwrap_or(0);
         self.info(format!(
-            "join live: {} · {} written here{}",
+            "join live: {} · {} written here{}{}",
             counters.line(),
             self.join_win.live_applied,
+            if self.join_win.live_initial_tag { " · initial tag applied" } else { "" },
             if dropped > 0 {
                 format!(" · {dropped} batch(es) dropped")
             } else {

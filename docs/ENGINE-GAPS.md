@@ -38,8 +38,9 @@ also defer a legitimately empty script indefinitely.
 The override-aware player-default installer is preparatory: it is not yet wired
 into live joins. Before enabling it, the live client must reconcile late
 StarterPlayerScripts descendants, updates and overrides with already copied
-PlayerScripts, without running duplicate defaults. The initial-world tag ends
-initial JoinData but does not prove that subsequent updates cannot arrive.
+PlayerScripts, without running duplicate defaults. The initial-world tag is
+passed to the editor in replication order, including marker-only records; it
+ends initial JoinData but does not prove that subsequent updates cannot arrive.
 Missing or partial Studio content also needs complete diagnostics.
 
 Inbound live remotes, ongoing camera follow, remote-character interpolation and
