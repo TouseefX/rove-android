@@ -305,6 +305,9 @@ pub const CHARACTER_STEP_HEIGHT: f32 = 1.1; // ledges the character walks up (es
 pub const MAX_SLOPE_DEG: f32 = 89.0; // Humanoid.MaxSlopeAngle default
 pub const PLAYER_NAME: &str = "Player"; // offline Studio names the Play player "Player" (seen in an offline Studio)
 pub const NO_SPAWN_HEIGHT: f32 = 10.0; // capsule centre when there is no SpawnLocation (estimated)
+/// Player constructor zoom defaults (0.745 Player, see rove/runtime/player_defaults.inc).
+pub const PLAYER_CAMERA_MIN_ZOOM_DEFAULT: f32 = 0.5;
+pub const PLAYER_CAMERA_MAX_ZOOM_DEFAULT: f32 = 400.0;
 /// StarterPlayer property → the Player property each joining player gets (Roblox docs, StarterPlayer).
 pub const STARTER_PLAYER_TO_PLAYER: &[(&str, &str)] = &[
     ("CameraMaxZoomDistance", "CameraMaxZoomDistance"),

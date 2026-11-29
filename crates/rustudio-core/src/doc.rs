@@ -453,6 +453,12 @@ pub fn constructor_default(class: &str, name: &str) -> Option<Variant> {
             "DressSkirtAccessoryOverride" | "JacketAccessoryOverride" | "PantsAccessoryOverride" | "ShirtAccessoryOverride"
             | "ShortsAccessoryOverride" | "SweaterAccessoryOverride" | "TShirtAccessoryOverride",
         ) => Some(Variant::Int64(-1)),
+        // Player is not creatable in Studio, so the generic measured
+        // constructor table misses it. These are the 0.745 Player constructor
+        // values documented in rove/runtime/player_defaults.inc. Explicit
+        // replicated or locally written properties still take precedence.
+        ("Player", "CameraMinZoomDistance") => Some(Variant::Float32(crate::mech::PLAYER_CAMERA_MIN_ZOOM_DEFAULT)),
+        ("Player", "CameraMaxZoomDistance") => Some(Variant::Float32(crate::mech::PLAYER_CAMERA_MAX_ZOOM_DEFAULT)),
         ("Camera" | "ViewportCamera", "OrthographicSize") => Some(Variant::Float32(35.0)),
         ("ViewportCamera", "ViewStretch") => Some(Variant::Float32(1.0)),
         // An asset number, not a content id.
@@ -2446,6 +2452,17 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replicated_player_uses_player_constructor_zoom_defaults_when_omitted() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let p = doc.dom.insert(root, InstanceBuilder::new("Player"));
+        assert_eq!(doc.prop(p, "CameraMinZoomDistance"), Some(Variant::Float32(0.5)));
+        assert_eq!(doc.prop(p, "CameraMaxZoomDistance"), Some(Variant::Float32(400.0)));
+        doc.dom.get_by_ref_mut(p).unwrap().properties.insert(ustr("CameraMaxZoomDistance"), Variant::Float32(27.0));
+        assert_eq!(doc.prop(p, "CameraMaxZoomDistance"), Some(Variant::Float32(27.0)));
+    }
 
     #[test]
     fn idle_queries_keep_spatial_marks_through_unrelated_journal_churn() {

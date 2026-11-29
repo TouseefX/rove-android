@@ -1811,6 +1811,11 @@ impl Game {
 
     /// The DataModel that has `r` (server in front during play_tick).
     fn sound_doc(&self, server: Option<Ref>, client: Option<Ref>) -> Option<(&Document, Ref)> {
+        // Live mode has no separate server document: even PlayLocalSound's
+        // client-only reference lives in self.doc, not in other_doc.
+        if self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client) {
+            return client.or(server).filter(|r| self.doc.exists(*r)).map(|r| (&self.doc, r));
+        }
         if let (Some(c), Some(cd)) = (
             client,
             self.play.as_ref().and_then(|s| s.other_doc.as_ref()),
@@ -1952,8 +1957,9 @@ impl Game {
             r.filter(|r| d.exists(*r))
                 .map_or(0.0, |r| (f32_prop(d, r, "TimePosition", 0.0) as f64).max(0.0))
         };
+        let live_client = self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client);
         let start = start
-            .max(doc_time(&self.doc, server))
+            .max(doc_time(&self.doc, if live_client { client.or(server) } else { server }))
             .max(self.play.as_ref().and_then(|s| s.other_doc.as_ref()).map_or(0.0, |d| doc_time(d, client)));
         if id.trim().is_empty() {
             return;
@@ -2113,7 +2119,9 @@ impl Game {
         client: Option<Ref>,
         f: impl Fn(&mut rbx_dom_weak::Instance),
     ) {
-        if let Some(i) = server.and_then(|r| self.doc.dom.get_by_ref_mut(r)) {
+        let live_client = self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client);
+        let front = if live_client { client.or(server) } else { server };
+        if let Some(i) = front.and_then(|r| self.doc.dom.get_by_ref_mut(r)) {
             f(i);
         }
         if let (Some(c), Some(d)) = (client, self.play.as_mut().and_then(|s| s.other_doc.as_mut())) {
@@ -2981,6 +2989,25 @@ fn state_overlay(resp: &egui::Response) -> Option<Color32> {
         Some(Color32::from_white_alpha(26))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod live_sound_tests {
+    use super::*;
+
+    #[test]
+    fn client_only_sound_uses_live_document_for_play_local() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let ws = game.doc.workspace().unwrap();
+        let part = game.doc.dom.insert(ws, InstanceBuilder::new("Part"));
+        let sound = game.doc.dom.insert(part, InstanceBuilder::new("Sound").with_property("TimePosition", 8.0f64));
+        let (doc, found) = game.sound_doc(None, Some(sound)).expect("client sound in the live document");
+        assert_eq!(found, sound);
+        assert!(doc.exists(sound));
+        game.reset_sound_doc_time(None, Some(sound));
+        assert_eq!(game.doc.prop(sound, "TimePosition"), Some(Variant::Float64(0.0)));
     }
 }
 

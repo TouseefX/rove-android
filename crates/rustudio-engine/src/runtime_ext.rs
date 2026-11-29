@@ -300,6 +300,10 @@ pub const METHODS: &[(&str, &str)] = &[
     ("CreateMeshPartAsync", "InsertService"),
     ("LoadAssetVersion", "InsertService"),
     ("RemoveDefaultLoadingScreen", "ReplicatedFirst"),
+    ("IsDefaultLoadingGuiRemoved", "ReplicatedFirst"),
+    ("IsFinishedReplicating", "ReplicatedFirst"),
+    ("SetDefaultLoadingGuiRemoved", "ReplicatedFirst"),
+    ("GetClosestDialogToPosition", "GuiService"),
     ("GetHumanoidDescriptionFromUserId", "Players"),
     ("GetHumanoidDescriptionFromOutfitId", "Players"),
     ("CreateHumanoidModelFromDescription", "Players"),
@@ -6649,8 +6653,34 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         // The place's first world has arrived on this client (`DataModel.Loaded`
         // is the same fact for the whole DataModel).
         "IsFinishedReplicating" => one(Value::Boolean(
-            world(lua).map(|w| w.loading_screen_removed || w.loaded).unwrap_or(true),
+            world(lua).map(|w| w.loaded).unwrap_or(false),
         )),
+        // Same nearest-part estimate used by the fallback dialog UI. The API
+        // is RobloxScriptSecurity; normal game scripts cannot call it.
+        "GetClosestDialogToPosition" => {
+            let pos = vec3_arg(args, 1, name)?;
+            let nearest = {
+                let w = world(lua)?;
+                let d = w.d();
+                d.workspace().and_then(|ws| {
+                    d.dom.descendants()
+                        .filter(|i| i.class == "Dialog" && d.is_ancestor(ws, i.referent()))
+                        .filter_map(|i| {
+                            let parent = i.parent();
+                            let class = d.class_of(parent)?;
+                            if !doc::is_a(&class, "BasePart") { return None; }
+                            let frame = rustudio_render::scene::xform_of(d, parent)?;
+                            Some((i.referent(), (frame.pos - pos).length_squared()))
+                        })
+                        .min_by(|a, b| a.1.total_cmp(&b.1))
+                        .map(|(r, _)| r)
+                })
+            };
+            match nearest {
+                Some(r) => one(inst_value(lua, r)?),
+                None => one(Value::Nil),
+            }
+        }
         "RegisterKeyframeSequence" | "RegisterActiveKeyframeSequence" => {
             // A temporary content id for the sequence (Studio hands out a hash id).
             let seq = opt_inst(&arg(args, 1))

@@ -9487,6 +9487,55 @@ mod tests {
     }
 
     #[test]
+    fn replicated_first_core_methods_are_routed_and_state_is_independent() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Client);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.begin_loading();
+        security::with_main_identity(&rt.lua, security::CORE, || rt.lua.load(r#"
+            local rf = game:GetService('ReplicatedFirst')
+            removed_events = 0
+            rf.DefaultLoadingGuiRemoved:Connect(function() removed_events += 1 end)
+            assert(not rf:IsFinishedReplicating())
+            assert(not rf:IsDefaultLoadingGuiRemoved())
+            rf:SetDefaultLoadingGuiRemoved()
+            rf:SetDefaultLoadingGuiRemoved()
+            assert(rf:IsDefaultLoadingGuiRemoved())
+            assert(not rf:IsFinishedReplicating(), 'removing the GUI is not replication completion')
+        "#).exec()).unwrap();
+        rt.dispatch();
+        rt.finish_loading();
+        let unprivileged = security::with_main_identity(&rt.lua, security::COMMAND, || {
+            rt.lua.load("return game:GetService('ReplicatedFirst'):IsFinishedReplicating()").eval::<bool>()
+        });
+        assert!(unprivileged.is_err(), "ReplicatedFirst core method must remain privileged");
+        security::with_main_identity(&rt.lua, security::CORE, || rt.lua.load(r#"
+            assert(game:GetService('ReplicatedFirst'):IsFinishedReplicating())
+            assert(removed_events == 1)
+        "#).exec()).unwrap();
+    }
+
+    #[test]
+    fn core_dialog_lookup_finds_nearest_workspace_part() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Client));
+        rt.bind_globals().unwrap();
+        security::with_main_identity(&rt.lua, security::CORE, || rt.lua.load(r#"
+            local gui = game:GetService('GuiService')
+            assert(gui:GetClosestDialogToPosition(Vector3.zero) == nil)
+            local near = Instance.new('Part'); near.Position = Vector3.new(2, 0, 0); near.Parent = workspace
+            local far = Instance.new('Part'); far.Position = Vector3.new(50, 0, 0); far.Parent = workspace
+            local n = Instance.new('Dialog'); n.Parent = near
+            local f = Instance.new('Dialog'); f.Parent = far
+            assert(gui:GetClosestDialogToPosition(Vector3.zero) == n)
+            near.Parent = nil
+            assert(gui:GetClosestDialogToPosition(Vector3.zero) == f)
+        "#).exec()).unwrap();
+    }
+
+    #[test]
     fn removing_default_loading_gui_fires_replicated_first_signal_once() {
         let rt = Runtime::new().unwrap();
         let mut w = World::new(Document::new_place(), RunMode::Client);

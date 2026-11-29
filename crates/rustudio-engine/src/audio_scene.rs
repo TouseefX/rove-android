@@ -246,6 +246,29 @@ mod tests {
     use super::*;
     use rbx_dom_weak::InstanceBuilder;
     #[test]
+    fn part_and_attachment_sounds_use_world_position() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let part = d.dom.insert(ws, InstanceBuilder::new("Part").with_property(
+            "CFrame", rbx_dom_weak::types::CFrame::new(
+                rbx_dom_weak::types::Vector3::new(20.0, 0.0, 0.0),
+                rbx_dom_weak::types::Matrix3::identity(),
+            ),
+        ));
+        let attachment = d.dom.insert(part, InstanceBuilder::new("Attachment"));
+        for parent in [part, attachment] {
+            let sound = d.dom.insert(parent, InstanceBuilder::new("Sound")
+                .with_property("RollOffMinDistance", 10.0f32)
+                .with_property("RollOffMaxDistance", 100.0f32));
+            let (_, spatial) = settings(&d, sound, Vec3::ZERO, Vec3::X, None);
+            assert!(spatial.gain > 0.0 && spatial.gain < 1.0, "{spatial:?}");
+            assert_eq!(spatial.pan, Some(1.0));
+            let (_, at_source) = settings(&d, sound, Vec3::new(20.0, 0.0, 0.0), Vec3::X, None);
+            assert_eq!(at_source.gain, 1.0);
+        }
+    }
+
+    #[test]
     fn audio_terrain_attachment_and_group_graph() {
         let mut d = Document::new_place();
         let root = d.dom.root_ref();
