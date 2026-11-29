@@ -1969,7 +1969,7 @@ local function step_ui(dt)
 			topbar_icon_tail = nil
 			topbar_badge = nil
 			topbar_btn = nil
-			build_topbar()
+			if not core_active then build_topbar() end
 		end
 	end
 	if not root_gui then return end
@@ -2230,6 +2230,7 @@ return {
 	build = build_ui,
 	step = step_ui,
 	set_suppressed = set_suppressed,
+	owns_gui = function(gui) return gui == root_gui or gui == legacy_gui or gui == topbar_gui end,
 	add_line = add_window_line,
 	clear_lines = clear_window_lines,
 	add_legacy_line = add_legacy_line,

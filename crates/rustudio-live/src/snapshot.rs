@@ -234,6 +234,31 @@ impl ValueConverter {
             if let J::String(s) = v {
                 return Ok(Variant::String(s.clone()));
             }
+            if let J::Array(blocks) = v {
+                // Rove's script catalog also tries the concatenation of two
+                // byte blocks. This is a representation conversion only: the
+                // runtime must still authenticate the resulting bytes.
+                const MAX_CODE: usize = 128 * 1024;
+                if blocks.len() != 2 {
+                    return Err(format!("{class}.{property} needs exactly two byte blocks"));
+                }
+                let mut bytes = Vec::new();
+                for block in blocks {
+                    let hex = block.as_object().filter(|o| o.len() == 1)
+                        .and_then(|o| o.get("$bytes_hex")).and_then(J::as_str)
+                        .filter(|s| !s.is_empty() && s.len() % 2 == 0)
+                        .ok_or_else(|| format!("{class}.{property} has an invalid byte block"))?;
+                    if hex.len() / 2 > MAX_CODE.saturating_sub(bytes.len()) {
+                        return Err(format!("{class}.{property} exceeds the bytecode size limit"));
+                    }
+                    for pair in hex.as_bytes().chunks_exact(2) {
+                        let text = std::str::from_utf8(pair).map_err(|_| format!("{class}.{property} has invalid hex"))?;
+                        bytes.push(u8::from_str_radix(text, 16).map_err(|_| format!("{class}.{property} has invalid hex"))?);
+                    }
+                }
+                self.converted += 1;
+                return Ok(Variant::BinaryString(rbx_dom_weak::types::BinaryString::from(bytes)));
+            }
         }
         // `Tags` is CollectionService's list, and rove sends it as the same
         // comma-separated string Roblox stores (`instance_state.rs` writes the

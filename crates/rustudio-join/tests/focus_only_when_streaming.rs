@@ -52,18 +52,18 @@ fn stationary_editor_position_does_not_prevent_timeout_refresh() {
     use std::time::{Duration, Instant};
 
     let mut session = Session::with_focus_enabled(true);
-    session.note_regions_for_test(&[serde_json::json!({"coordinate": [3, -4, 5]})]);
-    assert!(!session.refocus(Some([4.0, -4.0, 5.0])));
+    session.note_regions_for_test(&[serde_json::json!({"coordinate": [0, 0, 0]})]);
+    assert!(!session.refocus(Some([33.0, 32.0, 32.0])));
     assert_eq!(session.focus_sent, 1);
     session.focus_at = Some(Instant::now() - FOCUS_REFRESH - Duration::from_millis(1));
-    assert!(session.refocus(Some([5.0, -4.0, 5.0])));
+    assert!(session.refocus(Some([34.0, 32.0, 32.0])));
     assert_eq!(session.focus_sent, 2);
-    assert_eq!(session.focus_last_sent, Some([5.0, -4.0, 5.0]));
-    assert!(!session.refocus(Some([5.0, -4.0, 5.0])));
+    assert_eq!(session.focus_last_sent, Some([34.0, 32.0, 32.0]));
+    assert!(!session.refocus(Some([34.0, 32.0, 32.0])));
     assert_eq!(session.focus_sent, 2, "no refresh flood before the next deadline");
     let Outbound::Reply(REPLICATION_APPLICATION, REPLICATION_CHANNEL, payload) = session.outbound.last().unwrap() else { panic!("focus packet"); };
     assert_eq!(&payload[..2], &[131, 26]);
-    assert_eq!(f32::from_le_bytes(payload[7..11].try_into().unwrap()), 5.0);
+    assert_eq!(f32::from_le_bytes(payload[7..11].try_into().unwrap()), 34.0);
 }
 
 #[test]
@@ -71,17 +71,17 @@ fn opt_in_region_queues_focus_and_editor_can_refocus() {
     let mut session = Session::with_focus_enabled(true);
     session.note_regions_for_test(&[serde_json::json!({"coordinate": [3, -4, 5]})]);
     assert!(session.streamer_seen);
-    assert_eq!(session.focus_position, Some([3.0, -4.0, 5.0]));
+    assert_eq!(session.focus_position, Some([224.0, -224.0, 352.0]));
     assert_eq!(session.focus_sent, 1);
     let [Outbound::Reply(REPLICATION_APPLICATION, REPLICATION_CHANNEL, payload)] = session.outbound.as_slice() else { panic!("one focus packet"); };
     assert_eq!(&payload[..2], &[131, 26]);
     assert_eq!(payload[6], 1);
-    for (index, expected) in [3.0f32, -4.0, 5.0].iter().enumerate() {
+    for (index, expected) in [224.0f32, -224.0, 352.0].iter().enumerate() {
         let start = 7 + 4 * index;
         assert_eq!(f32::from_le_bytes(payload[start..start + 4].try_into().unwrap()), *expected);
     }
-    assert!(!session.refocus(Some([3.0, -4.0, 5.0])));
-    assert!(session.refocus(Some([160.0, -4.0, 5.0])));
+    assert!(!session.refocus(Some([224.0, -224.0, 352.0])));
+    assert!(session.refocus(Some([320.0, -224.0, 352.0])));
     assert_eq!(session.focus_sent, 2);
     assert_eq!(session.outbound.len(), 2);
 }

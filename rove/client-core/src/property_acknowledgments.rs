@@ -38,6 +38,9 @@ struct State {
     next_id: u64,
     next_generation: u64,
     observed: u64,
+    changes_received: u64,
+    changes_skipped: u64,
+    observe_errors: u64,
     resets: u64,
     sent: u64,
     packets_sent: u64,
@@ -92,13 +95,22 @@ impl PropertyAcknowledgments {
             .0
             .lock()
             .map_err(|_| WireError::new("Property receipt queue lock unavailable"))?;
+        state.changes_received = state.changes_received.saturating_add(changes.len() as u64);
         if state.error.is_some() {
             return Ok(());
         }
         prune(&mut state, view);
         for change in changes {
-            let Some((token, identity, key, reset)) = eligible(schema, view, change)? else {
-                continue;
+            let (token, identity, key, reset) = match eligible(schema, view, change) {
+                Ok(Some(eligible)) => eligible,
+                Ok(None) => {
+                    state.changes_skipped = state.changes_skipped.saturating_add(1);
+                    continue;
+                }
+                Err(error) => {
+                    state.observe_errors = state.observe_errors.saturating_add(1);
+                    return Err(error);
+                }
             };
             if !state.versions.contains_key(&token) && state.versions.len() >= state.max_entries {
                 prune(&mut state, view);
@@ -213,6 +225,9 @@ impl PropertyAcknowledgments {
             return json!({"error":"observer_lock_unavailable"});
         };
         json!({
+            "changes_received":state.changes_received,
+            "changes_skipped_ineligible":state.changes_skipped,
+            "observe_errors":state.observe_errors,
             "received_cframe_changes":state.observed,
             "received_resets":state.resets,
             "replies_sent":state.sent,
@@ -401,6 +416,22 @@ mod tests {
 
     fn change(id: &str, reset: bool) -> Value {
         json!({"id":id,"property_index":0,"reset_version":reset})
+    }
+
+    #[test]
+    fn diagnostics_count_received_ineligible_and_malformed_without_acking_them() {
+        let world = world();
+        let queue = PropertyAcknowledgments::new();
+        let unrelated = json!({"id":"1:2", "property_index":1, "reset_version":false});
+        let missing = change("123:999", false);
+        let malformed = json!({"id":"1:2", "reset_version":false});
+        assert!(queue.observe(&schema(), &world.view(), &[unrelated, missing, change("1:2", false), malformed], 1).is_err());
+        let report = queue.report();
+        assert_eq!(report["changes_received"], 4);
+        assert_eq!(report["changes_skipped_ineligible"], 2);
+        assert_eq!(report["received_cframe_changes"], 1);
+        assert_eq!(report["observe_errors"], 1);
+        assert_eq!(report["pending"], 1);
     }
 
     #[test]

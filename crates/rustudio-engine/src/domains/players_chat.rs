@@ -1643,6 +1643,39 @@ mod tests {
     }
 
     #[test]
+    fn legacy_fallback_stays_until_another_core_chat_gui_appears() {
+        let mut doc = Document::new_place();
+        doc.ensure_services();
+        let tcs = doc.find_child(doc.dom.root_ref(), "TextChatService").unwrap();
+        doc.set_prop_live(tcs, rbx_dom_weak::ustr("ChatVersion"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0)));
+        let rt = Runtime::new().expect("runtime");
+        let mut w = World::new(doc, RunMode::Client);
+        w.side = Side::Client;
+        w.core_scripts.scripts.insert("StarterScript".into(), std::sync::Arc::from([0u8].as_slice()));
+        rt.enter(w);
+        rt.bind_globals().expect("globals");
+        step(&rt.lua, 1.0 / 60.0).unwrap();
+        let (core, fallback, other) = {
+            let mut w = world(&rt.lua).unwrap();
+            let d = w.dm();
+            let core = d.find_child(d.dom.root_ref(), "CoreGui").unwrap();
+            let fallback = d.find_child(core, "LegacyChat").expect("fallback legacy chat");
+            assert_eq!(d.prop(fallback, "Enabled"), Some(Variant::Bool(true)));
+            assert_eq!(d.find_child(core, "TopBarApp"), None, "no duplicate fallback top bar");
+            let other = d.dom.insert(core, rbx_dom_weak::InstanceBuilder::new("ScreenGui")
+                .with_name("Chat").with_property("Enabled", Variant::Bool(true)));
+            (core, fallback, other)
+        };
+        step(&rt.lua, 1.0 / 60.0).unwrap();
+        assert_eq!(world(&rt.lua).unwrap().d().prop(fallback, "Enabled"), Some(Variant::Bool(false)));
+        world(&rt.lua).unwrap().dm().set_prop_live(other, rbx_dom_weak::ustr("Enabled"), Variant::Bool(false));
+        step(&rt.lua, 1.0 / 60.0).unwrap();
+        let w = world(&rt.lua).unwrap();
+        assert_eq!(w.d().find_child(core, "LegacyChat"), Some(fallback));
+        assert_eq!(w.d().prop(fallback, "Enabled"), Some(Variant::Bool(true)));
+    }
+
+    #[test]
     fn text_chat_defaults_and_callbacks_match_studio() {
         let mut doc = Document::new_place();
         doc.ensure_services();

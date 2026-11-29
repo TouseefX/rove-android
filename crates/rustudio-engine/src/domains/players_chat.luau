@@ -332,11 +332,28 @@ local function tcs_enabled()
 	return ok and v == Enum.ChatVersion.TextChatService
 end
 
+-- Legacy CoreScripts don't necessarily create a chat window: our fallback
+-- supplies it in that case. Hide it only when another recognizable CoreGui
+-- chat ScreenGui is actually present, not just because CoreScripts started.
+local function other_core_chat_present()
+	local core = R.core_gui and R.core_gui()
+	if not core then return false end
+	for _, child in core:GetChildren() do
+		if child:IsA("ScreenGui") and child.Enabled
+			and (child.Name == "ExperienceChat" or child.Name == "LegacyChat" or child.Name == "Chat")
+			and (not UI or not UI.owns_gui(child)) then
+			return true
+		end
+	end
+	return false
+end
+
 local function ensure_ui()
-	if R.core_scripts_active and R.core_scripts_active() and tcs_enabled() then
+	local core_active = R.core_scripts_active and R.core_scripts_active()
+	if core_active and (tcs_enabled() or other_core_chat_present()) then
 		-- The fallback can have been built before a live join starts the
 		-- CoreScripts. Merely returning nil leaves its ScreenGuis and hotkey
-		-- listener alive alongside Roblox's ExperienceChat.
+		-- listener alive alongside Roblox's chat.
 		if UI then UI.set_suppressed(true) end
 		return nil
 	end

@@ -451,6 +451,11 @@ pub struct Session {
     /// property's next version until the client confirms the one it sent, so a
     /// client that never acknowledges is a client the world stops moving for.
     property_acks: rove_client_core::property_acknowledgments::PropertyAcknowledgments,
+    /// Property-change records delivered to the ack path, including any that
+    /// arrived before its schema or world view were available.
+    pub property_changes_received: u64,
+    /// Bounded warning cadence for errors from the acknowledgment queue.
+    property_ack_errors: u64,
     /// Property acknowledgments the transport accepted.
     pub property_acks_sent: u64,
     /// The property-acknowledgment payload in flight, until the transport says
@@ -580,6 +585,8 @@ impl Session {
             focus_last_sent: None,
             focus_at: None,
             property_acks: rove_client_core::property_acknowledgments::PropertyAcknowledgments::new(),
+            property_changes_received: 0,
+            property_ack_errors: 0,
             property_acks_sent: 0,
             ack_in_flight: None,
             ping_clock: crate::ping::PingClock::new(std::time::Instant::now()),
@@ -1155,9 +1162,9 @@ impl Session {
 
     /// Where to ask the streamer to focus: the last region the server sent.
     ///
-    /// Echoes the received region coordinates as the initial focus, matching
-    /// rove's live-session path. Once the editor has a camera or character,
-    /// `refocus` supplies its actual world position instead.
+    /// Converts received 64-stud region cell indices to world-space centers,
+    /// matching current rove upstream. Once the editor has a camera or
+    /// character, `refocus` supplies its actual world position instead.
     /// Sent on `(4, 1)`, cycling the id the server echoes back.
     /// `note_regions` for a test: the region arithmetic and the focus gate are
     /// what the tests in `tests/focus_only_when_streaming.rs` are about, and
@@ -1177,7 +1184,7 @@ impl Session {
         else {
             return;
         };
-        let to_stud = |index: usize| center[index].as_f64().unwrap_or(0.0) as f32;
+        let to_stud = |index: usize| (center[index].as_f64().unwrap_or(0.0) * 64.0 + 32.0) as f32;
         // All focus requests, including this region and later keep-alives,
         // go through the same policy and region gate in request_focus.
         self.streamer_seen = true;
@@ -1884,6 +1891,7 @@ impl Session {
     /// this one. Observing more would acknowledge state this client reads but
     /// the server never had to wait for.
     fn acknowledge_properties(&mut self, changes: &[serde_json::Value]) {
+        self.property_changes_received = self.property_changes_received.saturating_add(changes.len() as u64);
         if changes.is_empty() {
             return;
         }
@@ -1894,7 +1902,10 @@ impl Session {
             .property_acks
             .observe(schema, &view, changes, self.rows_applied as u32)
         {
-            log::debug!("session: property acknowledgment refused: {error}");
+            self.property_ack_errors = self.property_ack_errors.saturating_add(1);
+            if self.property_ack_errors.is_power_of_two() {
+                log::warn!("session: property acknowledgment observe errors={}: {error}", self.property_ack_errors);
+            }
             return;
         }
         // One payload in flight at a time (`prepare` says `None` while one is),
@@ -1910,7 +1921,12 @@ impl Session {
                 ));
             }
             Ok(None) => {}
-            Err(error) => log::debug!("session: property acknowledgment not prepared: {error}"),
+            Err(error) => {
+                self.property_ack_errors = self.property_ack_errors.saturating_add(1);
+                if self.property_ack_errors.is_power_of_two() {
+                    log::warn!("session: property acknowledgment errors={} while preparing: {error}", self.property_ack_errors);
+                }
+            }
         }
     }
 
@@ -1924,7 +1940,10 @@ impl Session {
             return;
         };
         if let Err(error) = self.property_acks.commit(id, written) {
-            log::debug!("session: property acknowledgment commit failed: {error}");
+            self.property_ack_errors = self.property_ack_errors.saturating_add(1);
+            if self.property_ack_errors.is_power_of_two() {
+                log::warn!("session: property acknowledgment errors={} while committing: {error}", self.property_ack_errors);
+            }
         }
     }
 
@@ -1991,6 +2010,13 @@ impl Session {
             ticks,
             if top.is_empty() { "(none)".to_string() } else { top },
         );
+        let ack = self.property_acks.report();
+        log::warn!(
+            "session: property ack diagnostics: received={} handed_to_queue={} ineligible={} eligible={} eligibility_errors={} queue_errors={} state={}",
+            self.property_changes_received,
+            ack["changes_received"], ack["changes_skipped_ineligible"],
+            ack["received_cframe_changes"], ack["observe_errors"], self.property_ack_errors, ack["error"],
+        );
         // And the editor's own counters, so its overlay is not the last word:
         if let Some(handover) = &self.handover {
             handover.set_counters(self.overlay_counters());
@@ -1998,12 +2024,10 @@ impl Session {
     }
 
     /// **The `CFrame` ledger, for a stall's log line.** rove's queue counts what
-    /// it was *handed* — `received_cframe_changes` — separately from what it
-    /// could send, which is the difference that names the fault: changes
-    /// arriving with `packets_sent == 0` and `pending == 0` is a queue refusing
-    /// every one of them (an index or a schema mismatch), while zero changes at
-    /// all is a server that never sent a frame, and neither is the same bug as
-    /// an acknowledgment that went out and was not committed.
+    /// accepted as eligible — `received_cframe_changes` — separately from
+    /// what it could send. A zero count alone does not tell us whether the
+    /// server sent other changes or the schema selected none for a receipt;
+    /// the aggregate diagnostics distinguish those cases.
     pub fn property_ack_counts(&self) -> (u64, u64, u64) {
         let report = self.property_acks.report();
         let n = |k: &str| report.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0);

@@ -8367,27 +8367,63 @@ fn native_drain(lua: &Lua) {
 /// Prepare network bytecode only after checking the pinned Roblox signature.
 /// The upstream catalog also admits some unsigned small scripts; deliberately
 /// do not do that here. Parsing alone is not a trust decision.
-fn verified_live_script(raw: &[u8]) -> Result<Vec<u8>, &'static str> {
+#[derive(Debug)]
+struct LiveScriptFailure {
+    reason: &'static str,
+    raw_bytes: usize,
+    original_bytes: usize,
+    unpacked: bool,
+}
+
+#[derive(Default)]
+struct LiveScriptRejections {
+    total: u64,
+    // Fixed labels only: no script contents, hashes, paths or user data.
+    by_reason: std::collections::BTreeMap<(&'static str, &'static str, bool), u64>,
+}
+
+fn verified_live_script(raw: &[u8]) -> Result<Vec<u8>, LiveScriptFailure> {
     const MAX_CODE: usize = 128 * 1024;
-    if raw.is_empty() || raw.len() > MAX_CODE { return Err("size limit"); }
+    let container = if !raw.is_empty() && raw.len() <= MAX_CODE {
+        rustudio_join::program_check::unpack_container(raw).ok()
+    } else {
+        None
+    };
+    let unpacked = container.is_some();
+    let original = container.as_deref().unwrap_or(raw);
+    let failure = |reason| LiveScriptFailure { reason, raw_bytes: raw.len(), original_bytes: original.len(), unpacked };
+    if raw.is_empty() || raw.len() > MAX_CODE || original.len() > MAX_CODE { return Err(failure("size limit")); }
     static TRUST: std::sync::OnceLock<Result<rustudio_join::program_check::PublicTrust, rustudio_join::program_check::ProgramError>> = std::sync::OnceLock::new();
     let trust = TRUST.get_or_init(rustudio_join::program_check::PublicTrust::embedded)
-        .as_ref().map_err(|_| "trust table unavailable")?;
-    let original = rustudio_join::program_check::unpack_container(raw).unwrap_or_else(|_| raw.to_vec());
-    if original.len() > MAX_CODE { return Err("size limit"); }
-    // Keep the bounded reason (missing envelope, unsupported version, bad
-    // signature, etc.) rather than collapsing every case into a bad signature.
-    // This never logs the bytecode or accepts an unverified body.
-    trust.verify(&original).map_err(|e| e.reason())?;
-    let normalized = rustudio_join::bytecode_format::normalize(&original, Some(203))
-        .map_err(|e| e.reason())?;
+        .as_ref().map_err(|_| failure("trust table unavailable"))?;
+    // Parsing is not authentication: never load the body without a signature.
+    trust.verify(original).map_err(|e| failure(e.reason()))?;
+    let normalized = rustudio_join::bytecode_format::normalize(original, Some(203))
+        .map_err(|e| failure(e.reason()))?;
     let metadata = &normalized.metadata;
     if !(metadata["bytecode_version"] == 13 || metadata["bytecode_version"] == 14)
         || metadata["type_version"] != 3 || metadata["trailer_bytes"] != 24
     {
-        return Err("unsupported signed bytecode version or trailer");
+        return Err(failure("unsupported signed bytecode version or trailer"));
     }
     Ok(normalized.bytes)
+}
+
+fn note_live_script_rejection(lua: &Lua, failure: &LiveScriptFailure) {
+    if lua.app_data_ref::<LiveScriptRejections>().is_none() {
+        lua.set_app_data(LiveScriptRejections::default());
+    }
+    let Some(mut stats) = lua.app_data_mut::<LiveScriptRejections>() else { return };
+    stats.total = stats.total.saturating_add(1);
+    let bucket = if failure.original_bytes < 256 { "under-256" } else { "256-plus" };
+    let count = stats.by_reason.entry((failure.reason, bucket, failure.unpacked)).or_default();
+    *count = count.saturating_add(1);
+    // Logarithmic reporting stays bounded during a burst while exposing totals
+    // by failure reason, size bucket and whether the container was recognized.
+    if stats.total.is_power_of_two() {
+        log::warn!("Live: bytecode rejections total={} reasons(size,unpacked)={:?} latest_bytes={}/{}",
+            stats.total, stats.by_reason, failure.raw_bytes, failure.original_bytes);
+    }
 }
 
 /// Compiles a script's Source with `script` bound in its own environment.
@@ -8459,12 +8495,9 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
             match text {
                 Some(text) => source = text.to_owned(),
                 None => {
-                    let bytes = verified_live_script(&raw).map_err(|reason| {
-                        static REJECTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-                        if REJECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
-                            log::warn!("Live: replicated bytecode rejected for {name} ({field}): {reason}");
-                        }
-                        rt_err(format!("{name}: replicated bytecode rejected ({reason})"))
+                    let bytes = verified_live_script(&raw).map_err(|failure| {
+                        note_live_script_rejection(lua, &failure);
+                        rt_err(format!("{name}: replicated bytecode rejected ({})", failure.reason))
                     })?;
                     return lua.load(&bytes).set_mode(mlua::chunk::ChunkMode::Binary)
                         .set_name(place_chunk_name(&name)).set_environment(env).into_function();
@@ -9201,7 +9234,10 @@ mod tests {
         assert!(verified_live_script(unsigned).is_err());
         assert!(verified_live_script(&[]).is_err());
         assert!(verified_live_script(&vec![1; 128 * 1024 + 1]).is_err());
-        assert_eq!(verified_live_script(&vec![1; 0x118]).unwrap_err(), "unrecognized-signature-envelope");
+        let rejected = verified_live_script(&vec![1; 0x118]).unwrap_err();
+        assert_eq!(rejected.reason, "unrecognized-signature-envelope");
+        assert_eq!(rejected.raw_bytes, 0x118);
+        assert!(!rejected.unpacked);
     }
 
     #[test]

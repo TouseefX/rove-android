@@ -96,6 +96,17 @@ fn rove_value_tags_become_rbx_types_values() {
 }
 
 #[test]
+fn split_script_byte_blocks_are_bounded_and_concatenated() {
+    let mut conv = snapshot::ValueConverter::default();
+    let value = json!([{"$bytes_hex":"00ff"}, {"$bytes_hex":"1020"}]);
+    let Variant::BinaryString(bytes) = conv.value("Source", "LocalScript", &value).unwrap() else { panic!("not binary"); };
+    assert_eq!(AsRef::<[u8]>::as_ref(&bytes), &[0, 255, 16, 32]);
+    assert!(conv.value("Source", "LocalScript", &json!([{"$bytes_hex":"ff"}])).is_err());
+    assert!(conv.value("Source", "LocalScript", &json!([{"$bytes_hex":"zz"},{"$bytes_hex":"aa"}])).is_err());
+    assert!(conv.value("Source", "LocalScript", &json!([{"$bytes_hex":"aa"},{"$bytes_hex":"00".repeat(128 * 1024)}])).is_err());
+}
+
+#[test]
 fn a_rotation_is_read_row_major_as_rove_writes_it() {
     // 90° about Y, row-major, as rove's replication carries it (physics.rs
     // indexes rotation[row * 3 + column]).
