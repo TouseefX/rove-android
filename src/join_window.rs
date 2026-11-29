@@ -275,6 +275,38 @@ fn workspace_summary(doc: &rustudio_core::doc::Document) -> String {
 /// one with a soft keyboard over it.
 const PLACE_FIELD_ID: &str = "join_place_field";
 
+/// Wall-clock frame spacing, not GPU time or server/network latency. A small
+/// periodic summary helps distinguish device jank from sparse replicated poses.
+#[derive(Default)]
+struct LiveFrameTiming {
+    start: Option<Instant>,
+    previous: Option<Instant>,
+    intervals: u32,
+    slow: u32,
+    worst: Duration,
+}
+
+impl LiveFrameTiming {
+    fn observe(&mut self, now: Instant) -> Option<(f64, f64, u32)> {
+        let Some(previous) = self.previous.replace(now) else {
+            self.start = Some(now);
+            return None;
+        };
+        let gap = now.saturating_duration_since(previous);
+        self.intervals = self.intervals.saturating_add(1);
+        self.slow += u32::from(gap > Duration::from_millis(50));
+        self.worst = self.worst.max(gap);
+        let elapsed = now.saturating_duration_since(self.start.unwrap_or(now));
+        if elapsed < Duration::from_secs(10) { return None; }
+        let result = (self.intervals as f64 / elapsed.as_secs_f64(), self.worst.as_secs_f64() * 1000.0, self.slow);
+        self.start = Some(now);
+        self.intervals = 0;
+        self.slow = 0;
+        self.worst = Duration::ZERO;
+        Some(result)
+    }
+}
+
 pub struct JoinWindow {
     pub open: bool,
     pub place_text: String,
@@ -312,6 +344,7 @@ pub struct JoinWindow {
     /// these while the place keeps arriving, so a working session and a stalled
     /// one never look the same.
     pub live: Option<rustudio_join::live_world::Counters>,
+    live_frame_timing: LiveFrameTiming,
     /// When `live` was last written to the console: one line a second, not one
     /// a frame.
     live_logged_at: Option<Instant>,
@@ -391,6 +424,7 @@ impl JoinWindow {
             copied_at: None,
             recent: Vec::new(),
             live: None,
+            live_frame_timing: LiveFrameTiming::default(),
             live_logged_at: None,
             live_report_at: None,
             live_reported: false,
@@ -491,6 +525,11 @@ impl Editor {
         // restored document or restart the handover after the user left.
         if live.stop_requested() {
             return;
+        }
+        if self.game.play.as_ref().is_some_and(|p| p.mode == rustudio_engine::runtime::RunMode::Client) {
+            if let Some((fps, worst_ms, slow)) = self.join_win.live_frame_timing.observe(Instant::now()) {
+                log::info!("Live: frame pacing: {fps:.1} frames/s, worst gap {worst_ms:.1} ms, {slow} gaps over 50 ms (10 s window)");
+            }
         }
         // **Whose simulation is whose.** The join's own session scope — rove's
         // `self.core.scope()`, published with every batch — is the id the server
@@ -2068,6 +2107,7 @@ impl Editor {
         let live = rustudio_join::live_world::LiveWorld::new();
         self.join_win.live_world = Some(live.clone());
         self.join_win.live = None;
+        self.join_win.live_frame_timing = LiveFrameTiming::default();
         self.join_win.live_logged_at = None;
         self.join_win.live_report_at = None;
         self.join_win.live_reported = false;
@@ -2083,7 +2123,7 @@ impl Editor {
         // A joined place fills the screen, as it does on Roblox: the game is
         // the whole window, not the dock's 3D view with Studio around it. That
         // is also what makes the joining cover a cover — and it is what
-        // `play_full_frame` (no Stop or Studio buttons for a live client) draws.
+        // `play_full_frame` draws with a Stop escape hatch for a live client.
         self.ui.play_full = true;
         self.play_full_exit = false;
         // The cover goes up now, on the tap, not when the first packet lands:
@@ -2275,6 +2315,24 @@ fn parse_wire_id(id: &str) -> Result<(u32, u32), ()> {
 
 #[cfg(test)]
 mod live_handover_tests {
+    #[test]
+    fn frame_pacing_reports_wall_clock_intervals_and_resets() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut timing = super::LiveFrameTiming::default();
+        assert!(timing.observe(start).is_none());
+        for i in 1..500 {
+            assert!(timing.observe(start + Duration::from_millis(i * 20)).is_none());
+        }
+        let (fps, worst, slow) = timing.observe(start + Duration::from_secs(10)).unwrap();
+        assert!((fps - 50.0).abs() < 0.001);
+        assert!((worst - 20.0).abs() < 0.001);
+        assert_eq!(slow, 0);
+        assert!(timing.observe(start + Duration::from_millis(10_100)).is_none());
+        let (_, worst, slow) = timing.observe(start + Duration::from_secs(20)).unwrap();
+        assert!((worst - 9_900.0).abs() < 0.001 && slow >= 1);
+    }
+
     #[test]
     fn loaded_screen_guard_rechecks_after_each_grace_period() {
         use std::time::Duration;
