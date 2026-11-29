@@ -61,6 +61,14 @@ impl Templates {
                 if let Some(last) = code(doc, dst) {
                     self.scripts.insert(src, ScriptCopy { copy: dst, last });
                     doc.live_template_scripts.insert(dst);
+                    for name in CODE {
+                        let key = ustr(name);
+                        if let Some(value) = doc.live_received_code.get(&(src, key)).cloned() {
+                            if doc.dom.get_by_ref(dst).and_then(|i| i.properties.get(&key)) == Some(&value) {
+                                doc.live_received_code.insert((dst, key), value);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -143,6 +151,12 @@ impl Templates {
                 Some(value) => { dst.properties.insert(name, value.clone()); }
                 None => { dst.properties.remove(&name); }
             }
+            let received = doc.live_received_code.get(&(source, name)).cloned();
+            if let Some(received) = received.filter(|v| Some(v) == value.as_ref()) {
+                doc.live_received_code.insert((copy, name), received);
+            } else {
+                doc.live_received_code.remove(&(copy, name));
+            }
             doc.mark_prop(copy, name);
         }
         self.scripts.get_mut(&source)?.last = next;
@@ -180,6 +194,19 @@ mod tests {
         assert_eq!(templates.sync_code(&mut doc, source), Some(copy));
         assert_eq!(doc.prop(copy, "Source"), Some(Variant::String("print('arrived')".into())));
         assert_eq!(templates.sync_code(&mut doc, source), None);
+    }
+
+    #[test]
+    fn only_received_code_provenance_is_copied_to_live_templates() {
+        let (mut doc, mut templates, source, copy) = fixture();
+        let received = Variant::BinaryString(rbx_dom_weak::types::BinaryString::from(vec![13, 3, 0]));
+        doc.note_received_code(source, ustr("Source"), &received);
+        doc.set_prop_live(source, ustr("Source"), received.clone());
+        assert_eq!(templates.sync_code(&mut doc, source), Some(copy));
+        assert_eq!(doc.live_received_code.get(&(copy, ustr("Source"))), Some(&received));
+        let local = Variant::BinaryString(rbx_dom_weak::types::BinaryString::from(vec![13, 3, 1]));
+        doc.set_prop_live(copy, ustr("Source"), local.clone());
+        assert_ne!(doc.live_received_code.get(&(copy, ustr("Source"))), Some(&local));
     }
 
     #[test]

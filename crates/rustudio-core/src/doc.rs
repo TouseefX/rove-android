@@ -220,6 +220,12 @@ pub struct Document {
     /// Client-local copies of streamed script templates, whose code may still
     /// arrive. This is script provenance only, not network ownership.
     pub live_template_scripts: rustc_hash::FxHashSet<Ref>,
+    /// Code as received from this live session (or copied unchanged from it).
+    /// Used only to prevent locally replaced bytes inheriting session trust.
+    pub live_received_code: rustc_hash::FxHashMap<(Ref, Ustr), Variant>,
+    /// The allocated server's certificate pin and bytecode range were checked.
+    /// This is session provenance, not signature verification.
+    pub pinned_session_code: bool,
     /// This client's own session scope (rove's `self.core.scope()`), once the
     /// join's globals have arrived.
     pub self_peer: Option<u64>,
@@ -926,6 +932,8 @@ impl Document {
             style_revision: 0,
             replicated_peer: Default::default(),
             live_template_scripts: Default::default(),
+            live_received_code: Default::default(),
+            pinned_session_code: false,
             self_peer: None,
             journal: Journal {
                 base: 0,
@@ -936,6 +944,21 @@ impl Document {
                 graph_pos: std::sync::atomic::AtomicU64::new(0),
             },
             history: Default::default(),
+        }
+    }
+
+    /// Record a bounded code property received from the pinned session, before
+    /// it can be modified locally. Equality with this copy is required at load.
+    pub fn note_received_code(&mut self, r: Ref, key: Ustr, value: &Variant) {
+        let len = match value {
+            Variant::BinaryString(b) => AsRef::<[u8]>::as_ref(b).len(),
+            Variant::String(s) => s.len(),
+            _ => 0,
+        };
+        if (1..=128 * 1024).contains(&len) {
+            self.live_received_code.insert((r, key), value.clone());
+        } else {
+            self.live_received_code.remove(&(r, key));
         }
     }
 

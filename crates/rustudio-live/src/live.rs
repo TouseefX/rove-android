@@ -450,6 +450,9 @@ impl Live {
             self.pending_refs.retain(|(owner, _), _| owner != id);
             self.waiting_for_parent.remove(id);
             doc.replicated_peer.remove(&old);
+            for name in ["Source", "Bytecode", "ScriptBytecode"] {
+                doc.live_received_code.remove(&(old, ustr(name)));
+            }
         }
         let Some(node) = action.get("node") else {
             stats.unknown_ids += 1;
@@ -563,6 +566,13 @@ impl Live {
                     }
                 }
             }
+            if matches!(class, "Script" | "LocalScript" | "ModuleScript") {
+                for (property, value) in &values {
+                    if matches!(property.as_str(), "Source" | "Bytecode" | "ScriptBytecode") {
+                        doc.note_received_code(r, ustr(property), value);
+                    }
+                }
+            }
             let bound_marks: Vec<_> = if bound {
                 values.iter().map(|(property, _)| ustr(property)).collect()
             } else {
@@ -647,6 +657,11 @@ impl Live {
             match self.convert(property, &class, value, conv) {
                 Ok(v) => {
                     let key = ustr(property);
+                    if matches!(class.as_str(), "Script" | "LocalScript" | "ModuleScript")
+                        && matches!(property.as_str(), "Source" | "Bytecode" | "ScriptBytecode")
+                    {
+                        doc.note_received_code(r, key, &v);
+                    }
                     let old = if !physics { doc.prop(r, property) } else { None };
                     let changed = !physics && old != Some(v.clone());
                     let health = match (&old, &v) {
@@ -778,6 +793,9 @@ impl Live {
             }
         };
         for d in &doomed {
+            for name in ["Source", "Bytecode", "ScriptBytecode"] {
+                doc.live_received_code.remove(&(*d, ustr(name)));
+            }
             // Its parent while the document still has it: after `destroy` there
             // is nothing left to ask.
             if let Some(old) = doc.dom.get_by_ref(*d).map(|i| i.parent()) {
@@ -1143,6 +1161,7 @@ mod tests {
         assert!(stats.changes.contains(&LiveChange::ScriptCode { script }));
         assert_eq!(doc.prop(script, "Source"), Some(Variant::BinaryString(
             rbx_dom_weak::types::BinaryString::from(vec![0, 1, 2, 255]))));
+        assert_eq!(doc.live_received_code.get(&(script, ustr("Source"))), doc.prop(script, "Source").as_ref());
         let stats = live.apply(&mut doc, &[serde_json::json!({
             "kind":"set", "id":"3:1", "fields":{"ScriptBytecode":"abc"}
         })], &mut conv);

@@ -295,6 +295,9 @@ struct LiveWorldInner {
     dropped_batches: AtomicU64,
     /// How many stop requests were honoured, for the overlay.
     stopped: AtomicBool,
+    /// Set only after the allocated server's certificate pin and bytecode
+    /// capability have both been checked by the transport worker.
+    pinned_session_code: AtomicBool,
     /// **Where the editor's view is**, in world studs, as the bits of three
     /// `f32`s. The session's thread reads it to send `ReplicationFocus` — the
     /// packet that tells a streaming server which region to keep sending.
@@ -355,6 +358,16 @@ pub const BATCH_BACKLOG: usize = 4096;
 impl LiveWorld {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether this handover came from the allocation-pinned transport with
+    /// the supported bytecode range negotiated. Not a bytecode signature.
+    pub fn pinned_session_code(&self) -> bool {
+        self.inner.pinned_session_code.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn authorize_pinned_session_code(&self) {
+        self.inner.pinned_session_code.store(true, Ordering::Release);
     }
 
     /// This client's own session scope (`Counters::self_peer`), published with
@@ -645,6 +658,18 @@ mod tests {
         let taken = live.take();
         let last = taken.last().expect("a batch");
         assert_eq!(last.actions[0]["id"], format!("p{}", BATCH_BACKLOG + 2));
+    }
+
+    #[test]
+    fn pinned_session_code_is_per_handover_and_disabled_initially() {
+        let first = LiveWorld::new();
+        let other_thread = first.clone();
+        let second = LiveWorld::new();
+        assert!(!first.pinned_session_code());
+        assert!(!second.pinned_session_code());
+        other_thread.authorize_pinned_session_code();
+        assert!(first.pinned_session_code());
+        assert!(!second.pinned_session_code());
     }
 
     #[test]

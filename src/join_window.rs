@@ -499,6 +499,9 @@ impl Editor {
         // here, before the world: a document with the peer and no world, or the
         // world and no peer, cannot answer "do I simulate this?" in either
         // direction.
+        // Only this specific allocation-pinned, range-negotiated handover
+        // authorizes rove's short unsigned session-bytecode policy.
+        self.game.doc.pinned_session_code = live.pinned_session_code();
         let self_peer = live.self_peer();
         let staged = match (self_peer, self.game.doc.self_peer) {
             (Some(peer), seen) if seen != Some(peer) => Some(peer),
@@ -845,6 +848,29 @@ impl Editor {
                 if source_text { text += 1; } else if other_code { binary += 1; } else { missing += 1; }
             }
             lines.push(format!("join scripts: {scripts} LocalScript/ModuleScript instance(s), {text} with text Source, {binary} with non-text code, {missing} awaiting/without code; PlayerModule {player_modules}; ScreenGui {screens}"));
+            // Counts only: distinguish missing server leaderstats from a UI
+            // that received them but failed to render. Never print player names,
+            // team names, stat names or stat values.
+            let mut player_count = 0usize;
+            let mut non_neutral = 0usize;
+            let mut linked_teams = 0usize;
+            let mut leader_folders = 0usize;
+            let mut leader_values = 0usize;
+            if let Some(players) = doc.find_child(root, "Players").and_then(|r| doc.dom.get_by_ref(r)) {
+                for p in players.children().iter().filter_map(|r| doc.dom.get_by_ref(*r)).filter(|p| p.class == "Player") {
+                    player_count += 1;
+                    let r = p.referent();
+                    if matches!(doc.prop(r, "Neutral"), Some(rbx_dom_weak::types::Variant::Bool(false))) { non_neutral += 1; }
+                    if matches!(doc.prop(r, "Team"), Some(rbx_dom_weak::types::Variant::Ref(t)) if t.is_some() && doc.exists(t)) { linked_teams += 1; }
+                    for folder in p.children().iter().filter_map(|r| doc.dom.get_by_ref(*r)).filter(|i| i.name == "leaderstats") {
+                        leader_folders += 1;
+                        leader_values += folder.children().len();
+                    }
+                }
+            }
+            let team_count = doc.find_child(root, "Teams").and_then(|r| doc.dom.get_by_ref(r))
+                .map(|service| service.children().iter().filter(|r| doc.class_of(**r).is_some_and(|c| c == "Team")).count()).unwrap_or(0);
+            lines.push(format!("join teams: players={player_count} non_neutral={non_neutral} linked={linked_teams} teams={team_count} leader_folders={leader_folders} leader_children={leader_values}"));
             lines.push(format!(
                 "join handover: initial_tag={} local_player={} play={} loaded={}",
                 self.join_win.live_initial_tag,

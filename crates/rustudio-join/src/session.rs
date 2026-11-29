@@ -2208,6 +2208,11 @@ pub async fn run(
     // the legacy replication statistics are not collected, and the reply says so
     // by blocking that provider rather than sending a zero it never measured.
     session.set_negotiated(negotiated);
+    // Match rove's narrow session-code policy: this point is reachable only
+    // after the issued certificate pin and bytecode-range capability succeeded.
+    if let Some(handover) = &session.handover {
+        handover.authorize_pinned_session_code();
+    }
 
     // --- Before the login packets: the clock and time-sync the server expects
     // a client to have set up. rove's live session does exactly this, in this

@@ -8378,11 +8378,12 @@ struct LiveScriptFailure {
 #[derive(Default)]
 struct LiveScriptRejections {
     total: u64,
+    short_session_admitted: u64,
     // Fixed labels only: no script contents, hashes, paths or user data.
     by_reason: std::collections::BTreeMap<(&'static str, &'static str, bool), u64>,
 }
 
-fn verified_live_script(raw: &[u8]) -> Result<Vec<u8>, LiveScriptFailure> {
+fn verified_live_script(raw: &[u8], pinned_session_code: bool) -> Result<Vec<u8>, LiveScriptFailure> {
     const MAX_CODE: usize = 128 * 1024;
     let container = if !raw.is_empty() && raw.len() <= MAX_CODE {
         rustudio_join::program_check::unpack_container(raw).ok()
@@ -8393,18 +8394,29 @@ fn verified_live_script(raw: &[u8]) -> Result<Vec<u8>, LiveScriptFailure> {
     let original = container.as_deref().unwrap_or(raw);
     let failure = |reason| LiveScriptFailure { reason, raw_bytes: raw.len(), original_bytes: original.len(), unpacked };
     if raw.is_empty() || raw.len() > MAX_CODE || original.len() > MAX_CODE { return Err(failure("size limit")); }
-    static TRUST: std::sync::OnceLock<Result<rustudio_join::program_check::PublicTrust, rustudio_join::program_check::ProgramError>> = std::sync::OnceLock::new();
-    let trust = TRUST.get_or_init(rustudio_join::program_check::PublicTrust::embedded)
-        .as_ref().map_err(|_| failure("trust table unavailable"))?;
-    // Parsing is not authentication: never load the body without a signature.
-    trust.verify(original).map_err(|e| failure(e.reason()))?;
+    // Rove's short-code policy trusts delivery from the allocation-pinned
+    // session, not a signature or structural parsing. It is enabled only for
+    // unchanged code recorded by the live bridge from that exact session.
+    let short = pinned_session_code && original.len() < 256;
+    if !short {
+        static TRUST: std::sync::OnceLock<Result<rustudio_join::program_check::PublicTrust, rustudio_join::program_check::ProgramError>> = std::sync::OnceLock::new();
+        let trust = TRUST.get_or_init(rustudio_join::program_check::PublicTrust::embedded)
+            .as_ref().map_err(|_| failure("trust table unavailable"))?;
+        trust.verify(original).map_err(|e| failure(e.reason()))?;
+    }
     let normalized = rustudio_join::bytecode_format::normalize(original, Some(203))
         .map_err(|e| failure(e.reason()))?;
     let metadata = &normalized.metadata;
     if !(metadata["bytecode_version"] == 13 || metadata["bytecode_version"] == 14)
-        || metadata["type_version"] != 3 || metadata["trailer_bytes"] != 24
+        || metadata["type_version"] != 3
+        || if short {
+            metadata["trailer_bytes"] != 0 || metadata["prototype_extension_bytes"] != 0
+                || normalized.bytes.len() != original.len()
+        } else {
+            metadata["trailer_bytes"] != 24
+        }
     {
-        return Err(failure("unsupported signed bytecode version or trailer"));
+        return Err(failure(if short { "invalid short session bytecode" } else { "unsupported signed bytecode version or trailer" }));
     }
     Ok(normalized.bytes)
 }
@@ -8426,6 +8438,18 @@ fn note_live_script_rejection(lua: &Lua, failure: &LiveScriptFailure) {
     }
 }
 
+fn note_short_session_script(lua: &Lua) {
+    if lua.app_data_ref::<LiveScriptRejections>().is_none() {
+        lua.set_app_data(LiveScriptRejections::default());
+    }
+    if let Some(mut stats) = lua.app_data_mut::<LiveScriptRejections>() {
+        stats.short_session_admitted = stats.short_session_admitted.saturating_add(1);
+        if stats.short_session_admitted.is_power_of_two() {
+            log::warn!("Live: short unsigned bytecode admitted from pinned session total={} (not signature-verified)", stats.short_session_admitted);
+        }
+    }
+}
+
 /// Compiles a script's Source with `script` bound in its own environment.
 fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
     let (mut source, name, core, live_code, awaiting_code, live_client) = {
@@ -8439,14 +8463,18 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
         if live {
             if let Some(instance) = w.d().dom.get_by_ref(r) {
                 for key in ["Source", "Bytecode", "ScriptBytecode"] {
-                    match instance.properties.get(&ustr(key)) {
+                    let value = instance.properties.get(&ustr(key));
+                    let session_code = w.d().pinned_session_code
+                        && value.is_some()
+                        && w.d().live_received_code.get(&(r, ustr(key))) == value;
+                    match value {
                         Some(Variant::BinaryString(b)) if !AsRef::<[u8]>::as_ref(b).is_empty() => {
-                            code = Some((key, AsRef::<[u8]>::as_ref(b).to_vec()));
+                            code = Some((key, AsRef::<[u8]>::as_ref(b).to_vec(), session_code));
                             break;
                         }
                         Some(Variant::String(s)) if !s.is_empty() && (key != "Source"
                             || !s.chars().all(|c| c >= ' ' || matches!(c, '\n' | '\r' | '\t'))) => {
-                            code = Some((key, s.as_bytes().to_vec()));
+                            code = Some((key, s.as_bytes().to_vec(), session_code));
                             break;
                         }
                         _ => {}
@@ -8486,19 +8514,22 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
         return Err(rt_err(format!("{name}: replicated script code has not arrived")));
     }
     if source.is_empty() {
-        if let Some((field, raw)) = live_code {
+        if let Some((field, raw, session_code)) = live_code {
             // Only Source bytes which are printable UTF-8 are treated as text.
-            // Compiled code must verify against the pinned trust table before
-            // normalization or loading. Never accept unsigned small blobs.
+            // Short code can use pinned-session provenance; everything else
+            // must verify against the Roblox public trust table.
             let text = (field == "Source").then(|| std::str::from_utf8(&raw).ok()).flatten()
                 .filter(|s| s.chars().all(|c| c >= ' ' || matches!(c, '\n' | '\r' | '\t')));
             match text {
                 Some(text) => source = text.to_owned(),
                 None => {
-                    let bytes = verified_live_script(&raw).map_err(|failure| {
+                    let bytes = verified_live_script(&raw, session_code).map_err(|failure| {
                         note_live_script_rejection(lua, &failure);
                         rt_err(format!("{name}: replicated bytecode rejected ({})", failure.reason))
                     })?;
+                    if session_code && bytes.len() < 256 {
+                        note_short_session_script(lua);
+                    }
                     return lua.load(&bytes).set_mode(mlua::chunk::ChunkMode::Binary)
                         .set_name(place_chunk_name(&name)).set_environment(env).into_function();
                 }
@@ -9231,13 +9262,58 @@ mod tests {
     #[test]
     fn live_bytecode_requires_authentication_and_size_bounds() {
         let unsigned = include_bytes!("../../rustudio-join/tests/fixtures/luau-v9/tiny.luac");
-        assert!(verified_live_script(unsigned).is_err());
-        assert!(verified_live_script(&[]).is_err());
-        assert!(verified_live_script(&vec![1; 128 * 1024 + 1]).is_err());
-        let rejected = verified_live_script(&vec![1; 0x118]).unwrap_err();
+        assert!(verified_live_script(unsigned, false).is_err());
+        assert!(verified_live_script(&[], false).is_err());
+        assert!(verified_live_script(&vec![1; 128 * 1024 + 1], false).is_err());
+        let rejected = verified_live_script(&vec![1; 0x118], false).unwrap_err();
         assert_eq!(rejected.reason, "unrecognized-signature-envelope");
         assert_eq!(rejected.raw_bytes, 0x118);
         assert!(!rejected.unpacked);
+    }
+
+    // A minimal structurally valid v13/type3 module with one encoded RETURN.
+    // Its opcode is multiplied by 227, inverse of the network decoder's 203.
+    fn short_session_fixture() -> Vec<u8> {
+        vec![13, 3, 0, 0, 1, 18, 1, 0, 0, 0, 0, 0, 1, 130, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    }
+
+    #[test]
+    fn short_bytecode_requires_pinned_session_and_exact_format() {
+        let bytes = short_session_fixture();
+        assert!(verified_live_script(&bytes, false).is_err());
+        assert!(verified_live_script(&bytes, true).is_ok());
+        let mut trailer = bytes.clone(); trailer.push(0);
+        assert!(verified_live_script(&trailer, true).is_err());
+        let mut version = bytes.clone(); version[0] = 9;
+        assert!(verified_live_script(&version, true).is_err());
+        let mut malformed = bytes.clone(); malformed.truncate(10);
+        assert!(verified_live_script(&malformed, true).is_err());
+        assert!(verified_live_script(&vec![1; 256], true).is_err());
+    }
+
+    #[test]
+    fn only_unchanged_received_short_code_uses_session_provenance() {
+        let bytes = short_session_fixture();
+        let value = Variant::BinaryString(rbx_dom_weak::types::BinaryString::from(bytes.clone()));
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let module = doc.dom.insert(root, InstanceBuilder::new("ModuleScript").with_property("Source", value.clone()));
+        doc.replicated_peer.insert(module, 1);
+        doc.note_received_code(module, ustr("Source"), &value);
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(doc, RunMode::Client);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        assert!(compile_script(&rt.lua, module, &rt.shared).is_err(), "unnegotiated session");
+        world(&rt.lua).unwrap().dm().pinned_session_code = true;
+        let f = compile_script(&rt.lua, module, &rt.shared).expect("pinned received code");
+        f.call::<()>(()).unwrap();
+        let mut modified = bytes; modified[0] = 14;
+        assert!(verified_live_script(&modified, true).is_ok(), "replacement is structurally acceptable");
+        world(&rt.lua).unwrap().dm().set_prop_live(module, ustr("Source"), Variant::BinaryString(
+            rbx_dom_weak::types::BinaryString::from(modified)));
+        assert!(compile_script(&rt.lua, module, &rt.shared).is_err(), "local replacement is not received code");
     }
 
     #[test]
