@@ -234,9 +234,8 @@ pub use history::{studio_step_name, FinishOp, HistoryEvent};
 
 /// Who a joined document's parts belong to (see [`Document::owner`]).
 ///
-/// Deliberately a two-word copy taken once per frame, not a borrow of the
-/// document: the readers (physics, the play session) walk the tree while
-/// holding `&mut Document`.
+/// A small snapshot taken once per frame, not a borrow of the document: the
+/// readers (physics, the play session) walk it while holding `&mut Document`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Owner {
     /// This client's own session scope (rove's `self.core.scope()`); `None`
@@ -1585,9 +1584,10 @@ impl Document {
     ///    process's; or
     /// 2. this client's scripts made it — it is not in `replicated_peer`, so no
     ///    other machine has it and nobody can send its pose; or
-    /// 3. the server named this client as its network owner: its root part's
-    ///    `NetworkOwnerV3` is our `self_peer` (not nil, not the server's id, not
-    ///    another player's).
+    /// 3. its root's `NetworkOwnerV3` matches our known peer, or it is the
+    ///    authoritative LocalPlayer.Character's assembly and has a received
+    ///    owner different from replicated Terrain's server-local owner. The
+    ///    Terrain heuristic never grants authority over unrelated assemblies.
     ///
     /// A part the server owns *and* a part owned by another player are the same
     /// answer here — not ours; their pose arrives from the server, and this side

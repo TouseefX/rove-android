@@ -2902,7 +2902,8 @@ impl Game {
     /// Whether this joined client's character is its to simulate, by network
     /// ownership (`Document::owner`, rule 3): `Humanoid.RootPart` — or the rig's
     /// `HumanoidRootPart` / `Torso` when the Humanoid has not replicated its
-    /// `RootPart` property yet — has a `NetworkOwnerV3` that names us.
+    /// `RootPart` property yet — has a received owner known to be local, or
+    /// differs from the replicated Terrain owner for this character only.
     ///
     /// Play Solo's character is local by construction. In a joined client,
     /// missing ownership is not a grant: integrating it could fight a server

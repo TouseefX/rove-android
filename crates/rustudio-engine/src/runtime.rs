@@ -8330,15 +8330,38 @@ fn native_drain(lua: &Lua) {
     }
 }
 
+/// Prepare network bytecode only after checking the pinned Roblox signature.
+/// The upstream catalog also admits some unsigned small scripts; deliberately
+/// do not do that here. Parsing alone is not a trust decision.
+fn verified_live_script(raw: &[u8]) -> Result<Vec<u8>, &'static str> {
+    const MAX_CODE: usize = 128 * 1024;
+    if raw.is_empty() || raw.len() > MAX_CODE { return Err("size limit"); }
+    static TRUST: std::sync::OnceLock<Result<rustudio_join::program_check::PublicTrust, rustudio_join::program_check::ProgramError>> = std::sync::OnceLock::new();
+    let trust = TRUST.get_or_init(rustudio_join::program_check::PublicTrust::embedded)
+        .as_ref().map_err(|_| "trust table unavailable")?;
+    let original = rustudio_join::program_check::unpack_container(raw).unwrap_or_else(|_| raw.to_vec());
+    if original.len() > MAX_CODE { return Err("size limit"); }
+    trust.verify(&original).map_err(|_| "signature verification failed")?;
+    let normalized = rustudio_join::bytecode_format::normalize(&original, Some(203))
+        .map_err(|_| "bytecode format rejected")?;
+    let metadata = &normalized.metadata;
+    if !(metadata["bytecode_version"] == 13 || metadata["bytecode_version"] == 14)
+        || metadata["type_version"] != 3 || metadata["trailer_bytes"] != 24
+    {
+        return Err("unsupported signed bytecode version or trailer");
+    }
+    Ok(normalized.bytes)
+}
+
 /// Compiles a script's Source with `script` bound in its own environment.
 fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
     let (mut source, name, core, live_code, awaiting_code, live_client) = {
         let w = world(lua)?;
+        let live = w.mode == RunMode::Client;
         let source = match w.d().prop(r, "Source") {
-            Some(Variant::String(s)) => s,
+            Some(Variant::String(s)) if !live || s.chars().all(|c| c >= ' ' || matches!(c, '\n' | '\r' | '\t')) => s,
             _ => String::new(),
         };
-        let live = w.mode == RunMode::Client;
         let mut code = None;
         if live {
             if let Some(instance) = w.d().dom.get_by_ref(r) {
@@ -8348,7 +8371,8 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
                             code = Some((key, AsRef::<[u8]>::as_ref(b).to_vec()));
                             break;
                         }
-                        Some(Variant::String(s)) if key != "Source" && !s.is_empty() => {
+                        Some(Variant::String(s)) if !s.is_empty() && (key != "Source"
+                            || !s.chars().all(|c| c >= ' ' || matches!(c, '\n' | '\r' | '\t'))) => {
                             code = Some((key, s.as_bytes().to_vec()));
                             break;
                         }
@@ -8391,13 +8415,23 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
     if source.is_empty() {
         if let Some((field, raw)) = live_code {
             // Only Source bytes which are printable UTF-8 are treated as text.
-            // The game bytecode format and trust model are not yet verified;
-            // never pass network bytecode straight to the Luau VM.
+            // Compiled code must verify against the pinned trust table before
+            // normalization or loading. Never accept unsigned small blobs.
             let text = (field == "Source").then(|| std::str::from_utf8(&raw).ok()).flatten()
                 .filter(|s| s.chars().all(|c| c >= ' ' || matches!(c, '\n' | '\r' | '\t')));
             match text {
                 Some(text) => source = text.to_owned(),
-                None => return Err(rt_err(format!("{name}: replicated bytecode is not supported safely"))),
+                None => {
+                    let bytes = verified_live_script(&raw).map_err(|reason| {
+                        static REJECTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                        if REJECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+                            log::warn!("Live: replicated bytecode rejected: {reason}");
+                        }
+                        rt_err(format!("{name}: replicated bytecode rejected ({reason})"))
+                    })?;
+                    return lua.load(&bytes).set_mode(mlua::chunk::ChunkMode::Binary)
+                        .set_name(place_chunk_name(&name)).set_environment(env).into_function();
+                }
             }
         }
     }
@@ -9115,6 +9149,15 @@ pub fn check_syntax(source: &str, name: &str) -> Option<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_bytecode_requires_authentication_and_size_bounds() {
+        let unsigned = include_bytes!("../../rustudio-join/tests/fixtures/luau-v9/tiny.luac");
+        assert!(verified_live_script(unsigned).is_err());
+        assert!(verified_live_script(&[]).is_err());
+        assert!(verified_live_script(&vec![1; 128 * 1024 + 1]).is_err());
+        assert!(verified_live_script(&vec![1; 0x118]).is_err());
+    }
 
     #[test]
     fn live_binary_text_is_compiled_but_network_bytecode_is_rejected() {
