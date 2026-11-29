@@ -44,16 +44,7 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Secu
 #   back to 3.4.2, which has no per-read timeout.
 # The pins stay exact; only their values match this workspace.
 
-# The [profile.release] and [patch.crates-io] this crate carries as rove's own
-# root are removed here; both carry over to the workspace root instead. Profiles
-# and patches in a member are ignored (with a warning) by the root. The root
-# does not take rove's profile (lto = thin, codegen-units = 1) — that would
-# recompile the whole engine — it takes the quinn-proto patch, which the
-# vendored wtransport's transport path needs.
-[profile.release]
-lto = "thin"
-codegen-units = 1
-strip = true
-
-[patch.crates-io]
-quinn-proto = { path = "../vendor/quinn-proto" }
+# The upstream standalone release profile and patch are omitted from this
+# workspace member: Cargo ignores member profiles and patches. The workspace
+# root supplies the quinn-proto patch; it intentionally does not adopt rove's
+# standalone release profile for the whole application.

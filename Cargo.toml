@@ -210,7 +210,7 @@ rapier3d = { path = "vendor/rapier3d" }
 # under this vendor/, because rove-client-core resolves its wtransport from
 # rove/vendor/wtransport with a relative path, and two copies of a crates.io
 # package with the same version cannot both be patched. A [patch] in a member is
-# ignored (with a warning) by the root, so it lives here. quinn-proto 0.11.19 +
+# ignored by the root, so it lives here. quinn-proto 0.11.19 +
 # TransportConfig::datagram_observer (ROVE-PATCH.md): the exact datagram bytes
 # and packet number a 1-RTT send
 # serialized, real ACK-path acknowledgments, real loss-detector losses — the

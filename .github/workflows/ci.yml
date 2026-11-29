@@ -67,8 +67,11 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
+          python3 -c 'import os,shutil; d=shutil.disk_usage(os.environ["GITHUB_WORKSPACE"]); print("::notice title=Disk before live check::free=%d MiB total=%d MiB" % (d.free//1048576,d.total//1048576))'
+          # Human diagnostics retain the linker stderr that --message-format=short
+          # drops; the annotation step extracts it if the job cannot link.
           cargo check -p rustudio --features live --locked \
-            --message-format=short 2>&1 | tee -a "$RUNNER_TEMP/check.log"
+            --message-format=human 2>&1 | tee -a "$RUNNER_TEMP/check.log"
       # These lifecycle tests need no display. Run them on Linux, including the
       # live-feature code that is otherwise only checked (not tested) here.
       - name: Live handover and loading tests
@@ -104,6 +107,7 @@ jobs:
         run: |
           set -o pipefail
           python3 tools/ci/ui_glyphs_preflight.py 2>&1 | tee -a "$RUNNER_TEMP/check.log"
+          python3 tools/ci/test_linker_diagnostic.py 2>&1 | tee -a "$RUNNER_TEMP/check.log"
           cargo test --locked -p rustudio --test ui_glyphs --message-format=short \
             2>&1 | tee -a "$RUNNER_TEMP/check.log"
       # Tests run on macOS and the two release jobs (docs/M0-UNDERSTANDING.md
@@ -130,6 +134,14 @@ jobs:
         if: always()
         shell: bash
         run: |
+          # Capture the full compiler's linker stderr first, before the
+          # annotation limit is consumed by unrelated Cargo warnings.
+          if [ -f "$RUNNER_TEMP/check.log" ]; then
+            python3 tools/ci/linker_diagnostic.py "$RUNNER_TEMP/check.log"
+            if grep -q 'linking with .* failed' "$RUNNER_TEMP/check.log"; then
+              python3 -c 'import os,shutil; d=shutil.disk_usage(os.environ["GITHUB_WORKSPACE"]); print("::notice title=Runner disk::free=%d MiB total=%d MiB" % (d.free//1048576,d.total//1048576))'
+            fi
+          fi
           # Ten annotations survive a step, whatever it emits — pages 2.. are
           # dropped — and cargo ends a failed build with one "N warnings" summary
           # per crate, so neither "page through everything" nor "tail the log"
