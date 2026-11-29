@@ -461,6 +461,12 @@ pub struct Scene {
     /// ViewportFrame's parts only in the frame, wherever it is (a SurfaceGui
     /// on a Workspace part too).
     vf_roots: Option<HashSet<Ref>>,
+    // Reuse change sets across frames instead of allocating new hash tables
+    // for each batch of moving or restyled parts.
+    scratch_full: HashSet<Ref>,
+    scratch_moved: HashSet<Ref>,
+    scratch_restyled: HashSet<Ref>,
+    scratch_retinted: HashSet<Ref>,
 }
 
 /// A colour channel in linear light the way Studio's shaders take it:
@@ -683,11 +689,11 @@ impl Scene {
         if root.is_none() && self.vf_roots.is_none() {
             return;
         }
-        let mut full: std::collections::HashSet<Ref> = Default::default();
-        let mut moved: std::collections::HashSet<Ref> = Default::default();
-        let mut restyled: std::collections::HashSet<Ref> = Default::default();
+        let mut full = std::mem::take(&mut self.scratch_full);
+        let mut moved = std::mem::take(&mut self.scratch_moved);
+        let mut restyled = std::mem::take(&mut self.scratch_restyled);
         // Parts whose SurfaceAppearance Color changed: only the tint is re-read.
-        let mut retinted: std::collections::HashSet<Ref> = Default::default();
+        let mut retinted = std::mem::take(&mut self.scratch_retinted);
         let cframe = rbx_dom_weak::ustr("CFrame");
         // A Bone / joint / FaceControls added, removed, renamed or re-pointed:
         // skinned parts look their Bones up again and are redrawn.
@@ -831,7 +837,7 @@ impl Scene {
                 }
             }
         }
-        for r in retinted {
+        for r in retinted.iter().copied() {
             if full.contains(&r) || restyled.contains(&r) {
                 continue;
             }
@@ -843,7 +849,7 @@ impl Scene {
                 self.changes.restyled.push(r);
             }
         }
-        for r in moved {
+        for r in moved.iter().copied() {
             if full.contains(&r) {
                 continue;
             }
@@ -859,6 +865,21 @@ impl Scene {
             self.bounds[i] = bound_of(p);
             self.changes.moved.push(r);
         }
+        // Retain normal-frame allocations, but do not permanently hold a
+        // huge table after an unusually large initial replication burst.
+        fn recycle(mut set: HashSet<Ref>) -> HashSet<Ref> {
+            const MAX_RETAINED: usize = 8192;
+            if set.capacity() > MAX_RETAINED {
+                HashSet::default()
+            } else {
+                set.clear();
+                set
+            }
+        }
+        self.scratch_full = recycle(full);
+        self.scratch_moved = recycle(moved);
+        self.scratch_restyled = recycle(restyled);
+        self.scratch_retinted = recycle(retinted);
     }
 
     pub fn get(&self, r: Ref) -> Option<&ScenePart> {
@@ -1672,6 +1693,27 @@ fn studio_avatar_mesh(rel: &str) -> Option<String> {
 mod tests {
     use super::*;
     use rbx_dom_weak::InstanceBuilder;
+
+    #[test]
+    fn scene_reuses_change_sets_without_replaying_previous_marks() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let first = doc.find_child(ws, "Baseplate").unwrap();
+        let second = doc.find_child(ws, "SpawnLocation").unwrap();
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        scene.take_changes();
+        let cframe = rbx_dom_weak::ustr("CFrame");
+        scene.apply(&doc, &[doc::Mark::Prop(first, cframe)]);
+        assert_eq!(scene.take_changes().moved, vec![first]);
+        let capacity = scene.scratch_moved.capacity();
+        assert!(capacity > 0);
+        assert!(scene.scratch_moved.is_empty());
+        scene.apply(&doc, &[doc::Mark::Prop(second, cframe)]);
+        assert_eq!(scene.take_changes().moved, vec![second]);
+        assert_eq!(scene.scratch_moved.capacity(), capacity);
+        assert!(scene.scratch_moved.is_empty());
+    }
 
     #[test]
     fn viewport_scene_handles_a_frame_removed_since_gui_draw() {

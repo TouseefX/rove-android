@@ -383,6 +383,9 @@ pub struct Frame<'a> {
     pub globals: Globals,
     pub postfx: crate::postfx::PostFxParams,
     pub quality: Option<crate::quality::Profile>,
+    /// Optional maximum scene draw distance in studs, independent of the
+    /// selected quality. Culling is conservative for bounds crossing it.
+    pub draw_distance_cap: Option<f32>,
     /// Ordinary (not reverse-Z) view-projection, for culling.
     pub cull_view_proj: Mat4,
     pub fov_y: f32,
@@ -503,6 +506,7 @@ pub mod gpu_check {
                 globals,
                 postfx: Default::default(),
                 quality,
+                draw_distance_cap: None,
                 cull_view_proj: proj * view,
                 fov_y: 1.0,
                 lights: &[],
@@ -533,6 +537,7 @@ pub mod gpu_check {
             globals,
             postfx: Default::default(),
             quality: None,
+            draw_distance_cap: None,
             cull_view_proj: proj * view,
             fov_y: 1.0,
             lights: &[],
@@ -581,6 +586,21 @@ pub mod gpu_check {
 #[cfg(test)]
 mod gpu_tests {
     use super::*;
+
+    #[test]
+    fn draw_distance_cap_respects_quality_and_conservative_bounds() {
+        use crate::quality::Profile;
+        assert_eq!(effective_draw_distance(None, Some(500.0)), 500.0);
+        assert_eq!(effective_draw_distance(Some(Profile::at(21)), Some(500.0)), 500.0);
+        assert_eq!(effective_draw_distance(Some(Profile::at(2)), None), 800.0);
+        assert!(effective_draw_distance(None, None).is_infinite());
+        assert!(effective_draw_distance(None, Some(f32::NAN)).is_infinite());
+        assert!(effective_draw_distance(None, Some(0.0)).is_infinite());
+        // A large baseplate whose centre is distant must remain if any of its
+        // bounds are near the camera; a fully distant chunk is culled.
+        assert!(box_distance(Vec3::ZERO, Vec3::new(-1000.0, -1.0, -1000.0), Vec3::new(1000.0, 0.0, 1000.0)) <= 500.0);
+        assert!(box_distance(Vec3::ZERO, Vec3::new(501.0, -1.0, -1.0), Vec3::new(510.0, 1.0, 1.0)) > 500.0);
+    }
 
     #[test]
     fn primitive_parity_geometry() {
@@ -1353,6 +1373,13 @@ impl SeeBounds {
 
 fn box_distance(p: Vec3, lo: Vec3, hi: Vec3) -> f32 {
     (p.clamp(lo, hi) - p).length()
+}
+
+/// Combine the quality's distance with a platform cap without changing any
+/// other quality settings. Invalid caps are ignored rather than hiding a scene.
+fn effective_draw_distance(quality: Option<crate::quality::Profile>, cap: Option<f32>) -> f32 {
+    let quality_distance = quality.map_or(f32::INFINITY, |p| p.distance());
+    cap.filter(|c| c.is_finite() && *c > 0.0).map_or(quality_distance, |c| quality_distance.min(c))
 }
 
 const HIDDEN: InstanceRaw = InstanceRaw {
@@ -5289,7 +5316,7 @@ impl Renderer {
         let focal = size[1] as f32 * 0.5 / tan_half_fov.max(1e-3);
         let lod_px = frame.quality.map_or(rustudio_core::mech::LOD_MIN_PX, |p| p.lod_radius_pixels(size[1]));
         let lod_k = lod_px / focal;
-        let draw_distance = frame.quality.map_or(f32::INFINITY, |p| p.distance());
+        let draw_distance = effective_draw_distance(frame.quality, frame.draw_distance_cap);
 
         static NO_OCCLUSION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let occlusion_enabled = !*NO_OCCLUSION.get_or_init(|| std::env::var_os("RUSTUDIO_NO_OCCLUSION").is_some());
@@ -5377,7 +5404,7 @@ impl Renderer {
                 see_bounds.add_box(b.lo, b.hi);
             }
             let straddles_frustum = !box_inside(&planes, b.lo, b.hi);
-            let straddles_dist = frame.quality.is_some() && {
+            let straddles_dist = draw_distance.is_finite() && {
                 let far = (cam - b.lo).abs().max((cam - b.hi).abs());
                 far.length_squared() > draw_distance * draw_distance
             };
@@ -5462,7 +5489,7 @@ impl Renderer {
                         let c = d.xf.pos + d.xf.rot * ((lo + hi) * 0.5 * d.size);
                         let half = (hi - lo) * 0.5 * d.size;
                         let rad_p = half.length();
-                        if !sphere_visible(&planes, c, rad_p) {
+                        if !sphere_visible(&planes, c, rad_p) || (c - cam).length() - rad_p > draw_distance {
                             return true;
                         }
                         if self.occlusion.is_active() {
@@ -6448,7 +6475,7 @@ impl Renderer {
                 pass.set_bind_group(1, &self.terrain_bg, &[]);
                 for c in self.terrain_chunks.values().chain(self.terrain_grass.values()) {
                     if box_visible(&planes, c.lo, c.hi)
-                        && (frame.quality.is_none() || box_distance(cam, c.lo, c.hi) <= draw_distance)
+                        && box_distance(cam, c.lo, c.hi) <= draw_distance
                         && !self.occlusion.is_occluded(c.lo, c.hi)
                     {
                         rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SCENE, 1, (c.count / 3) as u64);

@@ -2306,6 +2306,10 @@ impl Game {
                     globals,
                     postfx,
                     quality,
+                    // Android bounds the visible scene even at high/manual
+                    // quality. This is render-only: it does not remove or
+                    // suspend replicated instances, physics, or scripts.
+                    draw_distance_cap: if cfg!(target_os = "android") { Some(500.0) } else { None },
                     cull_view_proj: self.cam.view_proj(rrect),
                     fov_y: self.cam.fov_deg.to_radians(),
                     lights: &lights,

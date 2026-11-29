@@ -67,9 +67,10 @@ The BasePart pivot-offset handling in `crates/rustudio-engine/src/runtime.rs`
 is adapted from [GoyDevv/Rustudio-Android](https://github.com/GoyDevv/Rustudio-Android)
 (commit `43d7800bbe75831996b99c896f37182bd973c6e1`). The BodyGyro
 attached-part constraint-frame correction in
-`crates/rustudio-physics/src/solver/joints/dual_rows.rs` is also adapted from
-that fork (commit `961d55a21a4918867665d444cf8b19551b478acf`). Its MIT notice
-is in `licenses/GoyDevv-Rustudio-Android-MIT.txt`.
+`crates/rustudio-physics/src/solver/joints/dual_rows.rs` and the reuse of
+scene-update scratch sets in `crates/rustudio-render/src/scene.rs` are also
+adapted from that fork (commit `961d55a21a4918867665d444cf8b19551b478acf`).
+Its MIT notice is in `licenses/GoyDevv-Rustudio-Android-MIT.txt`.
 
 ## Bundled third-party art
 

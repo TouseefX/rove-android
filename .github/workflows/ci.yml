@@ -83,6 +83,10 @@ jobs:
             gyro_rows_follow_the_attached_part_frame 2>&1 | tee "$RUNNER_TEMP/test.log"
           cargo test -p rustudio-core --lib --locked --message-format=short \
             decode_strips_embedded_signature_and_hash_chunks 2>&1 | tee -a "$RUNNER_TEMP/test.log"
+          cargo test -p rustudio-render --lib --locked --message-format=short \
+            draw_distance_cap_respects_quality_and_conservative_bounds 2>&1 | tee -a "$RUNNER_TEMP/test.log"
+          cargo test -p rustudio-render --lib --locked --message-format=short \
+            scene_reuses_change_sets_without_replaying_previous_marks 2>&1 | tee -a "$RUNNER_TEMP/test.log"
           # Play starts and stops clear a process-wide teleport request. Run
           # the teleport integration test in its own process so other parallel
           # Play tests cannot consume or clear that request. It remains a gate.
