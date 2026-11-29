@@ -315,6 +315,39 @@ fn gyro_first_step() {
     assert!((c.gyro.as_ref().unwrap().filt[1][0] - 0.1).abs() < 1e-7);
 }
 
+/// A gyro on a rotated part of a welded assembly computes its velocity
+/// target in the part frame, so the solver's axes must use that frame too.
+#[test]
+fn gyro_rows_follow_the_attached_part_frame() {
+    let body_rotation = Mat3::from_rotation_y(0.3);
+    let part_rotation = Mat3::from_rotation_z(std::f32::consts::FRAC_PI_2);
+    let a = Rec::default();
+    let b = Rec::default();
+    let pa = Pose { r: body_rotation, p: Vec3::ZERO };
+    let pb = Pose::IDENTITY;
+    let cfg = JointCfg::for_level(1);
+    let cx = Ctx { ra: &a, rb: &b, pa: &pa, pb: &pb, cfg: &cfg, h: 1.0 / 240.0, gs: None, lam0: [0.0; MAX_ROWS] };
+    let mut c = dual_rows::BodyAngVel {
+        target: Vec3::new(1.0, 2.0, 3.0), hi: Vec3::splat(4.0), lo: Vec3::splat(-4.0),
+        basis: Mat3::IDENTITY, frame: 2, use_current: false, legacy: true,
+        gyro: Some(Box::new(dual_rows::Gyro { target: Mat3::IDENTITY, max_torque: Vec3::ONE, p: 1.0, d: 1.0, part_rot: part_rotation, filt: [[0.0; 4]; 3] })),
+    };
+    let mut rows = [DualRow::default(); MAX_ROWS];
+    dual_rows::body_angular_velocity(&mut rows, &cx, &c);
+    for (k, row) in rows.iter().take(3).enumerate() {
+        let expected = (body_rotation * part_rotation).col(k);
+        assert!((row.jv[1] - expected).length() < 1e-6);
+        assert!((row.jv[3] + expected).length() < 1e-6);
+        assert_eq!(row.rhs[0], c.target[k]);
+    }
+    // The non-gyro legacy path must not inherit a part-frame rotation.
+    c.gyro = None;
+    dual_rows::body_angular_velocity(&mut rows, &cx, &c);
+    for (k, row) in rows.iter().take(3).enumerate() {
+        assert!((row.jv[1] - body_rotation.col(k)).length() < 1e-6);
+    }
+}
+
 /// Class::Fixed produces 6 rigid equality rows (3 positional + 3 orientational)
 /// locking two dynamic bodies together (used for dynamic seat welds).
 #[test]

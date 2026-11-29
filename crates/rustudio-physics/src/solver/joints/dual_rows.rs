@@ -1113,7 +1113,12 @@ pub fn gyro_step(c: &mut BodyAngVel, r: Mat3, w: Vec3, i: Vec3, dt: f32) {
 pub fn body_angular_velocity(rows: &mut [DualRow], cx: &Ctx, c: &BodyAngVel) {
     let h = cx.h;
     let (m, rel) = if c.legacy {
-        (cx.pa.r, if c.use_current { cx.rb.w - cx.ra.w } else { cx.rb.w_ref - cx.ra.w_ref })
+        // gyro_step computes its target and torque limits in the attached
+        // part's frame, which can differ from its welded assembly's frame.
+        // Use that same frame for the constraint rows. Other legacy movers
+        // without a gyro keep the original body-frame behavior.
+        let m = c.gyro.as_ref().map_or(cx.pa.r, |g| cx.pa.r * g.part_rot);
+        (m, if c.use_current { cx.rb.w - cx.ra.w } else { cx.rb.w_ref - cx.ra.w_ref })
     } else {
         (frame_basis(c.frame, cx, &c.basis), cx.rb.w - cx.ra.w)
     };
