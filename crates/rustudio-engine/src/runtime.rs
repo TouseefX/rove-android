@@ -196,9 +196,9 @@ pub struct World {
     /// for anything that is not a live client, loaded from the start (an edit
     /// DataModel and Play Solo's copies are complete the instant they exist).
     pub loaded: bool,
-    /// `ReplicatedFirst:RemoveDefaultLoadingScreen()` was called, and whether
-    /// the platform's own loading screen had been removed (Roblox keeps the two
-    /// facts apart: a second call does not change the second).
+    /// A request from the place to remove the default GUI; separate from the
+    /// notification that the platform's GUI was removed.
+    pub loading_screen_requested: bool,
     pub loading_screen_removed: bool,
     pub destroyed: HashSet<Ref>,
     pub output: Vec<(Level, String)>,
@@ -814,6 +814,7 @@ impl World {
             // join clears this when it starts the session (`Runtime::begin_loading`)
             // and sets it with `finish_loading` when the initial patch settles.
             loaded: true,
+            loading_screen_requested: false,
             loading_screen_removed: false,
             destroyed: HashSet::new(),
             output: Vec::new(),
@@ -9544,13 +9545,21 @@ mod tests {
         rt.bind_globals().unwrap();
         security::with_main_identity(&rt.lua, security::CORE, || rt.lua.load(r#"
             local rf = game:GetService("ReplicatedFirst")
-            removed_events = 0
+            removed_events, requested_events = 0, 0
             rf.DefaultLoadingGuiRemoved:Connect(function() removed_events += 1 end)
+            rf.RemoveDefaultLoadingGuiSignal:Connect(function()
+                requested_events += 1
+                rf:SetDefaultLoadingGuiRemoved()
+            end)
             rf:RemoveDefaultLoadingScreen()
             rf:RemoveDefaultLoadingScreen()
         "#).exec()).unwrap();
         rt.dispatch();
-        rt.lua.load("assert(removed_events == 1)").exec().unwrap();
+        rt.lua.load("assert(removed_events == 1 and requested_events == 1)").exec().unwrap();
+        let game_connect = security::with_main_identity(&rt.lua, security::GAME, || {
+            rt.lua.load("game:GetService('ReplicatedFirst').RemoveDefaultLoadingGuiSignal:Connect(function() end)").exec()
+        });
+        assert!(game_connect.is_err(), "request signal must remain RobloxScriptSecurity");
     }
 
     #[test]

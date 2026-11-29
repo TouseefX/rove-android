@@ -480,3 +480,73 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
         }
     }
 }
+
+#[cfg(test)]
+mod internal_http_tests {
+    use mlua::{Lua, Table};
+
+    #[test]
+    fn request_internal_exposes_elapsed_seconds_on_all_completion_paths() {
+        let lua = Lua::new();
+        lua.load(r#"
+            now = 10
+            os = { clock = function() return now end }
+            Enum = { HttpError = { OK = 'ok', InvalidUrl = 'invalid', ConnectFail = 'fail' } }
+            local deferred = {}
+            task = {
+                defer = function(f) table.insert(deferred, f) end,
+                spawn = function(f) f() end,
+                wait = function() now += 0.25 end,
+            }
+            function flush() for _, f in deferred do f() end; table.clear(deferred) end
+            mode = 'success'
+            rs = {
+                new_object = function() return {} end,
+                http_internal_start = function()
+                    if mode == 'start_failure' then return nil, 'start failed' end
+                    return 1
+                end,
+                http_poll = function()
+                    if mode == 'failure' then return false, 'connect failed' end
+                    if mode == 'status_failure' then return true, 503, '', {}, '{}' end
+                    return true, 200, 'OK', {}, '{}'
+                end,
+            }
+        "#).exec().unwrap();
+        let rs: Table = lua.globals().get("rs").unwrap();
+        let module: Table = lua.load(include_str!("services_core.luau")).call(rs).unwrap();
+        lua.globals().set("core", module).unwrap();
+        lua.load(r#"
+            local function request(url)
+                return core['HttpService.RequestInternal'](nil, {Url = url})
+            end
+            local function run(url, expected_ok)
+                local result
+                core['HttpRequest.Start'](request(url), function(ok, response)
+                    assert(ok == expected_ok)
+                    result = response
+                end)
+                flush()
+                assert(result and type(result.RoundTripTime) == 'number')
+                assert(result.RoundTripTime >= 0)
+                -- The LuaApp HTTP wrapper consumes seconds converted to ms.
+                assert(type(result.RoundTripTime * 1000) == 'number')
+                return result
+            end
+            assert(run('https://example.com', true).RoundTripTime == 0.25)
+            mode = 'status_failure'
+            assert(run('https://example.com', true).StatusCode == 503)
+            mode = 'failure'
+            assert(run('https://example.com', false).HttpError == 'fail')
+            mode = 'start_failure'
+            assert(run('https://example.com', false).HttpError == 'fail')
+            assert(run(nil, false).HttpError == 'invalid')
+            local cancelled = request(nil)
+            local called = false
+            core['HttpRequest.Start'](cancelled, function() called = true end)
+            core['HttpRequest.Cancel'](cancelled)
+            flush()
+            assert(not called)
+        "#).exec().unwrap();
+    }
+}

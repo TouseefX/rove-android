@@ -127,7 +127,7 @@ pub fn event_exists(class: &str, name: &str) -> bool {
         "Chatted" | "Idled" | "CharacterAppearanceLoaded" => class == "Player",
         // These signals are fired by the loading lifecycle, but must also be
         // exposed for CoreScripts to connect to them.
-        "FinishedReplicating" | "DefaultLoadingGuiRemoved" => class == "ReplicatedFirst",
+        "FinishedReplicating" | "DefaultLoadingGuiRemoved" | "RemoveDefaultLoadingGuiSignal" => class == "ReplicatedFirst",
         "MoveToFinished" | "Seated" | "Climbing" | "GettingUp" | "PlatformStanding" | "Ragdoll"
         | "Strafing" | "Swimming" | "FallingDown" | "AnimationPlayed" | "Touched" => {
             class == "Humanoid" || (name == "Touched" && is("BasePart"))
@@ -6634,14 +6634,23 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             }
             one(Value::Nil)
         }
-        // Both names, one fact: the place has taken the loading screen down
-        // itself. A second call must not un-set it, and the event fires once.
+        // CoreScripts listen for the request signal and later report that the
+        // GUI was removed. Keep the existing immediate removed-state fallback
+        // for sessions without a working loading CoreScript. Both events are
+        // one-shot, even when that script calls SetDefaultLoadingGuiRemoved.
         "RemoveDefaultLoadingScreen" | "SetDefaultLoadingGuiRemoved" => {
-            let was = world(lua).is_ok_and(|mut w| !std::mem::replace(&mut w.loading_screen_removed, true));
-            if was {
+            let (request, removed) = {
+                let mut w = world(lua)?;
+                let request = name == "RemoveDefaultLoadingScreen"
+                    && !std::mem::replace(&mut w.loading_screen_requested, true);
+                let removed = !std::mem::replace(&mut w.loading_screen_removed, true);
+                (request, removed)
+            };
+            if request || removed {
                 if let Ok(mut w) = world(lua) {
                     if w.d().exists(this) {
-                        w.fire(this, "DefaultLoadingGuiRemoved", vec![]);
+                        if request { w.fire(this, "RemoveDefaultLoadingGuiSignal", vec![]); }
+                        if removed { w.fire(this, "DefaultLoadingGuiRemoved", vec![]); }
                     }
                 }
             }

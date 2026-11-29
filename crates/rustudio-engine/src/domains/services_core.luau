@@ -558,6 +558,10 @@ end
 M["HttpRequest.Cancel"] = function(self) http_req_cancelled[self] = true end
 M["HttpRequest.Start"] = function(self, cb)
 	if type(cb) ~= "function" then fail("Argument 1 missing or nil") end
+	-- Approximate elapsed seconds including scheduler/poll delay; the transport
+	-- does not currently expose its own round-trip timing breakdown.
+	local started = os.clock()
+	local function elapsed() return math.max(0, os.clock() - started) end
 	local opts = http_req_opts[self]
 	if not opts or type(opts.Url) ~= "string" then
 		task.defer(function()
@@ -565,6 +569,7 @@ M["HttpRequest.Start"] = function(self, cb)
 			cb(false, {
 				StatusCode = 0,
 				StatusMessage = "InvalidUrl",
+				RoundTripTime = elapsed(),
 				Body = "",
 				Headers = {},
 				HttpError = Enum.HttpError.InvalidUrl,
@@ -583,6 +588,7 @@ M["HttpRequest.Start"] = function(self, cb)
 			cb(false, {
 				StatusCode = 0,
 				StatusMessage = tostring(err or "ConnectFail"),
+				RoundTripTime = elapsed(),
 				Body = "",
 				Headers = {},
 				HttpError = Enum.HttpError.ConnectFail,
@@ -608,6 +614,7 @@ M["HttpRequest.Start"] = function(self, cb)
 						Success = status >= 200 and status < 300,
 						StatusCode = status,
 						StatusMessage = msg or "",
+						RoundTripTime = elapsed(),
 						Body = body or "",
 						Headers = headers or {},
 						HttpError = Enum.HttpError.OK,
@@ -626,6 +633,7 @@ M["HttpRequest.Start"] = function(self, cb)
 						Success = false,
 						StatusCode = 0,
 						StatusMessage = tostring(status or "ConnectFail"),
+						RoundTripTime = elapsed(),
 						Body = "",
 						Headers = {},
 						HttpError = Enum.HttpError.ConnectFail,
