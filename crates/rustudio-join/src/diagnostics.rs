@@ -147,14 +147,17 @@ impl Report {
         )
     }
 
-    fn push(&mut self, mut step: Step, stage: &'static str) {
-        step.took = self.started.elapsed().saturating_sub(self.mark);
-        // The mark is where this step was pushed, not the sum of the steps
-        // before it. The difference matters: `log in` is pushed when the
-        // session *ends*, so measuring from the sum charged connect and a
-        // thirty-second receive to a step that took two seconds, and a report
-        // reading "log in 33157 ms" said nothing about where the time went.
-        self.mark = self.started.elapsed();
+    fn push(&mut self, step: Step, stage: &'static str) {
+        self.push_at(step, stage, self.started.elapsed());
+    }
+
+    /// Record the step at a single sampled elapsed time. Keeping this separate
+    /// from the clock also lets the span accounting be tested deterministically.
+    fn push_at(&mut self, mut step: Step, stage: &'static str, now: Duration) {
+        step.took = now.saturating_sub(self.mark);
+        // The mark is the end of this step, not the report's start or the sum
+        // of the previous durations. Use the same sample for both calculations.
+        self.mark = now;
         self.steps.push(step);
         self.stage = stage;
     }
@@ -258,30 +261,16 @@ mod tests {
 
     #[test]
     fn a_steps_time_is_its_own_span_not_everything_before_it() {
-        // The bug this pins: `log in` is pushed after the session ends, so
-        // measuring from the report's start charged the whole thirty-second
-        // receive to it. Each step now measures from where the last one ended.
+        // Exact virtual times, including a long prior phase, distinguish an
+        // individual span from elapsed time without depending on OS scheduling.
         let mut report = Report::begin(1818);
-        report.ok("sign in", "user 424242");
-        std::thread::sleep(Duration::from_millis(30));
-        report.ok("allocate", "5.5.5.5:443");
-        std::thread::sleep(Duration::from_millis(30));
-        report.ok("connect", "webtransport");
-        std::thread::sleep(Duration::from_millis(30));
-        report.ok("log in", "5 packets");
-        let steps = report.steps();
-        assert_eq!(steps.len(), 4);
-        // Every step took roughly its own sleep, not the growing total.
-        for step in steps.iter().skip(1) {
-            assert!(
-                step.took >= Duration::from_millis(20) && step.took < Duration::from_millis(120),
-                "{} took {:?}, which is the elapsed total rather than its own span",
-                step.name,
-                step.took
-            );
+        for (name, ms) in [("sign in", 500), ("allocate", 530), ("connect", 570), ("log in", 590)] {
+            report.push_at(Step { name, outcome: Outcome::Ok(String::new()), took: Duration::ZERO },
+                name, Duration::from_millis(ms));
         }
-        let total: Duration = steps.iter().map(|step| step.took).sum();
-        assert!(total >= Duration::from_millis(90), "the steps add up to the elapsed time");
+        let spans: Vec<Duration> = report.steps().iter().map(|step| step.took).collect();
+        assert_eq!(spans, [500, 30, 40, 20].map(Duration::from_millis));
+        assert_eq!(report.stage, "log in");
     }
 
     #[test]
