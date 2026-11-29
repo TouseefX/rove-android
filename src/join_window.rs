@@ -331,6 +331,9 @@ pub struct JoinWindow {
     /// says the two documents are in step, and that a session is *drawing*
     /// rather than merely receiving.
     pub live_applied: usize,
+    /// The ordered initial JoinData marker reached the editor. Later
+    /// replication may still arrive; this is not a final template snapshot.
+    live_initial_tag: bool,
     /// The editor's own "Show Core UI" setting when a join turned it on, so it
     /// comes back afterwards (a Roblox client always draws CoreGui, but the
     /// editor's own setting is the person's). `None` = the join left it alone.
@@ -540,6 +543,10 @@ impl Editor {
             let stats = live_local.apply(&mut self.game.doc, &batch.actions, &mut converter);
             written += stats.created + stats.properties + stats.removed;
             changes.extend_from_slice(&stats.changes);
+            if batch.initial_world_tag {
+                self.join_win.live_initial_tag = true;
+                log::info!("join: initial JoinData tag applied; dropped editor batches={} (later updates may still arrive)", live.dropped());
+            }
             self.join_win.live = Some(batch.counters);
         }
         self.join_win.live_local = Some(live_local);
@@ -1504,6 +1511,7 @@ impl Editor {
         self.join_win.creator_identity = None;
         self.join_win.live_world = None;
         self.join_win.live = None;
+        self.join_win.live_initial_tag = false;
         self.join_win.cover_until_played = false;
         self.join_win.installed = false;
         self.join_win.play_next_tick = false;
@@ -2030,6 +2038,7 @@ impl Editor {
         self.join_win.live_local = Some(Default::default());
         self.join_win.live_converter = Default::default();
         self.join_win.live_applied = 0;
+        self.join_win.live_initial_tag = false;
         // The world the deltas are applied to has to be the one they were built
         // against: a session starts from an empty DataModel, so the editor's
         // document is emptied the same way. `Document::empty()` and not
@@ -2250,6 +2259,11 @@ fn local_character_in(doc: &rustudio_core::doc::Document) -> Option<rbx_dom_weak
 
 #[cfg(test)]
 mod live_handover_tests {
+    #[test]
+    fn initial_replication_marker_starts_unseen() {
+        assert!(!super::JoinWindow::new().live_initial_tag);
+    }
+
     #[test]
     fn direct_join_identity_does_not_follow_edited_text() {
         let mut join = super::JoinWindow::new();
