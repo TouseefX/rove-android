@@ -2548,6 +2548,8 @@ impl eframe::App for RustudioApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // eframe can run logic without a UI pass when the root is hidden.
         if ctx.input(|i| i.viewport().visible() == Some(false)) {
+            #[cfg(feature = "live")]
+            self.ed.reset_live_frame_timing();
             Self::tick_plugins(&mut self.ed, &mut self.last_plugin_tick, Instant::now());
             Self::schedule_plugin_repaint(&self.ed, ctx);
         }

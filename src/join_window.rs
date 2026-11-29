@@ -497,6 +497,11 @@ impl Editor {
 
     /// Keep a live session's world in front of the person who joined (M3).
     ///
+    /// Discard frame pacing history when the viewport is not visible.
+    pub(crate) fn reset_live_frame_timing(&mut self) {
+        self.join_win.live_frame_timing = LiveFrameTiming::default();
+    }
+
     /// Called every frame from the editor's own frame, whether or not the join
     /// window is open — closing the window must not stop the place arriving, and
     /// a world that only moved while a window was drawn would freeze the moment
@@ -526,10 +531,14 @@ impl Editor {
         if live.stop_requested() {
             return;
         }
-        if self.game.play.as_ref().is_some_and(|p| p.mode == rustudio_engine::runtime::RunMode::Client) {
+        if !self.join_win.cover_until_played
+            && self.game.play.as_ref().is_some_and(|p| p.mode == rustudio_engine::runtime::RunMode::Client)
+        {
             if let Some((fps, worst_ms, slow)) = self.join_win.live_frame_timing.observe(Instant::now()) {
                 log::info!("Live: frame pacing: {fps:.1} frames/s, worst gap {worst_ms:.1} ms, {slow} gaps over 50 ms (10 s window)");
             }
+        } else {
+            self.reset_live_frame_timing();
         }
         // **Whose simulation is whose.** The join's own session scope — rove's
         // `self.core.scope()`, published with every batch — is the id the server
@@ -2331,6 +2340,12 @@ mod live_handover_tests {
         assert!(timing.observe(start + Duration::from_millis(10_100)).is_none());
         let (_, worst, slow) = timing.observe(start + Duration::from_secs(20)).unwrap();
         assert!((worst - 9_900.0).abs() < 0.001 && slow >= 1);
+        // Clearing the accumulator on hide/cover prevents the pause from
+        // becoming a frame gap when observation resumes.
+        timing = super::LiveFrameTiming::default();
+        assert!(timing.observe(start + Duration::from_secs(100)).is_none());
+        assert!(timing.observe(start + Duration::from_millis(100_020)).is_none());
+        assert_eq!(timing.slow, 0);
     }
 
     #[test]
