@@ -1657,9 +1657,10 @@ mod tests {
         step(&rt.lua, 1.0 / 60.0).unwrap();
         let (core, fallback, other) = {
             let mut w = world(&rt.lua).unwrap();
+            let errors = format!("{:?}", w.output);
             let d = w.dm();
             let core = d.find_child(d.dom.root_ref(), "CoreGui").unwrap();
-            let fallback = d.find_child(core, "LegacyChat").expect("fallback legacy chat");
+            let fallback = d.find_child(core, "LegacyChat").unwrap_or_else(|| panic!("fallback legacy chat; errors: {errors}"));
             assert_eq!(d.prop(fallback, "Enabled"), Some(Variant::Bool(true)));
             assert_eq!(d.find_child(core, "TopBarApp"), None, "no duplicate fallback top bar");
             let other = d.dom.insert(core, rbx_dom_weak::InstanceBuilder::new("ScreenGui")

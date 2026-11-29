@@ -111,6 +111,8 @@ pub enum LiveChange {
     Health { instance: Ref, old_bits: u32, new_bits: u32 },
     /// A script received a code property after its create.
     ScriptCode { script: Ref },
+    /// Membership derived from replicated Neutral and TeamColor.
+    TeamMembership { player: Ref, old: Ref, new: Ref },
 }
 
 impl ApplyStats {
@@ -225,6 +227,8 @@ pub struct Live {
     pending_refs: std::collections::BTreeMap<(String, String), String>,
     /// `$ref`s resolved by the batch that made their target, for the report.
     refs_bound: usize,
+    /// A snapshot-derived world needs an initial membership reconciliation.
+    teams_dirty: bool,
     /// The network peer these deltas came from (the server's session id), stamped
     /// onto every instance created here (`Document::replicated_peer`).
     peer: u64,
@@ -244,6 +248,7 @@ impl Live {
             dangling_refs: std::collections::BTreeMap::new(),
             pending_refs: std::collections::BTreeMap::new(),
             refs_bound: 0,
+            teams_dirty: true,
             peer: SERVER_PEER,
         }
     }
@@ -263,6 +268,7 @@ impl Live {
             dangling_refs: std::collections::BTreeMap::new(),
             pending_refs: std::collections::BTreeMap::new(),
             refs_bound: 0,
+            teams_dirty: true,
             peer: SERVER_PEER,
         }
     }
@@ -393,6 +399,16 @@ impl Live {
         let mut stats = ApplyStats::default();
         for action in actions {
             stats.actions += 1;
+            // Team is NotReplicated: changes to these instances can change
+            // membership even if player and team arrive in separate batches.
+            let relevant = |class: &str| matches!(class, "Player" | "Players" | "Team" | "Teams");
+            let created_relevant = action.get("node").and_then(|n| n.get("class_name"))
+                .and_then(J::as_str).is_some_and(relevant);
+            let existing_relevant = action.get("id").and_then(J::as_str).and_then(|id| self.ids.get(id))
+                .and_then(|r| doc.class_of(*r)).is_some_and(|class| relevant(class.as_str()));
+            if created_relevant || existing_relevant {
+                self.teams_dirty = true;
+            }
             match action.get("kind").and_then(J::as_str) {
                 Some("create") => self.create(doc, action, conv, &mut stats),
                 Some("set") => self.set(doc, action, conv, &mut stats),
@@ -407,6 +423,10 @@ impl Live {
         // a parent which has now arrived.
         self.bind_pending_refs(doc, &mut stats);
         self.attach_waiting(doc, &mut stats);
+        if self.teams_dirty {
+            reconcile_teams(doc, &mut stats);
+            self.teams_dirty = false;
+        }
         stats.duration_ms = started.elapsed().as_secs_f64() * 1000.0;
         stats
     }
@@ -988,6 +1008,39 @@ impl Live {
     }
 }
 
+/// Roblox replicates Neutral and TeamColor, while Player.Team is derived and
+/// marked NotReplicated. Recompute only after relevant batches, including late
+/// Team arrivals and removals. Do not invent membership before those values exist.
+fn reconcile_teams(doc: &mut Document, stats: &mut ApplyStats) {
+    use rbx_dom_weak::types::BrickColor;
+    let root = doc.dom.root_ref();
+    let Some(players) = doc.find_child(root, "Players") else { return };
+    let children = |r| doc.dom.get_by_ref(r).map(|i| i.children().to_vec()).unwrap_or_default();
+    let players = children(players);
+    let teams = doc.find_child(root, "Teams").map(children).unwrap_or_default();
+    let color = |r| match doc.prop(r, "TeamColor") {
+        Some(Variant::BrickColor(c)) => Some(c),
+        Some(Variant::Int32(n)) => BrickColor::from_number(n as u16),
+        _ => None,
+    };
+    let updates: Vec<_> = players.into_iter().filter(|p| doc.class_of(*p).is_some_and(|c| c == "Player"))
+        .filter_map(|player| {
+            let neutral = match doc.prop(player, "Neutral") { Some(Variant::Bool(v)) => v, _ => return None };
+            let wanted = if neutral { Ref::none() } else {
+                let player_color = color(player)?;
+                teams.iter().copied().find(|t| doc.class_of(*t).is_some_and(|c| c == "Team")
+                    && color(*t) == Some(player_color)).unwrap_or(Ref::none())
+            };
+            let old = match doc.prop(player, "Team") { Some(Variant::Ref(r)) => r, _ => Ref::none() };
+            (old != wanted).then_some((player, old, wanted))
+        }).collect();
+    for (player, old, new) in updates {
+        doc.set_prop_live(player, ustr("Team"), Variant::Ref(new));
+        stats.changes.push(LiveChange::Property { instance: player, name: ustr("Team") });
+        stats.changes.push(LiveChange::TeamMembership { player, old, new });
+    }
+}
+
 impl Default for Live {
     fn default() -> Self {
         Live::new()
@@ -1046,6 +1099,34 @@ mod tests {
 
     fn action(v: J) -> J {
         v
+    }
+
+    #[test]
+    fn replicated_team_color_and_neutral_resolve_late_team_membership() {
+        use serde_json::json;
+        let (mut doc, mut live) = empty_world();
+        let mut conv = ValueConverter::default();
+        let create = |id: &str, class: &str, parent: Option<&str>, props: J| json!({
+            "kind":"create", "id":id, "node":{"class_name":class,"name":class,"parent":parent,"properties":props}
+        });
+        live.apply(&mut doc, &[
+            create("players", "Players", None, json!({})),
+            create("teams", "Teams", None, json!({})),
+            create("p", "Player", Some("players"), json!({"Neutral":false,"TeamColor":{"$brickcolor":21}})),
+        ], &mut conv);
+        let p = live.referent("p").unwrap();
+        assert!(!matches!(doc.prop(p, "Team"), Some(Variant::Ref(r)) if r.is_some()));
+        let stats = live.apply(&mut doc, &[create("red", "Team", Some("teams"), json!({"TeamColor":{"$brickcolor":21}}))], &mut conv);
+        let red = live.referent("red").unwrap();
+        assert_eq!(doc.prop(p, "Team"), Some(Variant::Ref(red)));
+        assert!(stats.changes.contains(&LiveChange::TeamMembership { player:p, old:Ref::none(), new:red }));
+        let stats = live.apply(&mut doc, &[json!({"kind":"set", "id":"p", "fields":{"Neutral":true}})], &mut conv);
+        assert_eq!(doc.prop(p, "Team"), Some(Variant::Ref(Ref::none())));
+        assert!(stats.changes.contains(&LiveChange::TeamMembership { player:p, old:red, new:Ref::none() }));
+        live.apply(&mut doc, &[json!({"kind":"set", "id":"p", "fields":{"Neutral":false}})], &mut conv);
+        assert_eq!(doc.prop(p, "Team"), Some(Variant::Ref(red)));
+        live.apply(&mut doc, &[json!({"kind":"remove", "id":"red"})], &mut conv);
+        assert_eq!(doc.prop(p, "Team"), Some(Variant::Ref(Ref::none())));
     }
 
     #[test]

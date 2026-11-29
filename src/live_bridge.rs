@@ -119,6 +119,12 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                         rt.notify_health(instance, f32::from_bits(old_bits), f32::from_bits(new_bits));
                     }
                 }
+                LiveChange::TeamMembership { player, old, new } => {
+                    if rt.has(player) {
+                        if old.is_some() && rt.has(old) { rt.fire(old, "PlayerRemoved", vec![rt.inst(player)]); }
+                        if new.is_some() && rt.has(new) { rt.fire(new, "PlayerAdded", vec![rt.inst(player)]); }
+                    }
+                }
                 LiveChange::ScriptCode { script } => {
                     if rt.has(script) {
                         rt.start_scripts_in(script);
