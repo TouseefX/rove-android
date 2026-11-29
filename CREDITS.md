@@ -61,6 +61,13 @@ GUI measurements (top bar inset, text widths) were taken from Studio in
 an offline Studio; Place A' own notes on its uploads (Shared/GunMeshes, GrenadeArt)
 confirmed how Roblox places imported FBX meshes.
 
+## Adapted code
+
+The BasePart pivot-offset handling in `crates/rustudio-engine/src/runtime.rs`
+is adapted from [GoyDevv/Rustudio-Android](https://github.com/GoyDevv/Rustudio-Android)
+(commit `43d7800bbe75831996b99c896f37182bd973c6e1`). Its MIT notice is in
+`licenses/GoyDevv-Rustudio-Android-MIT.txt`.
+
 ## Bundled third-party art
 
 | What | Licence | Used for |

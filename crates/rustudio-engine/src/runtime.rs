@@ -4960,11 +4960,23 @@ fn primary_part_frame(lua: &Lua, model: Ref, method: &str) -> mlua::Result<(Ref,
     )))
 }
 
+// BasePart pivot-offset handling adapted from GoyDevv/Rustudio-Android
+// (MIT; see licenses/GoyDevv-Rustudio-Android-MIT.txt).
+fn part_pivot_offset(lua: &Lua, r: Ref) -> mlua::Result<Xform> {
+    let w = world(lua)?;
+    Ok(match w.d().prop(r, "PivotOffset") {
+        Some(Variant::CFrame(offset)) => Xform::from_cframe(&offset),
+        _ => Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY },
+    })
+}
+
 fn pivot_to(lua: &Lua, r: Ref, target: Xform) -> mlua::Result<()> {
     let (class, _, _) = inst_meta(lua, r)?;
     if doc::is_a(&class, "BasePart") {
         let before = part_xform(lua, r).ok();
-        store_prop(lua, r, "CFrame", Variant::CFrame(target.to_cframe()))?;
+        let offset = part_pivot_offset(lua, r)?;
+        let frame = cf_mul(&target, &cf_inv(&offset));
+        store_prop(lua, r, "CFrame", Variant::CFrame(frame.to_cframe()))?;
         return carry_assembly(lua, r, before);
     }
     move_model(lua, r, target, None, doc::is_a(&class, "Model"))
@@ -5646,7 +5658,7 @@ fn call_method_routed(
         "GetPivot" => {
             let (class, _, _) = inst_meta(lua, this)?;
             let xf = if doc::is_a(&class, "BasePart") {
-                part_xform(lua, this)?
+                compose(&part_xform(lua, this)?, &part_pivot_offset(lua, this)?)
             } else {
                 model_pivot(&*world(lua)?, this)
             };
@@ -10013,6 +10025,27 @@ mod tests {
         assert!(text[1].starts_with("B 10, 400, 300 10, 400, 360"), "{text:?}");
         assert!(text[2].starts_with("C nil 0, 900, 0"), "{text:?}");
         assert!(text[3].starts_with("D nil"), "{text:?}");
+    }
+
+    #[test]
+    fn part_pivot_methods_respect_rotated_offset() {
+        let out = run(r#"
+            local p = Instance.new("Part", workspace)
+            p.Anchored = true
+            p.CFrame = CFrame.new(3, 8, -5) * CFrame.Angles(0, math.pi / 2, 0)
+            p.PivotOffset = CFrame.new(2, 1, -3) * CFrame.Angles(0, 0, math.pi / 2)
+            local initial = p.CFrame * p.PivotOffset
+            assert((p:GetPivot().Position - initial.Position).Magnitude < 0.001)
+            assert((p:GetPivot().LookVector - initial.LookVector).Magnitude < 0.001)
+            local target = CFrame.new(30, 20, -10) * CFrame.Angles(0.2, 0.5, -0.4)
+            p:PivotTo(target)
+            local expected = target * p.PivotOffset:Inverse()
+            assert((p.CFrame.Position - expected.Position).Magnitude < 0.001)
+            assert((p:GetPivot().Position - target.Position).Magnitude < 0.001)
+            assert((p:GetPivot().LookVector - target.LookVector).Magnitude < 0.001)
+            print("part pivot offset")
+        "#);
+        assert!(out.iter().any(|(level, line)| *level == Level::Info && line == "part pivot offset"), "{out:?}");
     }
 
     #[test]

@@ -514,6 +514,48 @@ impl RpcSession {
         Ok(())
     }
 
+    /// Reserve correlation and encode a single call for an asynchronous
+    /// transport. Preparing is not a send or a server acknowledgement. The
+    /// caller must submit the returned bytes once, without retrying an
+    /// ambiguous write, and call `fail_prepared_server_call` on local failure.
+    pub fn prepare_server_call(
+        &mut self,
+        scope: u64,
+        schema: &Schema,
+        view: &WorldView,
+        record_sequence: u64,
+        call: &ServerCall,
+    ) -> Result<Vec<u8>, RpcError> {
+        self.bind(scope, view)?;
+        if call.request_id == 0 || call.request_id >= (1u64 << 63)
+            || call.arguments.len() > MAX_ARGS
+        {
+            return Err(RpcError::Invalid("Invalid remote invocation tuple or token".into()));
+        }
+        if self.server_calls.iter().any(|c| c.request_id == call.request_id)
+            || self.pending.values().any(|p| p.token == call.request_id)
+        {
+            return Err(RpcError::Invalid("Duplicate runtime invocation token".into()));
+        }
+        let (payload, key, pending) = self.encode_server_call(schema, view, record_sequence, call)?;
+        self.pending.insert(key, pending);
+        Ok(payload)
+    }
+
+    /// Fail a prepared call after a local write failure. Never reuse its wire
+    /// counter: a timed-out write may have reached the server already.
+    pub fn fail_prepared_server_call(
+        &mut self,
+        scope: u64,
+        request_id: u64,
+        message: &str,
+    ) -> Result<Option<RemoteResult>, RpcError> {
+        self.check_scope(scope)?;
+        let key = self.pending.iter().find_map(|(key, p)| (p.token == request_id).then(|| key.clone()));
+        Ok(key.and_then(|key| self.pending.remove(&key))
+            .map(|pending| failed(&pending, &message.chars().take(4096).collect::<String>())))
+    }
+
     pub fn queue_server_event(&mut self, scope: u64, event: ServerEvent) -> Result<(), RpcError> {
         self.check_scope(scope)?;
         if event.arguments.len() > MAX_ARGS {
@@ -1955,6 +1997,55 @@ mod tests {
             }]
         );
         assert_eq!(rpc.pending_len(), 0);
+    }
+
+    #[test]
+    fn async_preparation_requires_a_later_correlated_reply() {
+        let schema = test_schema();
+        let view = test_world();
+        let mut rpc = RpcSession::new(9, 7, (1, 2), 0x100000).unwrap();
+        let call = ServerCall { node: "1:3".into(), request_id: 88, arguments: vec![json!("x")] };
+        assert!(rpc.prepare_server_call(10, &schema, &view, 1, &call).is_err());
+        let bytes = rpc.prepare_server_call(9, &schema, &view, 1, &call).unwrap();
+        assert_eq!(&bytes[..2], &[0x83, 0x07]);
+        assert_eq!(rpc.pending_len(), 1);
+        assert!(rpc.prepare_server_call(9, &schema, &view, 1, &call).is_err());
+        let active = HashSet::from([88]);
+        // Preparing bytes alone is not a successful result, and a receipt at
+        // the old sequence cannot complete this call.
+        let stale = record(1, vec![json!({"key":"1:3","event":1,"arguments":[1,[42]]})]);
+        assert!(rpc.observe_record(9, &schema, &view, &stale, &active).unwrap().is_empty());
+        let reply = record(2, vec![json!({"key":"1:3","event":1,"arguments":[1,[42]]})]);
+        let results = rpc.observe_record(9, &schema, &view, &reply, &active).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].request_id, 88);
+        assert_eq!(results[0].values, Some(vec![json!(42)]));
+        assert!(results[0].ok);
+        assert_eq!(rpc.pending_len(), 0);
+    }
+
+    #[test]
+    fn async_write_failure_does_not_reuse_the_wire_counter() {
+        let schema = test_schema();
+        let view = test_world();
+        let mut rpc = RpcSession::new(9, 7, (1, 2), 0x100000).unwrap();
+        let first = ServerCall { node: "1:3".into(), request_id: 88, arguments: vec![] };
+        rpc.prepare_server_call(9, &schema, &view, 1, &first).unwrap();
+        assert!(rpc.fail_prepared_server_call(10, 88, "failed").is_err());
+        let failure = rpc.fail_prepared_server_call(9, 88, "write failed").unwrap().unwrap();
+        assert!(!failure.ok);
+        assert_eq!(failure.request_id, 88);
+        assert!(rpc.fail_prepared_server_call(9, 88, "failed").unwrap().is_none());
+        let second = ServerCall { node: "1:3".into(), request_id: 89, arguments: vec![] };
+        rpc.prepare_server_call(9, &schema, &view, 1, &second).unwrap();
+        let active = HashSet::from([89]);
+        let old_reply = record(2, vec![json!({"key":"1:3","event":1,"arguments":[1,[111]]})]);
+        assert!(rpc.observe_record(9, &schema, &view, &old_reply, &active).unwrap().is_empty());
+        let new_reply = record(3, vec![json!({"key":"1:3","event":1,"arguments":[2,[222]]})]);
+        let results = rpc.observe_record(9, &schema, &view, &new_reply, &active).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].request_id, 89);
+        assert_eq!(results[0].values, Some(vec![json!(222)]));
     }
 
     #[test]

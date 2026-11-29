@@ -37,6 +37,14 @@ fn outbound_value(value: &Xfer, live: &rustudio_live::live::Live, depth: usize, 
         Xfer::Inst(r) => j!({"$ref":live.id_of(*r).ok_or("remote reference is not received")?}),
         Xfer::V2(v) if v.is_finite() => j!({"$vector2":[v.x,v.y]}),
         Xfer::V3(v) if v.is_finite() => j!({"$vector3":[v.x,v.y,v.z]}),
+        // Xform stores columns; the wire encoder expects a row-major matrix.
+        Xfer::CF(c) if c.pos.is_finite() && c.rot.x_axis.is_finite()
+            && c.rot.y_axis.is_finite() && c.rot.z_axis.is_finite() => {
+            let (x, y, z) = (c.rot.x_axis, c.rot.y_axis, c.rot.z_axis);
+            j!({"$cframe":{"position":[c.pos.x,c.pos.y,c.pos.z],
+                "rotation":[x.x,y.x,z.x,x.y,y.y,z.y,x.z,y.z,z.z]}})
+        }
+        Xfer::Brick(color) => j!({"$brickcolor": *color as u16}),
         Xfer::C3(v) if v.iter().all(|n| n.is_finite()) => j!({"$color3":v}),
         Xfer::UDim(v) if v.scale.is_finite() => j!({"$udim":[v.scale,v.offset]}),
         Xfer::UDim2(v) if v.x.scale.is_finite() && v.y.scale.is_finite() => j!({"$udim2":[
@@ -448,6 +456,15 @@ mod tests {
         let table = Xfer::Table(vec![(Xfer::Num(2.0), Xfer::Bool(false)), (Xfer::Num(1.0), Xfer::Bool(true))]);
         assert_eq!(outbound_value(&table, &live, 0, &mut budget).unwrap(), json!({"$remote_array":[true,false]}));
         assert!(outbound_value(&Xfer::Num(f64::NAN), &live, 0, &mut budget).is_err());
+        let frame = Xform { pos: Vec3::new(3.0, 4.0, 5.0), rot: glam::Mat3::from_cols(
+            Vec3::new(0.0, 0.0, -1.0), Vec3::Y, Vec3::new(1.0, 0.0, 0.0)) };
+        let wire = outbound_value(&Xfer::CF(frame), &live, 0, &mut budget).unwrap();
+        assert_eq!(wire, json!({"$cframe":{"position":[3.0,4.0,5.0],"rotation":[0.0,0.0,1.0,0.0,1.0,0.0,-1.0,0.0,0.0]}}));
+        assert!(matches!(convert(&wire, &|_| None, 0), Ok(Xfer::CF(roundtrip)) if roundtrip == frame));
+        let color = rbx_dom_weak::types::BrickColor::from_number(21).unwrap();
+        assert_eq!(outbound_value(&Xfer::Brick(color), &live, 0, &mut budget).unwrap(), json!({"$brickcolor":21}));
+        let bad = Xform { pos: Vec3::splat(f32::NAN), ..frame };
+        assert!(outbound_value(&Xfer::CF(bad), &live, 0, &mut budget).is_err());
     }
 
     #[test]
