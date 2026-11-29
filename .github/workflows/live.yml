@@ -65,7 +65,14 @@ jobs:
       - uses: actions/checkout@v5
       - run: python3 tools/ci/audit_universal_app.py
       - uses: dtolnay/rust-toolchain@stable
+      # Keep the probe's compiled workspace and dependencies even when the
+      # app boot test fails. The default workspace target is ./target.
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust-all-crates
+          cache-on-failure: true
+          cache-all-crates: true
+          cache-workspace-crates: true
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
@@ -97,6 +104,11 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust-all-crates
+          cache-on-failure: true
+          cache-all-crates: true
+          cache-workspace-crates: true
 
       # Mesa's software Vulkan driver is the GPU the runner does not have; the
       # rest is what eframe needs to build and link on Linux.
