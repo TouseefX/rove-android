@@ -249,10 +249,11 @@ fn protected_to_marks(file: &[u8]) -> Result<(Vec<u8>, Vec<Bytecode>), String> {
         let mut replaced = None;
         let mut drop_chunk = false;
         match &name {
-            // Built-in plugin .rbxm files under Optimized_Embedded_Signature
-            // carry Roblox's script-hash (HASH) and embedded-signature (SIGN)
-            // chunks, which rbx_binary does not parse.
-            b"HASH" | b"SIGN" => {
+            // Roblox model containers can carry script-hash and signature
+            // metadata that rbx_binary does not parse. Removing it only makes
+            // the container readable; it does not authenticate its scripts.
+            // In particular UniversalApp includes SIGU as well as HASH/SIGN.
+            b"HASH" | b"SIGN" | b"SIGU" => {
                 drop_chunk = true;
             }
             b"INST" => {
@@ -651,12 +652,11 @@ mod tests {
     #[test]
     fn decode_strips_embedded_signature_and_hash_chunks() {
         let base = tiny_patch();
-        // Splice synthetic HASH and SIGN chunks before END\0, like Studio's
-        // BuiltInPlugins/Optimized_Embedded_Signature/*.rbxm files.
+        // Synthetic Studio and UniversalApp metadata chunks before END\0.
         let end_pos = base.len() - (16 + 9); // END\0 header (16) + "</roblox>" (9)
         let mut signed = Vec::with_capacity(base.len() + 64);
         signed.extend_from_slice(&base[..end_pos]);
-        for (tag, payload) in [(b"HASH", b"fake-hash-bytes".as_slice()), (b"SIGN", b"fake-signature-bytes".as_slice())] {
+        for (tag, payload) in [(b"HASH", b"fake-hash-bytes".as_slice()), (b"SIGN", b"fake-signature-bytes".as_slice()), (b"SIGU", b"fake-universal-signature".as_slice())] {
             signed.extend_from_slice(tag);
             signed.extend_from_slice(&0u32.to_le_bytes());
             signed.extend_from_slice(&(payload.len() as u32).to_le_bytes());

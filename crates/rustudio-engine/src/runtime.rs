@@ -9770,6 +9770,12 @@ mod tests {
             if (i + 1) % 500 == 0 { println!("UniversalApp probe: prepared {} modules", i + 1); }
         }
         println!("UniversalApp probe: entry and {} modules authenticated and normalized", modules.len());
+        // LUAUFORGE_MAIN waits for Players.LocalPlayer before mounting the
+        // app. This is an isolated, signed-out fixture identity, not an
+        // authenticated Roblox account or a joined game session.
+        let players = doc.find_child(doc.dom.root_ref(), "Players").expect("fixture Players");
+        let player = doc.dom.insert(players, InstanceBuilder::new("Player").with_name("OfflineProbe"));
+        doc.dom.get_by_ref_mut(players).unwrap().properties.insert(ustr("LocalPlayer"), Variant::Ref(player));
         let rt = Runtime::new().unwrap();
         let mut w = World::new(doc, RunMode::Client);
         w.side = Side::Client;
@@ -9783,6 +9789,12 @@ mod tests {
         // the UI rendered, authenticated, or can launch a game.
         println!("UniversalApp startup output (offline fixture):");
         for (level, text) in w.output.iter().take(20) { println!("{level:?}: {text}"); }
+        let mounted = w.d().find_child(w.d().dom.root_ref(), "CoreGui")
+            .and_then(|core_gui| w.d().find_child(core_gui, "App"))
+            .is_some();
+        println!("UniversalApp probe: CoreGui.App mounted after dispatch: {mounted}");
+        // A successful single dispatch without an error is not proof that
+        // asynchronous startup completed or Home rendered.
         assert!(!w.output.iter().any(|(level, _)| *level == Level::Error), "the app entry reported a runtime error");
     }
 

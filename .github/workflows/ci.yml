@@ -81,6 +81,8 @@ jobs:
           set -o pipefail
           cargo test -p rustudio-physics --lib --locked --message-format=short \
             gyro_rows_follow_the_attached_part_frame 2>&1 | tee "$RUNNER_TEMP/test.log"
+          cargo test -p rustudio-core --lib --locked --message-format=short \
+            decode_strips_embedded_signature_and_hash_chunks 2>&1 | tee -a "$RUNNER_TEMP/test.log"
           # Play starts and stops clear a process-wide teleport request. Run
           # the teleport integration test in its own process so other parallel
           # Play tests cannot consume or clear that request. It remains a gate.
