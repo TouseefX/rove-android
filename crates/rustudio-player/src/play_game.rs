@@ -2255,13 +2255,22 @@ impl Game {
                     d.zip(r)
                         .is_some_and(|(d, r)| d.exists(r) && d.is_ancestor(d.dom.root_ref(), r))
                 };
+                // Live clients have a single document: client-side Sound
+                // refs (notably PlayLocalSound) are in self.doc, not the Play
+                // Solo other_doc. This discarded their pending downloads and
+                // stopped playback.
+                let client_doc = if s.mode == RunMode::Client {
+                    Some(&self.doc)
+                } else {
+                    s.other_doc.as_ref()
+                };
                 s.game
                     .tracks
                     .iter()
                     .filter(|(_, t)| {
                         (t.server.is_some() || t.client.is_some())
                             && !alive(Some(&self.doc), t.server)
-                            && !alive(s.other_doc.as_ref(), t.client)
+                            && !alive(client_doc, t.client)
                     })
                     .map(|(k, _)| *k)
                     .collect()
@@ -2995,6 +3004,24 @@ fn state_overlay(resp: &egui::Response) -> Option<Color32> {
 #[cfg(test)]
 mod live_sound_tests {
     use super::*;
+
+    #[test]
+    fn live_client_sound_track_survives_cleanup_until_removed() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let ws = game.doc.workspace().unwrap();
+        let sound = game.doc.dom.insert(ws, InstanceBuilder::new("Sound"));
+        let key = sound_key(sound);
+        game.play.as_mut().unwrap().game.tracks.insert(key, Track {
+            server: None, client: Some(sound), pending: Some("pending".into()), id: None, detached: true,
+        });
+        game.game_tick_end();
+        assert!(game.play.as_ref().unwrap().game.tracks.get(&key).is_some_and(|t| t.pending.is_some()),
+            "live PlayLocalSound was discarded while its download was pending");
+        game.doc.dom.destroy(sound);
+        game.game_tick_end();
+        assert!(!game.play.as_ref().unwrap().game.tracks.contains_key(&key), "removed sound was retained");
+    }
 
     #[test]
     fn client_only_sound_uses_live_document_for_play_local() {
