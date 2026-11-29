@@ -1443,7 +1443,14 @@ impl Session {
         // not in the drain because by then the commit has moved the view past
         // the record's own sequence.)
         self.pre_view = self.core.world_view();
-        match self.core.ingest_instance_state(payload) {
+        let result = self.core.ingest_instance_state(payload);
+        // Rejections inside the ISR receiver return Ok(None), not an ingest
+        // error. Without these counters a log can say "0 refused" while every
+        // movement packet was rejected by the PV decoder.
+        if self.ingested.packets % 512 == 0 {
+            log::info!("session: instance-state diagnostics {}", self.core.instance_state_report());
+        }
+        match result {
             Ok(Some(outcome)) => {
                 match outcome {
                     IngestOutcome::SchemaInstalled { .. } => self.ingested.schema += 1,
