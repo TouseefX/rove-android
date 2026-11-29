@@ -2,8 +2,8 @@
 //!
 //! Only copies made by this client are tracked. A later code property is
 //! mirrored into its particular copy if neither its ancestry nor its code has
-//! been changed locally. This is not general template reconciliation: late
-//! children and later server/place overrides still need their own solution.
+//! been changed locally. New children can be copied into a still-matching
+//! tracked parent; later removals and server/place overrides are not reconciled.
 
 use std::collections::HashMap;
 
@@ -64,6 +64,48 @@ impl Templates {
                 }
             }
         }
+    }
+
+    /// Copy a newly streamed child only under an unchanged, tracked parent.
+    /// A same-named destination is treated as a place/local override, not
+    /// replaced. Existing clones are never copied twice, including when a
+    /// whole newly arrived subtree is reported one node at a time.
+    pub(super) fn sync_child(&mut self, doc: &mut Document, source: Ref) -> Option<(Ref, Ref)> {
+        if source == self.root || self.copies.contains_key(&source) {
+            return None;
+        }
+        let source_instance = doc.dom.get_by_ref(source)?;
+        let name = source_instance.name.clone();
+        let parent = source_instance.parent();
+        let target = *self.copies.get(&parent)?;
+        // Verify the entire tracked path, since a local script can move or
+        // rename a copy after the initial bind.
+        let mut a = parent;
+        for _ in 0..=self.copies.len() {
+            let b = *self.copies.get(&a)?;
+            let src = doc.dom.get_by_ref(a)?;
+            let dst = doc.dom.get_by_ref(b)?;
+            if a == self.root {
+                break;
+            }
+            if src.name != dst.name || src.class != dst.class
+                || self.copies.get(&src.parent()).copied() != Some(dst.parent())
+            {
+                return None;
+            }
+            a = src.parent();
+        }
+        if a != self.root || target == source || doc.is_ancestor(source, target)
+            || doc.is_ancestor(self.root, target)
+            || rustudio_core::default_scripts::child_named(doc, target, &name).is_some()
+        {
+            return None;
+        }
+        let copy = doc.dom.clone_within(source);
+        doc.dom.transfer_within(copy, target);
+        self.track_clone(doc, source, copy);
+        doc.mark_tree(copy);
+        Some((copy, target))
     }
 
     /// Mirror a late code update only into the unchanged, still-corresponding
@@ -161,6 +203,40 @@ mod tests {
         doc.set_prop_live(source, ustr("Source"), Variant::String("server code".into()));
         assert_eq!(templates.sync_code(&mut doc, source), None);
         assert!(!matches!(doc.prop(copy, "Source"), Some(Variant::String(s)) if s == "server code"));
+    }
+
+    #[test]
+    fn late_children_are_copied_once_and_receive_later_code() {
+        let (mut doc, mut templates, source, copy) = fixture();
+        let folder = doc.dom.get_by_ref(source).unwrap().parent();
+        let target_folder = doc.dom.get_by_ref(copy).unwrap().parent();
+        let late = doc.dom.insert(folder, InstanceBuilder::new("Folder").with_name("Late"));
+        let script = doc.dom.insert(late, InstanceBuilder::new("LocalScript").with_name("Client"));
+        doc.replicated_peer.insert(script, 17);
+        let (late_copy, target) = templates.sync_child(&mut doc, late).unwrap();
+        assert_eq!(target, target_folder);
+        let script_copy = doc.find_named(late_copy, "Client").unwrap();
+        assert!(doc.live_template_scripts.contains(&script_copy));
+        assert_eq!(templates.sync_child(&mut doc, script), None);
+        assert_eq!(templates.sync_child(&mut doc, late), None);
+        doc.set_prop_live(script, ustr("Source"), Variant::String("print('late')".into()));
+        assert_eq!(templates.sync_code(&mut doc, script), Some(script_copy));
+        assert_eq!(doc.prop(script_copy, "Source"), Some(Variant::String("print('late')".into())));
+    }
+
+    #[test]
+    fn late_children_do_not_replace_overrides_or_follow_moved_copies() {
+        let (mut doc, mut templates, source, copy) = fixture();
+        let folder = doc.dom.get_by_ref(source).unwrap().parent();
+        let target_folder = doc.dom.get_by_ref(copy).unwrap().parent();
+        let local = doc.dom.insert(target_folder, InstanceBuilder::new("Folder").with_name("Override"));
+        let late = doc.dom.insert(folder, InstanceBuilder::new("LocalScript").with_name("Override"));
+        assert_eq!(templates.sync_child(&mut doc, late), None);
+        assert_eq!(doc.find_named(target_folder, "Override"), Some(local));
+        let root = doc.dom.root_ref();
+        doc.dom.transfer_within(target_folder, root);
+        let other = doc.dom.insert(folder, InstanceBuilder::new("LocalScript").with_name("Other"));
+        assert_eq!(templates.sync_child(&mut doc, other), None);
     }
 
     #[test]

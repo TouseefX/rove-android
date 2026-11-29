@@ -48,14 +48,26 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
     if !live {
         return;
     }
-    // StarterPlayerScripts were cloned before their code necessarily arrived.
-    // Mirror only tracked unchanged copies, never a place-supplied override.
-    let copied_code: Vec<Ref> = changes.iter().filter_map(|change| match change {
-        LiveChange::ScriptCode { script } => game.sync_live_template_code(*script),
-        _ => None,
-    }).collect();
+    // StarterPlayerScripts may continue streaming after their initial copy.
+    // Only touch tracked, unchanged copies; leave same-named overrides alone.
+    let mut copied_children = Vec::with_capacity(changes.len());
+    let mut copied_code = Vec::new();
+    for change in changes {
+        copied_children.push(match change {
+            LiveChange::Created { child, .. } | LiveChange::Reparented { child, .. } => {
+                game.sync_live_template_child(*child)
+            }
+            LiveChange::ScriptCode { script } => {
+                if let Some(copy) = game.sync_live_template_code(*script) {
+                    copied_code.push(copy);
+                }
+                None
+            }
+            _ => None,
+        });
+    }
     game.with_live_client(|rt| {
-        for change in changes {
+        for (change, copied) in changes.iter().zip(copied_children) {
             match *change {
                 // **A create is a parent edge, not a new instance.** The
                 // instance is already in the document (with all of its
@@ -94,6 +106,12 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                     if rt.has(script) {
                         rt.start_scripts_in(script);
                     }
+                }
+            }
+            if let Some((child, parent, subtree)) = copied {
+                if rt.has(child) && rt.has(parent) {
+                    rt.notify_parent(child, Ref::none(), parent, subtree);
+                    rt.start_scripts_in(child);
                 }
             }
         }

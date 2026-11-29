@@ -154,9 +154,8 @@ enum CoverStep {
 /// would call a pause.
 const LIVE_SETTLE_QUIET: Duration = Duration::from_millis(500);
 
-/// The floor under [`LIVE_SETTLE_QUIET`]: a place that never goes quiet (a
-/// streaming map, a busy server) still enters Play after this long, because a
-/// person watching a cover for eight seconds has already decided it is broken.
+/// Bound the quiet-period wait for a busy streaming server. This does not
+/// bypass the initial JoinData marker or the authenticated local Player.
 const LIVE_SETTLE_BOUND: Duration = Duration::from_secs(8);
 
 /// Give the default loading script time to animate away before the fallback.
@@ -166,15 +165,15 @@ const LOADING_SCREEN_GRACE: Duration = Duration::from_secs(3);
 fn live_settled(
     first_age: Option<Duration>,
     last_age: Option<Duration>,
+    initial_tag: bool,
     has_player: bool,
     has_character: bool,
     has_parts: bool,
 ) -> bool {
     let Some(first_age) = first_age else { return false };
-    first_age >= LIVE_SETTLE_BOUND
-        || (has_player
-            && (has_character || has_parts)
-            && last_age.is_some_and(|age| age >= LIVE_SETTLE_QUIET))
+    initial_tag && has_player && (first_age >= LIVE_SETTLE_BOUND
+        || ((has_character || has_parts)
+            && last_age.is_some_and(|age| age >= LIVE_SETTLE_QUIET)))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -687,9 +686,10 @@ impl Editor {
 
     /// Whether the initial world has arrived well enough to start Play on it.
     ///
-    /// Four facts, in the order they become true:
+    /// The initial JoinData marker and the account's Player are mandatory.
+    /// A quiet interval or a bound then selects a convenient handover time:
     ///
-    /// * a batch has arrived at all (there is a `Players` to bind, usually);
+    /// * a batch has arrived and JoinDataCompleted has been applied;
     /// * the account's replicated `Player` exists; `LocalPlayer` itself is set
     ///   only when Play starts;
     /// * `Workspace` has a replicated `BasePart` — the map, not just the
@@ -703,24 +703,27 @@ impl Editor {
     /// A character arriving counts as arrived: the server sending one means it
     /// considers the join complete, whatever the map looks like.
     ///
-    /// [`LIVE_SETTLE_BOUND`] is the floor under all of it. A place whose parts
-    /// are all anchored and never move still sends them once, and a place that
-    /// streams its map for a minute must not be kept out of Play for a minute —
-    /// the person can watch the rest arrive from inside.
+    /// [`LIVE_SETTLE_BOUND`] bounds only the wait for quiet/map readiness, not
+    /// the marker or local Player. The rest of a place may stream in later.
     fn live_world_settled(&self) -> bool {
         let Some(first) = self.join_win.live_first_batch else {
             return false;
         };
-        // While still busy, or after the bound, no document scan is needed.
+        // Rove starts scripts only after JoinDataCompleted and the local Player.
+        // A timeout or a quiet network cannot substitute for either fact.
+        let doc = &self.game.doc;
+        let local_player = replicated_local_player(doc, self.game.account.user_id());
+        let initial_tag = self.join_win.live_initial_tag;
+        if !initial_tag || local_player.is_none() {
+            return false;
+        }
         let first_age = Some(first.elapsed());
         let last_age = self.join_win.live_last_batch.map(|at| at.elapsed());
         if first_age.is_some_and(|age| age >= LIVE_SETTLE_BOUND)
             || !last_age.is_some_and(|age| age >= LIVE_SETTLE_QUIET)
         {
-            return live_settled(first_age, last_age, false, false, false);
+            return live_settled(first_age, last_age, initial_tag, true, false, false);
         }
-        let doc = &self.game.doc;
-        let local_player = replicated_local_player(doc, self.game.account.user_id());
         // A character anywhere under our Player is the server's own "you are in".
         let character = local_player
             .and_then(|player| match doc.prop(player, "Character") {
@@ -736,6 +739,7 @@ impl Editor {
         live_settled(
             Some(first.elapsed()),
             self.join_win.live_last_batch.map(|at| at.elapsed()),
+            initial_tag,
             local_player.is_some(),
             character,
             has_parts,
@@ -1640,6 +1644,12 @@ impl Editor {
             } else if self.place_loading() {
                 // A place still loading would defer the Play and lose it.
                 self.join_win.play_next_tick = true;
+            } else if !self.join_win.live_initial_tag
+                || replicated_local_player(&self.game.doc, self.game.account.user_id()).is_none()
+            {
+                // The scheduled handover runs a frame later; the Player may
+                // have disappeared in between. Recheck before starting scripts.
+                self.join_win.play_next_tick = true;
             } else {
                 // `RunMode::Client`, not `RunMode::Play`. `Play` is Play *Solo*:
                 // it clones the edit DataModel into a local server, runs that
@@ -2317,19 +2327,20 @@ mod live_handover_tests {
     #[test]
     fn a_quiet_world_advances_without_another_batch() {
         // The first and last batch remain the same; only time passes.
-        let busy = live_settled(Some(Duration::from_millis(100)), Some(Duration::from_millis(100)), true, true, false);
+        let busy = live_settled(Some(Duration::from_millis(100)), Some(Duration::from_millis(100)), true, true, true, false);
         assert_eq!(live_handover(busy, false, false), LiveHandover::Wait);
-        let quiet = live_settled(Some(LIVE_SETTLE_QUIET), Some(LIVE_SETTLE_QUIET), true, true, false);
+        let quiet = live_settled(Some(LIVE_SETTLE_QUIET), Some(LIVE_SETTLE_QUIET), true, true, true, false);
         assert_eq!(live_handover(quiet, false, false), LiveHandover::StartPlay);
         assert_eq!(live_handover(quiet, true, false), LiveHandover::FinishLoading);
         assert_eq!(live_handover(quiet, true, true), LiveHandover::Wait);
     }
 
     #[test]
-    fn timeout_advances_a_busy_or_incomplete_world_but_not_an_empty_join() {
-        assert!(!live_settled(None, None, false, false, false));
-        assert!(!live_settled(Some(LIVE_SETTLE_QUIET), Some(LIVE_SETTLE_QUIET), false, false, false));
-        assert!(live_settled(Some(LIVE_SETTLE_BOUND), Some(Duration::ZERO), false, false, false));
+    fn timeout_does_not_bypass_initial_marker_or_local_player() {
+        assert!(!live_settled(None, None, true, true, true, true));
+        assert!(!live_settled(Some(LIVE_SETTLE_BOUND), Some(Duration::ZERO), false, true, true, true));
+        assert!(!live_settled(Some(LIVE_SETTLE_BOUND), Some(Duration::ZERO), true, false, true, true));
+        assert!(live_settled(Some(LIVE_SETTLE_BOUND), Some(Duration::ZERO), true, true, false, false));
         assert_eq!(live_handover(true, false, false), LiveHandover::StartPlay);
         assert_eq!(live_handover(true, true, false), LiveHandover::FinishLoading);
     }

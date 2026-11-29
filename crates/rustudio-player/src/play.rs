@@ -1118,6 +1118,17 @@ impl Game {
         host.document_changed(&self.doc);
     }
 
+    /// Copy a newly streamed template child under its tracked client copy.
+    pub fn sync_live_template_child(&mut self, source: Ref) -> Option<(Ref, Ref, Vec<Ref>)> {
+        let session = self.play.as_mut()?;
+        if session.mode != RunMode::Client {
+            return None;
+        }
+        let (copy, parent) = session.live_templates.as_mut()?.sync_child(&mut self.doc, source)?;
+        let subtree = self.doc.dom.descendants_of(copy).map(|i| i.referent()).collect();
+        Some((copy, parent, subtree))
+    }
+
     /// Mirror a streamed template's late code into the exact unchanged copy
     /// made at player bind. Never touches a server/place-provided PlayerScripts.
     pub fn sync_live_template_code(&mut self, script: Ref) -> Option<Ref> {
@@ -3037,7 +3048,7 @@ impl Game {
         // said nothing about whether anything was ours.
         let (ours, theirs) = self.ownership_counts();
         self.info(format!(
-            "Live: Players.LocalPlayer = {name} (UserId {}), {started} client script(s) started{}; \
+            "Live: Players.LocalPlayer = {name} (UserId {}), {started} eligible client script(s) attempted{}; \
              physics by network ownership: {ours} part(s) simulated here, {theirs} the server's (replicated)",
             uid.unwrap_or(0),
             if has_scripts_now {

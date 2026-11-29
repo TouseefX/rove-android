@@ -412,11 +412,18 @@ impl Live {
             stats.unknown_ids += 1;
             return;
         };
-        if self.ids.contains_key(id) {
-            // rove re-sends a create it has already journaled (after a
-            // reconnect); the world already has the instance.
-            stats.duplicate_creates += 1;
-            return;
+        if let Some(&old) = self.ids.get(id) {
+            if doc.dom.get_by_ref(old).is_some() {
+                // A repeated create for an instance still present is a no-op.
+                stats.duplicate_creates += 1;
+                return;
+            }
+            // Local destruction can leave the id map pointing at a dead ref.
+            // A later create must be able to restore it and attach waiting
+            // children, rather than being mistaken for a live duplicate.
+            self.ids.remove(id);
+            self.refs.remove(&old);
+            doc.replicated_peer.remove(&old);
         }
         let Some(node) = action.get("node") else {
             stats.unknown_ids += 1;
@@ -760,8 +767,10 @@ impl Live {
             }
         }
         for (id, parent) in settled {
+            // reparent removes the edge on success. It can still fail if the
+            // id map points at a ref that was destroyed locally, in which case
+            // it must remain pending rather than silently losing the edge.
             self.reparent(doc, &id, &parent, stats);
-            self.waiting_for_parent.remove(&id);
         }
     }
 
@@ -1574,6 +1583,27 @@ mod tests {
         );
         assert!(live.referent("3:5").is_some(), "the part is still made");
         assert_eq!(live.waiting(), 1, "and it waits for the parent to come back");
+    }
+
+    #[test]
+    fn stale_parent_mapping_keeps_waiting_child_until_parent_is_recreated() {
+        let (mut doc, mut live) = empty_world();
+        let mut conv = ValueConverter::default();
+        let parent = action(serde_json::json!({"sequence": 1, "kind": "create", "id": "3:1",
+            "node": {"id": "3:1", "class_name": "Model", "properties": {}}}));
+        live.apply(&mut doc, &[parent.clone()], &mut conv);
+        let old = live.referent("3:1").unwrap();
+        doc.dom.destroy(old);
+        let child = action(serde_json::json!({"sequence": 2, "kind": "create", "id": "3:2",
+            "node": {"id": "3:2", "class_name": "Part", "parent": "3:1", "properties": {}}}));
+        live.apply(&mut doc, &[child], &mut conv);
+        assert_eq!(live.waiting(), 1);
+        let child_ref = live.referent("3:2").unwrap();
+        live.apply(&mut doc, &[parent], &mut conv);
+        let restored = live.referent("3:1").unwrap();
+        assert_ne!(restored, old);
+        assert_eq!(live.waiting(), 0);
+        assert_eq!(doc.dom.get_by_ref(child_ref).unwrap().parent(), restored);
     }
 
     #[test]

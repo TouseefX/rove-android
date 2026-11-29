@@ -102,12 +102,14 @@ fn a_rotation_is_read_row_major_as_rove_writes_it() {
     let cframe = json!({"$cframe": {"position": [0, 5, 0], "rotation": [0, 0, 1, 0, 1, 0, -1, 0, 0]}});
     let mut conv = snapshot::ValueConverter::default();
     let Variant::CFrame(cf) = conv.value("CFrame", "Part", &cframe).unwrap() else { panic!() };
-    // Matrix3's x, y, z are its columns: for a Y-90° rotation column 0 is
-    // (0, 0, -1) and column 2 is (1, 0, 0). (rove writes row-major into a
-    // column-major CFrame, which is what makes the columns the axes.)
-    assert_eq!(cf.orientation.x, Vector3::new(0.0, 0.0, -1.0));
+    // rbx_types stores rows. Xform reads them as columns for glam, so
+    // the transformed +X points towards -Z, and +Z towards +X.
+    assert_eq!(cf.orientation.x, Vector3::new(0.0, 0.0, 1.0));
     assert_eq!(cf.orientation.y, Vector3::new(0.0, 1.0, 0.0));
-    assert_eq!(cf.orientation.z, Vector3::new(1.0, 0.0, 0.0));
+    assert_eq!(cf.orientation.z, Vector3::new(-1.0, 0.0, 0.0));
+    let rot = rustudio_core::math::Xform::from_cframe(&cf).rot;
+    assert_eq!(rot.x_axis.to_array(), [0.0, 0.0, -1.0]);
+    assert_eq!(rot.z_axis.to_array(), [1.0, 0.0, 0.0]);
     // And the same CFrame read back through rustudio's own writer.
     assert_eq!(rustudio_core::project_values::to_json("Part", "CFrame", &Variant::CFrame(cf)).is_some(), true);
 }
@@ -447,7 +449,10 @@ fn a_ninety_degree_cframe_survives_a_round_trip_through_the_document() {
     );
     let world = build_text(&text);
     let Some(Variant::CFrame(cf)) = world.stored("scope:p", "CFrame") else { panic!() };
-    assert_eq!(cf.orientation.x, Vector3::new(0.0, 0.0, -1.0));
-    assert_eq!(cf.orientation.z, Vector3::new(1.0, 0.0, 0.0));
+    assert_eq!(cf.orientation.x, Vector3::new(0.0, 0.0, 1.0));
+    assert_eq!(cf.orientation.z, Vector3::new(-1.0, 0.0, 0.0));
+    let rot = rustudio_core::math::Xform::from_cframe(&cf).rot;
+    assert_eq!(rot.x_axis.to_array(), [0.0, 0.0, -1.0]);
+    assert_eq!(rot.z_axis.to_array(), [1.0, 0.0, 0.0]);
     assert_eq!(cf.position, Vector3::new(0.0, 5.0, 0.0));
 }
