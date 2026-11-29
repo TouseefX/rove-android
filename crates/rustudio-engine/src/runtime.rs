@@ -9781,6 +9781,20 @@ mod tests {
         w.side = Side::Client;
         rt.enter(w);
         rt.bind_globals().unwrap();
+        // The Player app normally receives server-configured fast variables.
+        // This offline fixture has no flag service. `ifv` does arithmetic on
+        // the error reporter threshold at module load; missing GetFVariable
+        // values are empty strings, so tonumber returns nil. These positive
+        // values are probe-only placeholders, not measured Roblox defaults.
+        // The separate token bucket in the decompiled reporter uses 3/600;
+        // they merely let this isolated test discover the next boot boundary.
+        security::with_main_identity(&rt.lua, security::CORE, || rt.lua.load(r#"
+            game:DefineFastInt("LuaAppErrorReporterRateLimitThreshold", 3)
+            game:DefineFastInt("LuaAppErrorReporterRateLimitIntervalInSec", 600)
+            assert(tonumber(settings():GetFVariable("LuaAppErrorReporterRateLimitThreshold")) == 3)
+            assert(tonumber(settings():GetFVariable("LuaAppErrorReporterRateLimitIntervalInSec")) == 600)
+        "#).exec()).unwrap();
+        println!("UniversalApp probe: seeded placeholder error-reporter flags (threshold 3, interval 600 s; offline only)");
         world(&rt.lua).unwrap().core_scripts = patch;
         start_core_script(&rt.lua, "LuaAppStarterScript", Ref::none()).unwrap().expect("app entry");
         rt.dispatch();
