@@ -7445,6 +7445,15 @@ impl Runtime {
         w.queue_subtree_scripts(&refs);
     }
 
+    /// Queue only this newly created instance. Live replication reports each
+    /// create separately; scanning the final subtree for every ancestor repeats
+    /// the same work. Reparenting an existing subtree still needs the full walk.
+    pub fn start_created_script(&self, r: Ref) {
+        if let Ok(mut w) = world(&self.lua) {
+            w.queue_subtree_scripts(&[r]);
+        }
+    }
+
     /// Starts a Script or LocalScript as a new coroutine.
     pub fn run_script(&self, r: Ref) {
         self.run_script_as(r, security::GAME)

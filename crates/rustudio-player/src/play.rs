@@ -3581,10 +3581,10 @@ impl Game {
         if buttons.is_empty() {
             return;
         }
-        // A joined game's buttons *are* the server's (one document, one set of
-        // instances) and the click already went to the GUI on the client side,
-        // which is where the place's LocalScripts and the CoreGui listen. There
-        // is no second DataModel here to fire a copy on.
+        // A live client has no in-process server to receive this Play Solo
+        // forwarding. Its LocalScripts receive the GUI events above and can
+        // send RemoteEvents through the live transport. Do not invent a wire
+        // signal for this local-Play behavior.
         if self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client) {
             return;
         }

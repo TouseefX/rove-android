@@ -1931,7 +1931,10 @@ impl Gui {
             let input = |state: TouchState, dx: f32, dy: f32| GuiArg::Touch { id: t.id, state, x, y, dx, dy };
             match t.state {
                 TouchState::Begin => {
-                    let top = under.iter().rev().find(|h| h.textbox || h.active).cloned();
+                    // A GuiButton still receives MouseButton1Click with Active
+                    // off; Active controls Activated and input sinking, not
+                    // whether the button is a click target.
+                    let top = under.iter().rev().find(|h| h.button || h.textbox || h.active).cloned();
                     // A finger anywhere else ends text editing.
                     if let Some(f) = self.focus.filter(|f| top.as_ref().is_none_or(|t| t.r != *f)) {
                         let mut sh = super::share();
@@ -1977,7 +1980,7 @@ impl Gui {
                     if let Some(d) = drag {
                         super::share().drags.push((d, 0, x, y, true));
                     }
-                    let sunk = top.is_some() || drag.is_some();
+                    let sunk = under.iter().any(|h| h.textbox || h.active) || drag.is_some();
                     // The top ScrollingFrame under it scrolls with it (as on
                     // a phone; whether the camera turns too stays with
                     // Active, like Roblox: a frame with Active off lets the
@@ -2086,7 +2089,7 @@ impl Gui {
                         if t.state == TouchState::End {
                             if let Some(h) = self.hits.iter().find(|h| h.r == pr && h.button).cloned() {
                                 self.events.push(GuiEvent::Fire(pr, "MouseButton1Up", vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)]));
-                                let top = under.iter().rev().find(|h| h.textbox || h.active);
+                                let top = under.iter().rev().find(|h| h.button || h.textbox || h.active);
                                 // (a finger that scrolled the list the button
                                 // is in was scrolling, not clicking)
                                 if top.is_some_and(|t| t.r == pr) && !f.scrolled {
@@ -3950,6 +3953,34 @@ mod touch_scroll_tests {
             drag: false,
             painted: true,
         }
+    }
+
+    #[test]
+    fn inactive_button_tap_clicks_without_activating_or_sinking() {
+        let button = Ref::new();
+        let mut gui = Gui { input_inset: Some(0.0), ..Gui::default() };
+        let mut button_hit = hit(button, 0.0, 0.0, 100.0, 100.0, true, false);
+        button_hit.active = false;
+        gui.hits.push(button_hit);
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let touch = |state| GuiTouch { id: 9, state, pos: Pos2::new(50.0, 50.0) };
+        assert!(!gui.touch_input(&[touch(TouchState::Begin)], rect)[0].sunk);
+        assert!(!gui.touch_input(&[touch(TouchState::End)], rect)[0].sunk);
+        let names: Vec<_> = gui.events.iter().filter_map(|e| match e {
+            GuiEvent::Fire(r, name, _) if *r == button => Some(*name),
+            _ => None,
+        }).collect();
+        assert!(names.contains(&"MouseButton1Down") && names.contains(&"MouseButton1Click"), "{names:?}");
+        assert!(!names.contains(&"Activated"), "{names:?}");
+
+        // An active overlay takes the tap instead of the inactive button.
+        gui.events.clear();
+        let mut overlay = hit(Ref::new(), 0.0, 0.0, 100.0, 100.0, false, false);
+        overlay.active = true;
+        gui.hits.push(overlay);
+        assert!(gui.touch_input(&[touch(TouchState::Begin)], rect)[0].sunk);
+        gui.touch_input(&[touch(TouchState::End)], rect);
+        assert!(!gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseButton1Click", _) if *r == button)));
     }
 
     /// A finger dragged over a ScrollingFrame scrolls it (the canvas

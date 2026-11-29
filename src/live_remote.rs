@@ -158,6 +158,7 @@ pub(crate) fn apply_ordered(
     changes: &mut Vec<rustudio_live::live::LiveChange>,
     actions: &[Value],
 ) -> usize {
+    let _scope = rustudio_core::bench::scope("live_apply_ordered");
     // Only a running client can replay removal callbacks and collect detached
     // subtrees. Before handover the join document still uses eager removal.
     live.retain_removed_for_runtime(game.play.as_ref().is_some_and(|s| {
@@ -481,6 +482,48 @@ mod tests {
         assert_eq!(handover.pending_remote_events(), 1);
         flush_outgoing_events(&mut game, &live, &handover);
         assert_eq!(handover.pending_remote_events(), 1, "the VM outbox was drained only once");
+    }
+
+    /// Exercise the live input queue, local handler, outgoing bridge, and a
+    /// subsequent replicated GUI property notification. The input event is
+    /// injected here; touch hit-testing is covered separately in gui_input.
+    #[test]
+    fn live_gui_click_queues_remote_and_replicated_text_notifies_client() {
+        use rbx_dom_weak::{InstanceBuilder, types::Variant};
+        use rustudio_engine::{gui::GuiEvent, runtime::RunMode};
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        live.apply(&mut game.doc, &[
+            json!({"kind":"create", "id":"1:1", "node":{"id":"1:1", "class_name":"ReplicatedStorage", "properties":{}}}),
+            json!({"kind":"create", "id":"1:2", "node":{"id":"1:2", "class_name":"RemoteEvent", "name":"Wire", "parent":"1:1", "properties":{}}}),
+            json!({"kind":"create", "id":"1:3", "node":{"id":"1:3", "class_name":"TextButton", "name":"Button", "parent":"1:1", "properties":{"Text":"before"}}}),
+        ], &mut converter);
+        let storage = game.doc.find_child(game.doc.dom.root_ref(), "ReplicatedStorage").unwrap();
+        let button = live.referent("1:3").unwrap();
+        let observed = game.doc.dom.insert(storage, InstanceBuilder::new("StringValue").with_name("Observed"));
+        let script = game.doc.dom.insert(button, InstanceBuilder::new("LocalScript").with_property("Source", r#"
+            local button = script.Parent
+            local storage = game:GetService("ReplicatedStorage")
+            button.MouseButton1Click:Connect(function() storage.Wire:FireServer("tap") end)
+            button:GetPropertyChangedSignal("Text"):Connect(function() storage.Observed.Value = button.Text end)
+        "#));
+        game.with_live_client(|rt| { rt.run_script(script); rt.dispatch(); }).unwrap();
+        game.play.as_mut().unwrap().game.gui_events.push(GuiEvent::Fire(button, "MouseButton1Click", vec![]));
+        game.play_tick_hidden(1.0 / 60.0, &mut (), false);
+        let handover = rustudio_join::live_world::LiveWorld::new();
+        flush_outgoing_events(&mut game, &live, &handover);
+        assert_eq!(handover.pending_remote_events(), 1);
+
+        let mut pending = Pending::default();
+        let mut changes = Vec::new();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"set", "id":"1:3", "fields":{"Text":"from server"}}),
+        ]);
+        crate::live_bridge::replay(&mut game, &changes);
+        assert_eq!(game.doc.prop(button, "Text"), Some(Variant::String("from server".into())));
+        assert_eq!(game.doc.prop(observed, "Value"), Some(Variant::String("from server".into())));
     }
 
     #[test]

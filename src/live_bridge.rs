@@ -38,6 +38,7 @@ use crate::game::Game;
 /// there is no client runtime to tell, and in any other mode the join's window
 /// is not the thing owning the document.
 pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
+    let _scope = rustudio_core::bench::scope("live_replay");
     if changes.is_empty() {
         return;
     }
@@ -97,10 +98,10 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                     // no longer has.
                     if rt.has(child) && !departing.contains(&child) {
                         rt.notify_parent(child, Ref::none(), parent, vec![child]);
-                        // A `LocalScript` that arrived with the world starts on
-                        // the next dispatch, as it does when Play Solo's server
-                        // replicates it in.
-                        rt.start_scripts_in(child);
+                        // Every create has its own record, even if its parent
+                        // arrived in this batch. Queue just this instance; a
+                        // reparent of an existing subtree below still walks it.
+                        rt.start_created_script(child);
                     }
                 }
                 LiveChange::Reparented { child, old, new } => {

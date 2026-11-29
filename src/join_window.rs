@@ -292,10 +292,11 @@ struct LiveFrameTiming {
     intervals: u32,
     slow: u32,
     worst: Duration,
+    sections: Option<Vec<(&'static str, f64)>>,
 }
 
 impl LiveFrameTiming {
-    fn observe(&mut self, now: Instant) -> Option<(f64, f64, u32)> {
+    fn observe(&mut self, now: Instant) -> Option<(f64, f64, u32, u32)> {
         let Some(previous) = self.previous.replace(now) else {
             self.start = Some(now);
             return None;
@@ -306,7 +307,7 @@ impl LiveFrameTiming {
         self.worst = self.worst.max(gap);
         let elapsed = now.saturating_duration_since(self.start.unwrap_or(now));
         if elapsed < Duration::from_secs(10) { return None; }
-        let result = (self.intervals as f64 / elapsed.as_secs_f64(), self.worst.as_secs_f64() * 1000.0, self.slow);
+        let result = (self.intervals as f64 / elapsed.as_secs_f64(), self.worst.as_secs_f64() * 1000.0, self.slow, self.intervals);
         self.start = Some(now);
         self.intervals = 0;
         self.slow = 0;
@@ -562,8 +563,32 @@ impl Editor {
         if !self.join_win.cover_until_played
             && self.game.play.as_ref().is_some_and(|p| p.mode == rustudio_engine::runtime::RunMode::Client)
         {
-            if let Some((fps, worst_ms, slow)) = self.join_win.live_frame_timing.observe(Instant::now()) {
+            // Keep our own snapshots rather than draining benchmark totals.
+            // The display thread can also receive gameplay-worker scopes.
+            // Wall durations include waits and overlap when nested; they are
+            // not GPU timings or additive CPU costs.
+            const SECTIONS: &[&str] = &["frame", "live_apply_ordered", "live_replay", "play_tick", "p6_client_lua", "p6b_rt_step", "scene_sync", "gui_draw", "viewport", "vp_render"];
+            let timing = &mut self.join_win.live_frame_timing;
+            if timing.sections.is_none() {
+                timing.sections = Some(SECTIONS.iter().map(|&name| (name, rustudio_core::bench::section_total(name).0)).collect());
+            }
+            if let Some((fps, worst_ms, slow, frames)) = timing.observe(Instant::now()) {
                 log::info!("Live: frame pacing: {fps:.1} frames/s, worst gap {worst_ms:.1} ms, {slow} gaps over 50 ms (10 s window)");
+                if std::env::var_os("RUSTUDIO_BENCH_INSTR").is_none() {
+                    let previous = timing.sections.take().unwrap_or_default();
+                    let mut now = Vec::with_capacity(SECTIONS.len());
+                    let mut report = Vec::new();
+                    for (name, old) in previous {
+                        let total = rustudio_core::bench::section_total(name).0;
+                        // A benchmark may have drained the shared totals.
+                        if total >= old && frames != 0 {
+                            report.push(format!("{name}={:.1}", (total - old) / frames as f64));
+                        }
+                        now.push((name, total));
+                    }
+                    timing.sections = Some(now);
+                    log::info!("Live: section wall ms/frame (nested, may include worker, not GPU): {}", report.join(" "));
+                }
             }
         } else {
             self.reset_live_frame_timing();
@@ -2410,12 +2435,13 @@ mod live_handover_tests {
         for i in 1..500 {
             assert!(timing.observe(start + Duration::from_millis(i * 20)).is_none());
         }
-        let (fps, worst, slow) = timing.observe(start + Duration::from_secs(10)).unwrap();
+        let (fps, worst, slow, frames) = timing.observe(start + Duration::from_secs(10)).unwrap();
+        assert_eq!(frames, 500);
         assert!((fps - 50.0).abs() < 0.001);
         assert!((worst - 20.0).abs() < 0.001);
         assert_eq!(slow, 0);
         assert!(timing.observe(start + Duration::from_millis(10_100)).is_none());
-        let (_, worst, slow) = timing.observe(start + Duration::from_secs(20)).unwrap();
+        let (_, worst, slow, _) = timing.observe(start + Duration::from_secs(20)).unwrap();
         assert!((worst - 9_900.0).abs() < 0.001 && slow >= 1);
         // Clearing the accumulator on hide/cover prevents the pause from
         // becoming a frame gap when observation resumes.
