@@ -174,10 +174,12 @@ pub(crate) fn apply_ordered(
         let attribute = game.play.is_some() && (kind == Some("attribute")
             || (kind == Some("set") && action.get("attribute_snapshot").is_some()));
         if !event && !invoke_result && !attribute { continue; }
-        if attribute && start < index {
-            let stats = live.apply(&mut game.doc, &actions[start..index], converter);
-            written += stats.created + stats.properties + stats.removed;
-            changes.extend_from_slice(&stats.changes);
+        if attribute {
+            if start < index {
+                let stats = live.apply(&mut game.doc, &actions[start..index], converter);
+                written += stats.created + stats.properties + stats.removed;
+                changes.extend_from_slice(&stats.changes);
+            }
             if !changes.is_empty() { crate::live_bridge::replay(game, changes); }
             changes.clear();
             start = index;

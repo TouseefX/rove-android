@@ -1215,7 +1215,7 @@ mod tests {
         };
         assert_eq!(attrs(&doc).get("phase"), Some(&Variant::Float64(1.0)));
         let mut local = attrs(&doc);
-        local.insert("local".into(), Variant::Bool(true));
+        local.insert("local".to_string(), Variant::Bool(true));
         doc.dom.get_by_ref_mut(r).unwrap().properties.insert(ustr("Attributes"), Variant::Attributes(local));
         let stats = live.apply(&mut doc, &[serde_json::json!({"kind":"attribute","id":"1:1",
             "attribute_update":{"name":"phase","known":true,"value":2}})], &mut conv);
