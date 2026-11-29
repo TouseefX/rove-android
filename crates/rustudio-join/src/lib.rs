@@ -65,6 +65,10 @@ pub mod physics_sender;
 // the session's thread and the renderer's instead of being copied or diffed.
 pub mod live_world;
 
+/// Decode typed remote values at the live event boundary, including records
+/// that the session could not normalize as a whole.
+pub use rove_client_core::runtime_delta::normalize_remote_variant;
+
 #[cfg(feature = "live")]
 pub mod http;
 // The version in the `User-Agent` the launcher checks for. Behind `live` with

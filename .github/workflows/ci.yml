@@ -78,6 +78,7 @@ jobs:
           set -o pipefail
           cargo test -p rustudio-engine -p rustudio-player --locked --message-format=short 2>&1 | tee "$RUNNER_TEMP/test.log"
           cargo test -p rustudio --features live --lib --locked live_handover_tests --message-format=short 2>&1 | tee -a "$RUNNER_TEMP/test.log"
+          cargo test -p rustudio --features live --lib --locked live_remote::tests --message-format=short 2>&1 | tee -a "$RUNNER_TEMP/test.log"
       # `tests/ui_glyphs.rs` is the only thing that catches a UI string no
       # bundled font can draw, and it runs where the suite runs — macOS, after a
       # queue that is often longer than the job. The rule is a property of the
