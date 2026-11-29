@@ -41,6 +41,8 @@ pub mod game;
 mod drag_input;
 #[path = "play_humanoid.rs"]
 mod hum_glue;
+#[path = "play_live_templates.rs"]
+mod live_templates;
 #[path = "play_npc.rs"]
 mod npc;
 
@@ -622,6 +624,8 @@ pub struct PlaySession {
     live_character_wait_logged: bool,
     /// Transitional follow while the locally seeded camera has no controller.
     live_camera_follow: Option<LiveCameraFollow>,
+    /// Client-created copies of streamed StarterPlayerScripts.
+    live_templates: Option<live_templates::Templates>,
     /// The "our Player is not in the world yet" line was printed once.
     live_wait_logged: bool,
     /// Seconds since `Players.LocalPlayer` bound, so the ownership line (and
@@ -738,6 +742,7 @@ impl PlaySession {
             live_bound: false,
             live_character_wait_logged: false,
             live_camera_follow: None,
+            live_templates: None,
             live_wait_logged: false,
             live_ownership_at: None,
             live_ownership_logged: false,
@@ -1044,6 +1049,16 @@ impl Game {
         self.doc.selection.clear();
         self.scene = rustudio_render::scene::Scene::default();
         host.document_changed(&self.doc);
+    }
+
+    /// Mirror a streamed template's late code into the exact unchanged copy
+    /// made at player bind. Never touches a server/place-provided PlayerScripts.
+    pub fn sync_live_template_code(&mut self, script: Ref) -> Option<Ref> {
+        let session = self.play.as_mut()?;
+        if session.mode != RunMode::Client {
+            return None;
+        }
+        session.live_templates.as_mut()?.sync_code(&mut self.doc, script)
     }
 
     /// Runs `f` with the client's runtime entered, in a live session.
@@ -2712,6 +2727,7 @@ impl Game {
         // across them is four borrow errors (which is how CI found this).
         let uid = self.account.user_id();
         let mut no_player_yet = false;
+        let mut live_templates = None;
         //
         // `'bind` is a *labelled block*, not the function: a bare `return` in
         // here returns from `setup_live_client_player`, which is E0308 (the
@@ -2775,6 +2791,7 @@ impl Game {
                 .find_child(root, "StarterPlayer")
                 .and_then(|sp| doc.find_child(sp, "StarterPlayerScripts"))
             {
+                let mut copies = live_templates::Templates::new(sps, scripts);
                 for k in doc
                     .dom
                     .get_by_ref(sps)
@@ -2783,7 +2800,9 @@ impl Game {
                 {
                     let c = doc.dom.clone_within(k);
                     doc.dom.transfer_within(c, scripts);
+                    copies.track_clone(doc, k, c);
                 }
+                live_templates = Some(copies);
             }
             doc.mark_tree(scripts);
         }
@@ -2941,6 +2960,9 @@ impl Game {
                 // what keeps the line to once.)
             }
             return;
+        }
+        if let Some(s) = self.play.as_mut() {
+            s.live_templates = live_templates;
         }
         self.sync_view_size();
         // Start them on the client side. `start_collected` is idempotent per

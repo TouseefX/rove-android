@@ -29,8 +29,11 @@ on-device verification.
 ## Live player scripts and replication
 
 Live script code properties are preserved and code arriving after a script's
-create can trigger another start attempt. Printable UTF-8 Source bytes are
-compiled as game source. Network bytecode remains unsupported: the game-script
+create can trigger another start attempt. For StarterPlayerScripts copied at
+local-player bind, late code is also copied into the exact unchanged local
+clone and retried; existing PlayerScripts or locally modified/moved copies are
+not overwritten. This does not yet mirror late children or reconcile overrides.
+Printable UTF-8 Source bytes are compiled as game source. Network bytecode remains unsupported: the game-script
 wire format and trust model have not been verified, and opcode normalization
 is not a VM safety verifier. An empty replicated script is deferred, which can
 also defer a legitimately empty script indefinitely.

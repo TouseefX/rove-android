@@ -217,6 +217,9 @@ pub struct Document {
     /// Empty on an edit document and on Play Solo's server, where every part is
     /// this process's own (see [`Document::is_local_physics`]).
     pub replicated_peer: rustc_hash::FxHashMap<Ref, u64>,
+    /// Client-local copies of streamed script templates, whose code may still
+    /// arrive. This is script provenance only, not network ownership.
+    pub live_template_scripts: rustc_hash::FxHashSet<Ref>,
     /// This client's own session scope (rove's `self.core.scope()`), once the
     /// join's globals have arrived.
     pub self_peer: Option<u64>,
@@ -913,6 +916,7 @@ impl Document {
             tree_revision: 0,
             style_revision: 0,
             replicated_peer: Default::default(),
+            live_template_scripts: Default::default(),
             self_peer: None,
             journal: Journal {
                 base: 0,

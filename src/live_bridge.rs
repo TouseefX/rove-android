@@ -48,6 +48,12 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
     if !live {
         return;
     }
+    // StarterPlayerScripts were cloned before their code necessarily arrived.
+    // Mirror only tracked unchanged copies, never a place-supplied override.
+    let copied_code: Vec<Ref> = changes.iter().filter_map(|change| match change {
+        LiveChange::ScriptCode { script } => game.sync_live_template_code(*script),
+        _ => None,
+    }).collect();
     game.with_live_client(|rt| {
         for change in changes {
             match *change {
@@ -89,6 +95,11 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                         rt.start_scripts_in(script);
                     }
                 }
+            }
+        }
+        for script in copied_code {
+            if rt.has(script) {
+                rt.start_scripts_in(script);
             }
         }
         rt.dispatch();

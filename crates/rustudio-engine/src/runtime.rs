@@ -7454,7 +7454,8 @@ impl Runtime {
         // A replicated create can precede its code property. Do not mark an
         // empty placeholder as started; the live bridge retries on code updates.
         if world(lua).is_ok_and(|w| {
-            w.mode == RunMode::Client && w.d().replicated_peer.contains_key(&r)
+            w.mode == RunMode::Client
+                && (w.d().replicated_peer.contains_key(&r) || w.d().live_template_scripts.contains(&r))
                 && w.d().dom.get_by_ref(r).is_some_and(|i| {
                     ["Source", "Bytecode", "ScriptBytecode"].iter().all(|key| {
                         match i.properties.get(&ustr(key)) {
@@ -7503,7 +7504,9 @@ impl Runtime {
             Err(e) => {
                 // A later code update can repair an incomplete streamed script.
                 if let Ok(mut w) = world(lua) {
-                    if w.mode == RunMode::Client && w.d().replicated_peer.contains_key(&r) {
+                    if w.mode == RunMode::Client
+                        && (w.d().replicated_peer.contains_key(&r) || w.d().live_template_scripts.contains(&r))
+                    {
                         w.started.remove(&r);
                     }
                 }
@@ -8352,7 +8355,8 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
                 }
             }
         }
-        let awaiting = live && w.d().replicated_peer.contains_key(&r)
+        let awaiting = live
+            && (w.d().replicated_peer.contains_key(&r) || w.d().live_template_scripts.contains(&r))
             && source.is_empty() && code.is_none();
         (source, w.full_name(r).replace('\0', ""), w.core_scripts.modules.get(&r).cloned(), code, awaiting, live)
     };
@@ -9147,6 +9151,27 @@ mod tests {
         let w = rt.leave();
         assert!(w.started.contains(&script));
         assert_eq!(w.output.iter().filter(|(_, line)| line.contains("late-script-ran")).count(), 1);
+    }
+
+    #[test]
+    fn copied_live_template_waits_for_code_without_network_ownership() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let script = doc.dom.insert(root, InstanceBuilder::new("LocalScript").with_name("CopiedLate"));
+        doc.live_template_scripts.insert(script);
+        assert!(!doc.replicated_peer.contains_key(&script));
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(doc, RunMode::Client);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.run_script(script);
+        assert!(!world(&rt.lua).unwrap().started.contains(&script));
+        rt.apply_prop(script, "Source", Variant::String("print('copied-script-ran')".into()));
+        rt.run_script(script);
+        rt.run_script(script);
+        let w = rt.leave();
+        assert_eq!(w.output.iter().filter(|(_, line)| line.contains("copied-script-ran")).count(), 1);
     }
 
     #[test]
