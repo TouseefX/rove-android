@@ -11206,7 +11206,9 @@ mod legacy_tests {
             let built = world::build(snapshot::parse(r#"{"version":1,"sequence":0,"nodes":[]}"#).unwrap(), "Live".into()).unwrap();
             let mut live = Live::from_world(&built.world);
             let rt = Runtime::new().unwrap();
-            let mut w = World::new(built.world.doc, RunMode::Client);
+            let mut doc = built.world.doc;
+            doc.ensure_services();
+            let mut w = World::new(doc, RunMode::Client);
             w.side = Side::Client;
             rt.enter(w);
             rt.bind_globals().unwrap();
