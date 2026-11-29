@@ -31,6 +31,8 @@ mod builtin;
 // in a build with the transport.
 #[cfg(feature = "live")]
 pub mod home;
+#[cfg(feature = "live")]
+mod player_app_loading;
 mod group_cache;
 pub mod template_prefs;
 #[cfg(test)]
@@ -60,6 +62,8 @@ pub struct StartPage {
     /// The document that was open when the page came up: another one means
     /// something was opened, so the page goes away.
     pub doc_id: u64,
+    #[cfg(feature = "live")]
+    player_app_loading: player_app_loading::PlayerAppLoading,
     /// Sections the person folded away (by key: recent, mine, shared,
     /// group:<id>, files).
     collapsed: HashSet<String>,
@@ -128,6 +132,8 @@ impl Default for StartPage {
         StartPage {
             visible: false,
             doc_id: 0,
+            #[cfg(feature = "live")]
+            player_app_loading: player_app_loading::PlayerAppLoading::default(),
             collapsed: HashSet::new(),
             expanded: HashSet::new(),
             jump: None,

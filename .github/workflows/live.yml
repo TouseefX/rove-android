@@ -79,7 +79,8 @@ jobs:
         if: always()
         run: |
           if [ -f /tmp/universal-probe.log ]; then
-            sed -n '/UniversalApp startup output (offline fixture):/,+20p' /tmp/universal-probe.log | head -20 | while IFS= read -r line; do
+            { grep -E -A 4 'error\[|^error:|panicked at|^thread .*panicked|^test result:|^UniversalApp probe:' /tmp/universal-probe.log || true;
+              sed -n '/UniversalApp startup output (offline fixture):/,+20p' /tmp/universal-probe.log; } | head -60 | while IFS= read -r line; do
               printf '::notice::%s\n' "${line//%/%25}"
             done
           fi

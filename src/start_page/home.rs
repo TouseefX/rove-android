@@ -124,6 +124,10 @@ impl Editor {
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.add_space(6.0);
+                    if let Some(status) = self.start.player_app_loading.status() {
+                        ui.label(RichText::new(status).color(theme::TEXT_DIM));
+                        ui.add_space(8.0);
+                    }
                     ui.label(RichText::new("Join a place").size(30.0).strong().color(theme::TEXT));
                     ui.label(
                         RichText::new("An official Roblox server, played by this app.")
@@ -279,6 +283,9 @@ impl Editor {
     pub fn home_ui(&mut self, ui: &mut egui::Ui) -> bool {
         if !self.player_home_visible() {
             return false;
+        }
+        if self.start.player_app_loading.show(ui) {
+            return true;
         }
         self.player_home_ui(ui);
         true

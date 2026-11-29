@@ -9616,10 +9616,28 @@ mod tests {
     #[test]
     fn optional_verified_player_app_boot_probe() {
         let Some(path) = std::env::var_os("RUSTUDIO_UNIVERSAL_APP_TEST_MODEL") else { return };
+        println!("UniversalApp probe: creating isolated document");
         let mut doc = Document::new_place();
-        let patch = rustudio_core::studio_content::install_verified_universal_app(&mut doc, std::path::Path::new(&path)).unwrap();
-        assert!(patch.scripts.contains_key("LuaAppStarterScript"));
+        println!("UniversalApp probe: verifying and installing model");
+        let mut patch = rustudio_core::studio_content::install_verified_universal_app(&mut doc, std::path::Path::new(&path)).unwrap();
+        println!("UniversalApp probe: model installed, checking entry");
         assert!(!patch.modules.is_empty());
+        // This experimental transformation is deliberately inside the probe:
+        // its source was just read and verified against the pinned model hash.
+        // Never apply it to a place-supplied Installed or general CoreScripts.
+        let entry = patch.scripts.get("LuaAppStarterScript").expect("app entry");
+        let body = entry.strip_prefix(&[0x52, 0x7a, 0x10, 0x4a, 0x5b, 0x32, 0x09, 0xe0])
+            .expect("the pinned Player entry has an unexpected wrapper");
+        let signature = rustudio_join::program_check::PublicTrust::embedded().unwrap().verify_live_script(body);
+        println!("UniversalApp probe: entry signature check: {:?}", signature.as_ref().err());
+        let normalized = rustudio_join::bytecode_format::normalize_live_script(body, Some(203))
+            .expect("the pinned Player entry could not be normalized");
+        assert_eq!(normalized.metadata["bytecode_version"], 14);
+        assert_eq!(normalized.metadata["type_version"], 3);
+        assert_eq!(normalized.metadata["trailer_bytes"], 24);
+        assert_eq!(normalized.metadata["prototype_extension_bytes"], 0);
+        patch.scripts.insert("LuaAppStarterScript".into(), std::sync::Arc::from(normalized.bytes));
+        println!("UniversalApp probe: normalized entry; modules remain unmodified");
         let rt = Runtime::new().unwrap();
         let mut w = World::new(doc, RunMode::Client);
         w.side = Side::Client;
@@ -9632,7 +9650,8 @@ mod tests {
         // Diagnostic only. The signed-out, off-screen fixture cannot prove
         // the UI rendered, authenticated, or can launch a game.
         println!("UniversalApp startup output (offline fixture):");
-        for (_, text) in w.output.iter().take(20) { println!("{text}"); }
+        for (level, text) in w.output.iter().take(20) { println!("{level:?}: {text}"); }
+        assert!(!w.output.iter().any(|(level, _)| *level == Level::Error), "the app entry reported a runtime error");
     }
 
     #[test]
