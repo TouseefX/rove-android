@@ -8327,7 +8327,7 @@ fn native_drain(lua: &Lua) {
 
 /// Compiles a script's Source with `script` bound in its own environment.
 fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
-    let (mut source, name, core, live_code, awaiting_code) = {
+    let (mut source, name, core, live_code, awaiting_code, live_client) = {
         let w = world(lua)?;
         let source = match w.d().prop(r, "Source") {
             Some(Variant::String(s)) => s,
@@ -8354,7 +8354,7 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
         }
         let awaiting = live && w.d().replicated_peer.contains_key(&r)
             && source.is_empty() && code.is_none();
-        (source, w.full_name(r).replace('\0', ""), w.core_scripts.modules.get(&r).cloned(), code, awaiting)
+        (source, w.full_name(r).replace('\0', ""), w.core_scripts.modules.get(&r).cloned(), code, awaiting, live)
     };
     let memory_category=domains::assets_cloud::scene::begin(lua,r)?;
     let result=(|| {
@@ -8411,10 +8411,17 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
             .set_name(place_chunk_name(&name))
             .set_environment(env)
             .into_function(),
-        None => lua.load(source)
-            .set_name(place_chunk_name(&name))
-            .set_environment(env)
-            .into_function(),
+        None => {
+            let chunk = lua.load(source)
+                .set_name(place_chunk_name(&name))
+                .set_environment(env);
+            // Never let mlua auto-detect network Source as binary bytecode.
+            if live_client {
+                chunk.set_mode(mlua::chunk::ChunkMode::Text).into_function()
+            } else {
+                chunk.into_function()
+            }
+        },
     };
     if defer {
         lua.enable_jit(true);
@@ -9111,6 +9118,13 @@ mod tests {
                 rbx_dom_weak::types::BinaryString::from(
                     include_bytes!("../../rustudio-join/tests/fixtures/luau-v9/tiny.luac").to_vec())));
         }
+        assert!(compile_script(&rt.lua, module, &rt.shared).is_err());
+        // Some bytecode can also be represented by a valid UTF-8 String.
+        // It must not bypass the binary check via mlua's auto-detection.
+        let binary_as_string = std::str::from_utf8(
+            include_bytes!("../../rustudio-join/tests/fixtures/luau-v9/tiny.luac")
+        ).unwrap().to_string();
+        world(&rt.lua).unwrap().dm().set_prop_live(module, ustr("Source"), Variant::String(binary_as_string));
         assert!(compile_script(&rt.lua, module, &rt.shared).is_err());
     }
 
