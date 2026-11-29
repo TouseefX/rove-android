@@ -35,6 +35,11 @@ on:
       - "tools/ci/**"
       - ".github/workflows/live.yml"
   workflow_dispatch:
+    inputs:
+      audit_player_content:
+        description: "Inspect the pinned UniversalApp package (no binary artifacts)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -49,7 +54,17 @@ env:
   WGPU_BACKEND: vulkan
 
 jobs:
+  audit-player-content:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.audit_player_content }}
+    name: Audit Player app content
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - run: python3 tools/ci/audit_universal_app.py
+
   fixture-world:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.audit_player_content }}
     name: Fixture world (M1)
     runs-on: ubuntu-latest
     timeout-minutes: 120
