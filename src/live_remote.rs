@@ -1,8 +1,8 @@
 //! Bounded conversion of a received OnClientEvent argument tuple into the
-//! engine's existing cross-VM values. Delivery and startup queuing are
-//! separate; unsupported values fail the whole call rather than becoming nil.
+//! engine's existing cross-VM values, plus a bounded startup queue. Unsupported
+//! values fail the whole call rather than silently changing argument positions.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 use glam::{Vec2, Vec3};
 use rbx_dom_weak::types::Ref;
@@ -17,6 +17,91 @@ const MAX_BYTES: usize = 65_536;
 const MAX_DEPTH: usize = 16;
 
 type Result<T> = std::result::Result<T, &'static str>;
+
+pub(crate) struct Event {
+    remote: Ref,
+    args: Vec<Xfer>,
+    size: usize,
+    reliable: bool,
+}
+
+impl Event {
+    /// Resolve refs at the point in the ordered stream where the event arrived.
+    pub(crate) fn read(action: &Value, live: &rustudio_live::live::Live, doc: &rustudio_core::doc::Document) -> Result<Self> {
+        let id = action.get("id").and_then(Value::as_str).ok_or("missing remote id")?;
+        let remote = live.referent(id).filter(|r| doc.exists(*r)).ok_or("remote not present")?;
+        let class = doc.dom.get_by_ref(remote).ok_or("remote not present")?.class;
+        let reliable = match class.as_str() {
+            "RemoteEvent" => true,
+            "UnreliableRemoteEvent" => false,
+            _ => return Err("remote target has wrong class"),
+        };
+        let tuple = action.get("arguments").ok_or("missing remote arguments")?;
+        let args = arguments(tuple, &|id| live.referent(id).filter(|r| doc.exists(*r)))?;
+        // `arguments` has already bounded the source tree before serialization.
+        let size = tuple.to_string().len();
+        Ok(Self { remote, args, size, reliable })
+    }
+
+    fn deliver(&self, rt: &rustudio_engine::runtime::Runtime) {
+        if !rt.has(self.remote) { return; }
+        rt.deliver_event(self.remote, "OnClientEvent", None, &self.args,
+            &|r| rt.has(r).then_some(r));
+        rt.dispatch();
+    }
+}
+
+/// Startup buffer until the client's runtime exists. Reliable events are
+/// bounded globally; unreliable events are deliberately dropped before Play.
+#[derive(Default)]
+pub(crate) struct Pending {
+    queue: VecDeque<Event>,
+    bytes: usize,
+    dropped: usize,
+    refused: usize,
+}
+
+impl Pending {
+    pub(crate) fn refuse(&mut self, reason: &str) {
+        self.refused += 1;
+        if self.refused <= 3 { log::warn!("join: remote event refused ({reason}); {} refused", self.refused); }
+    }
+
+    pub(crate) fn push(&mut self, event: Event) {
+        if !event.reliable { return; }
+        if self.queue.len() >= 256 || self.bytes.saturating_add(event.size) > 4 * 1024 * 1024 {
+            self.dropped += 1;
+            if self.dropped <= 3 { log::warn!("join: reliable remote startup queue full ({} dropped)", self.dropped); }
+            return;
+        }
+        self.bytes += event.size;
+        self.queue.push_back(event);
+    }
+
+    /// Dispatch in receipt order; if there is no live runtime, retain the
+    /// queue intact rather than dropping it during handover.
+    pub(crate) fn flush(&mut self, game: &mut crate::game::Game) {
+        if self.queue.is_empty() { return; }
+        game.with_live_client(|rt| {
+            while let Some(event) = self.queue.pop_front() {
+                self.bytes -= event.size;
+                event.deliver(rt);
+            }
+        });
+    }
+
+    pub(crate) fn send(&mut self, game: &mut crate::game::Game, event: Event) {
+        if game.with_live_client(|rt| {
+            while let Some(queued) = self.queue.pop_front() {
+                self.bytes -= queued.size;
+                queued.deliver(rt);
+            }
+            event.deliver(rt);
+        }).is_none() {
+            self.push(event);
+        }
+    }
+}
 
 /// Read the wire descriptor's one ValueArray argument. Its elements are the
 /// call's arguments; an array *inside* it remains one Lua table.
@@ -151,6 +236,54 @@ fn convert(value: &Value, resolve: &dyn Fn(&str) -> Option<Ref>, depth: usize) -
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn replicated_event_reaches_client_listener_with_typed_arguments() {
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_core::doc::Document;
+        use rustudio_engine::runtime::{RunMode, Runtime, Side, World};
+        let mut doc = Document::new_place();
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        live.apply(&mut doc, &[json!({"kind":"create", "id":"1:2", "node":{
+            "id":"1:2", "class_name":"RemoteEvent", "name":"Wire", "parent":null, "properties":{}}})], &mut converter);
+        let remote = live.referent("1:2").unwrap();
+        let storage = doc.find_child(doc.dom.root_ref(), "ReplicatedStorage").unwrap();
+        doc.dom.transfer_within(remote, storage);
+        let script = doc.dom.insert(storage, InstanceBuilder::new("LocalScript").with_name("Listener")
+            .with_property("Source", r#"game.ReplicatedStorage.Wire.OnClientEvent:Connect(function(n, t, inst)
+                print("REMOTE_RECEIVED", n, t[1], inst.Name)
+            end)"#));
+        let event = Event::read(&json!({"kind":"event", "id":"1:2", "name":"OnClientEvent", "arguments":[[
+            {"$remote_variant":{"type":12,"value":2.5}},
+            {"$remote_variant":{"type":30,"value":[{"$remote_variant":{"type":2,"value":"nested"}}]}},
+            {"$remote_variant":{"type":28,"value":{"$ref":"1:2"}}}
+        ]]}), &live, &doc).unwrap();
+        let rt = Runtime::new().unwrap();
+        let mut world = World::new(doc, RunMode::Client);
+        world.side = Side::Client;
+        rt.enter(world);
+        rt.bind_globals().unwrap();
+        rt.run_script(script);
+        rt.dispatch();
+        event.deliver(&rt);
+        let output = rt.leave().output;
+        assert!(output.iter().any(|(_, text)| text.contains("REMOTE_RECEIVED") && text.contains("2.5")
+            && text.contains("nested") && text.contains("Wire")), "{output:?}");
+    }
+
+    #[test]
+    fn startup_queue_is_bounded_and_drops_unreliable_events() {
+        let mut pending = Pending::default();
+        let remote = Ref::new();
+        let event = |reliable| Event { remote, args: vec![Xfer::Num(1.0)], size: 10, reliable };
+        pending.push(event(false));
+        assert_eq!(pending.queue.len(), 0);
+        for _ in 0..257 { pending.push(event(true)); }
+        assert_eq!(pending.queue.len(), 256);
+        assert_eq!(pending.dropped, 1);
+        assert_eq!(pending.bytes, 2560);
+    }
 
     #[test]
     fn raw_tuple_preserves_nested_table_binary_and_instance() {

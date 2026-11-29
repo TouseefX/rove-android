@@ -49,13 +49,14 @@ Missing or partial Studio content also needs complete diagnostics.
 A locally seeded live Custom camera has a temporary translation-only follow
 when the character moves. It yields if the camera frame, subject, type, or
 CurrentCamera changes; it is not a substitute for PlayerModule's camera
-controls, and still needs device verification. Inbound RemoteEvent tuples now
-have bounded value conversion for common primitives, tables and datatypes,
-but this adapter is not yet connected to live event dispatch. Unsupported
-remote datatypes and RemoteFunction request/reply handling remain incomplete.
-Remote-character interpolation and animation, ownership behavior, and rendering
-still need implementation or verification. Shader invariance alone does not
-prove z-rendering is fixed.
+controls, and still needs device verification. Live OnClientEvent actions are
+replayed in receipt order with bounded conversion for common primitives,
+tables and datatypes; reliable events received before the runtime starts are
+buffered with an explicit limit, and unsupported calls are refused and logged.
+This needs live/device verification. Some remote datatypes and RemoteFunction
+request/reply handling remain incomplete. Remote-character interpolation and
+animation, ownership behavior, and rendering still need implementation or
+verification. Shader invariance alone does not prove z-rendering is fixed.
 
 ## EditableMesh / EditableImage / Content (Place A's skinned guns)
 

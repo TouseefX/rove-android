@@ -334,6 +334,8 @@ pub struct JoinWindow {
     /// The ordered initial JoinData marker reached the editor. Later
     /// replication may still arrive; this is not a final template snapshot.
     live_initial_tag: bool,
+    /// Reliable remote events received before the client runtime exists.
+    live_remote_pending: crate::live_remote::Pending,
     /// The editor's own "Show Core UI" setting when a join turned it on, so it
     /// comes back afterwards (a Roblox client always draws CoreGui, but the
     /// editor's own setting is the person's). `None` = the join left it alone.
@@ -394,6 +396,7 @@ impl JoinWindow {
             live_converter: Default::default(),
             live_applied: 0,
             live_initial_tag: false,
+            live_remote_pending: Default::default(),
             core_gui_was: None,
             play_next_tick: false,
             play_started_at: None,
@@ -500,6 +503,9 @@ impl Editor {
         // the uplink's staleness rule is a quarter of a second: a pose published
         // on the overlay's one-second beat would be stale before it was read.
         self.publish_character_pose(&live);
+        // A runtime can be created on a quiet frame after earlier events were
+        // received. Drain the reliable startup buffer before any newer packet.
+        self.join_win.live_remote_pending.flush(&mut self.game);
         // Nothing waiting: the common case, and the reason this is cheap enough
         // to ask every frame.
         if live.pending() == 0 {
@@ -540,7 +546,30 @@ impl Editor {
         let mut changes: Vec<rustudio_live::live::LiveChange> = Vec::new();
         for batch in batches {
             had_actions |= !batch.actions.is_empty();
-            let stats = live_local.apply(&mut self.game.doc, &batch.actions, &mut converter);
+            let mut start = 0;
+            for (index, action) in batch.actions.iter().enumerate() {
+                if action.get("kind").and_then(serde_json::Value::as_str) != Some("event")
+                    || action.get("name").and_then(serde_json::Value::as_str) != Some("OnClientEvent")
+                {
+                    continue;
+                }
+                // Commit and replay everything through the event before the
+                // following mutations: its listener must observe this point in
+                // the receipt, not the final state of the entire frame batch.
+                let stats = live_local.apply(&mut self.game.doc, &batch.actions[start..=index], &mut converter);
+                written += stats.created + stats.properties + stats.removed;
+                changes.extend_from_slice(&stats.changes);
+                if !changes.is_empty() && self.game.play.is_some() {
+                    crate::live_bridge::replay(&mut self.game, &changes);
+                }
+                changes.clear();
+                match crate::live_remote::Event::read(action, &live_local, &self.game.doc) {
+                    Ok(event) => self.join_win.live_remote_pending.send(&mut self.game, event),
+                    Err(reason) => self.join_win.live_remote_pending.refuse(reason),
+                }
+                start = index + 1;
+            }
+            let stats = live_local.apply(&mut self.game.doc, &batch.actions[start..], &mut converter);
             written += stats.created + stats.properties + stats.removed;
             changes.extend_from_slice(&stats.changes);
             if batch.initial_world_tag {
@@ -1512,6 +1541,7 @@ impl Editor {
         self.join_win.live_world = None;
         self.join_win.live = None;
         self.join_win.live_initial_tag = false;
+        self.join_win.live_remote_pending = Default::default();
         self.join_win.cover_until_played = false;
         self.join_win.installed = false;
         self.join_win.play_next_tick = false;
@@ -2039,6 +2069,7 @@ impl Editor {
         self.join_win.live_converter = Default::default();
         self.join_win.live_applied = 0;
         self.join_win.live_initial_tag = false;
+        self.join_win.live_remote_pending = Default::default();
         // The world the deltas are applied to has to be the one they were built
         // against: a session starts from an empty DataModel, so the editor's
         // document is emptied the same way. `Document::empty()` and not

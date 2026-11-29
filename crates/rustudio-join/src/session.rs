@@ -1753,14 +1753,14 @@ impl Session {
             through = row.sequence;
             self.rows_applied += 1;
             // Count protocol events, not arguments or instance IDs. The editor
-            // bridge does not yet dispatch remote RPCs; if the server invokes one,
-            // say so instead of silently treating the receipt as a reply.
+            // receives OnClientEvent in the ordered action stream; RemoteFunction
+            // request/reply transport remains unwired.
             for event in &row.value.events {
                 let name = event.get("name").and_then(serde_json::Value::as_str).unwrap_or("unknown");
                 if matches!(name, "RemoteOnInvokeClient" | "OnClientEvent" | "RemoteOnInvokeSuccess" | "RemoteOnInvokeError") {
                     self.remote_events_seen = self.remote_events_seen.saturating_add(1);
-                    if self.remote_events_seen <= 3 {
-                        log::warn!("session: remote event {name} received; live RPC dispatch is not wired ({} seen)", self.remote_events_seen);
+                    if self.remote_events_seen <= 3 && name != "OnClientEvent" {
+                        log::warn!("session: remote event {name} received; live RemoteFunction RPC is not wired ({} seen)", self.remote_events_seen);
                     }
                 }
             }
