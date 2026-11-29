@@ -3670,7 +3670,8 @@ pub fn dress_from_description(lua: &Lua, model: Ref, desc: Ref) -> mlua::Result<
                 i.properties.insert(ustr("Anchored"), Variant::Bool(false));
                 i.properties.insert(ustr("CanCollide"), Variant::Bool(false));
             }
-            if let Some(Variant::Vector3(v)) = size {
+            // (the MeshPart form carries its own: Studio's handles have one)
+            if let (Some(Variant::Vector3(v)), None) = (size, d.find_named(handle, "OriginalSize")) {
                 d.dom.insert(handle, InstanceBuilder::new("Vector3Value").with_name("OriginalSize").with_property("Value", Variant::Vector3(v)));
             }
             if !a.layered {
