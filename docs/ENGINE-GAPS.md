@@ -26,6 +26,26 @@ logged fallback; place-owned loading GUIs are not changed. The full behavior of
 Studio's `LoadingScript`, including its fade and asset-queue waits, still needs
 on-device verification.
 
+## Live player scripts and replication
+
+Live script code properties are preserved and code arriving after a script's
+create can trigger another start attempt. Printable UTF-8 Source bytes are
+compiled as game source. Network bytecode remains unsupported: the game-script
+wire format and trust model have not been verified, and opcode normalization
+is not a VM safety verifier. An empty replicated script is deferred, which can
+also defer a legitimately empty script indefinitely.
+
+The override-aware player-default installer is preparatory: it is not yet wired
+into live joins. Before enabling it, the live client must reconcile late
+StarterPlayerScripts descendants, updates and overrides with already copied
+PlayerScripts, without running duplicate defaults. The initial-world tag ends
+initial JoinData but does not prove that subsequent updates cannot arrive.
+Missing or partial Studio content also needs complete diagnostics.
+
+Inbound live remotes, ongoing camera follow, remote-character interpolation and
+animation, and ownership behavior still need implementation or verification.
+The camera seed and shader invariance changes alone do not prove these fixed.
+
 ## EditableMesh / EditableImage / Content (Place A's skinned guns)
 
 Were silent stubs (AddVertex returned 0, Size (0, 0), ReadPixelsBuffer nil,
