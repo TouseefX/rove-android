@@ -2096,6 +2096,7 @@ pub mod perf {
             Variant::Content(c) => c.as_uri().map_or(0, |u| u.len() as u64) + 2,
             Variant::ContentId(c) => c.as_str().len() as u64 + 2,
             Variant::Vector3(_) | Variant::Color3(_) => 12,
+            Variant::Ray(_) => 24,
             Variant::Color3uint8(_) => 3,
             Variant::BrickColor(_) | Variant::Enum(_) => 2,
             Variant::UDim2(_) | Variant::Rect(_) => 16,
@@ -2120,11 +2121,26 @@ pub mod perf {
             X::Inst(_) => 5,
             X::V3(_) => 13,
             X::V2(_) => 9,
+            X::Ray(_) => 25, // type tag + origin and direction (6 f32s)
             X::CF(_) => 14,
             X::C3(_) => 13,
             X::Brick(_) | X::EnumItem(_) => 5,
             X::UDim(_) => 9,
             X::UDim2(_) => 17,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn ray_transfer_counts_type_and_six_floats() {
+            let ray = crate::ltypes::LRay { origin: glam::Vec3::ZERO, direction: glam::Vec3::Y };
+            assert_eq!(super::xfer_bytes(&crate::runtime::Xfer::Ray(ray)), 25);
+            let property = rbx_dom_weak::types::Ray::new(
+                rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0),
+                rbx_dom_weak::types::Vector3::new(0.0, 1.0, 0.0),
+            );
+            assert_eq!(super::value_bytes(&rbx_dom_weak::types::Variant::Ray(property)), 24);
         }
     }
 
