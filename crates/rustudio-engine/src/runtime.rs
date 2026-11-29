@@ -8436,6 +8436,77 @@ fn verified_live_script(raw: &[u8], pinned_session_code: bool) -> Result<Vec<u8>
     Ok(normalized.bytes)
 }
 
+/// Process-local cache only: it is never deserialized from untrusted disk.
+/// Both the complete received bytes and the current session admission policy
+/// must match. In particular, an unsigned short script admitted by a pinned
+/// session cannot be reused by an unpinned session. Cache successful checks
+/// only; the verifier and format bounds above remain authoritative.
+struct LiveBytecodeCache {
+    entries: std::collections::HashMap<(bool, [u8; 32]), (std::sync::Arc<[u8]>, std::sync::Arc<[u8]>)>,
+    order: std::collections::VecDeque<(bool, [u8; 32])>,
+    bytes: usize,
+    cap: usize,
+    hits: u64,
+}
+
+impl LiveBytecodeCache {
+    fn new(cap: usize) -> Self {
+        Self { entries: Default::default(), order: Default::default(), bytes: 0, cap, hits: 0 }
+    }
+
+    fn key(raw: &[u8], pinned_session_code: bool) -> (bool, [u8; 32]) {
+        (pinned_session_code, *blake3::hash(raw).as_bytes())
+    }
+
+    fn get(&mut self, raw: &[u8], pinned_session_code: bool) -> Option<std::sync::Arc<[u8]>> {
+        let key = Self::key(raw, pinned_session_code);
+        let (original, prepared) = self.entries.get(&key)?;
+        if &original[..] != raw { return None; }
+        self.hits = self.hits.saturating_add(1);
+        if self.hits.is_power_of_two() && rustudio_core::load_trace::startup_trace() {
+            log::info!("Live: verified bytecode cache hits={} entries={} bytes={}", self.hits, self.entries.len(), self.bytes);
+        }
+        Some(prepared.clone())
+    }
+
+    fn insert(&mut self, raw: &[u8], pinned_session_code: bool, prepared: std::sync::Arc<[u8]>) {
+        let size = raw.len().saturating_add(prepared.len());
+        if size > self.cap { return; }
+        let key = Self::key(raw, pinned_session_code);
+        // A hash collision cannot authorize different input. Replace its old
+        // entry and FIFO position only after the new input was verified.
+        if let Some((old_raw, old_prepared)) = self.entries.remove(&key) {
+            self.bytes -= old_raw.len() + old_prepared.len();
+            self.order.retain(|k| *k != key);
+        }
+        while self.bytes + size > self.cap {
+            let Some(old) = self.order.pop_front() else { break };
+            if let Some((old_raw, old_prepared)) = self.entries.remove(&old) {
+                self.bytes -= old_raw.len() + old_prepared.len();
+            }
+        }
+        self.entries.insert(key, (std::sync::Arc::from(raw), prepared));
+        self.order.push_back(key);
+        self.bytes += size;
+    }
+}
+
+fn cached_verified_live_script(raw: &[u8], pinned_session_code: bool) -> Result<std::sync::Arc<[u8]>, LiveScriptFailure> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<LiveBytecodeCache>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(LiveBytecodeCache::new(
+        if cfg!(target_os = "android") { 32 * 1024 * 1024 } else { 64 * 1024 * 1024 },
+    )));
+    // Do not hash oversized or empty untrusted input before the size policy.
+    if !raw.is_empty() && raw.len() <= rustudio_join::program_check::MAX_LIVE_SCRIPT_BYTES {
+        if let Ok(mut c) = cache.lock() {
+            if let Some(hit) = c.get(raw, pinned_session_code) { return Ok(hit); }
+        }
+    }
+    let prepared: std::sync::Arc<[u8]> = verified_live_script(raw, pinned_session_code)?.into();
+    if let Ok(mut c) = cache.lock() { c.insert(raw, pinned_session_code, prepared.clone()); }
+    Ok(prepared)
+}
+
 fn note_live_script_rejection(lua: &Lua, failure: &LiveScriptFailure) {
     if lua.app_data_ref::<LiveScriptRejections>().is_none() {
         lua.set_app_data(LiveScriptRejections::default());
@@ -8538,14 +8609,14 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
             match text {
                 Some(text) => source = text.to_owned(),
                 None => {
-                    let bytes = verified_live_script(&raw, session_code).map_err(|failure| {
+                    let bytes = cached_verified_live_script(&raw, session_code).map_err(|failure| {
                         note_live_script_rejection(lua, &failure);
                         rt_err(format!("{name}: replicated bytecode rejected ({})", failure.reason))
                     })?;
                     if session_code && bytes.len() < 256 {
                         note_short_session_script(lua);
                     }
-                    return lua.load(&bytes).set_mode(mlua::chunk::ChunkMode::Binary)
+                    return lua.load(&bytes[..]).set_mode(mlua::chunk::ChunkMode::Binary)
                         .set_name(place_chunk_name(&name)).set_environment(env).into_function();
                 }
             }
@@ -9346,6 +9417,32 @@ mod tests {
         let mut malformed = bytes.clone(); malformed.truncate(10);
         assert!(verified_live_script(&malformed, true).is_err());
         assert!(verified_live_script(&vec![1; 256], true).is_err());
+    }
+
+    #[test]
+    fn live_bytecode_cache_preserves_session_policy_and_is_bounded() {
+        let raw = short_session_fixture();
+        let prepared: std::sync::Arc<[u8]> = verified_live_script(&raw, true).unwrap().into();
+        let mut c = LiveBytecodeCache::new((raw.len() + prepared.len()) * 2);
+        c.insert(&raw, true, prepared.clone());
+        assert_eq!(&c.get(&raw, true).unwrap()[..], &prepared[..]);
+        assert!(c.get(&raw, false).is_none(), "untrusted policy cannot reuse pinned-session code");
+        let mut changed = raw.clone();
+        changed[0] = 14;
+        assert!(c.get(&changed, true).is_none(), "different bytes cannot hit");
+        assert!(cached_verified_live_script(&raw, true).is_ok());
+        assert!(cached_verified_live_script(&raw, false).is_err(), "global cache cannot bypass signature checks");
+        let prepared2: std::sync::Arc<[u8]> = verified_live_script(&changed, true).unwrap().into();
+        c.insert(&changed, true, prepared2);
+        let mut third = raw.clone();
+        third[0] = 14;
+        third.push(0);
+        c.insert(&third, true, std::sync::Arc::from(&b"data"[..]));
+        assert!(c.bytes <= c.cap);
+        assert!(c.get(&raw, true).is_none(), "oldest entry should be evicted");
+        let before = c.bytes;
+        c.insert(&vec![0; c.cap + 1], true, prepared);
+        assert_eq!(c.bytes, before, "oversized entries must not consume the cache");
     }
 
     #[test]

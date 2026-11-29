@@ -356,6 +356,11 @@ pub struct JoinWindow {
     /// one never look the same.
     pub live: Option<rustudio_join::live_world::Counters>,
     live_frame_timing: LiveFrameTiming,
+    /// Main-thread work before Loaded; counts only local apply/replay time,
+    /// not server streaming, rendering, or work on the join worker.
+    live_apply_time: Duration,
+    live_replay_time: Duration,
+    live_start_play_time: Duration,
     /// When `live` was last written to the console: one line a second, not one
     /// a frame.
     live_logged_at: Option<Instant>,
@@ -438,6 +443,9 @@ impl JoinWindow {
             recent: Vec::new(),
             live: None,
             live_frame_timing: LiveFrameTiming::default(),
+            live_apply_time: Duration::ZERO,
+            live_replay_time: Duration::ZERO,
+            live_start_play_time: Duration::ZERO,
             live_logged_at: None,
             live_report_at: None,
             live_reported: false,
@@ -633,6 +641,8 @@ impl Editor {
         // one where a late `LocalScript` never starts and no `ChildAdded` ever
         // fires.
         let mut changes: Vec<rustudio_live::live::LiveChange> = Vec::new();
+        let apply_started = Instant::now();
+        let mut initial_marker = false;
         for batch in batches {
             had_actions |= !batch.actions.is_empty();
             written += crate::live_remote::apply_ordered(
@@ -641,9 +651,18 @@ impl Editor {
             );
             if batch.initial_world_tag {
                 self.join_win.live_initial_tag = true;
+                initial_marker = true;
                 log::info!("join: initial JoinData tag applied; dropped editor batches={} (later updates may still arrive)", live.dropped());
             }
             self.join_win.live = Some(batch.counters);
+        }
+        if !self.join_win.loaded {
+            self.join_win.live_apply_time += apply_started.elapsed();
+            if initial_marker {
+                log::info!("Live load: initial marker at {} ms; editor apply {} ms ({} writes)",
+                    self.join_win.started.map_or(0, |t| t.elapsed().as_millis()),
+                    self.join_win.live_apply_time.as_millis(), self.join_win.live_applied + written);
+            }
         }
         self.join_win.live_local = Some(live_local);
         self.join_win.live_converter = converter;
@@ -668,7 +687,9 @@ impl Editor {
         // started either. This is the bridge, and it only runs once a session is
         // playing — before that there is no client runtime to tell.
         if !changes.is_empty() && self.game.play.is_some() {
+            let replay_started = Instant::now();
             crate::live_bridge::replay(&mut self.game, &changes);
+            if !self.join_win.loaded { self.join_win.live_replay_time += replay_started.elapsed(); }
         }
         // The two clocks the settle rule reads (`live_world_settled`): the last
         // burst, and the first one. Counted here rather than in `publish`,
@@ -774,6 +795,10 @@ impl Editor {
                 if self.game.with_live_client(|rt| rt.finish_loading()).is_some() {
                     self.join_win.loaded = true;
                     self.join_win.loading_guard_at = Some(Instant::now());
+                    log::info!("Live load: Loaded at {} ms; editor apply {} ms, replay {} ms, client startup {} ms (times can overlap other work)",
+                        self.join_win.started.map_or(0, |t| t.elapsed().as_millis()),
+                        self.join_win.live_apply_time.as_millis(), self.join_win.live_replay_time.as_millis(),
+                        self.join_win.live_start_play_time.as_millis());
                     self.info("join: the world is loaded (DataModel.Loaded fired)");
                 }
             }
@@ -1797,7 +1822,9 @@ impl Editor {
                 // (`rustudio_engine::runtime::RunMode`, not `crate::runtime`'s:
                 // `start_play` and `play_when_loaded` use the engine's enum, and
                 // the two are separate types with the same variant names.)
+                let start_play_started = Instant::now();
                 self.start_play(rustudio_engine::runtime::RunMode::Client);
+                self.join_win.live_start_play_time += start_play_started.elapsed();
                 if self.game.play.as_ref().is_some_and(|p| p.mode == rustudio_engine::runtime::RunMode::Client) {
                     self.join_win.play_started_at = Some(Instant::now());
                 }
@@ -2164,6 +2191,9 @@ impl Editor {
         self.join_win.live_world = Some(live.clone());
         self.join_win.live = None;
         self.join_win.live_frame_timing = LiveFrameTiming::default();
+        self.join_win.live_apply_time = Duration::ZERO;
+        self.join_win.live_replay_time = Duration::ZERO;
+        self.join_win.live_start_play_time = Duration::ZERO;
         self.join_win.live_logged_at = None;
         self.join_win.live_report_at = None;
         self.join_win.live_reported = false;
