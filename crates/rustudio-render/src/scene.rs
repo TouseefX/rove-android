@@ -1698,10 +1698,12 @@ mod tests {
     fn scene_reuses_change_sets_without_replaying_previous_marks() {
         let mut doc = Document::new_place();
         let ws = doc.workspace().unwrap();
-        let first = doc.find_child(ws, "Baseplate").unwrap();
-        let second = doc.find_child(ws, "SpawnLocation").unwrap();
+        // `find_child` matches classes, but Baseplate is a Part's name.
+        let first = doc.find_named(ws, "Baseplate").expect("new place has a Baseplate");
+        let second = doc.find_named(ws, "SpawnLocation").expect("new place has a SpawnLocation");
         let mut scene = Scene::default();
         scene.sync(&mut doc);
+        assert!(scene.index.contains_key(&first) && scene.index.contains_key(&second));
         scene.take_changes();
         let cframe = rbx_dom_weak::ustr("CFrame");
         scene.apply(&doc, &[doc::Mark::Prop(first, cframe)]);
