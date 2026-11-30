@@ -72,24 +72,34 @@ jobs:
         run: cargo test -p rove-client-core --lib --locked indexed_removals -- --nocapture
       - name: Test runtime normalization and snapshot parity
         run: |
-          cargo test -p rove-client-core --lib --locked runtime_delta::tests -- --nocapture
-          cargo test -p rove-client-core --lib --locked runtime_snapshot::tests -- --nocapture
-          cargo test -p rove-client-core --lib --locked indexed_action_bindings_match_eager_for_small_and_large_packets -- --nocapture
-          cargo test -p rove-client-core --lib --locked property_acknowledgments::tests -- --nocapture
-          cargo test -p rove-client-core --lib --locked received_attributes::tests -- --nocapture
-          cargo test -p rove-client-core --lib --locked received_tags::tests -- --nocapture
-          cargo test -p rove-client-core --lib --locked property_storage::empty_tests -- --nocapture
-          cargo test -p rove-client-core --lib --locked property_storage::paged::tests -- --nocapture
-          cargo test -p rove-client-core --lib --locked received_store::tests -- --nocapture
-          cargo test -p rove-client-core --lib --locked timing::tests -- --nocapture
-          cargo test -p rove-client-core --lib --locked packed_properties::tests -- --nocapture
-          cargo test -p rove-client-core --lib --locked world::tests -- --nocapture
-          cargo test -p rove-client-core --lib --locked instance_state -- --nocapture
-          cargo test -p rove-client-core --lib --locked replication::tests -- --nocapture
-          cargo test -p rove-client-core --lib --locked replication_out::tests -- --nocapture
-          cargo test -p rove-client-core --lib --locked rpc::tests -- --nocapture
-          cargo test -p rove-client-core --lib --locked session::tests -- --nocapture
-          cargo test -p rove-client-core --lib --locked wire::tests -- --nocapture
+          set -o pipefail
+          check() {
+            echo "=== $1 ==="
+            if cargo test -p rove-client-core --lib --locked "$1" -- --nocapture 2>&1 | tee /tmp/rove-core-test.log; then
+              return 0
+            else
+              python3 tools/ci/annotate.py /tmp/rove-core-test.log || true
+              return 1
+            fi
+          }
+          check runtime_delta::tests
+          check runtime_snapshot::tests
+          check indexed_action_bindings_match_eager_for_small_and_large_packets
+          check property_acknowledgments::tests
+          check received_attributes::tests
+          check received_tags::tests
+          check property_storage::empty_tests
+          check property_storage::paged::tests
+          check received_store::tests
+          check timing::tests
+          check packed_properties::tests
+          check world::tests
+          check instance_state
+          check replication::tests
+          check replication_out::tests
+          check rpc::tests
+          check session::tests
+          check wire::tests
 
   audit-player-content:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.audit_player_content }}
