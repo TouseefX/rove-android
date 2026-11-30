@@ -7339,8 +7339,9 @@ impl Runtime {
         // screen. Play Solo is already loaded, and starting LoadingScript there
         // can leave its CoreGui overlay over an otherwise running playtest.
         // Likewise, do not start a stale loading screen if the core patch arrives
-        // after the live world has finished loading.
-        if world(&self.lua).is_ok_and(|w| !w.loaded) {
+        // after the live world has finished loading or a ReplicatedFirst script
+        // has already requested its removal before CoreScripts were started.
+        if world(&self.lua).is_ok_and(|w| !w.loaded && !w.loading_screen_removed) {
             match start_core_script(&self.lua, "LoadingScript", Ref::none()) {
                 Ok(_) => {}
                 Err(e) => {
@@ -9862,13 +9863,16 @@ mod tests {
 
     #[test]
     fn loading_core_script_only_starts_for_an_unloaded_world() {
-        for loaded in [true, false] {
+        for (loaded, removed) in [(true, false), (false, false), (false, true)] {
             let rt = Runtime::new().unwrap();
             let mut w = World::new(Document::new_place(), RunMode::Play);
             w.side = Side::Client;
             w.loaded = loaded;
             rt.enter(w);
             rt.bind_globals().unwrap();
+            if removed {
+                rt.lua.load("game:GetService('ReplicatedFirst'):RemoveDefaultLoadingScreen()").exec().unwrap();
+            }
             let mut installed = rustudio_core::core_scripts::Installed::default();
             // A tiny compiled script makes the start observable without a
             // Studio patch or any dependency on the real loading GUI.
@@ -9879,7 +9883,7 @@ mod tests {
             let started = w.orphans.iter().any(|r| {
                 w.d().dom.get_by_ref(*r).is_some_and(|i| i.name == "LoadingScript")
             });
-            assert_eq!(started, !loaded);
+            assert_eq!(started, !loaded && !removed);
         }
     }
 
