@@ -2,8 +2,10 @@
 
 The base upstream reference is **`alexkkork/rove` at `3c375c274696`**. Selected
 later changes were reviewed from `d778554143ce27d4379bf4427401d9701abd6ff1`:
-the received attributes and tags decoders, and shared empty property-byte
-backing. This is not a complete update to that revision; upstream's newer world,
+the received attributes and tags decoders, received-store key sharing,
+property-byte backing (including rotation after reaching the backing-file limit),
+the journal test cleanup and manual test-clock update. This is not a complete
+update to that revision; upstream's newer world,
 replication, session, runtime and desktop code still differ. This is a
 selective mirror, not a complete copy: the removals below and workspace-specific
 adaptations are deliberate. Many retained source files originated at the base revision;
