@@ -3285,9 +3285,31 @@ local function step_prompts()
     G.profile_step(25, start_prompt_uis)
     G.profile_step(26, advance_prompt_holds)
     G.prompt_count(prompt_count)
+    -- There is nothing to select when neither tracked nor previously shown
+    -- prompts exist. Still initialize UIs, advance holds and visit the prompt
+    -- service: detached holds and lazy service creation must not be skipped.
+    -- A shown prompt must go through the normal path even after its removal,
+    -- so that PromptHidden and hold-end notifications are delivered.
+    if next(tracked.ProximityPrompt) == nil and next(shown_prompts) == nil then
+        if G.prompt_idle_needs_context() then G.profile_step(27, prompt_context) end
+        G.profile_step(29, publish_prompts, {})
+        return
+    end
     local char, root, camera = G.profile_step(27, prompt_context)
     local want = G.profile_step(28, select_prompts, char, root, camera)
     G.profile_step(29, publish_prompts, want)
+end
+if G.test_mode then
+    -- The unoptimized path for a same-runtime synthetic comparison only.
+    M.test_prompt_baseline = function()
+        G.profile_step(25, start_prompt_uis)
+        G.profile_step(26, advance_prompt_holds)
+        G.prompt_count(prompt_count)
+        local char, root, camera = G.profile_step(27, prompt_context)
+        local want = G.profile_step(28, select_prompts, char, root, camera)
+        G.profile_step(29, publish_prompts, want)
+    end
+    M.test_prompt_candidate = step_prompts
 end
 -- The server hears the client's prompt input (gui_input.rs engine_message).
 function M.remote_in(p, player, kind, ...)

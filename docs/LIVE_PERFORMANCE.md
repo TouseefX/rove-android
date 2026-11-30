@@ -77,6 +77,21 @@ and Models, activation distances, order/exclusivity, line of sight, holds and
 show/hide transitions. In particular, an empty prompt set alone is not grounds
 to skip dialog startup or pending prompt cleanup.
 
+The next S20 Ultra capture (with those subscopes) recorded zero tracked
+prompts in its reported windows. At 16:24:34 it reported 13.2 FPS, 74.7 ms
+`frame`, 24.4 ms `input_prompts`, 24.2 ms `input_prompt_context`, and 0.0 ms
+`input_prompt_select` per frame. Other windows showed context at 14.3–26.2 ms.
+This identifies context lookup—not a per-prompt loop—as the measured scope;
+wall time can still include scheduling. The candidate skips context/selection
+only when both tracked and previously shown sets are empty, while still
+starting UI, advancing holds, and invoking prompt-service publication. A prompt
+that streams in or was shown and then removed takes the normal path. A CI
+synthetic comparison times the previous and candidate paths with zero prompts;
+its artificial Player child counts are not a substitute for phone measurements.
+The new capture also reported a frame with 9,776 actions and a separate maximum
+of 15.3 ms apply/replay, but these maxima need not describe the same frame.
+Queue and gameplay latency must be measured before imposing any drain budget.
+
 ### Other MM2 scopes and interpretation
 
 In that same capture, the 12:47:44 window recorded `scene_sync=5.1`,

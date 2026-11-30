@@ -11512,6 +11512,40 @@ mod legacy_tests {
     }
 
     #[test]
+    fn gui_prompt_idle_synthetic_benchmark() {
+        // Synthetic baseline vs candidate on the same runtime: no tracked or
+        // shown prompts, with a nil Character and either a small Player or
+        // many unrelated direct children. This is not an Android frame test.
+        for children in [0, 5_000] {
+            let mut d = Document::new_place();
+            let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+            let player = d.dom.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+            d.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+            d.dom.insert(player, InstanceBuilder::new("PlayerGui"));
+            for _ in 0..children {
+                d.dom.insert(player, InstanceBuilder::new("Folder").with_name("Unrelated"));
+            }
+            let rt = Runtime::new().unwrap();
+            let mut w = World::new(d, RunMode::Client);
+            w.side = Side::Client;
+            rt.enter(w);
+            rt.bind_globals().unwrap();
+            rt.step(1.0 / 60.0);
+            let module: Table = rt.lua.named_registry_value("rs_gui_input").unwrap();
+            let baseline: Function = module.get("test_prompt_baseline").unwrap();
+            let candidate: Function = module.get("test_prompt_candidate").unwrap();
+            const ITERATIONS: usize = 500;
+            for (label, step) in [("baseline", baseline), ("candidate", candidate)] {
+                let start = std::time::Instant::now();
+                for _ in 0..ITERATIONS { step.call::<()>(()).unwrap(); }
+                println!("prompt idle synthetic: {label}, {children} extra Player children, {ITERATIONS} steps: {:.3} ms", start.elapsed().as_secs_f64() * 1000.0);
+            }
+            let output = rt.leave().output;
+            assert!(!output.iter().any(|(level, _)| *level == Level::Error), "{output:?}");
+        }
+    }
+
+    #[test]
     fn gui_prompt_selection_shows_hides_and_ends_holds() {
         let mut d = Document::new_place();
         let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
@@ -11561,6 +11595,42 @@ mod legacy_tests {
         rt.lua.load("prompt.Parent = nil").exec().unwrap();
         for _ in 0..3 { rt.step(1.0 / 60.0); }
         assert_eq!(rt.lua.load("return table.concat(events, ',')").eval::<String>().unwrap(), "shown,triggered,ended,hidden,shown,hidden");
+        // An explicit hold on a detached prompt still progresses even though
+        // the tracked and visible prompt sets are empty.
+        rt.lua.load("prompt.HoldDuration = 0.05; prompt:InputHoldBegin()").exec().unwrap();
+        for _ in 0..6 { rt.step(1.0 / 60.0); }
+        rt.lua.load("prompt:InputHoldEnd()").exec().unwrap();
+        rt.dispatch();
+        assert_eq!(rt.lua.load("return table.concat(events, ',')").eval::<String>().unwrap(), "shown,triggered,ended,hidden,shown,hidden,triggered,ended");
+        let out = rt.leave().output;
+        assert!(!out.iter().any(|(level, _)| *level == Level::Error), "{out:?}");
+    }
+
+    #[test]
+    fn gui_prompt_idle_retains_lazy_players_service_creation() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let players = d.find_child(root, "Players").unwrap();
+        let player = d.dom.insert(players, InstanceBuilder::new("Player"));
+        d.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        d.dom.insert(player, InstanceBuilder::new("PlayerGui"));
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Client);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.step(1.0 / 60.0);
+        {
+            let mut w = rt.world_mut().unwrap();
+            w.dm().dom.transfer_within(players, Ref::none());
+            w.dm().mark_tree(players);
+            assert!(w.d().find_child(root, "Players").is_none());
+        }
+        // Call just this stage; no tool tracker or other phase can recreate it.
+        let module: Table = rt.lua.named_registry_value("rs_gui_input").unwrap();
+        let step: Function = module.get("test_prompt_candidate").unwrap();
+        step.call::<()>(()).unwrap();
+        assert!(rt.world_mut().unwrap().d().find_child(root, "Players").is_some());
         let out = rt.leave().output;
         assert!(!out.iter().any(|(level, _)| *level == Level::Error), "{out:?}");
     }
@@ -11581,7 +11651,10 @@ mod legacy_tests {
             assert_eq!(after.1 - before.1, 1);
             (after.0 - before.0) as u32
         };
+        let context_before = rustudio_core::bench::section_total("input_prompt_context").1;
         assert_eq!(sample(), 0);
+        assert_eq!(rustudio_core::bench::section_total("input_prompt_context").1, context_before,
+            "an idle prompt step must not resolve player, root or camera");
         rt.lua.load(r#"
             holder = Instance.new("Part", workspace)
             first = Instance.new("ProximityPrompt", holder)
@@ -11589,6 +11662,8 @@ mod legacy_tests {
         "#).exec().unwrap();
         rt.dispatch();
         assert_eq!(sample(), 2, "tracking is DataModel-wide, not just Workspace");
+        assert!(rustudio_core::bench::section_total("input_prompt_context").1 > context_before,
+            "a streamed-in prompt must reactivate context lookup");
         rt.lua.load("first.Parent = nil").exec().unwrap();
         rt.dispatch();
         assert_eq!(sample(), 1);

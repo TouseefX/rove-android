@@ -1092,6 +1092,16 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(t)
         })?,
     )?;
+    // In the idle path, preserve GetService("Players")'s lazy creation if
+    // the service has gone away since other input stages last checked it.
+    g.set(
+        "prompt_idle_needs_context",
+        lua.create_function(|lua, ()| {
+            let w = world(lua)?;
+            let d = w.d();
+            Ok(d.find_child(d.dom.root_ref(), "Players").is_none())
+        })?,
+    )?;
     // Counter, not wall time: the live frame report divides this sum by
     // sample count. Never walk the tracked table to produce diagnostics.
     g.set(
@@ -1680,7 +1690,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     #[cfg(test)]
-    lua.globals().set("__test_gui_input_glue", g.clone())?;
+    {
+        g.set("test_mode", true)?;
+        lua.globals().set("__test_gui_input_glue", g.clone())?;
+    }
     let m: Table = lua
         .load(include_str!("gui_input.luau"))
         .set_name("=rustudio.gui_input")
