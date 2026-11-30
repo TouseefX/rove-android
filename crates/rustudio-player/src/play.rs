@@ -6879,15 +6879,15 @@ impl Game {
                 });
             }
             drop(req);
-            // The client's own assemblies (its simulation step in Studio).
-            // (A live client has none: its character's rig is `play_humanoid`'s,
-            // and no part of a joined place is simulated here.)
+            // Client-only welds (effects, view models, equipment) ride their
+            // replicated anchors locally. A joined client has one document,
+            // not Solo's c2s map; never pose its server-replicated parts here.
             let _cj = rustudio_core::bench::scope("p6d_client_joints");
-            if !live {
-                if let Some(s) = self.play.as_mut() {
-                    if let Some(cd) = s.other_doc.as_mut() {
-                        s.client_joints.solve(cd, &s.map.c2s);
-                    }
+            if let Some(s) = self.play.as_mut() {
+                if live {
+                    s.client_joints.solve_live_local(&mut self.doc);
+                } else if let Some(cd) = s.other_doc.as_mut() {
+                    s.client_joints.solve(cd, &s.map.c2s);
                 }
             }
             drop(_cj);
@@ -8709,6 +8709,37 @@ mod character_set_tests {
             rt.dispatch();
             rt.lua.load(r#"assert(table.concat(_G.touchLog, ",") == "begin,end", table.concat(_G.touchLog, ","))"#).exec().unwrap();
         }).unwrap();
+    }
+
+    #[test]
+    fn live_client_tick_places_local_weld_without_moving_replicated_anchor() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let ws = game.doc.workspace().unwrap();
+        let frame = |x, y, z| CFrame::new(Vector3::new(x, y, z), Matrix3::identity());
+        let anchor = game.doc.dom.insert(ws, InstanceBuilder::new("Part")
+            .with_property("Anchored", true).with_property("CFrame", frame(10.0, 4.0, 0.0)));
+        let local = game.doc.dom.insert(ws, InstanceBuilder::new("Part")
+            .with_property("CanCollide", false).with_property("Massless", true)
+            .with_property("CFrame", frame(0.0, 0.0, 0.0)));
+        let weld = game.doc.dom.insert(local, InstanceBuilder::new("Weld")
+            .with_property("Part0", anchor).with_property("Part1", local)
+            .with_property("C0", frame(0.0, 2.0, 0.0)).with_property("C1", frame(0.0, 0.0, 0.0)));
+        game.doc.replicated_peer.insert(anchor, 1);
+        game.doc.mark_tree(anchor);
+        game.doc.mark_tree(local);
+        game.doc.mark_tree(weld);
+        tick(&mut game, 3);
+        let pos = |g: &Game, r| match g.doc.prop(r, "CFrame") {
+            Some(Variant::CFrame(cf)) => (cf.position.x, cf.position.y, cf.position.z),
+            other => panic!("missing part CFrame: {other:?}"),
+        };
+        assert_eq!(pos(&game, anchor), (10.0, 4.0, 0.0));
+        assert_eq!(pos(&game, local), (10.0, 6.0, 0.0));
+        game.doc.set_prop_live(anchor, ustr("CFrame"), Variant::CFrame(frame(20.0, 4.0, 1.0)));
+        tick(&mut game, 3);
+        assert_eq!(pos(&game, anchor), (20.0, 4.0, 1.0));
+        assert_eq!(pos(&game, local), (20.0, 6.0, 1.0));
     }
 
     #[test]

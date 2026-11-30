@@ -153,11 +153,22 @@ impl ClientJoints {
         self.note_rig_trees(cd, &marks);
         self.rig_marks(cd, &marks);
         self.pose_rigs_with(cd, |root, _model| c2s.contains_key(&root));
-        self.solve_rest(cd, c2s, marks);
+        self.solve_rest(cd, |_, r| c2s.contains_key(&r), marks);
         // What this solve wrote is its own output, not news to it: only the
         // CFrames of the parts it placed (no tree changes), all already in
         // the poses it keeps (`posed`).
         cd.discard_marks_for(doc::Reader::ClientJoints);
+    }
+
+    /// Joined client: place only locally-created joints and parts, using
+    /// replicated parts as fixed inputs. In live play there is no Solo c2s
+    /// map; the document's provenance marks the server's instances instead.
+    /// Do not pose replicated rigs here: their ownership and animation have a
+    /// separate live path, and their network poses must not be overwritten.
+    pub fn solve_live_local(&mut self, doc: &mut Document) {
+        let marks = doc.marks_for(doc::Reader::ClientJoints);
+        self.solve_rest(doc, |d, r| d.replicated_peer.contains_key(&r), marks);
+        doc.discard_marks_for(doc::Reader::ClientJoints);
     }
 
     /// Server-side rigs that physics / NPC humanoids do not pose themselves
@@ -212,7 +223,7 @@ impl ClientJoints {
         }
     }
 
-    fn solve_rest(&mut self, cd: &mut Document, c2s: &rustudio_core::RefMap, marks: doc::Marks) {
+    fn solve_rest(&mut self, cd: &mut Document, shared: impl Fn(&Document, Ref) -> bool, marks: doc::Marks) {
         let ws = cd.find_child(cd.dom.root_ref(), "Workspace");
         // Under Workspace, or under a WorldModel (a ViewportFrame's world:
         // Studio solves joints and plays animations there, not elsewhere
@@ -227,7 +238,7 @@ impl ClientJoints {
             }
             false
         };
-        let wanted = |cd: &Document, r: Ref| !c2s.contains_key(&r) && is_joint(cd, r) && in_world(cd, r);
+        let wanted = |cd: &Document, r: Ref| !shared(cd, r) && is_joint(cd, r) && in_world(cd, r);
         match marks {
             doc::Marks::Some(marks) if cd.id == self.doc_id => {
                 for m in marks {
@@ -293,7 +304,7 @@ impl ClientJoints {
         let mut placed: HashMap<Ref, Xform> = HashMap::new();
         let mut queue: VecDeque<Ref> = VecDeque::new();
         for &p in by_part.keys() {
-            if anchored(cd, p) || c2s.contains_key(&p) {
+            if anchored(cd, p) || shared(cd, p) {
                 if let Some(xf) = cframe(cd, p, ukey!("CFrame")) {
                     placed.insert(p, xf);
                     queue.push_back(p);
@@ -310,7 +321,7 @@ impl ClientJoints {
                 } else {
                     (p0, compose(&compose(&at, &c1), &c0t.inverse()))
                 };
-                if placed.contains_key(&other) || anchored(cd, other) || c2s.contains_key(&other) {
+                if placed.contains_key(&other) || anchored(cd, other) || shared(cd, other) {
                     continue;
                 }
                 placed.insert(other, xf);
@@ -790,6 +801,50 @@ mod tests {
         d.mark_prop(limb, ustr("CFrame"));
         cj.solve(&mut d, &replicated);
         assert!((pos(&d, aura) - Vec3::new(25.0, 5.0, -4.0)).length() < 1e-4, "{:?}", pos(&d, aura));
+    }
+
+    #[test]
+    fn live_local_welds_follow_replicated_parts_without_moving_server_parts() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let limb = d.dom.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", at(5.0, 3.0, 0.0)));
+        let other_server = d.dom.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", at(50.0, 0.0, 0.0)));
+        let local_part = d.dom.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", at(0.0, 0.0, 0.0)));
+        let weld = d.dom.insert(local_part, InstanceBuilder::new("Weld")
+            .with_property("Part0", limb)
+            .with_property("C0", at(0.0, 2.0, 0.0)).with_property("C1", at(0.0, 0.0, 0.0)));
+        // A local weld between two replicated parts must not move either.
+        d.dom.insert(ws, InstanceBuilder::new("Weld")
+            .with_property("Part0", limb).with_property("Part1", other_server)
+            .with_property("C0", at(1.0, 0.0, 0.0)));
+        // A server-created weld is not a client-only joint, even if one of
+        // its endpoints is a local object.
+        let untouched = d.dom.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", at(7.0, 8.0, 9.0)));
+        let remote_weld = d.dom.insert(ws, InstanceBuilder::new("Weld")
+            .with_property("Part0", limb).with_property("Part1", untouched)
+            .with_property("C0", at(0.0, 1.0, 0.0)));
+        for r in [limb, other_server, remote_weld] { d.replicated_peer.insert(r, 1); }
+        d.mark_all();
+        let mut cj = ClientJoints::default();
+        let pos = |doc: &Document, p| cframe(doc, p, ukey!("CFrame")).unwrap().pos;
+        cj.solve_live_local(&mut d);
+        assert_eq!(pos(&d, local_part), Vec3::ZERO, "an incomplete weld must not move the part");
+        // Property-only updates must take effect without a new tree mark.
+        d.set_prop_live(weld, ustr("Part1"), Variant::Ref(local_part));
+        cj.solve_live_local(&mut d);
+        assert_eq!(pos(&d, local_part), Vec3::new(5.0, 5.0, 0.0));
+        assert_eq!(pos(&d, limb), Vec3::new(5.0, 3.0, 0.0));
+        assert_eq!(pos(&d, other_server), Vec3::new(50.0, 0.0, 0.0));
+        assert_eq!(pos(&d, untouched), Vec3::new(7.0, 8.0, 9.0));
+        d.set_prop_live(limb, ustr("CFrame"), Variant::CFrame(at(25.0, 3.0, -4.0)));
+        d.set_prop_live(weld, ustr("C0"), Variant::CFrame(at(0.0, 3.0, 0.0)));
+        cj.solve_live_local(&mut d);
+        assert_eq!(pos(&d, local_part), Vec3::new(25.0, 6.0, -4.0));
+        assert_eq!(pos(&d, limb), Vec3::new(25.0, 3.0, -4.0));
+        d.set_prop_live(weld, ustr("Enabled"), Variant::Bool(false));
+        d.set_prop_live(limb, ustr("CFrame"), Variant::CFrame(at(35.0, 3.0, -4.0)));
+        cj.solve_live_local(&mut d);
+        assert_eq!(pos(&d, local_part), Vec3::new(25.0, 6.0, -4.0));
     }
 
     /// An anchored root moved by script carries a client-made limb with it.
