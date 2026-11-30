@@ -320,7 +320,7 @@ fn decode_isr_property(
     let mut swallowed_tail = false;
     let value = match property.type_id {
         // 0-byte no-op properties in InstanceStateSerializationManager::deserializeProperty (sub_104DE9410 LABEL_8)
-        0 | 3 | 6 | 8 | 29 | 30 | 31 | 32 | 33 | 34 | 46 | 47 | 49 | 53 | 56 | 59 | 60 | 64 => {
+        3 | 6 | 8 | 29 | 30 | 31 | 32 | 33 | 34 | 46 | 47 | 49 | 53 | 56 | 59 | 60 | 64 => {
             Value::Null
         }
         2 => {

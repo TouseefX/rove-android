@@ -154,7 +154,8 @@ fn unknown_field_does_not_fabricate_values_or_poison_following_record() {
     for x in [1.0f32, 2.0, 3.0] { body.extend(x.to_le_bytes()); }
     body.extend([0x55, 0xe1]);
     let data = packet(10, 0, &[(42, 7, body), (43, 4, vec![0xe1])]);
-    let decoded = decode_packet(&data, &schema, true).unwrap();
+    assert!(decode_packet(&data, &schema, true).is_err());
+    let decoded = decode_packet_lenient(&data, &schema, true).unwrap();
     assert_eq!(decoded.records.len(), 2);
     assert_eq!(decoded.records[0].fields["Size"], json!({"$vector3":[1.0,2.0,3.0]}));
     assert!(!decoded.records[0].fields.contains_key("Unknown"));
