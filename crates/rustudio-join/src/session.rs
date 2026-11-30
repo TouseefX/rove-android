@@ -1659,11 +1659,9 @@ impl Session {
         self.feed_inner_on(REPLICATION_APPLICATION, REPLICATION_CHANNEL, payload)
     }
 
-    /// The decoder, on a packet already dispatched. The application and channel
-    /// are kept in the signature because every call site names them and a reader
-    /// wants to see *which* stream a packet came from at the call; the decoder
-    /// itself takes only the payload.
-    fn feed_inner_on(&mut self, _application: u8, _channel: u32, payload: &[u8]) -> bool {
+    /// The decoder, on a packet already dispatched. Channel and size are
+    /// included in refusals, without logging packet bytes or user content.
+    fn feed_inner_on(&mut self, application: u8, channel: u32, payload: &[u8]) -> bool {
         self.ingested.packets += 1;
         self.pre_view = self.core.world_view();
         let cpu_start = self.worker_timing.decode_cpu_start();
@@ -1691,7 +1689,10 @@ impl Session {
             }
             Err(error) => {
                 self.ingested.refused += 1;
-                log::warn!("session: packet refused: {error}");
+                log::warn!(
+                    "session: packet refused: {error}; application {application}, channel {channel}, packet kind {:?}, bytes {}",
+                    payload.first(), payload.len()
+                );
                 false
             }
         }

@@ -137,6 +137,15 @@ jobs:
           # log rather than as a job that ran out of its allowance.
           timeout 2100 cargo test --workspace --locked \
             --message-format=short 2>&1 | tee "$RUNNER_TEMP/test.log"
+      # Emit test build/test failures first: check.log's unrelated warnings can
+      # otherwise exhaust the annotation limit before test.log is reported.
+      - name: Re-emit test failure details
+        if: ${{ failure() && runner.os == 'Linux' }}
+        shell: bash
+        run: |
+          if [ -f "$RUNNER_TEMP/test.log" ]; then
+            python3 tools/ci/annotate.py "$RUNNER_TEMP/test.log" || true
+          fi
       # Job logs are not readable back from here, but annotations are; see
       # tools/ci/annotate.py. A separate always-run step, because a step that
       # fails loses most of its own annotations.

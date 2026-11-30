@@ -568,6 +568,7 @@ impl ReplicationDecoder {
         };
         let mut terminated = false;
         let mut items = 0usize;
+        let mut previous_item: Option<(u8, usize)> = None;
         let trace_env = std::env::var_os("ROVE_TRACE_ITEMS").is_some();
         let trace_items = trace_env
             && payload.len() > 32
@@ -588,11 +589,13 @@ impl ReplicationDecoder {
                 eprintln!("ITEM {} at pos={} next8={:02x?}", items, op_pos,
                     r.slice().get(op_pos..op_pos+8).unwrap_or(&[]));
             }
-            match r.u8()? {
-                0 => {
-                    terminated = true;
-                    break;
-                }
+            let opcode = r.u8()?;
+            if opcode == 0 {
+                terminated = true;
+                break;
+            }
+            let item_result: Result<(), WireError> = (|| {
+            match opcode {
                 1 => {
                     if let Some((scope, index)) = read_key(&mut r)? {
                         let mut key_buf = [0u8; 32];
@@ -765,16 +768,30 @@ impl ReplicationDecoder {
                         }));
                         terminated = true;
                         r.set_position(r.slice().len());
-                        break;
+                        return Ok(());
                     }
                     return Err(WireError::new("Unsupported replication item"));
                 }
+            }
+            Ok(())
+            })();
+            if let Err(error) = item_result {
+                return Err(WireError::new(format!(
+                    "{error}; item {items}, opcode {opcode}, start {op_pos}, cursor {}, packet bytes {}, previous {:?}",
+                    r.position(), payload.len(), previous_item
+                )));
+            }
+            previous_item = Some((opcode, op_pos));
+            if terminated {
+                break;
             }
         }
         if !terminated {
             return Err(WireError::new("Missing replication terminator"));
         }
-        r.finish()?;
+        r.finish().map_err(|error| WireError::new(format!(
+            "{error}; packet bytes {}, previous {:?}", payload.len(), previous_item
+        )))?;
         if !decoder.pending_shared.is_empty() {
             return Err(WireError::new("Unresolved shared-string reference"));
         }
@@ -1053,8 +1070,13 @@ impl PacketParser<'_> {
                     .properties
                     .get(property_id)
                     .ok_or_else(|| WireError::new("Invalid schema property index"))?;
-                let (value, compact_key) =
-                    self.direct_property_value(r, property.type_id, compressed, true)?;
+                let value_pos = r.position();
+                let (value, compact_key) = self
+                    .direct_property_value(r, property.type_id, compressed, true)
+                    .map_err(|error| WireError::new(format!(
+                        "{error}; create class {class_id}, list {list}, property {property_id}, type {}, compressed {compressed}, value offset {value_pos}",
+                        property.type_id
+                    )))?;
                 properties.insert(property.name.clone(), value);
                 update_pending_compact(&mut pending_compact, &property.name, compact_key);
             }
@@ -1694,12 +1716,16 @@ impl PacketParser<'_> {
                 .properties
                 .get(property_index)
                 .ok_or_else(|| WireError::new("Invalid property change index"))?;
+            let value_pos = r.position();
             let (value, compact_key) = self.direct_property_value(
                 r,
                 property.type_id,
                 true,
                 !matches!(property.name.as_str(), "Name" | "Parent"),
-            )?;
+            ).map_err(|error| WireError::new(format!(
+                "{error}; set property {property_index}, type {}, value offset {value_pos}",
+                property.type_id
+            )))?;
             if let Some((key, force_bytes)) = compact_key {
                 compact_property = Some((property.name.clone(), key, force_bytes));
             }
@@ -3505,6 +3531,21 @@ mod tests {
         let mut truncated = instance_packet(None);
         truncated.pop();
         assert!(decoder.packet(&truncated).is_err());
+        assert_eq!(decoder.sequence(), 0);
+    }
+
+    #[test]
+    fn malformed_packet_reports_structural_context_without_payload() {
+        let decoder = ReplicationDecoder::new(schema(false));
+        // Valid marker, then an unsupported item. No raw bytes should be logged.
+        let error = decoder.packet(&[131, 4, 1, 0, 0, 0, 200, 0]).unwrap_err().to_string();
+        assert!(error.contains("Unsupported replication item"));
+        assert!(error.contains("item 2, opcode 200, start 6"));
+        assert!(error.contains("previous Some((4, 1))"));
+        assert_eq!(decoder.sequence(), 0);
+        let error = decoder.packet(&[131, 0, 99]).unwrap_err().to_string();
+        assert!(error.contains("Unexpected trailing data"));
+        assert!(error.contains("packet bytes 3"));
         assert_eq!(decoder.sequence(), 0);
     }
 
