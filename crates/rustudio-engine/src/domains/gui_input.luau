@@ -3316,15 +3316,15 @@ local function step_all(dt)
     local edit = G.is_edit()
     if not edit then step_inspect() end
     start_tracking()
-    if not edit then step_topbar() end
-    step_focus()
+    if not edit then G.profile_step(10, step_topbar) end
+    G.profile_step(9, step_focus)
     if not edit then step_tools() end
     step_pages(dt)
     step_drags()
     step_adorns()
-    step_mouse()
+    G.profile_step(8, step_mouse)
     if not edit then
-        step_prompts()
+        G.profile_step(7, step_prompts)
         start_touch_buttons()
     end
     G.profile_step(2, step_styles, style_rev, vw, vh, hover_sig)

@@ -1000,6 +1000,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 4 => "input_styles_index",
                 5 => "input_styles_match",
                 6 => "input_styles_apply",
+                7 => "input_prompts",
+                8 => "input_mouse",
+                9 => "input_focus",
+                10 => "input_topbar",
                 _ => return Err(rt_err("unknown GUI step phase")),
             };
             let _scope = rustudio_core::bench::scope(name);

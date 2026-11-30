@@ -17,6 +17,18 @@ time. Another window reported an initial worst frame gap of 1,094 ms. Packet
 that runtime step took zero time. Driver activation was not established from
 that log.
 
+A later MM2 capture on an Adreno 650 confirmed Turnip Mesa 26.3.1-lto
+was active. Representative settled windows reported 14.7–16.5 FPS,
+59.5–66.3 ms/frame, `play_tick` 44.8–49.8 ms/frame, `p6_client_lua`
+27.5–31.5, and `dstep_gui_input` 21.5–22.7. The sampled client-update
+thread CPU was approximately 27.8–31.7 ms versus wall 28–32 ms per sampled
+update. These nested wall scopes are not additive, and the CPU sample does
+not measure other threads. The GUI section alone does not identify which
+GUI operation is responsible. In stalls, the reliable reader-to-feed queue
+mean reached 552.6–1,761 ms with maxima of 5,395–6,134 ms; those figures
+exclude wire transit before the read and cannot establish total packet latency.
+A candidate build and same-device comparison are still needed.
+
 ## Repeatable comparison
 
 Use the same release build configuration, device, graphics settings, game,
@@ -32,7 +44,11 @@ New 10-second aggregate diagnostics:
 
 * `Live: section wall ms/frame` lists nested scopes. It includes scheduling and
   waits, can include work handed back by the gameplay worker, and is not GPU
-  time. `p6b_rt_step` includes the normal client RunService path.
+  time. `p6b_rt_step` includes the normal client RunService path. GUI
+  subscopes expose pruning, styles (including nested rule/index/match/apply
+  work and watch reset), prompts, mouse, focus and topbar. Unlisted GUI
+  steps still contribute to `dstep_gui_input`; zero can also mean no calls
+  in that window. The scopes add instrumentation overhead.
 * `Live: sampled client update` compares wall time to CPU time on the thread
   executing the client update, sampled once per 16 display-frame numbers. It
   does not account for CPU used by other threads or GPU work. Samples may not

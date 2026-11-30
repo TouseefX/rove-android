@@ -583,6 +583,9 @@ impl Editor {
                 "p2_character", "p3_physics_step", "p6_client_lua", "p6a_prep", "p6b_lua",
                 "p6b_rt_step", "rt_domains_step", "rt_dispatch1", "rt_timers", "rt_dispatch2",
                 "dstep_anim", "dstep_world", "dstep_gui_input", "dstep_media", "dstep_services",
+                "input_step_client", "input_prune", "input_styles", "input_styles_rules",
+                "input_styles_index", "input_styles_match", "input_styles_apply", "input_style_watch_reset",
+                "input_prompts", "input_mouse", "input_focus", "input_topbar",
                 "p6c_requests", "p6d_client_joints", "p6e_client_physics",
                 "scene_sync", "gui_draw", "viewport", "vp_render",
             ];
