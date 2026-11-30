@@ -3299,9 +3299,11 @@ mod tests {
         let before=actual.to_snapshot();
         let mut tampered = compact.packet.world_delta.clone();
         tampered["actions"][0]["node"]["properties"]["Source"] = json!("not the backing placeholder");
-        assert!(actual.apply_compact_delta_with_creates(&tampered,None,
+        let mut rejected = WorldStore::from_snapshot(&empty).unwrap();
+        let rejected_before = rejected.to_snapshot();
+        assert!(rejected.apply_compact_delta_with_creates(&tampered,None,
             &compact.shared_properties,&compact.created_properties).is_err());
-        assert_eq!(actual.to_snapshot(),before);
+        assert_eq!(rejected.to_snapshot(), rejected_before);
         let mut bad=compact.created_properties.clone();bad.push(bad[0].clone());
         assert!(actual.apply_compact_delta_with_creates(&compact.packet.world_delta,None,&compact.shared_properties,&bad).is_err());
         assert_eq!(actual.to_snapshot(),before);
