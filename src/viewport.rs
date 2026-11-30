@@ -792,7 +792,12 @@ impl Editor {
         };
         drop(vp_pick);
 
+        // Live joins render through this editor viewport, not the standalone
+        // player viewport. Restore authoritative draws before incremental sync,
+        // then apply the same render-only remote-character correction.
+        self.game.restore_remote_presentation();
         self.game.sync_view_draws(&ctx);
+        self.game.apply_remote_presentation(dt);
         let vp_prepare = rustudio_core::bench::scope("vp_prepare");
         // Hover: the hovered part (or model's parts) drawn again, highlighted.
         let mut overlay = Vec::new();

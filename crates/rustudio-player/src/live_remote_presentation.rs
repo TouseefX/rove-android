@@ -162,7 +162,8 @@ mod tests {
 }
 
 impl crate::game::Game {
-    pub(crate) fn restore_remote_presentation(&mut self) {
+    /// Undo last frame's render-only offsets before synchronizing scene draws.
+    pub fn restore_remote_presentation(&mut self) {
         let parts = std::mem::take(&mut self.remote_presentation.offset_parts);
         let Some(renderer) = self.renderer.as_mut() else { return };
         for r in parts {
@@ -173,7 +174,8 @@ impl crate::game::Game {
         }
     }
 
-    pub(crate) fn apply_remote_presentation(&mut self, dt: f32) {
+    /// Apply joined-client render-only character offsets after draw synchronization.
+    pub fn apply_remote_presentation(&mut self, dt: f32) {
         let Some(session) = self.play.as_ref().filter(|s| s.mode == rustudio_engine::runtime::RunMode::Client) else {
             self.remote_presentation.clear();
             return;

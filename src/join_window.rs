@@ -1087,6 +1087,40 @@ impl Editor {
             // phone shows "the world arrived and I cannot see it", which the
             // top-ten lists below cannot tell apart.
             lines.push(workspace_summary(doc));
+            // Count the actual local subtree, rather than inferring its shape
+            // from the cached rig. A missing root, a misparented root and an
+            // unresolved joint have very different causes on a live server.
+            let local_player = doc.find_child(root, "Players")
+                .and_then(|p| match doc.prop(p, "LocalPlayer") {
+                    Some(Variant::Ref(r)) if doc.exists(r) => Some(r), _ => None,
+                });
+            let character = local_player.and_then(|p| match doc.prop(p, "Character") {
+                Some(Variant::Ref(r)) if doc.exists(r) => Some(r), _ => None,
+            });
+            if let Some(model) = character {
+                let (mut parts, mut roots, mut humanoids, mut joints, mut endpoints) = (0, 0, 0, 0, 0);
+                for i in doc.dom.descendants_of(model) {
+                    if rustudio_core::doc::is_a(&i.class, "BasePart") {
+                        parts += 1;
+                        if i.name == "HumanoidRootPart" { roots += 1; }
+                    }
+                    if i.class == "Humanoid" { humanoids += 1; }
+                    if rustudio_core::body::is_rigid_joint(&i.class) || i.class == "AnimationConstraint" {
+                        joints += 1;
+                        if rustudio_core::body::joint_parts(doc, i.referent()).is_some() { endpoints += 1; }
+                    }
+                }
+                let in_workspace = doc.workspace().is_some_and(|ws| doc.is_ancestor(ws, model));
+                lines.push(format!("join local character: in_workspace={in_workspace} parts={parts} named_roots={roots} humanoids={humanoids} joints={joints} joint_endpoints={endpoints}"));
+            }
+            if let Some(player) = local_player {
+                let scripts = doc.find_child(player, "PlayerScripts");
+                let (module, loader) = scripts.map(|s| (
+                    doc.find_child(s, "PlayerModule").is_some(),
+                    doc.find_child(s, "PlayerScriptsLoader").is_some(),
+                )).unwrap_or_default();
+                lines.push(format!("join local controls: player_scripts={} player_module={module} loader={loader}", scripts.is_some()));
+            }
             // Distinguish missing wire slots from tracks that received data but
             // could not bind or load. Count only; never log asset IDs.
             let (mut animators, mut id_slots, mut playing_slots) = (0usize, 0usize, 0usize);

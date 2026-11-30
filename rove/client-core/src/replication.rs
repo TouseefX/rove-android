@@ -1726,10 +1726,18 @@ impl PacketParser<'_> {
                 property.type_id,
                 true,
                 !matches!(property.name.as_str(), "Name" | "Parent"),
-            ).map_err(|error| WireError::new(format!(
-                "{error}; set property {property_index}, type {}, value offset {value_pos}",
-                property.type_id
-            )))?;
+            ).map_err(|error| {
+                // Schema names, not packet values or instance identifiers.
+                // Escape and bound untrusted names in the diagnostic log.
+                let class = self.schema.classes.get(property.class)
+                    .map(|c| c.name.chars().take(80).collect::<String>())
+                    .unwrap_or_default();
+                let name = property.name.chars().take(80).collect::<String>();
+                WireError::new(format!(
+                    "{error}; set property {property_index}, type {}, value offset {value_pos}, schema {class:?}.{name:?}",
+                    property.type_id
+                ))
+            })?;
             if let Some((key, force_bytes)) = compact_key {
                 compact_property = Some((property.name.clone(), key, force_bytes));
             }
