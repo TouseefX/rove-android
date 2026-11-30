@@ -1097,6 +1097,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "prompt_idle_needs_context",
         lua.create_function(|lua, ()| {
+            // Called only when both tracked and shown prompt sets are empty.
+            rustudio_core::bench::add("input_prompt_idle_steps", 0.0, 1);
             let w = world(lua)?;
             let d = w.d();
             Ok(d.find_child(d.dom.root_ref(), "Players").is_none())
@@ -1143,6 +1145,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 27 => "input_prompt_context",
                 28 => "input_prompt_select",
                 29 => "input_prompt_publish",
+                30 => "input_prompt_service",
+                31 => "input_prompt_enabled",
                 _ => return Err(rt_err("unknown GUI step phase")),
             };
             let _scope = rustudio_core::bench::scope(name);

@@ -3258,9 +3258,18 @@ local function select_prompts(char, root, camera)
     return want
 end
 
+-- Read-only empty set: publication never writes to `want`. Reuse it when
+-- idle and while the service is disabled, rather than allocating every frame.
+local empty_prompt_want = {}
+local function prompt_publication_service()
+    return svc("ProximityPromptService")
+end
+local function prompt_service_enabled(pps)
+    return pps.Enabled
+end
 local function publish_prompts(want)
-    local pps = svc("ProximityPromptService")
-    if pps and not pps.Enabled then want = {} end
+    local pps = G.profile_step(30, prompt_publication_service)
+    if pps and not G.profile_step(31, prompt_service_enabled, pps) then want = empty_prompt_want end
     for p in shown_prompts do
         if not want[p] then
             shown_prompts[p] = nil
@@ -3292,7 +3301,7 @@ local function step_prompts()
     -- so that PromptHidden and hold-end notifications are delivered.
     if next(tracked.ProximityPrompt) == nil and next(shown_prompts) == nil then
         if G.prompt_idle_needs_context() then G.profile_step(27, prompt_context) end
-        G.profile_step(29, publish_prompts, {})
+        G.profile_step(29, publish_prompts, empty_prompt_want)
         return
     end
     local char, root, camera = G.profile_step(27, prompt_context)

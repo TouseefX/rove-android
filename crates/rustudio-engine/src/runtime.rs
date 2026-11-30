@@ -11636,6 +11636,46 @@ mod legacy_tests {
     }
 
     #[test]
+    fn gui_prompt_idle_publication_visits_service_every_step() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Client);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.step(1.0 / 60.0);
+        let module: Table = rt.lua.named_registry_value("rs_gui_input").unwrap();
+        let step: Function = module.get("test_prompt_candidate").unwrap();
+        let (root, old) = {
+            let mut w = rt.world_mut().unwrap();
+            let root = w.d().dom.root_ref();
+            let old = w.d().find_child(root, "ProximityPromptService").unwrap();
+            w.dm().set_prop_live(old, ustr("Enabled"), Variant::Bool(false));
+            (root, old)
+        };
+        let services_before = rustudio_core::bench::section_total("input_prompt_service").1;
+        let enabled_before = rustudio_core::bench::section_total("input_prompt_enabled").1;
+        step.call::<()>(()).unwrap();
+        step.call::<()>(()).unwrap();
+        assert_eq!(rustudio_core::bench::section_total("input_prompt_service").1 - services_before, 2);
+        assert_eq!(rustudio_core::bench::section_total("input_prompt_enabled").1 - enabled_before, 2);
+        {
+            let mut w = rt.world_mut().unwrap();
+            w.dm().dom.transfer_within(old, Ref::none());
+            w.dm().mark_tree(old);
+            assert!(w.d().find_child(root, "ProximityPromptService").is_none());
+        }
+        // Not a one-second timer: even a removed service is recreated on the
+        // very next idle step, and a different instance is used afterwards.
+        step.call::<()>(()).unwrap();
+        let new = rt.world_mut().unwrap().d().find_child(root, "ProximityPromptService").unwrap();
+        assert_ne!(old, new);
+        step.call::<()>(()).unwrap();
+        assert_eq!(rt.world_mut().unwrap().d().find_child(root, "ProximityPromptService"), Some(new));
+        let out = rt.leave().output;
+        assert!(!out.iter().any(|(level, _)| *level == Level::Error), "{out:?}");
+    }
+
+    #[test]
     fn gui_prompt_tracking_count_follows_streaming_and_removal() {
         let rt = Runtime::new().unwrap();
         let mut w = World::new(Document::new_place(), RunMode::Play);
@@ -11652,7 +11692,9 @@ mod legacy_tests {
             (after.0 - before.0) as u32
         };
         let context_before = rustudio_core::bench::section_total("input_prompt_context").1;
+        let idle_before = rustudio_core::bench::section_total("input_prompt_idle_steps").1;
         assert_eq!(sample(), 0);
+        assert_eq!(rustudio_core::bench::section_total("input_prompt_idle_steps").1, idle_before + 1);
         assert_eq!(rustudio_core::bench::section_total("input_prompt_context").1, context_before,
             "an idle prompt step must not resolve player, root or camera");
         rt.lua.load(r#"

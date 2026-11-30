@@ -88,7 +88,22 @@ starting UI, advancing holds, and invoking prompt-service publication. A prompt
 that streams in or was shown and then removed takes the normal path. A CI
 synthetic comparison times the previous and candidate paths with zero prompts;
 its artificial Player child counts are not a substitute for phone measurements.
-The new capture also reported a frame with 9,776 actions and a separate maximum
+A later report attributed 25–44 ms/frame to `input_prompt_publish`, but the
+underlying 17:16 log was not available for independent verification. The next
+build keeps the service lookup and Enabled read every idle step, including
+immediate recreation after removal, and reuses a private, read-only empty set
+instead of allocating it each frame. `input_prompt_service` and
+`input_prompt_enabled` nest inside publication to distinguish the service
+lookup from the Enabled read; the residual includes loop work, Lua call and
+profiling overhead. These are wall scopes and may include descheduling or GC;
+`vp_render` is not a GPU timing. The prompt tracking line also reports idle
+steps (both tracked and shown sets empty), so a zero tracked count alone is not
+mistaken for proof that publication had nothing to hide. The extra scopes have
+measurement overhead, and no phone FPS improvement is claimed without a new
+capture. A time-throttled service visit is not equivalent: it can delay service
+creation after removal.
+
+The earlier capture also reported a frame with 9,776 actions and a separate maximum
 of 15.3 ms apply/replay, but these maxima need not describe the same frame.
 Queue and gameplay latency must be measured before imposing any drain budget.
 
