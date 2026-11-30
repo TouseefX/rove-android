@@ -76,6 +76,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test -p rustudio-player --lib --locked live_character_refreshes_late_root_and_joint_endpoints_without_granting_ownership -- --nocapture 2>&1 | tee /tmp/live-character-rig.log
+          cargo test -p rustudio-player --lib --locked live_repeated_move_to_replaces_target_and_fires_on_client -- --nocapture 2>&1 | tee /tmp/live-move-to.log
           cargo test -p rustudio-physics --lib --locked live_animated_rig_carries_internal_replicated_welds_only -- --nocapture 2>&1 | tee /tmp/live-internal-weld.log
           cargo test -p rustudio-engine --lib --locked live_animator_retries_after_rig_streams_in -- --nocapture 2>&1 | tee /tmp/live-animator-retry.log
 

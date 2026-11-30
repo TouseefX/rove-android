@@ -8996,6 +8996,53 @@ mod character_set_tests {
     }
 
     #[test]
+    fn live_repeated_move_to_replaces_target_and_fires_on_client() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let ws = game.doc.workspace().unwrap();
+        let model = game.doc.dom.insert(ws, InstanceBuilder::new("Model"));
+        let root = game.doc.dom.insert(model, InstanceBuilder::new("Part").with_name("HumanoidRootPart")
+            .with_property("CFrame", Xform { pos: Vec3::new(0.0, 5.0, 0.0), rot: Mat3::IDENTITY }.to_cframe()));
+        let hum = game.doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let ch = game.character_at(model, rustudio_engine::rig::RigType::R6, hum, Vec3::new(0.0, 5.0, 0.0), 0.0);
+        game.play.as_mut().unwrap().character = Some(ch);
+        game.with_live_client(|rt| {
+            rt.lua.globals().set("H", rt.inst(hum)).unwrap();
+            rt.lua.load(r#"
+                results = {}
+                H.MoveToFinished:Connect(function(reached) table.insert(results, reached) end)
+                for i = 1, 100 do H:MoveTo(Vector3.new(i, 5, 0)) end
+            "#).exec().unwrap();
+        }).unwrap();
+        game.play.as_mut().unwrap().time = 10.0;
+        game.game_requests(Side::Client);
+        let first = game.play.as_ref().unwrap().game.move_target.unwrap();
+        assert_eq!(first.target, Vec3::new(100.0, 5.0, 0.0));
+        assert_eq!(first.since, 10.0);
+        game.with_live_client(|rt| rt.lua.load("H:MoveTo(Vector3.new(200, 5, 0))").exec().unwrap()).unwrap();
+        game.play.as_mut().unwrap().time = 17.0;
+        game.game_requests(Side::Client);
+        assert_eq!(game.play.as_ref().unwrap().game.move_target.unwrap().since, 17.0, "reissue restarts the timeout");
+        game.play.as_mut().unwrap().time = 19.0;
+        game.hum_pre(1.0 / 60.0);
+        assert!(game.play.as_ref().unwrap().game.move_target.is_some(), "old deadline must not end the new request");
+        game.play.as_mut().unwrap().time = 26.0;
+        game.hum_pre(1.0 / 60.0);
+        game.with_live_client(|rt| {
+            rt.dispatch();
+            rt.lua.load("assert(#results == 1 and results[1] == false)").exec().unwrap();
+            rt.lua.load("H:MoveTo(Vector3.new(0, 5, 0))").exec().unwrap();
+        }).unwrap();
+        game.game_requests(Side::Client);
+        game.hum_pre(1.0 / 60.0);
+        game.with_live_client(|rt| {
+            rt.dispatch();
+            rt.lua.load("assert(#results == 2 and results[2] == true)").exec().unwrap();
+        }).unwrap();
+        assert!(game.doc.exists(root));
+    }
+
+    #[test]
     fn live_manual_character_replacement_delivers_lifecycle_before_humanoid() {
         let mut game = Game::new(None);
         game.start_play(RunMode::Client, &mut (), false, None);

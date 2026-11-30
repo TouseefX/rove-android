@@ -67,6 +67,16 @@ struct Walk {
     since: f64,
 }
 
+/// A player's MoveTo belongs to the runtime that issued it. Each new request
+/// replaces the target and restarts the timeout.
+#[derive(Clone, Copy)]
+pub(super) struct PlayerWalk {
+    pub target: Vec3,
+    pub since: f64,
+    pub side: Side,
+    pub humanoid: Ref,
+}
+
 struct Track {
     server: Option<Ref>,
     client: Option<Ref>,
@@ -101,8 +111,8 @@ pub struct GameState {
     /// Tools on the hotbar (server refs), in slot order.
     pub slots: Vec<Ref>,
     walks: HashMap<Ref, Walk>,
-    /// Humanoid:MoveTo target for the player's own character.
-    pub move_target: Option<Vec3>,
+    /// Humanoid:MoveTo request for the player's own character.
+    pub(super) move_target: Option<PlayerWalk>,
     pub jump: bool,
     /// Humanoid:ChangeState for the player's own character (state name).
     pub forced_state: Option<String>,
@@ -1201,7 +1211,7 @@ impl Game {
         for (h, target) in reqs.move_to {
             if mine(h, self) {
                 if let Some(s) = self.play.as_mut() {
-                    s.game.move_target = Some(target);
+                    s.game.move_target = Some(PlayerWalk { target, since: s.time, side, humanoid: h });
                 }
             } else if side == Side::Server {
                 let now = self.play.as_ref().map(|s| s.time).unwrap_or(0.0);

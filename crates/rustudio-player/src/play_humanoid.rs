@@ -548,18 +548,18 @@ impl Game {
             if let Some(s) = self.play.as_mut() {
                 s.game.move_target = None;
             }
-        } else if let Some(t) = target {
-            let mut to = t - at;
+        } else if let Some(walk) = target {
+            let mut to = walk.target - at;
             to.y = 0.0;
-            if to.length() < mech::MOVE_TO_REACHED {
+            let reached = to.length() < mech::MOVE_TO_REACHED;
+            let timed_out = self.play.as_ref().is_some_and(|s| s.time - walk.since > mech::MOVE_TO_TIMEOUT_S as f64);
+            if reached || timed_out {
                 if let Some(s) = self.play.as_mut() {
                     s.game.move_target = None;
                 }
-                // A live session has no server runtime: this Humanoid is in
-                // the client document, so completing its local MoveTo must
-                // notify that runtime rather than silently firing nowhere.
-                let side = if self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client) { Side::Client } else { Side::Server };
-                self.with_side(side, |rt, _, _| rt.fire(humanoid, "MoveToFinished", vec![Value::Boolean(true)]));
+                // Fire on the side that issued this request, using that side's
+                // Humanoid ref. In a live client there is no server runtime.
+                self.with_side(walk.side, |rt, _, _| rt.fire(walk.humanoid, "MoveToFinished", vec![Value::Boolean(reached)]));
                 dir = Vec3::ZERO;
                 mag = 0.0;
             } else {
