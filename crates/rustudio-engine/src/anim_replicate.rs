@@ -400,6 +400,21 @@ struct LivePending(std::collections::HashSet<(Ref, usize)>);
 /// a newly received track starts at zero; subsequent speed/weight changes do
 /// not reset it. This is an approximation, not synchronized seeking.
 pub fn sync_live(lua: &Lua, dirty: impl IntoIterator<Item = (Ref, usize)>) {
+    // The LocalPlayer/Character reference can stream in after an Animator.
+    // Drop previously mirrored tracks when that rig becomes ours; checking
+    // only at receipt leaves the local Animate script fighting a stale mirror.
+    let mirrored_animators: Vec<Ref> = lua.app_data_ref::<Mirrored>()
+        .map(|m| m.slots.keys().map(|(animator, _)| *animator).collect()).unwrap_or_default();
+    if !mirrored_animators.is_empty() {
+        let local = if let Ok(w) = crate::runtime::world(lua) {
+            let d = w.d();
+            let model = d.find_child(d.dom.root_ref(), "Players")
+                .and_then(|p| match d.prop(p, "LocalPlayer") { Some(Variant::Ref(r)) => Some(r), _ => None })
+                .and_then(|p| match d.prop(p, "Character") { Some(Variant::Ref(r)) if d.exists(r) => Some(r), _ => None });
+            mirrored_animators.into_iter().filter(|animator| model.is_some_and(|m| d.is_ancestor(m, *animator))).collect()
+        } else { Default::default() };
+        forget_live(lua, &local);
+    }
     if lua.app_data_ref::<LivePending>().is_none() { lua.set_app_data(LivePending::default()); }
     {
         let mut pending = lua.app_data_mut::<LivePending>().expect("live animation pending");

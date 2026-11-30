@@ -565,6 +565,23 @@ mod tests {
             let tracks = rustudio_engine::runtime::domains::anim::anim_tracks::replicated_state(&rt.lua);
             assert!(!tracks.iter().any(|t| t.owner == animator && t.mirrored && t.playing));
         }).unwrap();
+        // The local-player identity can arrive later than its rig. A mirror
+        // started before that identity must stop even without another slot set.
+        changes.clear();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"set", "id":"1:7", "fields":{"AnimTrackPlayState0":{"anim_track_play_state":{"playing":true,"playback_speed":1.0,"ref_step_id_for_time_position":102.0}}}})
+        ]);
+        crate::live_bridge::replay(&mut game, &changes);
+        let players = game.doc.find_child(game.doc.dom.root_ref(), "Players").unwrap();
+        let player = game.doc.dom.insert(players, rbx_dom_weak::InstanceBuilder::new("Player"));
+        let model = live.referent("1:2").unwrap();
+        game.doc.set_prop_live(players, rbx_dom_weak::ustr("LocalPlayer"), Variant::Ref(player));
+        game.doc.set_prop_live(player, rbx_dom_weak::ustr("Character"), Variant::Ref(model));
+        game.with_live_client(|rt| {
+            rustudio_engine::anim_replicate::sync_live(&rt.lua, std::iter::empty());
+            let tracks = rustudio_engine::runtime::domains::anim::anim_tracks::replicated_state(&rt.lua);
+            assert!(!tracks.iter().any(|t| t.owner == animator && t.mirrored && t.playing), "late local character must not keep a server mirror");
+        }).unwrap();
     }
 
     #[test]
