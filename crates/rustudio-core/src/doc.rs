@@ -132,9 +132,11 @@ pub enum Reader {
     /// The Modal GuiButtons that free the game's mouse lock
     /// (crates/rustudio-engine/src/gui_modal.rs ModalIndex).
     Modal = 25,
+    /// A joined player's character rig, including late joint endpoints.
+    LiveCharacterRig = 26,
 }
 
-const JOURNAL_READERS: usize = Reader::Modal as usize + 1;
+const JOURNAL_READERS: usize = Reader::LiveCharacterRig as usize + 1;
 
 /// What a reader gets back: everything changed (rebuild), or the new marks.
 pub enum Marks {

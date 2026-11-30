@@ -56,6 +56,27 @@ env:
   WGPU_BACKEND: vulkan
 
 jobs:
+  live-character-rig:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.audit_player_content }}
+    name: Live character rig regression
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust-all-crates
+          cache-all-crates: true
+          cache-workspace-crates: true
+      - name: Install build libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev pkg-config
+      - name: Test streamed character rig and ownership
+        run: |
+          set -o pipefail
+          cargo test -p rustudio-player --lib --locked live_character_refreshes_late_root_and_joint_endpoints_without_granting_ownership -- --nocapture 2>&1 | tee /tmp/live-character-rig.log
+
   world-removal-regressions:
     if: ${{ github.event_name != 'workflow_dispatch' || !inputs.audit_player_content }}
     name: Replicated world removal regressions

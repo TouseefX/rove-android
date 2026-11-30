@@ -611,6 +611,10 @@ pub struct Character {
     pub floor_material: u32,
     pub humanoid: Ref,
     pub rig: Rig,
+    /// Membership at the last live rig read, including removed/reparented
+    /// descendants that can no longer be found by walking the current tree.
+    live_rig_members: HashSet<Ref>,
+    live_rig_diagnostic: Option<(Ref, bool, bool)>,
     pub rig_type: RigType,
     pub body: CharBody,
     /// HumanoidRootPart centre above the capsule centre.
@@ -2809,6 +2813,7 @@ impl Game {
             return;
         };
         if bound == Some(character) {
+            self.refresh_live_character_rig();
             let pending = self.play.as_ref().is_some_and(|s| s.live_camera_pending == Some(character));
             if pending {
                 if let (Some(pose), Some(humanoid)) = (
@@ -3095,6 +3100,70 @@ impl Game {
         (ours, theirs)
     }
 
+    /// Re-read the live rig when streamed structure or joint endpoints change.
+    /// A Humanoid may bind before its root or motors; refreshing attachments
+    /// alone cannot recover an empty root or the ordered motor chain. Journal
+    /// membership also catches removals whose old parent is no longer visible.
+    fn refresh_live_character_rig(&mut self) {
+        let marks = self.doc.marks_for(doc::Reader::LiveCharacterRig);
+        let Some(ch) = self.play.as_ref().and_then(|s| s.character.as_ref()) else { return };
+        let model = ch.model;
+        let dirty = match marks {
+            doc::Marks::All => true,
+            doc::Marks::Some(list) => list.into_iter().any(|mark| match mark {
+                doc::Mark::Tree(r) => ch.live_rig_members.contains(&r) || self.doc.is_ancestor(model, r),
+                doc::Mark::Prop(r, name) => {
+                    let key = name.as_str();
+                    matches!(key, "Name" | "Part0" | "Part1" | "Part0Internal" | "Part1Internal"
+                        | "Attachment0" | "Attachment1" | "Enabled" | "C0" | "C1" | "CFrame0" | "CFrame1" | "CFrame")
+                        && (key == "Name" || self.doc.class_of(r).is_some_and(|class| {
+                            (rustudio_core::body::is_rigid_joint(&class) || class == "AnimationConstraint")
+                                && key != "CFrame"
+                            || class == "Attachment" && key == "CFrame"
+                        }))
+                        && (ch.live_rig_members.contains(&r) || self.doc.is_ancestor(model, r))
+                }
+            }),
+        };
+        if dirty && self.doc.exists(model) {
+            let rig = Rig::read(&self.doc, model);
+            let members = self.doc.dom.descendants_of(model).map(|i| i.referent()).chain([model]).collect();
+            let lift = rig::root_height(&self.doc, model)
+                - (mech::CHARACTER_HALF_HEIGHT + mech::CHARACTER_RADIUS + mech::CHARACTER_HOVER);
+            let shape = hum_shape(&self.doc, model, lift);
+            if let Some(s) = self.play.as_mut() {
+                if let Some(ch) = s.character.as_mut() {
+                    if ch.rig.root != rig.root {
+                        // A body made for the old root cannot be reused for a
+                        // replacement. Its next owned step builds from the new pose.
+                        s.physics.remove_humanoid(model);
+                        ch.last_root = None;
+                    }
+                    ch.rig = rig;
+                    ch.live_rig_members = members;
+                    ch.root_lift = lift;
+                    ch.shape = shape;
+                    if self.doc.find_named(model, "UpperTorso").is_some()
+                        || self.doc.find_named(model, "LowerTorso").is_some() {
+                        ch.rig_type = RigType::R15;
+                    }
+                }
+            }
+        }
+        // Log only changes: distinguish a missing cached root, missing pose and
+        // missing grant without exposing payloads or manufacturing ownership.
+        let owned = self.live_character_owned();
+        let root = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.rig.root).unwrap_or_else(Ref::none);
+        let pose = live_character_root_pose(&self.doc, model).is_some();
+        let diagnostic = (root, pose, owned);
+        if let Some(ch) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
+            if ch.live_rig_diagnostic != Some(diagnostic) {
+                log::info!("Live: character rig status: root={root:?} received_pose={pose} locally_owned={owned} joints={}", ch.rig.joints.len());
+                ch.live_rig_diagnostic = Some(diagnostic);
+            }
+        }
+    }
+
     /// Whether this joined client's character is its to simulate, by network
     /// ownership (`Document::owner`, rule 3): `Humanoid.RootPart` — or the rig's
     /// `HumanoidRootPart` / `Torso` when the Humanoid has not replicated its
@@ -3120,6 +3189,11 @@ impl Game {
             .or_else(|| self.doc.find_named(ch.model, "HumanoidRootPart"))
             .or_else(|| self.doc.find_named(ch.model, "Torso"))
             .unwrap_or(ch.rig.root);
+        // The rig solver and uplink must use the very root whose authority we
+        // checked, not an absent/stale or different cached root.
+        if root.is_none() || root != ch.rig.root || !self.doc.exists(root) {
+            return false;
+        }
         // Ownership belongs to the assembly root, which can differ from the
         // humanoid root (and is also what the physics solver checks).
         let assembly_root = match self.doc.prop(root, "AssemblyRootPart") {
@@ -4465,6 +4539,8 @@ impl Game {
             floor_material: 0,
             humanoid,
             rig,
+            live_rig_members: self.doc.dom.descendants_of(m).map(|i| i.referent()).chain([m]).collect(),
+            live_rig_diagnostic: None,
             rig_type,
             body: CharBody {
                 pos: start,
@@ -8853,6 +8929,62 @@ mod character_set_tests {
         tick(&mut game, 3);
         assert_eq!(pos(&game, anchor), (20.0, 4.0, 1.0));
         assert_eq!(pos(&game, local), (20.0, 6.0, 1.0));
+    }
+
+    #[test]
+    fn live_character_refreshes_late_root_and_joint_endpoints_without_granting_ownership() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let ws = game.doc.workspace().unwrap();
+        let players = game.doc.find_child(game.doc.dom.root_ref(), "Players").unwrap();
+        let player = game.doc.dom.insert(players, InstanceBuilder::new("Player"));
+        let model = game.doc.dom.insert(ws, InstanceBuilder::new("Model"));
+        let hum = game.doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        game.doc.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        game.doc.set_prop_live(player, ustr("Character"), Variant::Ref(model));
+        game.play.as_mut().unwrap().player = player;
+        game.bind_live_character();
+        assert!(game.play.as_ref().unwrap().character.as_ref().unwrap().rig.root.is_none());
+        assert!(!game.live_character_owned());
+        let frame = Xform { pos: Vec3::new(3.0, 5.0, 7.0), rot: Mat3::IDENTITY };
+        let root = game.doc.dom.insert(model, InstanceBuilder::new("Part").with_name("HumanoidRootPart")
+            .with_property("CFrame", frame.to_cframe()));
+        game.doc.replicated_peer.insert(root, 1);
+        game.doc.self_peer = Some(42);
+        game.doc.mark_tree(root);
+        game.bind_live_character();
+        assert_eq!(game.play.as_ref().unwrap().character.as_ref().unwrap().rig.root, root);
+        assert!(!game.live_character_owned(), "streaming a root is not a grant");
+        assert!(game.play_owned_root().is_none());
+        game.doc.set_prop_live(root, ustr("NetworkOwnerV3"), Variant::Int64(42));
+        game.bind_live_character();
+        assert!(game.live_character_owned());
+        game.play.as_mut().unwrap().physics.add_humanoid(&game.doc, model, root, &[(root, frame)]);
+        assert_eq!(game.play_owned_root().unwrap().root, root);
+        let limb = game.doc.dom.insert(model, InstanceBuilder::new("Part").with_name("UpperTorso"));
+        let motor = game.doc.dom.insert(model, InstanceBuilder::new("Motor6D").with_property("Part0", root));
+        game.doc.mark_tree(limb);
+        game.doc.mark_tree(motor);
+        game.bind_live_character();
+        assert!(game.play.as_ref().unwrap().character.as_ref().unwrap().rig.joints.is_empty());
+        game.doc.set_prop_live(motor, ustr("Part1"), Variant::Ref(limb));
+        game.bind_live_character();
+        let ch = game.play.as_ref().unwrap().character.as_ref().unwrap();
+        assert_eq!(ch.rig.joints.len(), 1, "property-only endpoint arrival refreshes the chain");
+        assert_eq!(ch.rig.joints[0].part1, limb);
+        assert!(game.play_owned_root().is_some(), "joint refresh preserves the existing body");
+        game.doc.set_prop_live(motor, ustr("Part1"), Variant::Ref(Ref::none()));
+        game.bind_live_character();
+        assert!(game.play.as_ref().unwrap().character.as_ref().unwrap().rig.joints.is_empty());
+        game.doc.set_prop_live(root, ustr("NetworkOwnerV3"), Variant::Int64(7));
+        assert!(!game.live_character_owned());
+        assert!(game.play_owned_root().is_none(), "revoking the grant stops uplink");
+        game.doc.dom.destroy(root);
+        game.doc.mark_tree(root);
+        game.bind_live_character();
+        assert!(game.play.as_ref().unwrap().character.as_ref().unwrap().rig.root.is_none());
+        assert!(!game.play.as_ref().unwrap().physics.has_humanoid(model));
+        assert_eq!(game.play.as_ref().unwrap().character.as_ref().unwrap().humanoid, hum);
     }
 
     #[test]
