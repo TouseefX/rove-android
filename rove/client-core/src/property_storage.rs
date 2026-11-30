@@ -3,7 +3,7 @@
 //! ROVE_PROPERTY_CACHE_MIB=0..16 overrides the cache (0 disables paging).
 //! The private temporary backing file is unlinked right away on unix.
 //! the bytes stay lossless. no credentials or network traffic go through here.
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, sync::{Arc, OnceLock}};
 
 pub fn statistics() -> serde_json::Value {
     #[cfg(any(unix, windows))]
@@ -29,6 +29,12 @@ pub(crate) enum StoredBytes {
 
 impl StoredBytes {
     pub fn new(bytes: Vec<u8>) -> Self {
+        // Upstream shares empty payload backing instead of allocating an Arc
+        // for every empty value. Non-empty and paged payloads are unchanged.
+        if bytes.is_empty() {
+            static EMPTY: OnceLock<Arc<[u8]>> = OnceLock::new();
+            return Self::Memory(Arc::clone(EMPTY.get_or_init(|| Arc::from([] as [u8; 0]))));
+        }
         #[cfg(any(unix, windows))]
         if bytes.len() >= 64 {
             if let Some(store) = paged::current() {
@@ -88,6 +94,22 @@ impl StoredBytes {
             #[allow(unreachable_patterns)]
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod empty_tests {
+    use super::StoredBytes;
+
+    #[test]
+    fn empty_payloads_share_backing_without_changing_reads() {
+        let first = StoredBytes::new(Vec::new());
+        let second = StoredBytes::new(Vec::new());
+        let nonempty = StoredBytes::new(vec![1]);
+        assert!(first.shares_backing(&second));
+        assert!(!first.shares_backing(&nonempty));
+        assert!(first.read().is_empty());
+        assert_eq!(&*nonempty.read(), &[1]);
     }
 }
 

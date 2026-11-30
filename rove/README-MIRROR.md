@@ -1,8 +1,12 @@
 # `rove/`: rove, kept as the network reference
 
-The upstream reference is **`alexkkork/rove` at `3c375c274696`**. This is a
+The base upstream reference is **`alexkkork/rove` at `3c375c274696`**. Selected
+later changes were reviewed from `d778554143ce27d4379bf4427401d9701abd6ff1`:
+the received attributes and tags decoders, and shared empty property-byte
+backing. This is not a complete update to that revision; upstream's newer world,
+replication, session, runtime and desktop code still differ. This is a
 selective mirror, not a complete copy: the removals below and workspace-specific
-adaptations are deliberate. Most retained source files match that revision;
+adaptations are deliberate. Many retained source files originated at the base revision;
 exceptions include `client-core/Cargo.toml`, `client-core/src/session.rs`,
 `client-core/src/instance_state.rs` and its tests, `client-core/src/wire.rs`,
 `client-core/src/runtime_delta.rs` and `client-core/src/replication.rs`,
@@ -61,6 +65,7 @@ backend only (`client-core` plus the transport/session pieces of
 
 | Removed | Reason |
 | --- | --- |
+| `desktop/` | Upstream's macOS client manager and script execution UI; not the Android game renderer or runtime. It was added after the base revision and is intentionally not imported. |
 | `ui/`, `terminal/`, `bin/rove-exec` | The executor/browser-preview front ends. Not part of a game client. |
 | `rust-client/src/rust_host/`, `src/main.rs`, `src/bin/`, `decompiler.rs`, `ui_server.rs`, `session_ui.rs`, `dashboard.rs`, `join_cli.rs`, `engine_bridge.rs`, `native_legacy.rs` | The headless-Luau *host*: its own VM owner thread, script catalog executor, decompiler and local dev UI. The client uses rustudio's Luau runtime as the single VM, so none of this is portable — keeping it would invite porting a second VM by accident. |
 | `tools/` (except `tools/fixtures/`), `scripts/` | rove's own CLI harness tools and helper scripts; they import the removed host. `tools/fixtures/rust-rewrite/compact/snapshot.json` is kept: `live_runtime.rs`, `runtime_owner.rs` and several tests `include!` it. |
