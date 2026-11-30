@@ -3417,6 +3417,12 @@ impl RustudioApp {
                     dock = ed.play_full_button(ui, true);
                 }
             });
+        // The editor frame that starts Play has no live viewport yet. Hand the
+        // temporary join cover over only after this full-screen frame is drawn.
+        #[cfg(feature = "live")]
+        if !stop {
+            ed.live_join_presented();
+        }
         if stop {
             ed.stop_play();
         } else if dock {

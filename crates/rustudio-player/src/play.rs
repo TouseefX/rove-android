@@ -8794,6 +8794,8 @@ mod respawn_gui_tests {
 #[cfg(test)]
 mod character_set_tests {
     use crate::game::Game;
+    use glam::{Mat3, Vec3};
+    use rustudio_core::math::Xform;
     use rbx_dom_weak::types::{CFrame, Matrix3, Ref, Variant, Vector3};
     use rbx_dom_weak::{ustr, InstanceBuilder};
     use rustudio_engine::runtime::{RunMode, Side};

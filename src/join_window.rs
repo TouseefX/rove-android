@@ -187,13 +187,18 @@ enum LiveHandover {
     FinishLoading,
 }
 
-fn live_handover(settled: bool, playing: bool, loaded: bool) -> LiveHandover {
+fn live_handover(settled: bool, playing: bool, loaded: bool, viewport_presented: bool) -> LiveHandover {
     if !settled || loaded {
         LiveHandover::Wait
-    } else if playing {
+    } else if !playing {
+        LiveHandover::StartPlay
+    } else if viewport_presented {
         LiveHandover::FinishLoading
     } else {
-        LiveHandover::StartPlay
+        // Let the first full-screen frame show CoreGui before Loaded can make
+        // its loading script dismiss itself. This is a frame boundary, not an
+        // extra timer or a wait for the character/streaming assets.
+        LiveHandover::Wait
     }
 }
 
@@ -939,7 +944,10 @@ impl Editor {
             }
         }
         let settled = !self.join_win.loaded && self.live_world_settled();
-        match live_handover(settled, self.game.play.is_some(), self.join_win.loaded) {
+        // Full-screen starts on the frame after Play is created. In editor/dock
+        // mode there is no full-screen handoff, so do not hold Loaded for it.
+        let presented = !self.join_win.cover_until_played || !self.ui.play_full || self.play_full_exit;
+        match live_handover(settled, self.game.play.is_some(), self.join_win.loaded, presented) {
             LiveHandover::Wait => {}
             LiveHandover::StartPlay => self.join_win.play_next_tick = true,
             LiveHandover::FinishLoading => {
@@ -1394,30 +1402,10 @@ impl Editor {
         ));
     }
 
-    /// A full-screen "Joining…" cover, drawn *over* the editor from the moment
-    /// Play is tapped until the live client is in.
-    ///
-    /// What it hides is not cosmetic. Between the tap and the first replicated
-    /// frame, the editor is still showing whatever was last open: a bare
-    /// empty-skybox viewport with the explorer, the ribbon and a toolbar. On a
-    /// phone that reads as "the app opened an .rbxl file and froze", which is
-    /// exactly the report it kept getting.
-    ///
-    /// It is a *cover*, not a gate: it draws while `join_cover()` says a join is
-    /// in flight, and it never blocks on the whole map. The three lines it shows
-    /// are the three things a person waits for, and the last one clears as soon
-    /// as the character is bound — streaming continues behind a game that is
-    /// already playable, which is what Roblox does.
-    ///
-    /// The session's own numbers stay reachable: the small `report` line at the
-    /// bottom opens the existing window, so a stall is diagnosable from the
-    /// phone rather than by reading logcat.
+    /// The temporary native bootstrap cover only exists before the first
+    /// full-screen live frame. CoreGui and game GUIs take over after that;
+    /// neither a character nor complete streaming is a prerequisite.
     pub fn join_cover(&mut self, ctx: &egui::Context) {
-        // Gone the moment the game is playable: a cover over a running game
-        // would be the same problem in a different colour.
-        if self.join_win.cover_until_played && self.live_client_ready() {
-            self.join_win.cover_until_played = false;
-        }
         // And gone if the join died under it. A cover with nothing behind it is
         // worse than the editor: the takeover that made it is over, and what is
         // on screen now is a place that will never arrive. It comes down and
@@ -1441,35 +1429,15 @@ impl Editor {
                 self.info("join: the session ended; the world it built is still here");
             }
         }
-        // **Nothing at all once Play is running on the world.** Everything
-        // below this line paints an opaque sheet across the whole screen and
-        // swallows every tap; `cover_wants_banner` only decided *how much* of
-        // it was left. With `cover_until_played` cleared by `live_client_ready`
-        // (the character is bound — the game is playable), the banner was
-        // suppressed as a matter of course and `join_cover_phase` still answered
-        // `Some`, because the session keeps running for as long as the person
-        // plays. So the last state was the worst one: the world fully arrived,
-        // playable, and a wall the colour of the cover over all of it — the
-        // report's "the game never appears behind Joining". The flag *is* the
-        // rule; nothing here may outlive it.
+        // The cover is cleared by `live_join_presented`, after the full-screen
+        // viewport has actually been drawn (not in the editor frame in which
+        // start_play created the runtime). Never cover game/CoreGui after that.
         if !self.join_win.cover_until_played {
             return;
         }
         let Some(phase) = self.join_cover_phase() else {
             return;
         };
-        // **Past the point of the cover: a banner, not a wall.** The full-screen
-        // cover is what hides the editor before there is a game behind it. Once
-        // Play has started on the replicated world, the thing behind it is a
-        // running place — CoreGui, the camera, the touch controls, the map
-        // streaming in — and a sheet of opaque pixels over it that also swallows
-        // every tap is the same "the app froze" report in a different colour.
-        // From here the wait is one line at the top of the screen, and the game
-        // underneath takes input.
-        if self.cover_wants_banner() {
-            self.join_banner(ctx, &phase);
-            return;
-        }
         // The report window is drawn from the editor's frame (`join_window`),
         // which runs *before* this and is an `egui::Window`. A cover painted
         // over it hid the numbers a person had just asked for, so while the
@@ -1647,148 +1615,16 @@ impl Editor {
         }
     }
 
-    /// If the character never arrives, unblock the running game after a bound
-    /// instead of leaving an opaque cover over its menus forever. Until then the
-    /// cover prevents a flash of the unbound camera and CoreGui controls.
-    fn cover_wants_banner(&self) -> bool {
-        self.join_win.cover_until_played
-            && self.game.play.as_ref().is_some_and(|play| {
-                play.mode == rustudio_engine::runtime::RunMode::Client
-            })
-            && self.join_win.play_started_at.is_some_and(|at| at.elapsed() >= LIVE_SETTLE_BOUND)
-            && self.game.doc.workspace().is_some()
-    }
-
-    /// The cover as a strip: what is still being waited for, over a game that is
-    /// already playable.
-    ///
-    /// It allocates *its own* rectangle and nothing else, so every tap outside
-    /// it reaches the game — which is the whole difference from the cover. The
-    /// steps are the same three the cover draws, minus the two that are done:
-    /// what remains is the character, or a note that the map is still streaming.
-    fn join_banner(&mut self, ctx: &egui::Context, phase: &CoverPhase) {
-        let waiting: Vec<String> = phase
-            .steps
-            .iter()
-            .filter(|(_, state)| *state == CoverStep::Now)
-            .map(|(label, _)| label.clone())
-            .collect();
-        let text = match waiting.first() {
-            Some(label) => format!("{label}…"),
-            None => "Still streaming the rest of the place…".to_string(),
-        };
-        let screen = ctx.content_rect();
-        let mut open_report = false;
-        egui::Area::new(egui::Id::new("join_banner"))
-            .fixed_pos(egui::Pos2::new(screen.center().x - 132.0, screen.min.y + 52.0))
-            .order(egui::Order::Middle)
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(egui::Color32::from_rgb(18, 20, 26))
-                    .corner_radius(10)
-                    .inner_margin(egui::Margin::symmetric(14, 9))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(
-                                egui::RichText::new(&text)
-                                    .color(egui::Color32::from_rgb(214, 219, 230))
-                                    .size(15.0),
-                            );
-                            // The report is the only button: a Cancel would be a
-                            // 44-point target over a running game's controls,
-                            // and Stop (Shift+F5, or the editor's own) is
-                            // already there and already reachable.
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new("Report").size(14.0),
-                                    )
-                                    .min_size(egui::vec2(0.0, 32.0)),
-                                )
-                                .clicked()
-                            {
-                                open_report = true;
-                            }
-                        });
-                    });
-            });
-        if open_report {
-            self.join_win.open = true;
-            self.join_win.show_text = true;
-            // (the editor drew its windows before this frame's banner, so the
-            // window has to be asked for again or the tap appears to do nothing)
-            ctx.request_repaint();
+    /// Called after a full-screen client viewport has been drawn. Before this
+    /// point there is no CoreGui surface to show, so a bootstrap cover is still
+    /// needed; afterwards it must not obscure CoreGui or a game's own GUI.
+    pub fn live_join_presented(&mut self) {
+        if self.join_win.cover_until_played
+            && self.game.play.as_ref().is_some_and(|play| play.mode == rustudio_engine::runtime::RunMode::Client)
+        {
+            self.join_win.cover_until_played = false;
+            log::info!("join: handed the bootstrap cover to the live game and CoreGui");
         }
-        // The game under the banner keeps drawing; the wait is a moving thing.
-        ctx.request_repaint_after(std::time::Duration::from_millis(250));
-    }
-
-    /// Whether the live client is far enough in to take the cover down:
-    /// a session playing, `Workspace`, `LocalPlayer`, and a character bound.
-    ///
-    /// Deliberately *not* "the map has finished streaming". That is a much
-    /// longer wait, and a game someone can already walk around in does not need
-    /// to be hidden while the rest of the place arrives behind them.
-    fn live_client_ready(&self) -> bool {
-        let Some(play) = self.game.play.as_ref() else {
-            return false;
-        };
-        if play.mode != rustudio_engine::runtime::RunMode::Client {
-            return false;
-        }
-        let doc = &self.game.doc;
-        let root = doc.dom.root_ref();
-        let workspace = doc.workspace().is_some();
-        let me = doc
-            .find_child(root, "Players")
-            .and_then(|players| match doc.prop(players, "LocalPlayer") {
-                Some(Variant::Ref(p)) if doc.exists(p) => Some(p),
-                _ => None,
-            });
-        let character = play.character.is_some();
-        // `Players.CharacterAutoLoads == false` permits games with no spawn.
-        let auto = match doc.find_child(root, "Players").and_then(|p| doc.prop(p, "CharacterAutoLoads")) {
-            Some(Variant::Bool(auto)) => auto,
-            _ => true,
-        };
-        // **A world that arrived, is not ours to walk around in yet, and has
-        // been sitting there.** If `LocalPlayer` never binds — a join the
-        // server never finished setting up, a `userId` that matched no `Player`
-        // — the cover would wait for a `me` that is not coming, and CoreGui
-        // (the menu, chat, TopBar) only starts once `me` is bound. So nothing
-        // under the wall would ever be clickable, which is exactly the report
-        // "I can't click in CoreGui buttons". A place with instances in it and
-        // a session that has been receiving for a while is a world somebody can
-        // look at: it comes down, and the banner says what is still missing.
-        let viewer_never_bound = me.is_none()
-            && self
-                .join_win
-                .live
-                .as_ref()
-                .is_some_and(|c| c.seconds >= 20 && c.instances > 0);
-        // A join whose streaming handshake was refused, or that has been
-        // waiting a long time, is not one to keep hidden: the game is in and
-        // whoever is holding the phone can see what it looks like.
-        let stalled = self
-            .join_win
-            .live
-            .as_ref()
-            .is_some_and(|c| c.seconds >= 45)
-            || self
-                .join_win
-                .join
-                .as_ref()
-                .is_some_and(|join| !join.running());
-        // **`me` is required only for the ordinary path.** A `LocalPlayer` that
-        // has not arrived is a join that is still going in, so the cover waits
-        // for it — unless the session has stalled or ended, where waiting can
-        // only keep a wall over a place that is already here. That case needs
-        // the workspace and nothing else.
-        if stalled || viewer_never_bound {
-            return workspace;
-        }
-        workspace && me.is_some() && (character || !auto)
     }
 
     /// Put the editor's own Show Core UI setting back after a join turned it on
@@ -2696,11 +2532,12 @@ mod live_handover_tests {
     fn a_quiet_world_advances_without_another_batch() {
         // The first and last batch remain the same; only time passes.
         let busy = live_settled(Some(Duration::from_millis(100)), Some(Duration::from_millis(100)), true, true, true, false);
-        assert_eq!(live_handover(busy, false, false), LiveHandover::Wait);
+        assert_eq!(live_handover(busy, false, false, false), LiveHandover::Wait);
         let quiet = live_settled(Some(LIVE_SETTLE_QUIET), Some(LIVE_SETTLE_QUIET), true, true, true, false);
-        assert_eq!(live_handover(quiet, false, false), LiveHandover::StartPlay);
-        assert_eq!(live_handover(quiet, true, false), LiveHandover::FinishLoading);
-        assert_eq!(live_handover(quiet, true, true), LiveHandover::Wait);
+        assert_eq!(live_handover(quiet, false, false, false), LiveHandover::StartPlay);
+        assert_eq!(live_handover(quiet, true, false, false), LiveHandover::Wait, "allow a CoreGui frame first");
+        assert_eq!(live_handover(quiet, true, false, true), LiveHandover::FinishLoading);
+        assert_eq!(live_handover(quiet, true, true, true), LiveHandover::Wait);
     }
 
     #[test]
@@ -2717,7 +2554,7 @@ mod live_handover_tests {
         assert!(!live_settled(Some(LIVE_SETTLE_BOUND), Some(Duration::ZERO), false, true, true, true));
         assert!(!live_settled(Some(LIVE_SETTLE_BOUND), Some(Duration::ZERO), true, false, true, true));
         assert!(live_settled(Some(LIVE_SETTLE_BOUND), Some(Duration::ZERO), true, true, false, false));
-        assert_eq!(live_handover(true, false, false), LiveHandover::StartPlay);
-        assert_eq!(live_handover(true, true, false), LiveHandover::FinishLoading);
+        assert_eq!(live_handover(true, false, false, false), LiveHandover::StartPlay);
+        assert_eq!(live_handover(true, true, false, true), LiveHandover::FinishLoading);
     }
 }
