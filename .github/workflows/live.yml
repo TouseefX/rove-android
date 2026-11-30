@@ -82,6 +82,8 @@ jobs:
           cargo test -p rove-client-core --lib --locked property_storage::paged::tests -- --nocapture
           cargo test -p rove-client-core --lib --locked received_store::tests -- --nocapture
           cargo test -p rove-client-core --lib --locked timing::tests -- --nocapture
+          cargo test -p rove-client-core --lib --locked packed_properties::tests -- --nocapture
+          cargo test -p rove-client-core --lib --locked world::tests -- --nocapture
 
   audit-player-content:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.audit_player_content }}
