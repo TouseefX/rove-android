@@ -1116,8 +1116,8 @@ impl Editor {
             if let Some(player) = local_player {
                 let scripts = doc.find_child(player, "PlayerScripts");
                 let (module, loader) = scripts.map(|s| (
-                    doc.find_child(s, "PlayerModule").is_some(),
-                    doc.find_child(s, "PlayerScriptsLoader").is_some(),
+                    rustudio_core::default_scripts::child_named(doc, s, "PlayerModule").is_some(),
+                    rustudio_core::default_scripts::child_named(doc, s, "PlayerScriptsLoader").is_some(),
                 )).unwrap_or_default();
                 lines.push(format!("join local controls: player_scripts={} player_module={module} loader={loader}", scripts.is_some()));
             }
