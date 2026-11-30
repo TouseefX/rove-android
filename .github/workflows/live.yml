@@ -182,6 +182,7 @@ jobs:
       - name: Replicated constructor names through Luau
         run: |
           set -o pipefail
+          cargo test -p rove-client-core --lib --locked indexed_removals -- --nocapture 2>&1 | tee out/indexed-removals.log
           cargo test -p rove-client-core --lib --locked create_name_absence_and_explicit_values_survive_both_normalizers -- --nocapture 2>&1 | tee out/name-normalizer.log
           cargo test -p rustudio-engine --lib --locked live_mesh_create_and_rename_are_visible_to_luau_after_normalization -- --nocapture 2>&1 | tee out/name-luau.log
 

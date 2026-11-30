@@ -766,11 +766,69 @@ impl ReceiptOrder {
     }
 }
 
+// Persistent parent index for subtree removals. Both levels are sharded:
+// a busy parent such as Workspace must not copy all of its children whenever
+// one effect spawns or despawns. Revisions share untouched buckets, so packet
+// validation and retained pre-receipt views remain isolated.
+#[derive(Clone)]
+struct ParentIndex {
+    shards: Arc<Vec<Option<Arc<ParentBucket>>>>,
+}
+type ParentBucket = HashMap<Arc<str>, Arc<ChildBuckets>>;
+#[derive(Clone, Default)]
+struct ChildBuckets {
+    shards: HashMap<u8, Arc<HashSet<Arc<str>>>>,
+}
+impl ParentIndex {
+    const CHILD_SHARDS: usize = 64;
+    fn new() -> Self { Self { shards: Arc::new(vec![None; SHARD_COUNT]) } }
+    fn child_shard(id: &str) -> u8 { (WorldData::shard_index(id) % Self::CHILD_SHARDS) as u8 }
+    fn insert(&mut self, parent: &Arc<str>, child: &Arc<str>) {
+        let slot = &mut Arc::make_mut(&mut self.shards)[WorldData::shard_index(parent)];
+        let bucket = Arc::make_mut(slot.get_or_insert_with(|| Arc::new(HashMap::new())));
+        let children = Arc::make_mut(bucket.entry(parent.clone()).or_insert_with(|| Arc::new(ChildBuckets::default())));
+        let shard = children.shards.entry(Self::child_shard(child)).or_insert_with(|| Arc::new(HashSet::new()));
+        Arc::make_mut(shard).insert(child.clone());
+    }
+    fn remove(&mut self, parent: &str, child: &str) {
+        let index = WorldData::shard_index(parent);
+        // Avoid COW copies for a missing edge.
+        if !self.shards[index].as_ref().and_then(|b| b.get(parent))
+            .and_then(|c| c.shards.get(&Self::child_shard(child)))
+            .is_some_and(|s| s.contains(child)) { return; }
+        let bucket = Arc::make_mut(Arc::make_mut(&mut self.shards)[index].as_mut().unwrap());
+        let children = Arc::make_mut(bucket.get_mut(parent).unwrap());
+        let shard_id = Self::child_shard(child);
+        let shard = Arc::make_mut(children.shards.get_mut(&shard_id).unwrap());
+        shard.remove(child);
+        if shard.is_empty() { children.shards.remove(&shard_id); }
+        if children.shards.is_empty() { bucket.remove(parent); }
+        if bucket.is_empty() { Arc::make_mut(&mut self.shards)[index] = None; }
+    }
+    fn children(&self, parent: &str) -> impl Iterator<Item = &Arc<str>> {
+        self.shards[WorldData::shard_index(parent)].iter()
+            .flat_map(|bucket| bucket.get(parent))
+            .flat_map(|children| children.shards.values())
+            .flat_map(|shard| shard.iter())
+    }
+    fn storage_bytes(&self) -> usize {
+        self.shards.capacity() * size_of::<Option<Arc<ParentBucket>>>()
+            + self.shards.iter().flatten().map(|bucket| {
+                bucket.capacity() * size_of::<(Arc<str>, Arc<ChildBuckets>)>()
+                    + bucket.values().map(|children| {
+                        children.shards.capacity() * size_of::<(u8, Arc<HashSet<Arc<str>>>)>()
+                            + children.shards.values().map(|shard| shard.capacity() * size_of::<Arc<str>>()).sum::<usize>()
+                    }).sum::<usize>()
+            }).sum::<usize>()
+    }
+}
+
 #[derive(Clone)]
 struct WorldData {
     sequence: u64,
     metadata: Arc<BTreeMap<Arc<str>, Arc<Value>>>,
     shards: Vec<Arc<NodeMap>>,
+    parents: ParentIndex,
     order: Arc<ReceiptOrder>,
     events: Arc<Vec<Arc<Value>>>,
     node_count: usize,
@@ -782,6 +840,7 @@ impl WorldData {
             sequence: 0,
             metadata: Arc::new(BTreeMap::new()),
             shards: (0..SHARD_COUNT).map(|_| Arc::new(NodeMap::default())).collect(),
+            parents: ParentIndex::new(),
             order: Arc::new(ReceiptOrder::default()),
             events: Arc::new(Vec::new()),
             node_count: 0,
@@ -809,12 +868,21 @@ impl WorldData {
             Arc::make_mut(&mut self.order).push(Some(node.id.clone()));
             position
         };
+        self.update_parent_index(&node);
         Arc::make_mut(&mut self.shards[index]).insert(Arc::new(node), position);
+    }
+
+    fn update_parent_index(&mut self, record: &NodeRecord) {
+        let old = self.get(&record.id).and_then(|n| n.parent.clone());
+        if old == record.parent { return; }
+        if let Some(parent) = old { self.parents.remove(&parent, &record.id); }
+        if let Some(parent) = &record.parent { self.parents.insert(parent, &record.id); }
     }
 
     fn replace_record(&mut self, record: NodeRecord) {
         let index = Self::shard_index(&record.id);
         let position = self.shards[index].position(&record.id).expect("replaced world record exists");
+        self.update_parent_index(&record);
         Arc::make_mut(&mut self.shards[index]).insert(Arc::new(record), position);
     }
 
@@ -822,6 +890,7 @@ impl WorldData {
         let index = Self::shard_index(id);
         let removed = Arc::make_mut(&mut self.shards[index]).remove(id);
         let Some((record, position)) = removed else { return false };
+        if let Some(parent) = &record.parent { self.parents.remove(parent, &record.id); }
         self.node_count = self.node_count.saturating_sub(1);
         if let Some(slot) = Arc::make_mut(&mut self.order).get_mut(position) {
             *slot = None;
@@ -856,6 +925,7 @@ impl WorldData {
             .sum::<usize>();
         size_of::<Self>()
             + self.shards.len() * size_of::<Arc<NodeMap>>()
+            + self.parents.storage_bytes()
             + self.order.storage_bytes()
             + self.events.capacity() * size_of::<Arc<Value>>()
             + nodes
@@ -1823,40 +1893,13 @@ fn remove_subtree(data: &mut WorldData, root: &str) {
     if data.get(root).is_none() {
         return;
     }
-    let mut children: HashMap<Arc<str>, Vec<Arc<str>>> = HashMap::new();
-    for shard in &data.shards {
-        for node in shard.values() {
-            if let Some(parent) = node.parent_id() {
-                children
-                    .entry(Arc::from(parent))
-                    .or_default()
-                    .push(node.id.clone());
-            }
-        }
-    }
-    let mut pending = vec![root.to_owned()];
+    let mut pending: Vec<Arc<str>> = vec![Arc::from(root)];
     let mut seen = HashSet::new();
-    let mut cursor = 0;
-    while cursor < pending.len() {
-        let parent = pending[cursor].clone();
-        cursor += 1;
-        if !seen.insert(parent.clone()) {
-            continue;
-        }
-        if let Some(descendants) = children.get(parent.as_str()) {
-            pending.extend(
-                descendants
-                    .iter()
-                    .filter(|id| !seen.contains(id.as_ref()))
-                    .map(|id| id.to_string()),
-            );
-        }
+    while let Some(parent) = pending.pop() {
+        if !seen.insert(parent.clone()) { continue; }
+        pending.extend(data.parents.children(&parent).cloned());
     }
-    // Reverse order so children are detached before their ancestors.
-    pending.reverse();
-    for id in seen {
-        data.remove(&id);
-    }
+    for id in seen { data.remove(&id); }
 }
 
 fn data_to_snapshot(data: &WorldData) -> Value {
@@ -1935,6 +1978,98 @@ mod tests {
 
     fn fixture() -> Value {
         serde_json::from_str(include_str!("../../tests/fixtures/world_snapshot.json")).unwrap()
+    }
+
+    #[test]
+    fn indexed_removals_follow_packet_order_and_rollback() {
+        use serde_json::json;
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[
+            {"id":"root","class_name":"Folder","parent":null,"properties":{}},
+            {"id":"a","class_name":"Folder","parent":"root","properties":{}},
+            {"id":"b","class_name":"Folder","parent":"a","properties":{}},
+            {"id":"keep","class_name":"Folder","parent":"root","properties":{}},
+            {"id":"orphan","class_name":"Folder","parent":"future","properties":{}}
+        ]})).unwrap();
+        let old = store.view();
+        let before = old.to_snapshot();
+        // Reparents and creates in the same packet update the index before a
+        // removal; a new parent also finds children received before it.
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":6,"actions":[
+            {"sequence":1,"kind":"create","node":{"id":"late","class_name":"Folder","parent":"root","properties":{}}},
+            {"sequence":2,"kind":"set","id":"keep","fields":{"Parent":null}},
+            {"sequence":3,"kind":"create","node":{"id":"future","class_name":"Folder","parent":null,"properties":{}}},
+            {"sequence":4,"kind":"remove","id":"future"},
+            {"sequence":5,"kind":"set","id":"b","fields":{"Parent":"root"}},
+            {"sequence":6,"kind":"remove","id":"a"}
+        ]})).unwrap();
+        assert!(store.view().contains("late"));
+        assert!(store.view().contains("b"));
+        for id in ["a", "future", "orphan"] { assert!(!store.view().contains(id), "{id}"); }
+        assert!(store.view().contains("keep"));
+        assert_eq!(old.to_snapshot(), before);
+        let committed = store.to_snapshot();
+        assert!(store.apply_delta(&json!({"version":1,"delta":true,"sequence":8,"actions":[
+            {"sequence":7,"kind":"remove","id":"root"},
+            {"sequence":8,"kind":"invalid"}
+        ]})).is_err());
+        assert_eq!(store.to_snapshot(), committed);
+        // After failure, index membership of the original root must still work.
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":9,"actions":[
+            {"sequence":9,"kind":"remove","id":"root"}
+        ]})).unwrap();
+        assert!(!store.view().contains("late"));
+        assert!(!store.view().contains("b"));
+        assert!(store.view().contains("keep"));
+    }
+
+    #[test]
+    fn indexed_removals_follow_pending_reparents_and_cycles() {
+        use serde_json::json;
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[
+            {"id":"a","class_name":"Folder","parent":null,"properties":{}},
+            {"id":"b","class_name":"Folder","parent":"a","properties":{}}
+        ]})).unwrap();
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":[
+            {"sequence":1,"kind":"set","id":"late","fields":{"Parent":"b"}},
+            {"sequence":2,"kind":"create","node":{"id":"late","class_name":"Folder","parent":null,"properties":{}}}
+        ]})).unwrap();
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":[
+            {"sequence":3,"kind":"set","id":"a","fields":{"Parent":"b"}},
+            {"sequence":4,"kind":"remove","id":"a"}
+        ]})).unwrap();
+        assert!(!store.view().contains("a"));
+        assert!(!store.view().contains("b"));
+        assert!(!store.view().contains("late"));
+    }
+
+    #[test]
+    fn indexed_removals_handle_spawn_despawn_burst() {
+        use serde_json::json;
+        let mut nodes = vec![json!({"id":"root","class_name":"Folder","parent":null,"properties":{}})];
+        nodes.extend((0..4096).map(|i| json!({"id":format!("existing-{i}"),"class_name":"Part","parent":"root","properties":{}})));
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":nodes})).unwrap();
+        let old = store.view();
+        let started = std::time::Instant::now();
+        let mut sequence = 0;
+        for i in 0..128 {
+            let parent = format!("effect-{i}");
+            let child = format!("particle-{i}");
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":sequence+2,"actions":[
+                {"sequence":sequence+1,"kind":"create","node":{"id":parent,"class_name":"Folder","parent":"root","properties":{}}},
+                {"sequence":sequence+2,"kind":"create","node":{"id":child,"class_name":"Part","parent":parent,"properties":{}}}
+            ]})).unwrap();
+            sequence += 2;
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":sequence+1,"actions":[
+                {"sequence":sequence+1,"kind":"remove","id":parent}
+            ]})).unwrap();
+            sequence += 1;
+            assert!(!store.view().contains(&parent));
+            assert!(!store.view().contains(&child));
+        }
+        eprintln!("indexed spawn/despawn burst: 128 effects with 4096 existing nodes, {:?} (debug build, not device FPS)", started.elapsed());
+        let mut expected = old.to_snapshot();
+        expected["sequence"] = json!(sequence);
+        assert_eq!(store.view().to_snapshot(), expected);
     }
 
     #[test]

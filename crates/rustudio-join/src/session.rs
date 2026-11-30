@@ -238,10 +238,14 @@ struct WorkerTiming {
     reliable_count: u64,
     reliable_backlog_max: usize,
     normalize: std::time::Duration,
+    normalize_max: std::time::Duration,
     apply: std::time::Duration,
+    apply_max: std::time::Duration,
     packets: u64,
     rows: u64,
     actions: u64,
+    creates: u64,
+    removes: u64,
 }
 
 impl WorkerTiming {
@@ -249,7 +253,8 @@ impl WorkerTiming {
         Self { start: std::time::Instant::now(), decode: Default::default(), decode_max: Default::default(),
             sampled_decode_wall: Default::default(), sampled_decode_cpu_ms: 0.0, sampled_decode_count: 0,
             reliable_age: Default::default(), reliable_age_max: Default::default(), reliable_count: 0, reliable_backlog_max: 0,
-            normalize: Default::default(), apply: Default::default(), packets: 0, rows: 0, actions: 0 }
+            normalize: Default::default(), normalize_max: Default::default(), apply: Default::default(), apply_max: Default::default(),
+            packets: 0, rows: 0, actions: 0, creates: 0, removes: 0 }
     }
     // Sample one in sixteen ingests rather than two thread-clock syscalls per
     // packet. The interval has no await, so both readings are on this thread.
@@ -282,8 +287,9 @@ impl WorkerTiming {
     fn report_if_due(&mut self, now: std::time::Instant) {
         if now.saturating_duration_since(self.start) < std::time::Duration::from_secs(10) { return; }
         let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
-        log::info!("session: worker 10s wall: packets={} rows={} actions={} decode+commit={:.1}ms (max {:.1}ms/packet) normalize={:.1}ms worker-apply={:.1}ms; excludes editor and GPU",
-            self.packets, self.rows, self.actions, ms(self.decode), ms(self.decode_max), ms(self.normalize), ms(self.apply));
+        log::info!("session: worker 10s wall: packets={} rows={} actions={} creates={} removes={} decode+commit={:.1}ms (max {:.1}ms/packet) normalize={:.1}ms (max {:.1}ms/row) worker-apply={:.1}ms (max {:.1}ms/row); excludes editor and GPU",
+            self.packets, self.rows, self.actions, self.creates, self.removes, ms(self.decode), ms(self.decode_max),
+            ms(self.normalize), ms(self.normalize_max), ms(self.apply), ms(self.apply_max));
         if self.sampled_decode_count > 0 {
             log::info!("session: sampled decode+commit: {} packets, wall {:.1}ms, thread CPU {:.1}ms (1 in 16; not total)",
                 self.sampled_decode_count, ms(self.sampled_decode_wall), self.sampled_decode_cpu_ms);
@@ -1948,7 +1954,9 @@ impl Session {
                     row.value.world_delta["actions"].as_array().cloned()
                 })
                 .unwrap_or_default();
-            self.worker_timing.normalize += normalization_started.elapsed();
+            let normalization_time = normalization_started.elapsed();
+            self.worker_timing.normalize += normalization_time;
+            self.worker_timing.normalize_max = self.worker_timing.normalize_max.max(normalization_time);
             self.worker_timing.rows += 1;
             self.worker_timing.actions += actions.len() as u64;
             self.cursor = row.sequence;
@@ -1984,8 +1992,10 @@ impl Session {
             // ids this batch made, which is the only place the wire's names
             // become refs.
             for action in &actions {
-                if action.get("kind").and_then(|k| k.as_str()) != Some("create") {
-                    continue;
+                match action.get("kind").and_then(|k| k.as_str()) {
+                    Some("create") => self.worker_timing.creates += 1,
+                    Some("remove") => { self.worker_timing.removes += 1; continue; }
+                    _ => continue,
                 }
                 let (Some(id), Some(class)) = (
                     action.get("id").and_then(|v| v.as_str()),
@@ -2030,7 +2040,9 @@ impl Session {
             if actions.is_empty() { self.ingested.without_actions += 1; }
             let apply_started = std::time::Instant::now();
             let stats = self.live.apply(&mut self.document, &actions, &mut self.converter);
-            self.worker_timing.apply += apply_started.elapsed();
+            let apply_time = apply_started.elapsed();
+            self.worker_timing.apply += apply_time;
+            self.worker_timing.apply_max = self.worker_timing.apply_max.max(apply_time);
             self.applied.add(&stats);
             self.observe_rpc_record(&row.value, &mut actions);
             if actions.is_empty() {
