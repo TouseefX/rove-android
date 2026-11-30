@@ -849,7 +849,7 @@ mod tests {
         use std::{hint::black_box, time::Instant};
         // Cost of the eliminated sizing work only, not a full dispatch or a
         // phone benchmark. Compare both loops on the same validated tuples.
-        let tuples = [json!([[]]), json!([[1, true, "hello", [1, 2, 3]]]),
+        let tuples = [json!([[]]), json!([[1, true, "hello", {"$remote_array": [1, 2, 3]}]]),
             json!([["x".repeat(1024), "line\nquote\""]])];
         for tuple in &tuples {
             assert!(arguments(tuple, &|_| None).is_ok());
