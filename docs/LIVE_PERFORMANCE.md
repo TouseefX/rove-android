@@ -74,7 +74,28 @@ window; sampled thread CPU was 233.2 ms for 53 packets, not a measurement of
 10-second total CPU. Neither establishes CPU starvation. Coalescing ordered
 property changes or delaying the queue behind a hard per-frame budget can
 change script-observable signals and remote ordering or increase lag, so it
-requires a proven safe boundary and latency measurements.
+requires a proven safe boundary and latency measurements. No drain budget is
+applied in the current candidate: its `worker-to-editor drain` line reports
+independent per-frame maxima for batch count, action count and apply/replay wall
+time. It excludes taking the queue, includes scheduling and some surrounding
+bookkeeping, and does not report a queue depth or a strict per-batch cost.
+
+For incoming RemoteEvents, the candidate only serializes the validated source
+arguments to compute their exact startup quota size when a reliable event
+actually has to be queued. Immediate delivery still drains queued events first;
+unreliable startup events are still dropped and the same count and serialized
+byte limits apply. This removes a known allocation on the immediate-delivery
+path, but its contribution to MM2 frame time has not been measured. The live
+CI test `remote_queue_sizing_synthetic_benchmark` compares the old sizing work
+with a no-queue branch for three synthetic tuples on the same runner. It omits
+argument conversion, runtime dispatch, and device effects; it cannot establish
+a frame-time improvement.
+
+The `replay` template-copy vector and character-focus lookup remain unchanged
+pending representative profiles and template-active correctness coverage. The
+pose uplink already uses the owned root; changing the focus lookup to that root
+alone would miss cases where the server owns the character or binding is not
+complete.
 
 Additional candidate-build diagnostics expose the existing viewport, scene
 and physics subscopes, plus streamed-part scanning and claim time. The

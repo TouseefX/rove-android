@@ -297,6 +297,9 @@ struct LiveFrameTiming {
     batch_count: u64,
     batch_age: Duration,
     batch_age_max: Duration,
+    drain_batches_max: usize,
+    drain_actions_max: usize,
+    drain_wall_max: Duration,
 }
 
 impl LiveFrameTiming {
@@ -305,6 +308,12 @@ impl LiveFrameTiming {
         self.batch_count += 1;
         self.batch_age += age;
         self.batch_age_max = self.batch_age_max.max(age);
+    }
+
+    fn observe_drain(&mut self, batches: usize, actions: usize, wall: Duration) {
+        self.drain_batches_max = self.drain_batches_max.max(batches);
+        self.drain_actions_max = self.drain_actions_max.max(actions);
+        self.drain_wall_max = self.drain_wall_max.max(wall);
     }
 
     fn observe(&mut self, now: Instant) -> Option<(f64, f64, u32, u32)> {
@@ -615,6 +624,13 @@ impl Editor {
                     timing.batch_age = Duration::ZERO;
                     timing.batch_age_max = Duration::ZERO;
                 }
+                if timing.drain_batches_max != 0 {
+                    log::info!("Live: worker-to-editor drain: peak {} batches/frame, {} actions/frame, apply+replay {:.1} ms/frame (independent maxima, excludes take)",
+                        timing.drain_batches_max, timing.drain_actions_max, timing.drain_wall_max.as_secs_f64() * 1000.0);
+                }
+                timing.drain_batches_max = 0;
+                timing.drain_actions_max = 0;
+                timing.drain_wall_max = Duration::ZERO;
                 if let Some((old_cpu, old_samples, old_wall)) = timing.client_sample.replace((cpu, samples, wall)) {
                     if samples > old_samples && cpu >= old_cpu && wall >= old_wall {
                         let n = samples - old_samples;
@@ -698,6 +714,8 @@ impl Editor {
         // arrived (`attach_waiting`).
         let new_world = !self.join_win.installed;
         let batches = live.take();
+        let drained_batches = batches.len();
+        let mut drained_actions = 0usize;
         // The editor's own `Live`, made once per session: it holds the id map
         // between rove's `scope:index` names and this document's refs, and a
         // fresh one per batch would lose every id it has already seen.
@@ -717,6 +735,7 @@ impl Editor {
         let apply_started = Instant::now();
         let mut initial_marker = false;
         for batch in batches {
+            drained_actions = drained_actions.saturating_add(batch.actions.len());
             if let Some(published) = batch.published_at {
                 self.join_win.live_frame_timing.observe_batch(published, Instant::now());
             }
@@ -749,6 +768,7 @@ impl Editor {
         // A marker-only batch is a boundary, not an arriving world. It must
         // not install an empty document or restart the quiet-period timer.
         if !had_actions {
+            self.join_win.live_frame_timing.observe_drain(drained_batches, drained_actions, apply_started.elapsed());
             self.advance_live_handover();
             self.live_join_overlay();
             return;
@@ -767,6 +787,7 @@ impl Editor {
             crate::live_bridge::replay(&mut self.game, &changes);
             if !self.join_win.loaded { self.join_win.live_replay_time += replay_started.elapsed(); }
         }
+        self.join_win.live_frame_timing.observe_drain(drained_batches, drained_actions, apply_started.elapsed());
         // The two clocks the settle rule reads (`live_world_settled`): the last
         // burst, and the first one. Counted here rather than in `publish`,
         // because this is the frame the *editor* applied them on — the thing
@@ -2488,6 +2509,10 @@ mod live_handover_tests {
         assert_eq!(timing.batch_count, 2);
         assert_eq!(timing.batch_age, Duration::from_millis(65));
         assert_eq!(timing.batch_age_max, Duration::from_millis(40));
+        timing.observe_drain(3, 12, Duration::from_millis(4));
+        timing.observe_drain(1, 40, Duration::from_millis(8));
+        assert_eq!((timing.drain_batches_max, timing.drain_actions_max), (3, 40));
+        assert_eq!(timing.drain_wall_max, Duration::from_millis(8));
         for i in 1..500 {
             assert!(timing.observe(start + Duration::from_millis(i * 20)).is_none());
         }

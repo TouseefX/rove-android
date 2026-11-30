@@ -197,7 +197,10 @@ pub(crate) fn apply_ordered(
         changes.clear();
         if event {
             match Event::read(action, live, &game.doc) {
-                Ok(event) => pending.send(game, event),
+                // Event::read validated that the original tuple exists. Keep
+                // it borrowed until send knows whether a startup queue size
+                // is needed; immediate delivery never serializes it again.
+                Ok(event) => pending.send(game, event, &action["arguments"]),
                 Err(reason) => pending.refuse(reason),
             }
         } else if invoke_result {
@@ -252,9 +255,9 @@ impl Event {
         };
         let tuple = action.get("arguments").ok_or("missing remote arguments")?;
         let args = arguments(tuple, &|id| live.referent(id).filter(|r| doc.exists(*r)))?;
-        // `arguments` has already bounded the source tree before serialization.
-        let size = tuple.to_string().len();
-        Ok(Self { remote, args, size, reliable })
+        // Only a reliable event actually queued before a runtime exists needs
+        // the serialized size; the tuple is already bounded by `arguments`.
+        Ok(Self { remote, args, size: 0, reliable })
     }
 
     fn deliver(&self, rt: &rustudio_engine::runtime::Runtime) {
@@ -281,7 +284,8 @@ impl Pending {
         if self.refused <= 3 { log::warn!("join: remote event refused ({reason}); {} refused", self.refused); }
     }
 
-    pub(crate) fn push(&mut self, event: Event) {
+    // Only `send` may enqueue production events, after assigning their size.
+    fn push(&mut self, event: Event) {
         if !event.reliable { return; }
         if self.queue.len() >= 256 || self.bytes.saturating_add(event.size) > 4 * 1024 * 1024 {
             self.dropped += 1;
@@ -304,14 +308,17 @@ impl Pending {
         });
     }
 
-    pub(crate) fn send(&mut self, game: &mut crate::game::Game, event: Event) {
+    pub(crate) fn send(&mut self, game: &mut crate::game::Game, mut event: Event, tuple: &Value) {
         if game.with_live_client(|rt| {
             while let Some(queued) = self.queue.pop_front() {
                 self.bytes -= queued.size;
                 queued.deliver(rt);
             }
             event.deliver(rt);
-        }).is_none() {
+        }).is_none() && event.reliable {
+            // Exact same byte accounting and cap as before, but only on the
+            // fallback path where the event actually enters the startup queue.
+            event.size = tuple.to_string().len();
             self.push(event);
         }
     }
@@ -776,6 +783,92 @@ mod tests {
         assert!(game.doc.exists(child), "callback still needs the instance");
         crate::live_bridge::replay(&mut game, &changes);
         assert_eq!(game.doc.prop(observed, "Value"), Some(Variant::String("Departing:true".into())));
+    }
+
+    #[test]
+    fn startup_fallback_accounts_exact_serialized_tuple_size() {
+        let mut game = crate::game::Game::new(None); // no live runtime
+        let mut pending = Pending::default();
+        let tuple = json!([["line\nquote\"", "é", 42]]);
+        let expected = tuple.to_string().len();
+        let event = Event { remote: Ref::new(), args: vec![Xfer::Num(42.0)], size: 0, reliable: true };
+        pending.send(&mut game, event, &tuple);
+        assert_eq!(pending.queue.len(), 1);
+        assert_eq!(pending.bytes, expected);
+        assert_eq!(pending.queue.front().unwrap().size, expected);
+        let event = Event { remote: Ref::new(), args: Vec::new(), size: 0, reliable: false };
+        pending.send(&mut game, event, &tuple);
+        assert_eq!(pending.queue.len(), 1, "unreliable events are still dropped before play");
+        assert_eq!(pending.bytes, expected);
+        // The encoded-size quota remains enforced independently of the
+        // event-count limit, including bytes from JSON escaping.
+        let mut large_pending = Pending::default();
+        let large_tuple = json!([["\n".repeat(MAX_BYTES)]]);
+        assert!(arguments(&large_tuple, &|_| None).is_ok());
+        let encoded_size = large_tuple.to_string().len();
+        let fit = 4 * 1024 * 1024 / encoded_size;
+        assert!(fit < 256);
+        for _ in 0..=fit {
+            let event = Event { remote: Ref::new(), args: Vec::new(), size: 0, reliable: true };
+            large_pending.send(&mut game, event, &large_tuple);
+        }
+        assert_eq!(large_pending.queue.len(), fit);
+        assert_eq!(large_pending.dropped, 1);
+        assert_eq!(large_pending.bytes, fit * encoded_size);
+    }
+
+    #[test]
+    fn queued_events_precede_immediate_events_when_runtime_becomes_available() {
+        use rbx_dom_weak::{InstanceBuilder, types::Variant};
+        use rustudio_engine::runtime::RunMode;
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let storage = game.doc.find_child(game.doc.dom.root_ref(), "ReplicatedStorage").unwrap();
+        let remote = game.doc.dom.insert(storage, InstanceBuilder::new("RemoteEvent").with_name("Wire"));
+        let observed = game.doc.dom.insert(storage, InstanceBuilder::new("StringValue")
+            .with_name("Observed").with_property("Value", "".to_owned()));
+        let script = game.doc.dom.insert(storage, InstanceBuilder::new("LocalScript").with_property("Source", r#"
+            game.ReplicatedStorage.Wire.OnClientEvent:Connect(function(n)
+                game.ReplicatedStorage.Observed.Value ..= tostring(n)
+            end)
+        "#));
+        game.with_live_client(|rt| { rt.run_script(script); rt.dispatch(); }).unwrap();
+        let mut pending = Pending::default();
+        for n in [1.0, 2.0] {
+            pending.push(Event { remote, args: vec![Xfer::Num(n)], size: 10, reliable: true });
+        }
+        let event = Event { remote, args: vec![Xfer::Num(3.0)], size: 0, reliable: true };
+        pending.send(&mut game, event, &json!([[3]]));
+        assert!(pending.queue.is_empty());
+        assert_eq!(pending.bytes, 0);
+        assert_eq!(game.doc.prop(observed, "Value"), Some(Variant::String("123".into())));
+    }
+
+    #[test]
+    fn remote_queue_sizing_synthetic_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        // Cost of the eliminated sizing work only, not a full dispatch or a
+        // phone benchmark. Compare both loops on the same validated tuples.
+        let tuples = [json!([[]]), json!([[1, true, "hello", [1, 2, 3]]]),
+            json!([["x".repeat(1024), "line\nquote\""]])];
+        for tuple in &tuples {
+            assert!(arguments(tuple, &|_| None).is_ok());
+            const ITERATIONS: usize = 20_000;
+            let start = Instant::now();
+            let mut old_bytes = 0usize;
+            for _ in 0..ITERATIONS {
+                old_bytes += black_box(tuple).to_string().len();
+            }
+            let old = start.elapsed();
+            let start = Instant::now();
+            let mut new_bytes = 0usize;
+            for _ in 0..ITERATIONS {
+                if black_box(false) { new_bytes += black_box(tuple).to_string().len(); }
+            }
+            let new = start.elapsed();
+            black_box((old_bytes, new_bytes));
+            eprintln!("remote sizing only: {} JSON bytes, {ITERATIONS} iterations; unconditional {old:?}, no-queue {new:?}", tuple.to_string().len());
+        }
     }
 
     #[test]
