@@ -302,6 +302,7 @@ struct LiveFrameTiming {
     worst: Duration,
     sections: Option<Vec<(&'static str, f64)>>,
     client_sample: Option<(f64, u64, f64)>,
+    clipped_sample: Option<(f64, u64)>,
     prompt_sample: Option<(f64, u64, u64)>,
     batch_count: u64,
     batch_age: Duration,
@@ -640,6 +641,10 @@ impl Editor {
             if timing.client_sample.is_none() {
                 timing.client_sample = Some((cpu, samples, wall));
             }
+            let clipped = rustudio_core::bench::section_total("physics_elapsed_clipped");
+            if timing.clipped_sample.is_none() {
+                timing.clipped_sample = Some(clipped);
+            }
             let (prompt_sum, prompt_steps) = rustudio_core::bench::section_total("input_prompt_tracked_count");
             let idle_steps = rustudio_core::bench::section_total("input_prompt_idle_steps").1;
             let prompt_count = (prompt_sum, prompt_steps, idle_steps);
@@ -648,6 +653,12 @@ impl Editor {
             }
             if let Some((fps, worst_ms, slow, frames)) = timing.observe(Instant::now()) {
                 log::info!("Live: frame pacing: {fps:.1} frames/s, worst gap {worst_ms:.1} ms, {slow} gaps over 50 ms (10 s window)");
+                if let Some((old_ms, old_count)) = timing.clipped_sample.replace(clipped) {
+                    if clipped.0 >= old_ms && clipped.1 >= old_count {
+                        log::info!("Live: simulation delta clipped: {:.1} ms over {} occurrences (10 s window; not network latency)",
+                            clipped.0 - old_ms, clipped.1 - old_count);
+                    }
+                }
                 if timing.batch_count != 0 {
                     log::info!("Live: worker-to-editor queue: {} batches, mean {:.1} ms, max {:.1} ms (not network latency)",
                         timing.batch_count, timing.batch_age.as_secs_f64() * 1000.0 / timing.batch_count as f64,
