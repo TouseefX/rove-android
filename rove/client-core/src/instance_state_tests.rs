@@ -117,7 +117,7 @@ fn scalar_fields_consume_their_bytes_before_replication_pv_and_next_record() {
     assert_eq!(fields["Color8"], json!({"$color3":[1.0,0.0,128.0/255.0]}));
     assert_eq!(fields["V2"], json!({"$vector2":[6.0,7.0]}));
     assert_eq!(fields["Size"], json!({"$vector3":[8.0,9.0,10.0]}));
-    assert_eq!(fields["V3i"], json!([11.0,12.0,13.0]));
+    assert_eq!(fields["V3i"], json!({"$number_keypoint":[11.0,12.0,13.0]}));
     assert_eq!(fields["Rect"], json!({"$rect":[[1.0,2.0],[3.0,4.0]]}));
     assert_eq!(fields["Time"], json!({"$datetime": 1234}));
     assert!(fields["ReplicationPV"].is_object());
@@ -1195,7 +1195,7 @@ fn lenient_mode_probes_compatible_pv_and_swallows_adaptive_pv_without_dropping_l
     );
 
     // Unrecognized adaptive PV (selector 29, or legacy prefix + non-zero adaptive trailer)
-    // swallows to Null while keeping earlier fields and subsequent records in the packet!
+    // leaves the ambiguous value untouched while retaining earlier fields and later records.
     let specs = &[
         ("PhysicsRepRootPart", 28),
         ("ReplicationPV", 57),
@@ -1224,7 +1224,7 @@ fn lenient_mode_probes_compatible_pv_and_swallows_adaptive_pv_without_dropping_l
         mixed.records[0].fields["PhysicsRepRootPart"],
         json!({"$ref": "1:17"})
     );
-    assert_eq!(mixed.records[0].fields["ReplicationPV"], Value::Null);
+    assert!(!mixed.records[0].fields.contains_key("ReplicationPV"));
     assert!(!mixed.records[0].fields.contains_key("Transparency"));
     assert_eq!(
         mixed.records[1].fields["ReplicationPV"]["position"],
