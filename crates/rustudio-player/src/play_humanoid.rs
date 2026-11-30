@@ -271,6 +271,9 @@ impl Game {
     /// PreRender (play.rs), with the Focus heading; the rapier path keeps the old
     /// call at the start of the next frame with the view camera's look.
     pub(super) fn hum_face_camera(&mut self) {
+        // A joined client may only turn the character when the server has
+        // granted its assembly to us. Do not turn a server-owned body locally.
+        if !self.live_character_owned() { return; }
         let Some((humanoid, model)) = self.play.as_ref().and_then(|s| {
             let c = s.character.as_ref()?;
             (s.camera_relative && !c.dead && c.seat.is_none()).then_some((c.humanoid, c.model))
@@ -339,26 +342,11 @@ impl Game {
                 rig::write_pose(cdoc, &client_tool, None);
             }
         }
-        // **A live client does not write its pose back.**
-        //
-        // In Play Solo the client owns the character: `write_pose` here is what
-        // moves it on the client half and is replicated to the server. A live
-        // client does not own it — the server does, and every limb's CFrame
-        // arrives through the delta stream. Writing this frame's *own* solve over
-        // them replaces the replicated motion with a pose derived from
-        // `ch.last_root`, which only moves when the local controller moves it.
-        // The result is a character standing still at the position it was bound
-        // at while the server's world moves on around it.
-        //
-        // The local solve is still needed (the Humanoid's state, the camera, the
-        // physics contacts this frame use it); it is simply not the truth.
-        let live_client = self
-            .play
-            .as_ref()
-            .is_some_and(|s| s.mode == RunMode::Client);
-        if !live_client {
-            rig::write_pose(&mut self.doc, server_pose.as_ref().unwrap_or(&pose), None);
-        }
+        // A joined client's document is also its displayed document. Once
+        // ownership has been verified above, commit the immediate camera turn
+        // here too; otherwise the body can remain on the previous physics pose
+        // until the next step. Server-owned characters returned before any turn.
+        rig::write_pose(&mut self.doc, server_pose.as_ref().unwrap_or(&pose), None);
     }
 
     /// An R6 rig's leg length for its full hip (the taller of Left Leg and

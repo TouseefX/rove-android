@@ -466,6 +466,42 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn client_created_mesh_is_local_and_unrelated_server_sets_do_not_rename_it() {
+        use rustudio_engine::runtime::RunMode;
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        game.with_live_client(|rt| rt.lua.load(r#"
+            local ring = Instance.new("Part", workspace); ring.Name = "LocalRing"
+            local mesh = Instance.new("SpecialMesh", ring)
+            assert(mesh.Name == "Mesh" and mesh.ClassName == "SpecialMesh")
+        "#).exec().unwrap()).unwrap();
+        let ws = game.doc.workspace().unwrap();
+        let ring = game.doc.find_child(ws, "LocalRing").unwrap();
+        let mesh = game.doc.find_child(ring, "Mesh").unwrap();
+        assert!(!game.doc.replicated_peer.contains_key(&ring));
+        assert!(!game.doc.replicated_peer.contains_key(&mesh));
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        let mut pending = Pending::default();
+        let mut changes = Vec::new();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"create", "id":"9:1", "node":{"id":"9:1", "class_name":"Workspace", "properties":{}}}),
+            json!({"kind":"create", "id":"9:2", "node":{"id":"9:2", "class_name":"Part", "name":"ServerPart", "parent":"9:1", "properties":{}}}),
+            json!({"kind":"set", "id":"9:2", "fields":{"Name":"ServerRenamed"}}),
+        ]);
+        crate::live_bridge::replay(&mut game, &changes);
+        assert_ne!(live.referent("9:2"), Some(ring));
+        assert_eq!(game.doc.find_child(ring, "Mesh"), Some(mesh));
+        game.with_live_client(|rt| rt.lua.load(r#"
+            assert(workspace.LocalRing.Mesh.ClassName == "SpecialMesh")
+            assert(workspace.ServerRenamed.ClassName == "Part")
+        "#).exec().unwrap()).unwrap();
+        let handover = rustudio_join::live_world::LiveWorld::new();
+        flush_outgoing_events(&mut game, &live, &handover);
+        assert_eq!(handover.pending_remote_events(), 0, "local construction is not a RemoteEvent");
+    }
+
+    #[test]
     fn live_animation_wire_reaches_runtime_and_poses_remote_rig() {
         use rbx_dom_weak::types::Variant;
         use rustudio_engine::runtime::RunMode;

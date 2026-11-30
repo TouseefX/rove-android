@@ -166,6 +166,7 @@ jobs:
           cargo test -p rustudio-physics --lib --locked live_animated_rigs_pose_only_selected_internal_motors -- --nocapture 2>&1 | tee out/live-animation-rig.log
           cargo test -p rustudio-physics --lib --locked live_local_welds_follow_replicated_parts_without_moving_server_parts -- --nocapture 2>&1 | tee out/live-local-weld-physics.log
           cargo test -p rustudio-player --lib --locked live_client_tick_places_local_weld_without_moving_replicated_anchor -- --nocapture 2>&1 | tee out/live-local-weld-tick.log
+          cargo test -p rustudio-player --lib --locked live_shift_lock_presents_owned_turn_immediately_but_not_server_owned_turn -- --nocapture 2>&1 | tee out/live-shift-lock.log
 
       - name: Scene scratch-set regression
         run: |

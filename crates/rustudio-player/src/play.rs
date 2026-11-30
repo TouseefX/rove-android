@@ -364,6 +364,45 @@ mod live_ownership_tests {
     }
 
     #[test]
+    fn live_shift_lock_presents_owned_turn_immediately_but_not_server_owned_turn() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let ws = game.doc.workspace().unwrap();
+        let model = game.doc.dom.insert(ws, InstanceBuilder::new("Model"));
+        let root = game.doc.dom.insert(model, InstanceBuilder::new("Part").with_name("HumanoidRootPart")
+            .with_property("CFrame", Xform { pos: Vec3::new(0.0, 5.0, 0.0), rot: Mat3::IDENTITY }.to_cframe())
+            .with_property("NetworkOwnerV3", Variant::Int64(42)));
+        let hum = game.doc.dom.insert(model, InstanceBuilder::new("Humanoid").with_property("RootPart", root));
+        game.doc.self_peer = Some(42);
+        game.doc.replicated_peer.insert(root, 1);
+        let camera = game.doc.ensure_current_camera().unwrap();
+        let frame = |pos| Xform { pos, rot: Mat3::IDENTITY }.to_cframe();
+        game.doc.set_prop_live(camera, ustr("CFrame"), Variant::CFrame(frame(Vec3::ZERO)));
+        game.doc.set_prop_live(camera, ustr("Focus"), Variant::CFrame(frame(Vec3::new(-10.0, 0.0, 0.0))));
+        game.cam.yaw = std::f32::consts::FRAC_PI_2;
+        game.cam.pitch = 0.0;
+        game.cam.basis = None;
+        let character = game.character_at(model, RigType::R6, hum, Vec3::new(0.0, 5.0, 0.0), 0.0);
+        let start = Xform { pos: Vec3::new(0.0, 5.0, 0.0), rot: Mat3::IDENTITY };
+        {
+            let session = game.play.as_mut().unwrap();
+            session.character = Some(character);
+            session.camera_relative = true;
+            session.physics.add_humanoid(&game.doc, model, root, &[(root, start)]);
+        }
+        assert!(game.live_character_owned());
+        game.hum_face_camera();
+        let turned = rustudio_render::scene::xform_of(&game.doc, root).unwrap();
+        assert!((-turned.rot.z_axis - Vec3::NEG_X).length() < 1e-4, "turn must be visible in the same frame");
+        game.doc.set_prop_live(root, ustr("NetworkOwnerV3"), Variant::Int64(7));
+        game.cam.yaw = 0.0;
+        game.doc.set_prop_live(camera, ustr("Focus"), Variant::CFrame(frame(Vec3::NEG_Z * 10.0)));
+        assert!(!game.live_character_owned());
+        game.hum_face_camera();
+        assert_eq!(rustudio_render::scene::xform_of(&game.doc, root).unwrap(), turned, "server-owned pose must remain untouched");
+    }
+
+    #[test]
     fn terrain_owner_diagnostic_uses_only_a_replicated_terrain() {
         let mut doc = Document::new_place();
         let workspace = doc.workspace().unwrap();
