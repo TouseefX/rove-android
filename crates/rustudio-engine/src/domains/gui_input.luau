@@ -3165,6 +3165,12 @@ local function start_touch_buttons()
     end
 end
 
+-- Prompt helpers are captured by the step closure, but need not remain
+-- top-level locals for the rest of this large chunk. Luau limits a function
+-- to 200 simultaneously live locals; keeping every helper alive through the
+-- end prevented *all* runtimes from compiling this module.
+local step_prompts
+do
 local prompt_ui_started = false
 local function preferred_prompt(candidate, current)
     return not current or candidate.alignment > current.alignment
@@ -3290,7 +3296,7 @@ end
 -- Keep the existing tracking, selection and event ordering. These nested
 -- scopes distinguish startup, hold progression, context lookup, selection and
 -- publication; prompt_count counts tracked instances, not nearby prompts.
-local function step_prompts()
+step_prompts = function()
     G.profile_step(25, start_prompt_uis)
     G.profile_step(26, advance_prompt_holds)
     G.prompt_count(prompt_count)
@@ -3320,6 +3326,7 @@ if G.test_mode then
     end
     M.test_prompt_candidate = step_prompts
 end
+end -- prompt helpers; step_prompts retains the closures it needs
 -- The server hears the client's prompt input (gui_input.rs engine_message).
 function M.remote_in(p, player, kind, ...)
     if kind == "SetDialogInUse" and typeof(p) == "Instance" and p:IsA("Dialog") then

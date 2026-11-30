@@ -158,9 +158,10 @@ jobs:
           cp /tmp/live-tests.log out/live-tests.log 2>/dev/null || echo "could not copy the test log"
           exit "$status"
 
-      - name: Live local weld regressions
+      - name: Runtime startup and live local weld regressions
         run: |
           set -o pipefail
+          cargo test -p rustudio-engine --lib --locked gui_input_module_compiles_and_initializes_runtime -- --nocapture 2>&1 | tee out/runtime-startup.log
           cargo test -p rustudio-physics --lib --locked live_local_welds_follow_replicated_parts_without_moving_server_parts -- --nocapture 2>&1 | tee out/live-local-weld-physics.log
           cargo test -p rustudio-player --lib --locked live_client_tick_places_local_weld_without_moving_replicated_anchor -- --nocapture 2>&1 | tee out/live-local-weld-tick.log
 
@@ -216,7 +217,7 @@ jobs:
         run: |
           ls -l out/ || true
           found=0
-          for log in out/live-tests.log out/scene-scratch.log out/scene-network-metadata.log out/scene-material-cache.log out/name-normalizer.log out/name-luau.log out/character-replacement.log out/gui-prompts.log out/live-remote.log out/live-drain.log out/character-weld.log out/live-local-weld-physics.log out/live-local-weld-tick.log out/live-sound.log out/live-touch.log out/build.log; do
+          for log in out/live-tests.log out/scene-scratch.log out/scene-network-metadata.log out/scene-material-cache.log out/name-normalizer.log out/name-luau.log out/character-replacement.log out/gui-prompts.log out/live-remote.log out/live-drain.log out/character-weld.log out/runtime-startup.log out/live-local-weld-physics.log out/live-local-weld-tick.log out/live-sound.log out/live-touch.log out/build.log; do
             [ -f "$log" ] || continue
             found=$((found+1))
             echo "=== $log"

@@ -1885,6 +1885,17 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
 }
 
 #[cfg(test)]
+mod startup_regression_tests {
+    #[test]
+    fn gui_input_module_compiles_and_initializes_runtime() {
+        // Runtime::new installs the exact embedded Luau chunk used by plugins,
+        // Solo and the live client. Compilation failures cannot be caught by
+        // cargo check or by packaging an APK alone.
+        let _runtime = crate::runtime::Runtime::new().expect("GUI input must compile and install in every runtime");
+    }
+}
+
+#[cfg(test)]
 mod tool_watch_tests {
     use super::ToolWatch;
     use rbx_dom_weak::{ustr, InstanceBuilder};

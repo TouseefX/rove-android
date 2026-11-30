@@ -8715,6 +8715,7 @@ mod character_set_tests {
     fn live_client_tick_places_local_weld_without_moving_replicated_anchor() {
         let mut game = Game::new(None);
         game.start_play(RunMode::Client, &mut (), false, None);
+        assert!(game.is_playing(), "the live runtime must start before testing a tick");
         let ws = game.doc.workspace().unwrap();
         let frame = |x, y, z| CFrame::new(Vector3::new(x, y, z), Matrix3::identity());
         let anchor = game.doc.dom.insert(ws, InstanceBuilder::new("Part")

@@ -1973,9 +1973,20 @@ impl Editor {
                 let start_play_started = Instant::now();
                 self.start_play(rustudio_engine::runtime::RunMode::Client);
                 self.join_win.live_start_play_time += start_play_started.elapsed();
-                if self.game.play.as_ref().is_some_and(|p| p.mode == rustudio_engine::runtime::RunMode::Client) {
-                    self.join_win.play_started_at = Some(Instant::now());
+                if !self.game.play.as_ref().is_some_and(|p| p.mode == rustudio_engine::runtime::RunMode::Client) {
+                    // start_play already logged the underlying error. Do not
+                    // print a success or retry it every frame: a broken Luau
+                    // module otherwise looks like an endless joining screen.
+                    if let Some(live) = &self.join_win.live_world { live.request_stop(); }
+                    self.join_win.cover_until_played = false;
+                    self.join_win.play_next_tick = false;
+                    self.join_win.open = true;
+                    self.join_win.show_text = true;
+                    self.restore_core_gui();
+                    self.error("join: client runtime did not start; see the preceding error in Output");
+                    return;
                 }
+                self.join_win.play_started_at = Some(Instant::now());
                 // **The check the reviewer asked for**: after Play has had the
                 // document, does the join's own id map still name this
                 // document's instances? If it does not, every later delta is
