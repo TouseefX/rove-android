@@ -806,8 +806,8 @@ impl ParentIndex {
         if bucket.is_empty() { Arc::make_mut(&mut self.shards)[index] = None; }
     }
     fn children(&self, parent: &str) -> impl Iterator<Item = &Arc<str>> {
-        self.shards[WorldData::shard_index(parent)].iter()
-            .flat_map(|bucket| bucket.get(parent))
+        let children = self.shards[WorldData::shard_index(parent)].as_ref().and_then(|bucket| bucket.get(parent));
+        children.into_iter()
             .flat_map(|children| children.shards.values())
             .flat_map(|shard| shard.iter())
     }

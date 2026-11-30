@@ -56,6 +56,21 @@ env:
   WGPU_BACKEND: vulkan
 
 jobs:
+  world-removal-regressions:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.audit_player_content }}
+    name: Replicated world removal regressions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust-all-crates
+          cache-all-crates: true
+          cache-workspace-crates: true
+      - name: Test ordered create, reparent and removal bursts
+        run: cargo test -p rove-client-core --lib --locked indexed_removals -- --nocapture
+
   audit-player-content:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.audit_player_content }}
     name: Audit Player app content
