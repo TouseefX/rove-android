@@ -328,8 +328,27 @@ fn r15_look(doc: &Document, inst: &Instance) -> Option<rustudio_core::assets::R1
     Some(rustudio_core::assets::R15Look { cell_colors, shirt_color: cloth("Shirt"), pants_color: cloth("Pants") })
 }
 
-fn material_variant(doc: &Document, part: Ref, material: u32) -> Option<(String, f32)> {
-    let v = material_variant_ref(doc, part, material)?;
+// Lives only for one immutable scene pass: no service, override or variant
+// lookup survives a document edit or a switch to another document.
+#[derive(Default)]
+struct MaterialSyncCtx {
+    use_2022: Option<bool>,
+    service: Option<Option<Ref>>,
+    variants: rustc_hash::FxHashMap<(u32, String), Option<Ref>>,
+}
+
+impl MaterialSyncCtx {
+    fn use_2022(&mut self, doc: &Document) -> bool {
+        *self.use_2022.get_or_insert_with(|| use_2022_materials(doc))
+    }
+
+    fn service(&mut self, doc: &Document) -> Option<Ref> {
+        *self.service.get_or_insert_with(|| doc.find_child(doc.dom.root_ref(), "MaterialService"))
+    }
+}
+
+fn material_variant(doc: &Document, ctx: &mut MaterialSyncCtx, part: Ref, material: u32) -> Option<(String, f32)> {
+    let v = material_variant_ref(doc, ctx, part, material)?;
     let map = content_string(doc.prop(v, "ColorMap"))
         .or_else(|| content_string(doc.prop(v, "ColorMapContent")))?;
     Some((map, variant_studs(doc, v)))
@@ -341,8 +360,8 @@ fn variant_studs(doc: &Document, v: Ref) -> f32 {
 
 /// The part's MaterialVariant as a material pack (its four maps), registered
 /// with matpack like terrain variants, and its StudsPerTile.
-fn material_variant_pack(doc: &Document, part: Ref, material: u32) -> Option<(u64, f32)> {
-    let v = material_variant_ref(doc, part, material)?;
+fn material_variant_pack(doc: &Document, ctx: &mut MaterialSyncCtx, part: Ref, material: u32) -> Option<(u64, f32)> {
+    let v = material_variant_ref(doc, ctx, part, material)?;
     let id = |key: &str| {
         let uri = content_string(doc.prop(v, key))
             .or_else(|| content_string(doc.prop(v, &format!("{key}Content"))))?;
@@ -359,8 +378,8 @@ fn material_variant_pack(doc: &Document, part: Ref, material: u32) -> Option<(u6
     Some((rustudio_core::texture_pack::register_terrain_variant(pack), variant_studs(doc, v)))
 }
 
-fn material_variant_ref(doc: &Document, part: Ref, material: u32) -> Option<Ref> {
-    let ms = doc.find_child(doc.dom.root_ref(), "MaterialService")?;
+fn material_variant_ref(doc: &Document, ctx: &mut MaterialSyncCtx, part: Ref, material: u32) -> Option<Ref> {
+    let ms = ctx.service(doc)?;
     let mat_name = rustudio_core::doc::enum_item_name("Material", material)?;
     let name = match doc.prop(part, "MaterialVariant") {
         Some(Variant::String(s)) if !s.is_empty() => s,
@@ -369,16 +388,18 @@ fn material_variant_ref(doc: &Document, part: Ref, material: u32) -> Option<Ref>
             _ => return None,
         },
     };
-    let v = doc
-        .dom
-        .descendants_of(ms)
-        .find(|i| {
-            i.class == "MaterialVariant"
-                && i.name == name
-                && enum_u32(doc.prop(i.referent(), "BaseMaterial")).unwrap_or(256) == material
-        })?
-        .referent();
-    Some(v)
+    let key = (material, name);
+    if let Some(found) = ctx.variants.get(&key) {
+        return *found;
+    }
+    // Preserve the first matching descendant, including when names repeat.
+    let found = doc.dom.descendants_of(ms).find(|i| {
+        i.class == "MaterialVariant"
+            && i.name == key.1
+            && enum_u32(doc.prop(i.referent(), "BaseMaterial")).unwrap_or(256) == material
+    }).map(|i| i.referent());
+    ctx.variants.insert(key, found);
+    found
 }
 
 /// What changed in the scene since the viewport last asked.
@@ -537,6 +558,7 @@ impl Scene {
                 self.changes.removed.push(r);
             }
         }
+        let mut material_ctx = MaterialSyncCtx::default();
         for vf in added {
             // GUI roots come from the previous frame. A frame may already
             // have been deleted or moved out of this document.
@@ -545,7 +567,7 @@ impl Scene {
             }
             let refs: Vec<Ref> = doc.dom.descendants_of(vf).map(|i| i.referent()).collect();
             for r in refs {
-                self.add(doc, r);
+                self.add(doc, r, &mut material_ctx);
             }
         }
     }
@@ -577,14 +599,14 @@ impl Scene {
     }
 
     /// Reads part `r` in if it belongs here (rebuild / new frame).
-    fn add(&mut self, doc: &Document, r: Ref) {
+    fn add(&mut self, doc: &Document, r: Ref, ctx: &mut MaterialSyncCtx) {
         let Some(inst) = doc.dom.get_by_ref(r) else { return };
         if !self.is_part_class(inst.class) {
             return;
         }
         let root = Self::root(doc);
         let Some(layer) = self.membership(doc, root, r) else { return };
-        if let Some(mut p) = part_draw(doc, inst) {
+        if let Some(mut p) = part_draw_with_ctx(doc, inst, ctx) {
             p.layer = layer;
             self.insert(p);
             self.changes.changed.push(r);
@@ -639,10 +661,11 @@ impl Scene {
             Some(v) => v.iter().copied().filter(|r| doc.exists(*r)).collect(),
             None => Self::root(doc).into_iter().collect(),
         };
+        let mut material_ctx = MaterialSyncCtx::default();
         for root in roots {
             let refs: Vec<Ref> = doc.dom.descendants_of(root).map(|i| i.referent()).collect();
             for r in refs {
-                self.add(doc, r);
+                self.add(doc, r, &mut material_ctx);
             }
         }
         // (a rebuild hands over everything as `full`)
@@ -795,6 +818,7 @@ impl Scene {
                 }
             }
         }
+        let mut material_ctx = MaterialSyncCtx::default();
         let _draws_scope = rustudio_core::bench::scope("ss_part_draw");
         rustudio_core::bench::add("ss_full_count", 0.0, full.len() as u64);
         for r in full.iter().copied() {
@@ -803,7 +827,7 @@ impl Scene {
                 .get_by_ref(r)
                 .filter(|i| self.is_part_class(i.class))
                 .and_then(|_| self.membership(doc, root, r));
-            let p = layer.and_then(|l| part_draw(doc, doc.dom.get_by_ref(r)?).map(|mut p| {
+            let p = layer.and_then(|l| part_draw_with_ctx(doc, doc.dom.get_by_ref(r)?, &mut material_ctx).map(|mut p| {
                 p.layer = l;
                 p
             }));
@@ -825,7 +849,7 @@ impl Scene {
             }
             // (still a part under the root: a removal comes as a Tree mark)
             let layer = self.get(r).and_then(|p| p.layer);
-            let p = doc.dom.get_by_ref(r).and_then(|inst| part_draw(doc, inst)).map(|mut p| {
+            let p = doc.dom.get_by_ref(r).and_then(|inst| part_draw_with_ctx(doc, inst, &mut material_ctx)).map(|mut p| {
                 p.layer = layer;
                 p
             });
@@ -947,6 +971,10 @@ fn surfaces_of(doc: &Document, r: Ref) -> u32 {
 }
 
 pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
+    part_draw_with_ctx(doc, inst, &mut MaterialSyncCtx::default())
+}
+
+fn part_draw_with_ctx(doc: &Document, inst: &Instance, ctx: &mut MaterialSyncCtx) -> Option<ScenePart> {
     let r = inst.referent();
     let xf = xform_of(doc, r)?;
     let size = vec3_of(doc.prop(r, "Size")).unwrap_or(Vec3::new(4.0, 1.0, 2.0));
@@ -1012,7 +1040,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
     let albedo = if has_active_sa {
         [1.0; 3]
     } else {
-        crate::matpack::fallback_albedo(material_id, use_2022_materials(doc))
+        crate::matpack::fallback_albedo(material_id, ctx.use_2022(doc))
     };
     let material = if has_active_sa {
         0.0
@@ -1057,7 +1085,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
     let variant = if variant_obscured {
         None
     } else {
-        material_variant(doc, r, material_id)
+        material_variant(doc, ctx, r, material_id)
     };
     let has_variant = variant.is_some();
     if let Some((map, studs)) = variant {
@@ -1395,7 +1423,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
         // `variant` already performed this lookup for an unobscured part.
         // An active SurfaceAppearance/texture suppresses the visible variant,
         // but does not change the independent legacy-surface rule.
-        && !(if variant_obscured { material_variant(doc, r, material_id).is_some() } else { has_variant })
+        && !(if variant_obscured { material_variant(doc, ctx, r, material_id).is_some() } else { has_variant })
         && !placeholder
         && mesh_asset.is_none()
         && draw_size == size
@@ -1420,7 +1448,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
         r15_look,
         locked,
         variant: has_variant,
-        variant_pack: if has_variant { material_variant_pack(doc, r, material_id) } else { None },
+        variant_pack: if has_variant { material_variant_pack(doc, ctx, r, material_id) } else { None },
         decal_size: if head_mesh || legacy_shape { draw_size } else { size },
         decal_offset: if legacy_shape { draw_offset } else { Vec3::ZERO },
         // A skinned MeshPart redraws when a Bone or its FaceControls changes (skin.rs).
@@ -1732,6 +1760,94 @@ mod tests {
         let textured = draw(&doc);
         assert!(!textured.variant, "SurfaceAppearance overrides the visible variant");
         assert_eq!(textured.draw.surfaces, 0, "the hidden variant still suppresses legacy surfaces");
+    }
+
+    #[test]
+    fn material_sync_cache_matches_uncached_lookup_and_expires_between_passes() {
+        use rbx_dom_weak::types::{ContentId, Enum};
+        use rbx_dom_weak::ustr;
+        fn uncached(doc: &Document, part: Ref, material: u32) -> Option<Ref> {
+            let ms = doc.find_child(doc.dom.root_ref(), "MaterialService")?;
+            let mat_name = rustudio_core::doc::enum_item_name("Material", material)?;
+            let name = match doc.prop(part, "MaterialVariant") {
+                Some(Variant::String(s)) if !s.is_empty() => s,
+                _ => match doc.prop(ms, &format!("{mat_name}Name")) {
+                    Some(Variant::String(s)) if !s.is_empty() => s,
+                    _ => return None,
+                },
+            };
+            doc.dom.descendants_of(ms).find(|i| i.class == "MaterialVariant"
+                && i.name == name
+                && enum_u32(doc.prop(i.referent(), "BaseMaterial")).unwrap_or(256) == material)
+                .map(|i| i.referent())
+        }
+        let mut doc = Document::new_place();
+        let ms = doc.find_child(doc.dom.root_ref(), "MaterialService").unwrap();
+        let ws = doc.workspace().unwrap();
+        for n in 0..64 {
+            doc.dom.insert(ms, InstanceBuilder::new("MaterialVariant")
+                .with_name(format!("Other{n}"))
+                .with_property("BaseMaterial", Enum::from_u32(256)));
+        }
+        let first = doc.dom.insert(ms, InstanceBuilder::new("MaterialVariant")
+            .with_name("Shared")
+            .with_property("BaseMaterial", Enum::from_u32(256))
+            .with_property("ColorMap", ContentId::from("rbxassetid://123")));
+        doc.dom.insert(ms, InstanceBuilder::new("MaterialVariant")
+            .with_name("Shared")
+            .with_property("BaseMaterial", Enum::from_u32(256))
+            .with_property("ColorMap", ContentId::from("rbxassetid://456")));
+        doc.set_prop_live(ms, ustr("PlasticName"), Variant::String("Shared".into()));
+        let explicit = doc.dom.insert(ws, InstanceBuilder::new("Part")
+            .with_property("MaterialVariant", "Shared".to_string()));
+        let default = doc.dom.insert(ws, InstanceBuilder::new("Part"));
+        let missing = doc.dom.insert(ws, InstanceBuilder::new("Part")
+            .with_property("MaterialVariant", "Missing".to_string()));
+        let mut ctx = MaterialSyncCtx::default();
+        for part in [explicit, default, missing, explicit, default, missing] {
+            for material in [256, 272, u32::MAX] {
+                assert_eq!(material_variant_ref(&doc, &mut ctx, part, material), uncached(&doc, part, material));
+            }
+        }
+        assert_eq!(material_variant_ref(&doc, &mut ctx, explicit, 256), Some(first));
+        let cached = part_draw_with_ctx(&doc, doc.dom.get_by_ref(default).unwrap(), &mut ctx).unwrap();
+        let standalone = part_draw(&doc, doc.dom.get_by_ref(default).unwrap()).unwrap();
+        assert_eq!(cached.draw.color, standalone.draw.color);
+        assert_eq!(cached.draw.surfaces, standalone.draw.surfaces);
+        assert_eq!(cached.variant, standalone.variant);
+        assert_eq!(cached.variant_pack, standalone.variant_pack);
+        assert_eq!(cached.decals.len(), standalone.decals.len());
+        assert_eq!(ctx.use_2022(&doc), use_2022_materials(&doc));
+
+        // Synthetic lookup comparison, not a device/frame-time prediction.
+        // Check the same results, but never assert a machine-specific speedup.
+        let start = std::time::Instant::now();
+        let baseline: Vec<_> = (0..2000).map(|i| {
+            std::hint::black_box(uncached(&doc, [explicit, default, missing][i % 3], 256))
+        }).collect();
+        let baseline_time = start.elapsed();
+        let mut bench_ctx = MaterialSyncCtx::default();
+        let start = std::time::Instant::now();
+        let candidate: Vec<_> = (0..2000).map(|i| {
+            std::hint::black_box(material_variant_ref(&doc, &mut bench_ctx, [explicit, default, missing][i % 3], 256))
+        }).collect();
+        let candidate_time = start.elapsed();
+        assert_eq!(candidate, baseline);
+        eprintln!("material lookup synthetic (2000 calls, 64 other variants): uncached={baseline_time:?}, per-pass={candidate_time:?}");
+
+        // A new pass observes changed overrides and settings, including a
+        // previously cached miss; no cache is retained across document edits.
+        doc.dom.insert(ms, InstanceBuilder::new("MaterialVariant")
+            .with_name("Missing")
+            .with_property("BaseMaterial", Enum::from_u32(256)));
+        doc.set_prop_live(ms, ustr("PlasticName"), Variant::String("Missing".into()));
+        doc.set_prop_live(ms, ustr("Use2022Materials"), Variant::Bool(true));
+        let mut next = MaterialSyncCtx::default();
+        for part in [explicit, default, missing] {
+            assert_eq!(material_variant_ref(&doc, &mut next, part, 256), uncached(&doc, part, 256));
+        }
+        assert_ne!(material_variant_ref(&doc, &mut next, default, 256), Some(first));
+        assert!(next.use_2022(&doc));
     }
 
     #[test]

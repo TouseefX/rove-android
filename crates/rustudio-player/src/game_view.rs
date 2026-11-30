@@ -621,19 +621,11 @@ impl Game {
             return;
         }
         self.draws_asset_gen = self.asset_gen;
-        let doc_dir = self
-            .doc
-            .path
-            .as_ref()
-            .and_then(|p| p.parent())
-            .map(|p| p.to_path_buf());
         let Game { scene, assets, render_state, renderer, meshes, textures, clothing_meshes, draw_cache, .. } = self;
         let (Some(renderer), Some(rs)) = (renderer.as_mut(), render_state.as_ref()) else {
             return;
         };
         let (device, queue) = (rs.device.clone(), rs.queue.clone());
-        let dir = doc_dir.as_deref();
-        let use2022 = scene::use_2022_materials(&self.doc);
         if changes.full {
             if layered {
                 renderer.clear_layered_items();
@@ -744,6 +736,13 @@ impl Game {
         todo.extend(drawers);
         let mut seen = std::collections::HashSet::new();
         todo.retain(|r| seen.insert(*r));
+        // These are used only while resolving draws, not by moves, removals
+        // or in-place restyles. Keep the rest of the sync (stats, messages,
+        // lighting and removals) intact even when there is no work in todo.
+        let doc_dir = (!todo.is_empty()).then(|| self.doc.path.as_ref()
+            .and_then(|p| p.parent()).map(|p| p.to_path_buf())).flatten();
+        let dir = doc_dir.as_deref();
+        let use2022 = !todo.is_empty() && scene::use_2022_materials(&self.doc);
         let mut refresh_skin_deps: Vec<Ref> = Vec::new();
         for r in todo {
             let Some(sp) = scene.get(r) else { continue };
