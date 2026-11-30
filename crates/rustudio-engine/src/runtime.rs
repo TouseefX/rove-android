@@ -11458,6 +11458,56 @@ mod legacy_tests {
         assert!(!out.iter().any(|(l, _)| *l == Level::Error), "{out:?}");
     }
 
+    #[test]
+    fn gui_tool_tracking_observes_reparent_and_character_replacement() {
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let player = d.dom.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+        d.dom.get_by_ref_mut(players).unwrap().properties.insert(ustr("LocalPlayer"), Variant::Ref(player));
+        let pg = d.dom.insert(player, InstanceBuilder::new("PlayerGui"));
+        let script = d.dom.insert(pg, InstanceBuilder::new("LocalScript").with_property("Source", r#"
+            local p = game:GetService("Players").LocalPlayer
+            local cas = game:GetService("ContextActionService")
+            local seen = {}
+            cas.LocalToolEquipped:Connect(function(t) table.insert(seen, "+" .. t.Name) end)
+            cas.LocalToolUnequipped:Connect(function(t) table.insert(seen, "-" .. t.Name) end)
+            local a = Instance.new("Model", workspace)
+            local b = Instance.new("Model", workspace)
+            local tool = Instance.new("Tool")
+            tool.Name = "First"
+            tool.TextureId = "rbxassetid://42"
+            tool.Parent = a
+            p.Character = a
+            task.wait(0.1)
+            assert(cas:GetCurrentLocalToolIcon() == "rbxassetid://42")
+            tool.Parent = nil
+            task.wait(0.1)
+            tool.Parent = b
+            p.Character = b
+            task.wait(0.1)
+            tool.Parent = nil
+            local second = Instance.new("Tool")
+            second.Name = "Second"
+            second.Parent = b
+            task.wait(0.1)
+            assert(table.concat(seen, ",") == "+First,-First,+First,-First,+Second", table.concat(seen, ","))
+            second:Destroy()
+            task.wait(0.1)
+            assert(cas:GetCurrentLocalToolIcon() == "")
+            print("tool tracking complete")
+        "#.to_string()));
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.run_script(script);
+        for _ in 0..60 { rt.step(1.0 / 60.0); }
+        let out = rt.leave().output;
+        assert!(out.iter().any(|(_, text)| text.starts_with("tool tracking complete")), "{out:?}");
+        assert!(!out.iter().any(|(level, _)| *level == Level::Error), "{out:?}");
+    }
+
     /// Without the CoreScripts, this build's own touch buttons
     /// (domains/context_action_touch.luau, started by gui_input.luau) stand
     /// in for ContextActionTouch on a touch screen:

@@ -3814,6 +3814,12 @@ impl Game {
     }
 
     fn spawn_character(&mut self) {
+        // The remote server alone creates a joined player's character. A
+        // local spawn would replace its replicated Character with a second,
+        // client-only rig and steal the camera and controls.
+        if self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client) {
+            return;
+        }
         let Some(player) = self.play.as_ref().map(|p| p.player).filter(|p| p.is_some()) else {
             self.warn("No character: the play session has no Player (Run has none; Play makes one)");
             return;
@@ -4637,6 +4643,20 @@ impl Game {
     /// Death: joints break (BreakJointsOnDeath), the parts fall loose, and
     /// the character respawns after Players.RespawnTime.
     fn kill_character(&mut self) {
+        if self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client) {
+            // Death and respawn belong to the remote server. Stop driving the
+            // dead rig but do not schedule a local replacement, break its
+            // replicated joints, or rewrite its collision properties here.
+            if let Some(s) = self.play.as_mut() {
+                s.respawn_at = None;
+                if let Some(ch) = s.character.as_mut() {
+                    ch.dead = true;
+                    ch.state = State::Dead;
+                    s.physics.remove_humanoid(ch.model);
+                }
+            }
+            return;
+        }
         let auto = self.character_auto_loads();
         let (model, parts) = {
             let Some(s) = self.play.as_mut() else { return };
@@ -4795,6 +4815,11 @@ impl Game {
     }
 
     fn respawn(&mut self) {
+        if self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client) {
+            // Also guard against an already queued or stale solo respawn.
+            if let Some(s) = self.play.as_mut() { s.respawn_at = None; }
+            return;
+        }
         if let Some(old) = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model) {
             self.fire_character_removing(old);
         }
@@ -7475,6 +7500,21 @@ mod client_start_order_tests {
     }
 
     #[test]
+    fn solo_death_still_schedules_and_creates_a_replacement() {
+        let mut game = Game::new(None);
+        game.play_shows_client = false;
+        game.start_play(RunMode::Play, &mut (), false, None);
+        tick(&mut game, 6);
+        let first = game.play.as_ref().unwrap().character.as_ref().unwrap().model;
+        game.kill_character();
+        assert!(game.play.as_ref().unwrap().respawn_at.is_some());
+        game.respawn();
+        let replacement = game.play.as_ref().unwrap().character.as_ref().unwrap().model;
+        assert_ne!(first, replacement);
+        assert!(!game.play.as_ref().unwrap().character.as_ref().unwrap().dead);
+    }
+
+    #[test]
     fn death_after_character_model_was_removed_does_not_traverse_a_stale_ref() {
         let mut game = Game::new(None);
         game.play_shows_client = false;
@@ -8616,6 +8656,11 @@ mod character_set_tests {
         game.bind_live_character();
         assert_eq!(game.play.as_ref().unwrap().character.as_ref().unwrap().model, first);
         assert_eq!(game.doc.prop(cam, "CameraSubject"), Some(Variant::Ref(hum)));
+        let motor = game.doc.dom.insert(first, InstanceBuilder::new("Motor6D"));
+        game.kill_character();
+        assert!(game.play.as_ref().unwrap().character.as_ref().unwrap().dead);
+        assert!(game.play.as_ref().unwrap().respawn_at.is_none(), "a live death must not schedule a local spawn");
+        assert_eq!(game.doc.dom.get_by_ref(motor).unwrap().parent(), first, "the server owns replicated joints");
         game.doc.set_prop_live(player, ustr("Character"), Variant::Ref(Ref::none()));
         game.bind_live_character();
         assert!(game.play.as_ref().unwrap().character.is_none(), "no old character during respawn");
@@ -8631,6 +8676,16 @@ mod character_set_tests {
         game.bind_live_character();
         assert_eq!(game.play.as_ref().unwrap().character.as_ref().unwrap().model, second);
         assert_eq!(game.doc.prop(cam, "CameraSubject"), Some(Variant::Ref(hum2)));
+        // Even a stale timer or a misrouted LoadCharacter must not replace the
+        // new server character with a client-only model.
+        game.play.as_mut().unwrap().respawn_at = Some(0.0);
+        tick(&mut game, 1);
+        game.respawn();
+        game.spawn_character();
+        assert!(game.play.as_ref().unwrap().respawn_at.is_none());
+        assert_eq!(game.doc.prop(player, "Character"), Some(Variant::Ref(second)));
+        assert_eq!(game.play.as_ref().unwrap().character.as_ref().unwrap().model, second);
+        assert!(game.doc.exists(second));
         game.with_live_client(|rt| rt.lua.load(r#"assert(#_G.added == 2 and #_G.removing == 1)"#).exec().unwrap()).unwrap();
     }
 

@@ -173,6 +173,8 @@ jobs:
         run: |
           set -o pipefail
           cargo test -p rustudio-player --lib --locked live_manual_character_replacement_delivers_lifecycle_before_humanoid -- --nocapture 2>&1 | tee out/character-replacement.log
+          cargo test -p rustudio-player --lib --locked solo_death_still_schedules_and_creates_a_replacement -- --nocapture 2>&1 | tee out/solo-respawn.log
+          cargo test -p rustudio-engine --lib --locked gui_tool_tracking_observes_reparent_and_character_replacement -- --nocapture 2>&1 | tee out/gui-tool-tracking.log
 
       - name: Character weld property changes and live sounds
         run: |

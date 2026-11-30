@@ -669,15 +669,20 @@ methods["ContextActionService.GetCurrentLocalToolIcon"] = function()
     if equipped_tool and equipped_tool.Parent then return equipped_tool.TextureId end
     return ""
 end
+local function tool_character(p) return p and p.Character end
+local function find_equipped_tool(char) return char and char:FindFirstChildOfClass("Tool") end
+local function change_equipped_tool(tool)
+    local cas = svc("ContextActionService")
+    if equipped_tool then fire(cas, "LocalToolUnequipped", equipped_tool) end
+    equipped_tool = tool
+    if tool then fire(cas, "LocalToolEquipped", tool) end
+end
 local function step_tools()
-    local p = local_player()
-    local char = p and p.Character
-    local tool = char and char:FindFirstChildOfClass("Tool")
+    local p = G.profile_step(21, local_player)
+    local char = G.profile_step(22, tool_character, p)
+    local tool = G.profile_step(23, find_equipped_tool, char)
     if tool ~= equipped_tool then
-        local cas = svc("ContextActionService")
-        if equipped_tool then fire(cas, "LocalToolUnequipped", equipped_tool) end
-        equipped_tool = tool
-        if tool then fire(cas, "LocalToolEquipped", tool) end
+        G.profile_step(24, change_equipped_tool, tool)
     end
 end
 

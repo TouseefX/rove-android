@@ -1013,10 +1013,14 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 18 => "input_drags",
                 19 => "input_adorns",
                 20 => "input_touch_buttons",
+                21 => "input_tools_player",
+                22 => "input_tools_character",
+                23 => "input_tools_find",
+                24 => "input_tools_events",
                 _ => return Err(rt_err("unknown GUI step phase")),
             };
             let _scope = rustudio_core::bench::scope(name);
-            step.call::<()>(args)
+            step.call::<MultiValue>(args)
         })?,
     )?;
     // Fast native style target walk under a StyleLink root: returns only

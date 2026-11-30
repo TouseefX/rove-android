@@ -37,6 +37,14 @@ GUI time. Additional instrumentation now covers roots, state, haptics, inspect,
 tracking, tools, page layouts, drags, adornments and touch-button startup. The
 capture is a new diagnostic baseline, not evidence of an improvement.
 
+The next MM2 capture identified `input_tools` as the dominant GUI scope at
+roughly 19–21 ms/frame in settled windows (for example, frame 58.7 ms,
+`play_tick` 44.2, `dstep_gui_input` 20.6 and `input_tools` 20.3). Another
+window showed 23.8 ms in `input_tools`. This encompasses the local-player,
+character and tool lookup and occasional equip events, not a demonstrated
+cause within them. New nested tool scopes split these operations; gather a new
+capture before choosing a targeted optimization. They add profiling overhead.
+
 ## Repeatable comparison
 
 Use the same release build configuration, device, graphics settings, game,
