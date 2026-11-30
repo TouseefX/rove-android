@@ -476,8 +476,9 @@ mod tests {
             assert(mesh.Name == "Mesh" and mesh.ClassName == "SpecialMesh")
         "#).exec().unwrap()).unwrap();
         let ws = game.doc.workspace().unwrap();
-        let ring = game.doc.find_child(ws, "LocalRing").unwrap();
-        let mesh = game.doc.find_child(ring, "Mesh").unwrap();
+        // `find_child` searches by class, not name.
+        let ring = game.doc.find_named(ws, "LocalRing").unwrap();
+        let mesh = game.doc.find_named(ring, "Mesh").unwrap();
         assert!(!game.doc.replicated_peer.contains_key(&ring));
         assert!(!game.doc.replicated_peer.contains_key(&mesh));
         let mut live = rustudio_live::live::Live::new();
@@ -491,7 +492,7 @@ mod tests {
         ]);
         crate::live_bridge::replay(&mut game, &changes);
         assert_ne!(live.referent("9:2"), Some(ring));
-        assert_eq!(game.doc.find_child(ring, "Mesh"), Some(mesh));
+        assert_eq!(game.doc.find_named(ring, "Mesh"), Some(mesh));
         game.with_live_client(|rt| rt.lua.load(r#"
             assert(workspace.LocalRing.Mesh.ClassName == "SpecialMesh")
             assert(workspace.ServerRenamed.ClassName == "Part")
