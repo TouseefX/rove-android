@@ -1024,12 +1024,11 @@ Settings > rustudio, and the MicroProfiler). What a phone gets from it:
      environment ticks (`physics_hurry_tail`) take 1–7 ms more, every
      gameplay step. That is the sustained part of the lag; on a phone
      the pool's threads also share the big cores with the render thread.
-     On Android the pool now defaults to **two threads**
+     On Android the pool defaults to **two threads**
      (`android::export_env` sets `RUSTUDIO_PHYSICS_THREADS=2` unless
-     `debug.rustudio.env` says otherwise): a phone has four fast cores at
-     most and the render, gameplay and UI threads are on them already;
-     with four workers one lands on a slow core and every fork-join tick
-     waits for it. Other knobs: `RUSTUDIO_PHYSICS_HURRY=0`,
+     `debug.rustudio.env` says otherwise). This does not bind workers to
+     fast cores: placement is up to Android, and the best count depends on
+     workload, contention and device. Other knobs: `RUSTUDIO_PHYSICS_HURRY=0`,
      `RUSTUDIO_PHYSICS_CATCHUP=0` (a hurried frame's environment ticks
      are lost, as Roblox's throttle loses them, instead of caught up
      between frames), `RUSTUDIO_SOLVER_SERIAL=1` (`mech.rs`
@@ -1137,8 +1136,27 @@ phone by default, "Frame time on a phone" above), `RUSTUDIO_PHYSICS_HURRY`,
   Android window for one that can't lock the cursor, so a game's
   LockCenter grab fell back to Confined and sent a cursor position every
   frame, which winit rejected with a warning logged each time.
-- The release APK is built with thin LTO (`CARGO_PROFILE_RELEASE_LTO` in
-  android.yml; the workspace profile is unchanged for desktops).
+- The normal release APK uses thin LTO and Cargo's default release
+  codegen-unit count (currently 16 with incremental compilation off).
+  `android.yml` leaves the desktop profile alone. To compare compiler
+  settings without changing the shipped default, manually dispatch Android
+  with `architecture=arm64`, `profile=release`, and
+  `release_optimization=standard`, `thin-cgu1`, or `fat-cgu1`. Experimental
+  artifacts include the option in their artifact name; the APK inside keeps
+  its usual name. For example:
+
+  ```sh
+  gh workflow run android.yml --ref YOUR_BRANCH -f architecture=arm64 -f release_optimization=fat-cgu1
+  ```
+
+  Keep the same commit, toolchain, drivers, settings and workload for an
+  A/B comparison, and test on the target phone over repeated, similarly
+  warmed sessions. One codegen unit and fat LTO can increase build time and
+  memory use; neither guarantees better frame times or identical machine code.
+  These Cargo profile settings affect Rust compilation, not bundled drivers
+  or C/C++ build flags. No device-specific `target-cpu` is enabled: a runner's
+  `native` CPU is not the phone's, and CPU-specific instructions could make
+  a general-purpose APK incompatible with other arm64 devices.
 
 What the port's own renderer had and upstream's hasn't yet, in case a
 device run asks for it back on top of `quality.rs`: a lower render scale

@@ -46,6 +46,18 @@ on:
         default: "release"
         type: choice
         options: [release, debug, both]
+      release_optimization:
+        description: "Release build experiment: standard (thin LTO/default codegen units), thin LTO/1 unit, or fat LTO/1 unit"
+        required: false
+        default: "standard"
+        type: choice
+        options: [standard, thin-cgu1, fat-cgu1]
+      architecture:
+        description: "Build both APK architectures, or just one for a device experiment"
+        required: false
+        default: "both"
+        type: choice
+        options: [both, arm64, x64]
       turnip:
         description: "Ship the Turnip (Mesa) Vulkan driver + libadrenotools in the arm64 APK (docs/ANDROID.md, Turnip driver)"
         required: false
@@ -111,7 +123,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [arm64, x64]
+        # Tags and normal builds always include both; a manual device
+        # experiment can avoid building the unrelated emulator APK.
+        arch: ${{ fromJSON(github.event.inputs.architecture == 'arm64' && '["arm64"]' || github.event.inputs.architecture == 'x64' && '["x64"]' || '["arm64", "x64"]') }}
         # Release only, for every push, pull request, tag and manual run
         # unless a manual run asks for debug explicitly
         # (github.event.inputs is empty outside workflow_dispatch). Debug
@@ -152,7 +166,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1-rust-all-crates
-          key: android-${{ matrix.arch }}-${{ matrix.profile }}
+          key: android-${{ matrix.arch }}-${{ matrix.profile }}-${{ matrix.profile == 'release' && github.event.inputs.release_optimization || 'standard' }}
           cache-on-failure: true
           cache-all-crates: true
           cache-workspace-crates: true
@@ -227,8 +241,21 @@ jobs:
           # are CPU-bound sooner than desktops; the workspace's own
           # release profile is left as it is for desktop builds).
           CARGO_PROFILE_RELEASE_LTO: thin
+          RELEASE_OPTIMIZATION: ${{ github.event.inputs.release_optimization || 'standard' }}
         run: |
           set -euo pipefail
+          if [ "${{ matrix.profile }}" = "release" ]; then
+            # Manual experiments only. Normal builds retain the established
+            # thin LTO/default-unit profile until device measurements justify
+            # changing it. These Cargo variables do not set C/C++ flags.
+            case "$RELEASE_OPTIMIZATION" in
+              standard) ;;
+              thin-cgu1) export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 ;;
+              fat-cgu1) export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 ;;
+              *) echo "Unknown release optimization: $RELEASE_OPTIMIZATION" >&2; exit 1 ;;
+            esac
+            echo "Release settings: LTO=$CARGO_PROFILE_RELEASE_LTO codegen-units=${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-cargo-default}; no workflow target-cpu override"
+          fi
           if [ "${{ matrix.profile }}" = "release" ] && [ -n "${SIGNING_PEM:-}" ]; then
             export X_PEM="$SIGNING_PEM"
             echo "Signing the release APK with the provided key"
@@ -300,7 +327,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: rustudio-${{ matrix.arch }}-${{ matrix.profile }}.apk
+          name: rustudio-${{ matrix.arch }}-${{ matrix.profile }}${{ matrix.profile == 'release' && github.event.inputs.release_optimization && github.event.inputs.release_optimization != 'standard' && format('-{0}', github.event.inputs.release_optimization) || '' }}.apk
           path: dist/rustudio-${{ matrix.arch }}-${{ matrix.profile }}.apk
           if-no-files-found: error
           retention-days: 14
