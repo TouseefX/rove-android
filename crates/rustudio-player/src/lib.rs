@@ -8,6 +8,7 @@ pub mod game;
 pub mod game_view;
 pub mod keys;
 pub mod luau_eval;
+mod live_remote_presentation;
 pub mod offscreen;
 pub mod play;
 pub mod play_teleport;

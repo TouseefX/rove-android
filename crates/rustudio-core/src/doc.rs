@@ -134,9 +134,11 @@ pub enum Reader {
     Modal = 25,
     /// A joined player's character rig, including late joint endpoints.
     LiveCharacterRig = 26,
+    /// Humanoid index for joined-client render-only remote smoothing.
+    LiveRemotePresentation = 27,
 }
 
-const JOURNAL_READERS: usize = Reader::LiveCharacterRig as usize + 1;
+const JOURNAL_READERS: usize = Reader::LiveRemotePresentation as usize + 1;
 
 /// What a reader gets back: everything changed (rebuild), or the new marks.
 pub enum Marks {

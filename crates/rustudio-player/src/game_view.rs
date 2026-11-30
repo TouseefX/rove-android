@@ -3714,7 +3714,12 @@ impl Game {
             self.vf_scene.sync(&mut self.doc);
         }
         let painter = ui.painter_at(rect);
+        // Restore the previous visual offsets before the incremental draw sync:
+        // the scene and DataModel always keep the authoritative transforms.
+        self.restore_remote_presentation();
         self.sync_view_draws(&ctx);
+        let presentation_dt = self.fixed_dt.unwrap_or_else(|| ctx.input(|i| i.stable_dt));
+        self.apply_remote_presentation(presentation_dt);
         self.draw_world(&ctx, &painter, rect, Vec::new(), &[], started);
         let gui_took = self.draw_view_gui(&ctx, &painter, rect, &resp, true, &[]);
         self.render_viewport_frames(&Default::default());

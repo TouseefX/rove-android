@@ -1,0 +1,194 @@
+//! Render-only smoothing for replicated character positions. This does not
+//! drive Humanoids, run NPC navigation, write the DataModel or send physics.
+//! Facing and the pose of each part remain the received/animated ones.
+use std::collections::{HashMap, HashSet};
+use glam::Vec3;
+use rbx_dom_weak::types::{Ref, Variant};
+use rustudio_core::doc::{ClassIndex, Document, Reader};
+
+// A short critically damped correction, inspired by the controllable steering
+// in LBG's MathUtils/NavPort rather than using Humanoid:MoveTo. These are
+// presentation parameters, not Roblox movement or a claim about native code.
+const RESPONSE: f32 = 22.0;
+const TELEPORT_DISTANCE: f32 = 12.0;
+const MAX_VISUAL_LAG: f32 = 3.0;
+
+#[derive(Clone, Copy)]
+struct Motion { root: Ref, pos: Vec3, velocity: Vec3 }
+
+impl Motion {
+    fn new(root: Ref, pos: Vec3) -> Self { Self { root, pos, velocity: Vec3::ZERO } }
+
+    fn step(&mut self, target: Vec3, dt: f32) -> Vec3 {
+        if !target.is_finite() || !self.pos.is_finite() || !self.velocity.is_finite() {
+            self.pos = if target.is_finite() { target } else { Vec3::ZERO };
+            self.velocity = Vec3::ZERO;
+            return self.pos;
+        }
+        if !dt.is_finite() || dt > 0.25 || (target - self.pos).length() > TELEPORT_DISTANCE {
+            self.pos = target;
+            self.velocity = Vec3::ZERO;
+            return target;
+        }
+        let dt = dt.clamp(0.0, 0.1);
+        let error = self.pos - target;
+        let t = (self.velocity + error * RESPONSE) * dt;
+        let decay = (-RESPONSE * dt).exp();
+        self.pos = target + (error + t) * decay;
+        self.velocity = (self.velocity - t * RESPONSE) * decay;
+        let lag = self.pos - target;
+        if lag.length_squared() > MAX_VISUAL_LAG * MAX_VISUAL_LAG {
+            self.pos = target + lag.normalize() * MAX_VISUAL_LAG;
+            self.velocity = Vec3::ZERO;
+        }
+        if (self.pos - target).length_squared() < 1e-6 && self.velocity.length_squared() < 1e-4 {
+            self.pos = target;
+            self.velocity = Vec3::ZERO;
+        }
+        self.pos
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RemotePresentation {
+    index: Option<ClassIndex>,
+    doc_id: u64,
+    motions: HashMap<Ref, Motion>,
+    /// Draws offset last frame; restore their authoritative scene transforms
+    /// before the incremental renderer sync (also handles removal/ownership).
+    pub(crate) offset_parts: Vec<Ref>,
+}
+
+impl RemotePresentation {
+    pub(crate) fn clear(&mut self) {
+        self.index = None;
+        self.doc_id = 0;
+        self.motions.clear();
+    }
+
+    /// Return per-part offsets. Rotations are deliberately not interpolated:
+    /// a backwards turn in a received pose is shown immediately. Local or
+    /// client-owned bodies and anchored roots are never presentation-driven.
+    pub(crate) fn offsets(&mut self, doc: &mut Document, local: Option<Ref>, dt: f32) -> Vec<(Ref, Vec3)> {
+        if self.doc_id != doc.id {
+            self.clear();
+            self.doc_id = doc.id;
+        }
+        let index = self.index.get_or_insert_with(|| ClassIndex::new(Reader::LiveRemotePresentation));
+        index.update(doc, |class| class == "Humanoid");
+        let humanoids = index.list().to_vec();
+        let Some(ws) = doc.workspace() else { self.motions.clear(); return Vec::new() };
+        let Some(owner) = doc.owner() else { self.motions.clear(); return Vec::new() };
+        let mut alive = HashSet::new();
+        let mut offsets = Vec::new();
+        for h in humanoids {
+            let Some(instance) = doc.dom.get_by_ref(h) else { continue };
+            let model = instance.parent();
+            if alive.contains(&model) || Some(model) == local || !doc.is_ancestor(ws, model) || !doc.class_of(model).is_some_and(|c| c == "Model") { continue; }
+            let Some(root) = doc.find_named(model, "HumanoidRootPart") else { continue };
+            if !doc.replicated_peer.contains_key(&root) || owner.owns(doc, root, root)
+                || matches!(doc.prop(root, "Anchored"), Some(Variant::Bool(true))) { continue; }
+            // Do not start at an implied/default origin while a root is still streaming.
+            let Some(Variant::CFrame(frame)) = doc.dom.get_by_ref(root).and_then(|i| i.properties.get(&rbx_dom_weak::ustr("CFrame"))) else { continue };
+            let target = rustudio_core::math::Xform::from_cframe(frame).pos;
+            if !target.is_finite() { continue; }
+            let motion = self.motions.entry(model).or_insert_with(|| Motion::new(root, target));
+            if motion.root != root { *motion = Motion::new(root, target); }
+            let delta = motion.step(target, dt) - target;
+            alive.insert(model);
+            if delta.length_squared() < 1e-8 { continue; }
+            // Move each visible rig part by the same offset; preserve its own
+            // replicated/animated rotation and all relative weld offsets.
+            for part in doc.dom.descendants_of(model) {
+                let r = part.referent();
+                if rustudio_core::doc::is_a(part.class.as_str(), "BasePart")
+                    && !matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true))) {
+                    offsets.push((r, delta));
+                }
+            }
+        }
+        self.motions.retain(|model, _| alive.contains(model));
+        offsets
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn remote_response_is_bounded_converges_and_snaps_teleports() {
+        let mut m = Motion::new(Ref::none(), Vec3::ZERO);
+        let target = Vec3::new(2.0, 0.0, 0.0);
+        let first = m.step(target, 1.0 / 60.0);
+        assert!(first.x > 0.0 && first.x < target.x);
+        for _ in 0..120 { m.step(target, 1.0 / 60.0); }
+        assert!(m.pos.abs_diff_eq(target, 0.001));
+        let teleport = Vec3::new(100.0, 2.0, 0.0);
+        assert_eq!(m.step(teleport, 1.0 / 60.0), teleport);
+        assert_eq!(m.step(Vec3::ZERO, 0.5), Vec3::ZERO, "resume snaps instead of replaying stale movement");
+    }
+
+    #[test]
+    fn remote_offsets_preserve_document_facing_and_never_move_owned_characters() {
+        use rbx_dom_weak::{ustr, InstanceBuilder};
+        use glam::Mat3;
+        use rustudio_core::math::Xform;
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let root = d.dom.insert(model, InstanceBuilder::new("Part").with_name("HumanoidRootPart"));
+        let limb = d.dom.insert(model, InstanceBuilder::new("Part").with_name("Limb"));
+        d.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        d.replicated_peer.insert(root, 1);
+        d.self_peer = Some(42);
+        d.set_prop_live(root, ustr("NetworkOwnerV3"), Variant::Int64(1));
+        let pose = |x: f32, rot: Mat3| Variant::CFrame(Xform { pos: Vec3::new(x, 0.0, 0.0), rot }.to_cframe());
+        d.set_prop_live(root, ustr("CFrame"), pose(0.0, Mat3::IDENTITY));
+        let mut p = RemotePresentation::default();
+        assert!(p.offsets(&mut d, None, 1.0 / 60.0).is_empty());
+        let backwards = pose(2.0, Mat3::from_rotation_y(std::f32::consts::PI));
+        d.set_prop_live(root, ustr("CFrame"), backwards.clone());
+        let offsets = p.offsets(&mut d, None, 1.0 / 60.0);
+        let a = offsets.iter().find(|(r, _)| *r == root).unwrap().1;
+        let b = offsets.iter().find(|(r, _)| *r == limb).unwrap().1;
+        assert_eq!(a, b, "all rig parts keep their relative pose");
+        assert!(a.x < 0.0 && a.x > -2.0);
+        assert_eq!(d.prop(root, "CFrame"), Some(backwards), "position and instant turn stay authoritative");
+        d.set_prop_live(root, ustr("NetworkOwnerV3"), Variant::Int64(42));
+        assert!(p.offsets(&mut d, None, 1.0 / 60.0).is_empty(), "locally owned rigs are excluded");
+        d.set_prop_live(root, ustr("NetworkOwnerV3"), Variant::Int64(1));
+        assert!(p.offsets(&mut d, Some(model), 1.0 / 60.0).is_empty(), "the local character is excluded even before ownership arrives");
+    }
+}
+
+impl crate::game::Game {
+    pub(crate) fn restore_remote_presentation(&mut self) {
+        let parts = std::mem::take(&mut self.remote_presentation.offset_parts);
+        let Some(renderer) = self.renderer.as_mut() else { return };
+        for r in parts {
+            let (Some(sp), Some(old)) = (self.scene.get(r), self.draw_cache.xf.get(&r).copied()) else { continue };
+            if renderer.move_item(r, old, sp.xf) {
+                self.draw_cache.xf.insert(r, sp.xf);
+            }
+        }
+    }
+
+    pub(crate) fn apply_remote_presentation(&mut self, dt: f32) {
+        let Some(session) = self.play.as_ref().filter(|s| s.mode == rustudio_engine::runtime::RunMode::Client) else {
+            self.remote_presentation.clear();
+            return;
+        };
+        if self.renderer.is_none() { return; }
+        let local = session.character.as_ref().map(|c| c.model);
+        let offsets = self.remote_presentation.offsets(&mut self.doc, local, dt);
+        let renderer = self.renderer.as_mut().expect("renderer checked above");
+        for (r, delta) in offsets {
+            let (Some(sp), Some(old)) = (self.scene.get(r), self.draw_cache.xf.get(&r).copied()) else { continue };
+            let desired = rustudio_core::math::Xform { pos: sp.xf.pos + delta, rot: sp.xf.rot };
+            if renderer.move_item(r, old, desired) {
+                self.draw_cache.xf.insert(r, desired);
+                self.remote_presentation.offset_parts.push(r);
+            }
+        }
+    }
+}
