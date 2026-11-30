@@ -1013,7 +1013,11 @@ impl PacketParser<'_> {
         }
         let zstd_mode = expanded_list0.is_some();
         for list in 0..lists {
-            let compressed = lists == 2 && expanded_list0.is_none();
+            // In the two-list wire format only list 0 uses compressed
+            // ContentId values; list 1 uses the ordinary length-prefixed
+            // form. Treating both as compressed consumes part of a URL as a
+            // prefix marker and misaligns every following create/item.
+            let compressed = lists == 2 && list == 0 && expanded_list0.is_none();
             if zstd_mode && list == 1 {
                 // Zstd variant: the frame holds ALL instance properties;
                 // no plain second list follows.
@@ -4425,10 +4429,12 @@ mod tests {
             );
         }
 
-        // Type 6 (ProtectedString cached = 16-byte hash + ContextTrail) & Type 8 (ContentId) in NewObjectItem list 0 & list 1!
+        // Exercise both create lists: ContentId is prefix-compressed in
+        // list 0 and length-prefixed in list 1. The marker after the create
+        // checks the parser did not mistake a URL byte for the next item.
         let mut create_schema = schema(false);
         create_schema.strings = vec!["".into(), "rbxassetid://".into()];
-        create_schema.classes[0].properties = vec![0, 1];
+        create_schema.classes[0].properties = vec![0, 1, 2];
         create_schema.properties = vec![
             PropertyDesc {
                 id: 0,
@@ -4446,8 +4452,16 @@ mod tests {
                 enum_id: None,
                 lr_type: None,
             },
+            PropertyDesc {
+                id: 2,
+                class: 0,
+                name: "TextureId".into(),
+                type_id: 8,
+                enum_id: None,
+                lr_type: None,
+            },
         ];
-        create_schema.parent_property_id = 2;
+        create_schema.parent_property_id = 3;
         let protected_raw = b"protected source bytes";
         let mut create_pkt = vec![131, 2];
         append_instance_key(50, &mut create_pkt);
@@ -4455,14 +4469,20 @@ mod tests {
         // Group 2 (list 0): prop 0 (type 6 -> 16B hash)
         create_pkt.push(0);
         create_pkt.extend_from_slice(&digest_raw(protected_raw));
-        create_pkt.push(255);
-        // Group 1 (list 1): prop 1 (type 8 -> compressed ContentId!)
-        create_pkt.push(1);
-        create_pkt.push((1 << 1) | 1); // prefix 1 ("rbxassetid://") + signed64 decimal 12345 (zigzag 24690)
+        create_pkt.push(2);
+        create_pkt.push((1 << 1) | 1); // prefix 1 + zigzag decimal 12345
         append_varuint(24690, &mut create_pkt);
+        create_pkt.push(255);
+        // Group 1 (list 1): an ordinary length followed by ContentId bytes.
+        let mesh_id = b"rbxassetid://98765";
+        create_pkt.push(1);
+        append_varuint(mesh_id.len() as u64, &mut create_pkt);
+        create_pkt.extend_from_slice(mesh_id);
         create_pkt.push(255);
         append_shared_entry(protected_raw, &mut create_pkt);
         create_pkt.push(0); // nil parent
+        create_pkt.push(4); // marker immediately after the create
+        create_pkt.extend_from_slice(&42u32.to_le_bytes());
         create_pkt.push(0); // end packet
         let create_dec = ReplicationDecoder::new(create_schema);
         let eager_tx = create_dec.packet(&create_pkt).unwrap();
@@ -4473,8 +4493,13 @@ mod tests {
         );
         assert_eq!(
             eager_tx.world_delta["actions"][0]["node"]["properties"]["MeshId"],
+            json!("rbxassetid://98765")
+        );
+        assert_eq!(
+            eager_tx.world_delta["actions"][0]["node"]["properties"]["TextureId"],
             json!("rbxassetid://12345")
         );
+        assert_eq!(eager_tx.metadata, vec![json!({"kind":"marker","id":42})]);
         assert_eq!(
             compact_tx.into_eager().unwrap().world_delta,
             eager_tx.world_delta
