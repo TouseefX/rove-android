@@ -1092,6 +1092,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(t)
         })?,
     )?;
+    // Counter, not wall time: the live frame report divides this sum by
+    // sample count. Never walk the tracked table to produce diagnostics.
+    g.set(
+        "prompt_count",
+        lua.create_function(|_, count: u32| {
+            rustudio_core::bench::add("input_prompt_tracked_count", f64::from(count), 1);
+            Ok(())
+        })?,
+    )?;
     g.set(
         "profile_step",
         lua.create_function(|_, (phase, step, args): (u8, Function, MultiValue)| {
@@ -1119,6 +1128,11 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 22 => "input_tools_character",
                 23 => "input_tools_find",
                 24 => "input_tools_events",
+                25 => "input_prompt_start",
+                26 => "input_prompt_holds",
+                27 => "input_prompt_context",
+                28 => "input_prompt_select",
+                29 => "input_prompt_publish",
                 _ => return Err(rt_err("unknown GUI step phase")),
             };
             let _scope = rustudio_core::bench::scope(name);

@@ -181,6 +181,7 @@ jobs:
           cargo test -p rustudio-engine --lib --locked gui_tool_tracking_observes_reparent_and_character_replacement -- --nocapture 2>&1 | tee out/gui-tool-tracking.log
           cargo test -p rustudio-engine --lib --locked tool_watch_invalidates_only_for_relevant_inputs -- --nocapture 2>&1 | tee out/gui-tool-watch.log
           cargo test -p rustudio-engine --lib --locked gui_tool_tracking_cache_benchmark -- --nocapture 2>&1 | tee out/gui-tool-bench.log
+          cargo test -p rustudio-engine --lib --locked gui_prompt_ -- --nocapture 2>&1 | tee out/gui-prompts.log
 
       - name: Ordered live remote and drain diagnostics
         run: |
@@ -207,7 +208,7 @@ jobs:
         run: |
           ls -l out/ || true
           found=0
-          for log in out/live-tests.log out/scene-scratch.log out/name-normalizer.log out/name-luau.log out/character-replacement.log out/live-remote.log out/live-drain.log out/character-weld.log out/live-sound.log out/live-touch.log out/build.log; do
+          for log in out/live-tests.log out/scene-scratch.log out/name-normalizer.log out/name-luau.log out/character-replacement.log out/gui-prompts.log out/live-remote.log out/live-drain.log out/character-weld.log out/live-sound.log out/live-touch.log out/build.log; do
             [ -f "$log" ] || continue
             found=$((found+1))
             echo "=== $log"

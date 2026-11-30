@@ -11512,6 +11512,97 @@ mod legacy_tests {
     }
 
     #[test]
+    fn gui_prompt_selection_shows_hides_and_ends_holds() {
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let player = d.dom.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+        d.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        d.dom.insert(player, InstanceBuilder::new("PlayerGui"));
+        let ws = d.workspace().unwrap();
+        let camera = d.find_child(ws, "Camera").unwrap();
+        d.set_prop_live(ws, ustr("CurrentCamera"), Variant::Ref(camera));
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        w.input.view_size = [800.0, 600.0];
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local player = game:GetService("Players").LocalPlayer
+            local character = Instance.new("Model", workspace)
+            local root = Instance.new("Part", character)
+            root.Name = "HumanoidRootPart"
+            root.CFrame = CFrame.new(0, 0, 0)
+            player.Character = character
+            workspace.CurrentCamera.CFrame = CFrame.new(0, 0, 0)
+            local pps = game:GetService("ProximityPromptService")
+            pps.Enabled = true
+            events = {}
+            pps.PromptShown:Connect(function(p) table.insert(events, "shown") end)
+            pps.PromptHidden:Connect(function(p) table.insert(events, "hidden") end)
+            pps.PromptTriggered:Connect(function(p) table.insert(events, "triggered") end)
+            pps.PromptTriggerEnded:Connect(function(p) table.insert(events, "ended") end)
+            holder = Instance.new("Part", workspace)
+            holder.CFrame = CFrame.new(0, 0, -5)
+            prompt = Instance.new("ProximityPrompt", holder)
+            prompt.RequiresLineOfSight = false
+            prompt.MaxActivationDistance = 10
+            prompt.HoldDuration = 0
+        "#).exec().unwrap();
+        for _ in 0..3 { rt.step(1.0 / 60.0); }
+        assert_eq!(rt.lua.load("return table.concat(events, ',')").eval::<String>().unwrap(), "shown");
+        rt.lua.load("prompt:InputHoldBegin()").exec().unwrap();
+        rt.dispatch();
+        rt.lua.load("holder.CFrame = CFrame.new(0, 0, -50)").exec().unwrap();
+        for _ in 0..3 { rt.step(1.0 / 60.0); }
+        assert_eq!(rt.lua.load("return table.concat(events, ',')").eval::<String>().unwrap(), "shown,triggered,ended,hidden");
+        rt.lua.load("holder.CFrame = CFrame.new(0, 0, -5)").exec().unwrap();
+        for _ in 0..3 { rt.step(1.0 / 60.0); }
+        rt.lua.load("prompt.Parent = nil").exec().unwrap();
+        for _ in 0..3 { rt.step(1.0 / 60.0); }
+        assert_eq!(rt.lua.load("return table.concat(events, ',')").eval::<String>().unwrap(), "shown,triggered,ended,hidden,shown,hidden");
+        let out = rt.leave().output;
+        assert!(!out.iter().any(|(level, _)| *level == Level::Error), "{out:?}");
+    }
+
+    #[test]
+    fn gui_prompt_tracking_count_follows_streaming_and_removal() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        // Prime the domain and its class-filtered subscriptions before adding.
+        rt.step(1.0 / 60.0);
+        let sample = || {
+            let before = rustudio_core::bench::section_total("input_prompt_tracked_count");
+            rt.step(1.0 / 60.0);
+            let after = rustudio_core::bench::section_total("input_prompt_tracked_count");
+            assert_eq!(after.1 - before.1, 1);
+            (after.0 - before.0) as u32
+        };
+        assert_eq!(sample(), 0);
+        rt.lua.load(r#"
+            holder = Instance.new("Part", workspace)
+            first = Instance.new("ProximityPrompt", holder)
+            second = Instance.new("ProximityPrompt", game:GetService("ReplicatedStorage"))
+        "#).exec().unwrap();
+        rt.dispatch();
+        assert_eq!(sample(), 2, "tracking is DataModel-wide, not just Workspace");
+        rt.lua.load("first.Parent = nil").exec().unwrap();
+        rt.dispatch();
+        assert_eq!(sample(), 1);
+        rt.lua.load("first.Parent = holder").exec().unwrap();
+        rt.dispatch();
+        assert_eq!(sample(), 2);
+        rt.lua.load("holder:Destroy(); second:Destroy()").exec().unwrap();
+        rt.dispatch();
+        assert_eq!(sample(), 0, "removal and pruning must not double-decrement");
+        let out = rt.leave().output;
+        assert!(!out.iter().any(|(level, _)| *level == Level::Error), "{out:?}");
+    }
+
+    #[test]
     fn gui_tool_tracking_observes_reparent_and_character_replacement() {
         let mut d = Document::new_place();
         let players = d.find_child(d.dom.root_ref(), "Players").unwrap();

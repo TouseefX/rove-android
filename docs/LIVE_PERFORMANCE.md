@@ -53,6 +53,30 @@ baseline and cached loop times with both a stable document and unrelated
 property churn; it is not a substitute for the same-device MM2 comparison.
 No Android improvement is assumed until that comparison is collected.
 
+A subsequent S20 Ultra MM2 capture of the candidate reported 17.3–22.5 FPS
+in several settled windows. At 13:59:40, the section report was `frame=47.7`,
+`play_tick=37.1`, `input_step_client=19.3`, `input_prompts=19.0`, and
+`input_tools=0.0` ms/frame. Earlier in the same capture a window had
+`input_tools=0.9` and `input_tools_player=0.9`. This supports a large reduction
+in the measured tool scope compared with the earlier capture, but the scenes
+and scheduling are not controlled enough to attribute the entire frame-time
+change or predict FPS. These are nested wall times, not additive CPU costs.
+
+`step_prompts` already consumes a class-signal-maintained `ProximityPrompt` set;
+there is no per-frame Workspace descendant scan to eliminate. Its scope also
+includes dialog/prompt UI startup, hold processing, player/root/camera lookup,
+selection, and show/hide notifications. The capture does not establish which
+of those costs the 19 ms or how many prompts were tracked. A new candidate
+splits these into `input_prompt_start`, `input_prompt_holds`,
+`input_prompt_context`, `input_prompt_select`, and `input_prompt_publish` and
+reports a mean tracked count per step. Counts cover the DataModel, not merely
+Workspace or nearby prompts. Subscopes and counting add measurement overhead;
+collect the same-device comparison before choosing a native filter. Any native
+filter must preserve script-visible defaults, transforms for Parts, Attachments
+and Models, activation distances, order/exclusivity, line of sight, holds and
+show/hide transitions. In particular, an empty prompt set alone is not grounds
+to skip dialog startup or pending prompt cleanup.
+
 ### Other MM2 scopes and interpretation
 
 In that same capture, the 12:47:44 window recorded `scene_sync=5.1`,

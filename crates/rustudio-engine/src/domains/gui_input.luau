@@ -83,12 +83,14 @@ __rs_styles_dirty = function()
     styles_dirty = true
 end
 local prompt_order = 0
+local prompt_count = 0
 local function track(i)
     local class = i.ClassName
     local set_ = tracked[class]
     if class == "ProximityPrompt" then
         if not set_[i] then
             prompt_order += 1
+            prompt_count += 1
             set_[i] = prompt_order
         end
     elseif set_ then
@@ -111,6 +113,7 @@ local function start_tracking()
         local cn = i.ClassName
         local set_ = tracked[cn]
         if set_ then
+            if cn == "ProximityPrompt" and set_[i] then prompt_count -= 1 end
             set_[i] = nil
             if cn == "StyleLink" then styles_dirty = true end
         end
@@ -3185,7 +3188,7 @@ local function prompt_clear(prompt, character, origin, direction)
         table.insert(excluded, part)
     end
 end
-local function step_prompts()
+local function start_prompt_uis()
     if not dialog_ui_started then start_dialog_ui() end
     if not prompt_ui_started and local_player() then
         prompt_ui_started = true
@@ -3196,6 +3199,9 @@ local function step_prompts()
             log("warn", "ProximityPrompt UI: " .. tostring(f))
         end
     end
+end
+
+local function advance_prompt_holds()
     local now = G.time()
     for p, h in holds do
         if not h.done and now - h.t0 >= p.HoldDuration then
@@ -3207,11 +3213,18 @@ local function step_prompts()
             send_server(p, "Triggered")
         end
     end
+end
+
+local function prompt_context()
     local player = local_player()
     local char = player and player.Character
     local root = char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart)
-    local want = {}
     local camera = workspace.CurrentCamera
+    return char, root, camera
+end
+
+local function select_prompts(char, root, camera)
+    local want = {}
     if root and camera then
         local origin = root.Position
         local view = camera.CFrame
@@ -3242,6 +3255,10 @@ local function step_prompts()
         for _, c in best_key do want[c.p] = true end
         if best_all then want[best_all.p] = true end
     end
+    return want
+end
+
+local function publish_prompts(want)
     local pps = svc("ProximityPromptService")
     if pps and not pps.Enabled then want = {} end
     for p in shown_prompts do
@@ -3259,6 +3276,18 @@ local function step_prompts()
             fire(p, "PromptShown", Enum.ProximityPromptInputType.Keyboard)
         end
     end
+end
+
+-- Keep the existing tracking, selection and event ordering. These nested
+-- scopes distinguish startup, hold progression, context lookup, selection and
+-- publication; prompt_count counts tracked instances, not nearby prompts.
+local function step_prompts()
+    G.profile_step(25, start_prompt_uis)
+    G.profile_step(26, advance_prompt_holds)
+    G.prompt_count(prompt_count)
+    local char, root, camera = G.profile_step(27, prompt_context)
+    local want = G.profile_step(28, select_prompts, char, root, camera)
+    G.profile_step(29, publish_prompts, want)
 end
 -- The server hears the client's prompt input (gui_input.rs engine_message).
 function M.remote_in(p, player, kind, ...)
@@ -3281,7 +3310,10 @@ end
 local function prune()
     for _, set_ in tracked do
         for i in set_ do
-            if not pcall(function() return i.Parent end) then set_[i] = nil end
+            if not pcall(function() return i.Parent end) then
+                if set_ == tracked.ProximityPrompt then prompt_count -= 1 end
+                set_[i] = nil
+            end
         end
     end
     for i in shown_prompts do

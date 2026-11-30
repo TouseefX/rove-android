@@ -294,6 +294,7 @@ struct LiveFrameTiming {
     worst: Duration,
     sections: Option<Vec<(&'static str, f64)>>,
     client_sample: Option<(f64, u64, f64)>,
+    prompt_sample: Option<(f64, u64)>,
     batch_count: u64,
     batch_age: Duration,
     batch_age_max: Duration,
@@ -595,7 +596,8 @@ impl Editor {
                 "dstep_anim", "dstep_world", "dstep_gui_input", "dstep_media", "dstep_services",
                 "input_step_client", "input_prune", "input_styles", "input_styles_rules",
                 "input_styles_index", "input_styles_match", "input_styles_apply", "input_style_watch_reset",
-                "input_prompts", "input_mouse", "input_focus", "input_topbar",
+                "input_prompts", "input_prompt_start", "input_prompt_holds", "input_prompt_context",
+                "input_prompt_select", "input_prompt_publish", "input_mouse", "input_focus", "input_topbar",
                 "input_roots", "input_state", "input_fx", "input_inspect", "input_tracking",
                 "input_tools", "input_tools_watch", "input_tools_player", "input_tools_character", "input_tools_find", "input_tools_events",
                 "input_pages", "input_drags", "input_adorns", "input_touch_buttons",
@@ -614,6 +616,10 @@ impl Editor {
             if timing.client_sample.is_none() {
                 timing.client_sample = Some((cpu, samples, wall));
             }
+            let prompt_count = rustudio_core::bench::section_total("input_prompt_tracked_count");
+            if timing.prompt_sample.is_none() {
+                timing.prompt_sample = Some(prompt_count);
+            }
             if let Some((fps, worst_ms, slow, frames)) = timing.observe(Instant::now()) {
                 log::info!("Live: frame pacing: {fps:.1} frames/s, worst gap {worst_ms:.1} ms, {slow} gaps over 50 ms (10 s window)");
                 if timing.batch_count != 0 {
@@ -631,6 +637,13 @@ impl Editor {
                 timing.drain_batches_max = 0;
                 timing.drain_actions_max = 0;
                 timing.drain_wall_max = Duration::ZERO;
+                if let Some((old_sum, old_count)) = timing.prompt_sample.replace(prompt_count) {
+                    if prompt_count.1 > old_count && prompt_count.0 >= old_sum {
+                        let n = prompt_count.1 - old_count;
+                        log::info!("Live: prompt tracking: mean {:.1} tracked instances per step ({} samples; includes prompts outside Workspace)",
+                            (prompt_count.0 - old_sum) / n as f64, n);
+                    }
+                }
                 if let Some((old_cpu, old_samples, old_wall)) = timing.client_sample.replace((cpu, samples, wall)) {
                     if samples > old_samples && cpu >= old_cpu && wall >= old_wall {
                         let n = samples - old_samples;
