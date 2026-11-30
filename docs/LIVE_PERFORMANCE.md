@@ -45,6 +45,14 @@ character and tool lookup and occasional equip events, not a demonstrated
 cause within them. New nested tool scopes split these operations; gather a new
 capture before choosing a targeted optimization. They add profiling overhead.
 
+The candidate tool tracker caches its lookup dependencies and only repeats
+Luau's player/character/tool lookups after a relevant change. The new
+`input_tools_watch` scope measures the revision/dependency check, while the
+other tool subscopes count only refreshes. A CI synthetic comparison prints
+baseline and cached loop times with both a stable document and unrelated
+property churn; it is not a substitute for the same-device MM2 comparison.
+No Android improvement is assumed until that comparison is collected.
+
 ## Repeatable comparison
 
 Use the same release build configuration, device, graphics settings, game,

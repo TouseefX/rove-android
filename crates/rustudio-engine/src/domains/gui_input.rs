@@ -22,6 +22,87 @@ use rbx_dom_weak::types::{Ref, Variant, VariantType};
 use crate::ltypes::*;
 use crate::runtime::*;
 
+/// Inputs to the Luau tool tracker. Recheck its expensive instance API reads
+/// only when their dependencies change, not on every client frame. The full
+/// ordered child lists matter: FindFirstChildOfClass returns the first Tool,
+/// and nil object properties can fall back to a same-named child.
+struct ToolWatch {
+    doc_id: u64,
+    revision: u64,
+    tree_revision: u64,
+    root: Ref,
+    players: Option<Ref>,
+    player: Option<Ref>,
+    character: Option<Ref>,
+    local_player_prop: Option<Variant>,
+    character_prop: Option<Variant>,
+    local_player_child: Option<Ref>,
+    character_child: Option<Ref>,
+    root_children: Option<Vec<Ref>>,
+    players_children: Option<Vec<Ref>>,
+    player_children: Option<Vec<Ref>>,
+    character_children: Option<Vec<Ref>>,
+}
+
+impl ToolWatch {
+    fn children(d: &rustudio_core::doc::Document, r: Option<Ref>) -> Option<Vec<Ref>> {
+        r.and_then(|r| d.dom.get_by_ref(r)).map(|i| i.children().to_vec())
+    }
+
+    fn named_child(d: &rustudio_core::doc::Document, parent: Option<Ref>, name: &str) -> Option<Ref> {
+        let parent = d.dom.get_by_ref(parent?)?;
+        parent.children().iter().copied().find(|r| d.dom.get_by_ref(*r).is_some_and(|i| i.name == name))
+    }
+
+    fn capture(d: &rustudio_core::doc::Document, player: Option<Ref>, character: Option<Ref>) -> Self {
+        let root = d.dom.root_ref();
+        let players = d.find_child(root, "Players");
+        Self {
+            doc_id: d.id,
+            revision: d.revision,
+            tree_revision: d.tree_revision,
+            root,
+            players,
+            player,
+            character,
+            local_player_prop: players.and_then(|r| d.prop(r, "LocalPlayer")),
+            character_prop: player.and_then(|r| d.prop(r, "Character")),
+            local_player_child: Self::named_child(d, players, "LocalPlayer"),
+            character_child: Self::named_child(d, player, "Character"),
+            root_children: Self::children(d, Some(root)),
+            players_children: Self::children(d, players),
+            player_children: Self::children(d, player),
+            character_children: Self::children(d, character),
+        }
+    }
+
+    fn changed(&mut self, d: &rustudio_core::doc::Document) -> bool {
+        if d.id != self.doc_id { return true; }
+        if d.revision == self.revision { return false; }
+        let same_children = |r: Option<Ref>, expected: &Option<Vec<Ref>>| {
+            r.and_then(|r| d.dom.get_by_ref(r)).map(|i| i.children()) == expected.as_deref()
+        };
+        let tree_changed = d.tree_revision != self.tree_revision && (
+            d.dom.root_ref() != self.root
+                || !same_children(Some(self.root), &self.root_children)
+                || !same_children(self.players, &self.players_children)
+                || !same_children(self.player, &self.player_children)
+                || !same_children(self.character, &self.character_children)
+                || Self::named_child(d, self.players, "LocalPlayer") != self.local_player_child
+                || Self::named_child(d, self.player, "Character") != self.character_child
+        );
+        if tree_changed
+            || self.players.and_then(|r| d.prop(r, "LocalPlayer")) != self.local_player_prop
+            || self.player.and_then(|r| d.prop(r, "Character")) != self.character_prop
+        {
+            return true;
+        }
+        self.revision = d.revision;
+        self.tree_revision = d.tree_revision;
+        false
+    }
+}
+
 #[path = "gui_input_path2d.rs"]
 mod path2d;
 
@@ -736,6 +817,27 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             };
             cached_roots.set(Some((doc_id, revision, root, workspace)));
             Ok((game, workspace_value))
+        })?,
+    )?;
+    // The first tool lookup still uses the ordinary Luau API. Afterwards the
+    // watch compares just its dependencies against the document revisions;
+    // irrelevant animation/property updates need no Lua instance lookups.
+    let tool_watch = std::rc::Rc::new(std::cell::RefCell::new(None::<ToolWatch>));
+    let checked_watch = tool_watch.clone();
+    g.set(
+        "tool_watch_changed",
+        lua.create_function(move |lua, ()| {
+            let _scope = rustudio_core::bench::scope("input_tools_watch");
+            let w = world(lua)?;
+            Ok(checked_watch.borrow_mut().as_mut().is_none_or(|watch| watch.changed(w.d())))
+        })?,
+    )?;
+    g.set(
+        "tool_watch_remember",
+        lua.create_function(move |lua, (player, character): (Value, Value)| {
+            let w = world(lua)?;
+            *tool_watch.borrow_mut() = Some(ToolWatch::capture(w.d(), opt_inst(&player), opt_inst(&character)));
+            Ok(())
         })?,
     )?;
     // class_signals({classes}): (added, removing) signals on game for the
@@ -1563,6 +1665,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    #[cfg(test)]
+    lua.globals().set("__test_gui_input_glue", g.clone())?;
     let m: Table = lua
         .load(include_str!("gui_input.luau"))
         .set_name("=rustudio.gui_input")
@@ -1747,4 +1851,47 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tool_watch_tests {
+    use super::ToolWatch;
+    use rbx_dom_weak::{ustr, InstanceBuilder};
+    use rbx_dom_weak::types::{Ref, Variant};
+    use rustudio_core::doc::Document;
+
+    #[test]
+    fn tool_watch_invalidates_only_for_relevant_inputs() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let players = d.find_child(root, "Players").unwrap();
+        let ws = d.workspace().unwrap();
+        let player = d.dom.insert(players, InstanceBuilder::new("Player"));
+        let character = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        d.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        d.set_prop_live(player, ustr("Character"), Variant::Ref(character));
+        let mut watch = ToolWatch::capture(&d, Some(player), Some(character));
+        assert!(!watch.changed(&d));
+        d.set_prop_live(ws, ustr("Gravity"), Variant::Float32(100.0));
+        assert!(!watch.changed(&d), "unrelated property changes do not rescan tools");
+        let unrelated = d.dom.insert(ws, InstanceBuilder::new("Part"));
+        d.mark_tree(unrelated);
+        assert!(!watch.changed(&d), "unrelated tree changes do not rescan tools");
+        let tool = d.dom.insert(character, InstanceBuilder::new("Tool"));
+        d.mark_tree(tool);
+        assert!(watch.changed(&d));
+        watch = ToolWatch::capture(&d, Some(player), Some(character));
+        d.dom.transfer_within(tool, Ref::none());
+        d.mark_tree(tool);
+        assert!(watch.changed(&d), "moving the selected tool away is observed");
+        watch = ToolWatch::capture(&d, Some(player), Some(character));
+        let replacement = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        d.mark_tree(replacement);
+        d.set_prop_live(player, ustr("Character"), Variant::Ref(replacement));
+        assert!(watch.changed(&d), "character replacement is observed");
+        watch = ToolWatch::capture(&d, Some(player), Some(replacement));
+        d.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(Ref::none()));
+        assert!(watch.changed(&d), "LocalPlayer replacement is observed");
+        assert!(watch.changed(&Document::new_place()), "a new document invalidates the watch");
+    }
 }

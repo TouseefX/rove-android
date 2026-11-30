@@ -587,7 +587,7 @@ impl Editor {
                 "input_styles_index", "input_styles_match", "input_styles_apply", "input_style_watch_reset",
                 "input_prompts", "input_mouse", "input_focus", "input_topbar",
                 "input_roots", "input_state", "input_fx", "input_inspect", "input_tracking",
-                "input_tools", "input_tools_player", "input_tools_character", "input_tools_find", "input_tools_events",
+                "input_tools", "input_tools_watch", "input_tools_player", "input_tools_character", "input_tools_find", "input_tools_events",
                 "input_pages", "input_drags", "input_adorns", "input_touch_buttons",
                 "p6c_requests", "p6d_client_joints", "p6e_client_physics",
                 "scene_sync", "gui_draw", "viewport", "vp_render",

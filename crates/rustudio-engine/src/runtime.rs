@@ -11458,6 +11458,59 @@ mod legacy_tests {
         assert!(!out.iter().any(|(l, _)| *l == Level::Error), "{out:?}");
     }
 
+    /// Comparative synthetic microbenchmark, not an Android FPS prediction.
+    #[test]
+    fn gui_tool_tracking_cache_benchmark() {
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let ws = d.workspace().unwrap();
+        let player = d.dom.insert(players, InstanceBuilder::new("Player"));
+        let character = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        d.dom.insert(character, InstanceBuilder::new("Tool"));
+        let part = d.dom.insert(ws, InstanceBuilder::new("Part"));
+        d.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        d.set_prop_live(player, ustr("Character"), Variant::Ref(character));
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.globals().set("benchPart", rt.inst(part)).unwrap();
+        rt.lua.load(r#"
+            local g = __test_gui_input_glue
+            function baseline()
+                local ok, p = pcall(function()
+                    local ok, s = pcall(game.GetService, game, "Players")
+                    if not (ok and s and pcall(function() return s.Parent end)) then
+                        s = game:FindFirstChildOfClass("Players")
+                    end
+                    return s.LocalPlayer
+                end)
+                p = ok and p or nil
+                local char = p and p.Character
+                local tool = char and char:FindFirstChildOfClass("Tool")
+                return p, char, tool
+            end
+            function cached()
+                if not g.tool_watch_changed() then return end
+                local p, char = baseline()
+                g.tool_watch_remember(p, char)
+            end
+            cached()
+        "#).exec().unwrap();
+        for (label, source) in [
+            ("baseline stable", "for i=1,1000 do baseline() end"),
+            ("cached stable", "for i=1,1000 do cached() end"),
+            ("baseline property churn", "for i=1,1000 do benchPart.Transparency = (i % 2) * 0.1; baseline() end"),
+            ("cached property churn", "for i=1,1000 do benchPart.Transparency = (i % 2) * 0.1; cached() end"),
+        ] {
+            let start = std::time::Instant::now();
+            rt.lua.load(source).exec().unwrap();
+            println!("tool watch synthetic {label}: {:.3} ms / 1000", start.elapsed().as_secs_f64() * 1000.0);
+        }
+        rt.leave();
+    }
+
     #[test]
     fn gui_tool_tracking_observes_reparent_and_character_replacement() {
         let mut d = Document::new_place();
@@ -11490,8 +11543,17 @@ mod legacy_tests {
             second.Name = "Second"
             second.Parent = b
             task.wait(0.1)
+            local third = Instance.new("Tool")
+            third.Name = "Third"
+            third.TextureId = "rbxassetid://43"
+            third.Parent = b
+            task.wait(0.1)
             assert(table.concat(seen, ",") == "+First,-First,+First,-First,+Second", table.concat(seen, ","))
-            second:Destroy()
+            second.Parent = nil
+            task.wait(0.1)
+            assert(table.concat(seen, ",") == "+First,-First,+First,-First,+Second,-Second,+Third", table.concat(seen, ","))
+            assert(cas:GetCurrentLocalToolIcon() == "rbxassetid://43")
+            third:Destroy()
             task.wait(0.1)
             assert(cas:GetCurrentLocalToolIcon() == "")
             print("tool tracking complete")

@@ -678,12 +678,14 @@ local function change_equipped_tool(tool)
     if tool then fire(cas, "LocalToolEquipped", tool) end
 end
 local function step_tools()
+    if not G.tool_watch_changed() then return end
     local p = G.profile_step(21, local_player)
     local char = G.profile_step(22, tool_character, p)
     local tool = G.profile_step(23, find_equipped_tool, char)
     if tool ~= equipped_tool then
         G.profile_step(24, change_equipped_tool, tool)
     end
+    G.tool_watch_remember(p, char)
 end
 
 ------------------------------------------------------------ GuiObject state
