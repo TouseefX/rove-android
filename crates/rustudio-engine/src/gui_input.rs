@@ -113,7 +113,8 @@ enum Target {
 struct Root {
     /// Drawn over the world (AlwaysOnTop, ScreenGuis), not depth-tested.
     on_top: bool,
-    /// Render layer: 0 = 3D world GUIs, 1 = 3D AlwaysOnTop GUIs, 2 = ScreenGuis.
+    /// Render layer: 0 = 3D world GUIs, 1 = 3D AlwaysOnTop GUIs,
+    /// 2 = game ScreenGuis, 3 = in-experience CoreGui ScreenGuis.
     layer: u8,
     /// LightInfluence / Brightness: the colour factor (gamma space).
     light: f32,
@@ -942,9 +943,9 @@ impl Gui {
                 }
             }
         }
-        // CoreGui during Play: Roblox's built-in in-experience UIs (ExperienceChat,
-        // bubbleChat BillboardGuis, top-bar chat toggle) live in CoreGui, respecting
-        // ScreenInsets / DisplayOrder just like PlayerGui.
+        // CoreGui during Play: ScreenGuis are above PlayerGui ScreenGuis,
+        // independent of the game's DisplayOrder. Within CoreGui, individual
+        // roots still respect DisplayOrder and ScreenInsets.
         if inp.playing && inp.roots == Roots::View && !self.hide_core_gui {
             if let Some(core) = d.find_child(root, "CoreGui") {
                 let mut stack: Vec<Ref> = children(d, core);
@@ -962,7 +963,7 @@ impl Gui {
                             let (target, canvas, abs_offset) = self.screen_root(rect, si, inset);
                             roots.push(Root {
                                 on_top: true,
-                                layer: 2,
+                                layer: 3,
                                 light: 1.0,
                                 order: num(d, g, "DisplayOrder", 0.0) as i64,
                                 dist: 0.0,
@@ -1127,7 +1128,8 @@ impl Gui {
                 });
             }
         }
-        // Back to front: 3D GUIs (far first, AlwaysOnTop after), then ScreenGuis by DisplayOrder.
+        // Back to front: 3D GUIs, game ScreenGuis, then CoreGui ScreenGuis.
+        // DisplayOrder sorts within each group, never across the CoreGui boundary.
         {
             let _sort = rustudio_core::bench::scope("gui_z_sort");
             // (stably by layer and order, then far to near: the same order as a
@@ -3623,6 +3625,61 @@ mod surface_spec_tests {
     use super::*;
     use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
     use rbx_dom_weak::{ustr, InstanceBuilder};
+
+    #[test]
+    fn play_core_screen_guis_draw_and_hit_above_game_display_orders() {
+        use rbx_dom_weak::types::{Enum, UDim, UDim2};
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let players = doc.find_child(root, "Players").unwrap();
+        let player = doc.dom.insert(players, InstanceBuilder::new("Player"));
+        doc.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        let pg = doc.dom.insert(player, InstanceBuilder::new("PlayerGui"));
+        let core = doc.find_child(root, "CoreGui").unwrap_or_else(|| doc.dom.insert(root, InstanceBuilder::new("CoreGui")));
+        let mut screen = |parent, order, name| {
+            let sg = doc.dom.insert(parent, InstanceBuilder::new("ScreenGui").with_name(name)
+                .with_property("DisplayOrder", order).with_property("ScreenInsets", Enum::from_u32(1)));
+            let button = doc.dom.insert(sg, InstanceBuilder::new("TextButton")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 100))));
+            (sg, button)
+        };
+        let (game_low, _) = screen(pg, -1, "GameLow");
+        let (game_high, game_button) = screen(pg, i32::MAX, "GameHigh");
+        let (core_low, core_button) = screen(core, -100, "CoreLow");
+        let (core_high, core_top_button) = screen(core, 0, "CoreHigh");
+        let ctx = egui::Context::default();
+        let cam = Camera::default();
+        let mut gui = Gui::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let draw = |d: &mut Document, gui: &mut Gui, store: &mut AssetStore| {
+            gui.sync_roots(d);
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                gui.draw(ui.ctx(), &ui.painter_at(rect), DrawIn {
+                    render_state: None, doc: d, cam: &cam, rect, store,
+                    doc_dir: None, playing: true, fixed_step: true, roots: Roots::View,
+                });
+            });
+        };
+        draw(&mut doc, &mut gui, &mut store);
+        assert_eq!(gui.layout_roots, [game_low, game_high, core_low, core_high]);
+        assert_eq!(gui.object_at(Pos2::new(10.0, 10.0)), Some(core_top_button));
+        gui.touch_input(&[GuiTouch { id: 1, state: TouchState::Begin, pos: Pos2::new(10.0, 10.0) }], rect);
+        gui.touch_input(&[GuiTouch { id: 1, state: TouchState::End, pos: Pos2::new(10.0, 10.0) }], rect);
+        assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseButton1Click", _) if *r == core_top_button)));
+        assert!(!gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseButton1Click", _) if *r == game_button)));
+        // Reuse cached roots and then change order, proving paint and hit order
+        // update without a full GUI rebuild.
+        draw(&mut doc, &mut gui, &mut store);
+        assert_eq!(gui.object_at(Pos2::new(10.0, 10.0)), Some(core_top_button));
+        doc.set_prop_live(core_low, ustr("DisplayOrder"), Variant::Int32(1));
+        draw(&mut doc, &mut gui, &mut store);
+        assert_eq!(gui.layout_roots, [game_low, game_high, core_high, core_low]);
+        assert_eq!(gui.object_at(Pos2::new(10.0, 10.0)), Some(core_button));
+        gui.hide_core_gui = true;
+        draw(&mut doc, &mut gui, &mut store);
+        assert_eq!(gui.object_at(Pos2::new(10.0, 10.0)), Some(game_button));
+    }
 
     #[test]
     fn surface_specs_follow_the_journal_and_place_like_before() {

@@ -162,6 +162,8 @@ jobs:
         run: |
           set -o pipefail
           cargo test -p rustudio-engine --lib --locked gui_input_module_compiles_and_initializes_runtime -- --nocapture 2>&1 | tee out/runtime-startup.log
+          cargo test -p rustudio-engine --lib --locked play_core_screen_guis_draw_and_hit_above_game_display_orders -- --nocapture 2>&1 | tee out/core-gui-layer.log
+          cargo test -p rustudio-engine --lib --locked hide_core_gui_hides_core_ui_while_keeping_player_gui -- --nocapture 2>&1 | tee out/core-gui-visibility.log
           cargo test -p rustudio-core --test live_animation --locked -- --nocapture 2>&1 | tee out/live-animation-wire.log
           cargo test -p rustudio-physics --lib --locked live_animated_rigs_pose_only_selected_internal_motors -- --nocapture 2>&1 | tee out/live-animation-rig.log
           cargo test -p rustudio-physics --lib --locked live_local_welds_follow_replicated_parts_without_moving_server_parts -- --nocapture 2>&1 | tee out/live-local-weld-physics.log
