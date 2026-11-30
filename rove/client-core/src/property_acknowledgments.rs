@@ -9,7 +9,7 @@ use crate::{
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 const MAX_PACKET_BYTES: usize = 16_384;
@@ -45,6 +45,10 @@ struct State {
     sent: u64,
     packets_sent: u64,
     max_entries: usize,
+    /// Weak so acknowledgment bookkeeping never pins an old world revision.
+    pruned_identity: Option<Weak<()>>,
+    #[cfg(test)]
+    prune_runs: u64,
     error: Option<&'static str>,
 }
 
@@ -303,6 +307,12 @@ fn parse_guid(id: &str) -> Result<Guid, WireError> {
 }
 
 fn prune(state: &mut State, view: &WorldView) {
+    let epoch = view.identity_epoch().map(Arc::downgrade);
+    if epoch.as_ref().zip(state.pruned_identity.as_ref()).is_some_and(|(now, previous)| Weak::ptr_eq(now, previous)) {
+        return;
+    }
+    #[cfg(test)]
+    { state.prune_runs += 1; }
     state.versions.retain(|(id, _), entry| {
         view.read_only_node(id)
             .is_some_and(|node| node.created_sequence() == entry.identity)
@@ -311,6 +321,7 @@ fn prune(state: &mut State, view: &WorldView) {
         view.read_only_node(id)
             .is_some_and(|node| node.created_sequence() == entry.identity)
     });
+    state.pruned_identity = epoch;
 }
 
 pub fn encode_property_ack(
@@ -432,6 +443,39 @@ mod tests {
         assert_eq!(report["received_cframe_changes"], 1);
         assert_eq!(report["observe_errors"], 1);
         assert_eq!(report["pending"], 1);
+    }
+
+    #[test]
+    fn pruning_skips_property_only_revisions_but_not_identity_or_overlay_changes() {
+        let mut store = world();
+        let queue = PropertyAcknowledgments::new();
+        queue.observe(&schema(), &store.view(), &[change("1:2", false)], 1).unwrap();
+        assert_eq!(queue.0.lock().unwrap().prune_runs, 1);
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":1,"actions":[
+            {"sequence":1,"kind":"set","id":"1:2","fields":{"Anchored":true}}
+        ]})).unwrap();
+        queue.observe(&schema(), &store.view(), &[change("1:2", false)], 2).unwrap();
+        let first = queue.prepare(&store.view()).unwrap().unwrap();
+        assert_eq!(queue.0.lock().unwrap().prune_runs, 1, "ordinary updates and prepare reuse the identity check");
+        queue.commit(first.id(), true).unwrap();
+        queue.observe(&schema(), &store.view(), &[change("1:2", false)], 3).unwrap();
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":3,"actions":[
+            {"sequence":2,"kind":"remove","id":"1:2"},
+            {"sequence":3,"kind":"create","node":{"id":"1:2","class_name":"Part","parent":null,"properties":{}}}
+        ]})).unwrap();
+        assert!(queue.prepare(&store.view()).unwrap().is_none(), "old generation must not be acknowledged");
+        assert_eq!(queue.0.lock().unwrap().prune_runs, 2);
+        queue.observe(&schema(), &store.view(), &[change("1:2", false)], 4).unwrap();
+        let mut overlay = store.view();
+        overlay.remove("1:2").unwrap();
+        assert!(queue.prepare(&overlay).unwrap().is_none(), "actor-local removals must invalidate pending acknowledgments");
+        assert_eq!(queue.0.lock().unwrap().prune_runs, 3);
+        // Even identical IDs and sequence in another independent store are not
+        // proof that it has the same instance generations.
+        queue.observe(&schema(), &store.view(), &[change("1:2", false)], 5).unwrap();
+        let other = world();
+        assert!(queue.prepare(&other.view()).unwrap().is_none());
+        assert_eq!(queue.0.lock().unwrap().prune_runs, 5);
     }
 
     #[test]

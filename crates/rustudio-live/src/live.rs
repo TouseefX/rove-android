@@ -479,7 +479,7 @@ impl Live {
             self.ids.remove(id);
             self.refs.remove(&old);
             self.server_attributes.remove(&old);
-            self.pending_refs.retain(|(owner, _), _| owner != id);
+            self.forget_pending_owner(id);
             self.waiting_for_parent.remove(id);
             doc.replicated_peer.remove(&old);
             for name in ["Source", "Bytecode", "ScriptBytecode"] {
@@ -899,7 +899,7 @@ impl Live {
             if let Some(id) = self.refs.remove(d) {
                 self.ids.remove(&id);
                 self.waiting_for_parent.remove(&id);
-                self.pending_refs.retain(|(owner, _), _| owner != &id);
+                self.forget_pending_owner(&id);
             }
         }
         stats.removed += 1;
@@ -1017,6 +1017,18 @@ impl Live {
             .entry(format!("{class}.{property}"))
             .or_default() += 1;
         *self.refused_class_totals.entry(class.to_string()).or_default() += 1;
+    }
+
+    /// Remove just this owner's pending properties. Scanning the entire map
+    /// for every destroyed descendant makes a streamed-out subtree quadratic
+    /// when many other instances have unresolved references.
+    fn forget_pending_owner(&mut self, owner: &str) {
+        if self.pending_refs.is_empty() { return; }
+        let start = (owner.to_owned(), String::new());
+        let keys: Vec<_> = self.pending_refs.range(start..)
+            .take_while(|((id, _), _)| id == owner)
+            .map(|(key, _)| key.clone()).collect();
+        for key in keys { self.pending_refs.remove(&key); }
     }
 
     /// Remember a `$ref` whose target has not arrived, keyed by the owner and
@@ -1444,6 +1456,24 @@ mod tests {
         assert_eq!(doc.dom.get_by_ref(workspace).unwrap().children().len(), before + 1);
         assert!(!stats.changes.iter().any(|change| matches!(change,
             LiveChange::Created { child, .. } if *child == workspace || *child == terrain)));
+    }
+
+    #[test]
+    fn removal_forgets_only_pending_refs_owned_by_the_removed_subtree() {
+        let (mut doc, mut live) = empty_world();
+        let mut conv = ValueConverter::default();
+        live.apply(&mut doc, &[
+            action(serde_json::json!({"kind":"create","id":"a","node":{"class_name":"Model","parent":null,"properties":{}}})),
+            action(serde_json::json!({"kind":"create","id":"a:child","node":{"class_name":"Part","parent":"a","properties":{}}})),
+            action(serde_json::json!({"kind":"create","id":"aa","node":{"class_name":"Part","parent":null,"properties":{}}})),
+        ], &mut conv);
+        live.hold_ref("a", "Alpha", "missing");
+        live.hold_ref("a", "Zulu", "missing");
+        live.hold_ref("a:child", "Property", "missing");
+        live.hold_ref("aa", "Property", "missing");
+        live.apply(&mut doc, &[action(serde_json::json!({"kind":"remove","id":"a"}))], &mut conv);
+        assert_eq!(live.refs_pending(), 1);
+        assert_eq!(live.pending_refs.get(&("aa".to_owned(), "Property".to_owned())).map(String::as_str), Some("missing"));
     }
 
     #[test]

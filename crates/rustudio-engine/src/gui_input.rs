@@ -3654,12 +3654,13 @@ mod surface_spec_tests {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 300.0));
         let draw = |d: &mut Document, gui: &mut Gui, store: &mut AssetStore| {
             gui.sync_roots(d);
-            let _ = ctx.run_ui(Default::default(), |ui| {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
                 gui.draw(ui.ctx(), &ui.painter_at(rect), DrawIn {
                     render_state: None, doc: d, cam: &cam, rect, store,
                     doc_dir: None, playing: true, fixed_step: true, roots: Roots::View,
                 });
             });
+            output.textures_delta.clear();
         };
         draw(&mut doc, &mut gui, &mut store);
         assert_eq!(gui.layout_roots, [game_low, game_high, core_low, core_high]);

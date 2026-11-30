@@ -254,6 +254,22 @@ mod live_ownership_tests {
         game.claim_streamed_parts();
         let (wall_after, calls_after) = rustudio_core::bench::section_total("p1_streamed_scan");
         assert_eq!((wall_before, calls_before), (wall_after, calls_after), "no tree walk when membership is unchanged");
+        // PlayerGui/CoreGui churn and name changes must not walk all of
+        // Workspace, even when the GUI is already destroyed by the time read.
+        let gui = game.doc.dom.insert(root, InstanceBuilder::new("ScreenGui"));
+        game.doc.mark_tree(gui);
+        game.claim_streamed_parts();
+        game.doc.dom.destroy(gui);
+        game.doc.mark_tree(gui);
+        game.claim_streamed_parts();
+        game.doc.mark_prop(part, ustr("Name"));
+        game.claim_streamed_parts();
+        assert_eq!(rustudio_core::bench::section_total("p1_streamed_scan").1, calls_after,
+            "unrelated GUI churn and renames must not scan Workspace");
+        game.doc.mark_all();
+        game.claim_streamed_parts();
+        assert_eq!(rustudio_core::bench::section_total("p1_streamed_scan").1, calls_after + 1,
+            "a lost/reset journal must fall back to a full scan");
         let group = game.doc.dom.insert(root, InstanceBuilder::new("Folder"));
         let nested = game.doc.dom.insert(group, InstanceBuilder::new("Part").with_property("Anchored", true));
         game.doc.mark_tree(group);
@@ -273,6 +289,11 @@ mod live_ownership_tests {
         game.claim_streamed_parts();
         assert!(game.play.as_ref().unwrap().live_claimed.contains(&nested));
         assert_eq!(game.play.as_ref().unwrap().live_claimed_parts, count + 1);
+        game.doc.dom.destroy(group);
+        game.doc.mark_tree(group);
+        game.claim_streamed_parts();
+        assert!(!game.play.as_ref().unwrap().live_claimed.contains(&nested),
+            "a destroyed ancestor must invalidate its previously claimed descendants");
         game.doc.dom.destroy(part);
         game.doc.mark_tree(part);
         game.claim_streamed_parts();
@@ -1044,6 +1065,10 @@ pub struct PlaySession {
     /// Document, Workspace and structural revision of the last completed
     /// streamed-part walk. Property-only changes do not alter its membership.
     live_claimed_tree: Option<(u64, Ref, u64)>,
+    /// Ancestors of the last known Workspace parts, so a moved or destroyed
+    /// subtree can be recognized even after it has left the DOM.
+    live_claimed_ancestors: HashSet<Ref>,
+    live_claimed_journal: u64,
     /// Parts handed over since Play started (the report's number).
     live_claimed_parts: u64,
     /// Which DataModel the editor shows (Explorer, Properties, viewport).
@@ -1153,6 +1178,8 @@ impl PlaySession {
             live_ownership_logged: false,
             live_claimed: HashSet::new(),
             live_claimed_tree: None,
+            live_claimed_ancestors: HashSet::new(),
+            live_claimed_journal: 0,
             live_claimed_parts: 0,
             // **A live client is the client side, always.** `showing` is which
             // of the two documents `self.doc` is; `RunMode::Client` has one
@@ -2951,6 +2978,35 @@ impl Game {
         let Some(owner) = self.doc.owner() else {
             return;
         };
+        let journal_end = self.doc.journal_end();
+        // Tree revisions also change for GUI creation/destruction and Name
+        // writes. Only rescan Workspace if a journaled subtree was previously
+        // an ancestor of a claimed part, or is now in Workspace. On overflow,
+        // document replacement, or a changed Workspace, rebuild as before.
+        let irrelevant = self.play.as_ref().is_some_and(|s| {
+            s.live_claimed_tree.is_some_and(|(id, old_ws, _)| id == self.doc.id && old_ws == ws)
+                && self.doc.marks_since(s.live_claimed_journal).is_some_and(|marks| {
+                    marks.iter().all(|mark| match *mark {
+                        doc::Mark::Prop(..) => true,
+                        doc::Mark::Tree(r) => {
+                            if s.live_claimed_ancestors.contains(&r) { return false; }
+                            let mut at = r;
+                            while at.is_some() {
+                                if at == ws { return false; }
+                                at = self.doc.dom.get_by_ref(at).map(|i| i.parent()).unwrap_or(Ref::none());
+                            }
+                            true
+                        }
+                    })
+                })
+        });
+        if irrelevant {
+            if let Some(s) = self.play.as_mut() {
+                s.live_claimed_tree = Some(tree);
+                s.live_claimed_journal = journal_end;
+            }
+            return;
+        }
         // The set is taken rather than cloned; it goes back below on both
         // the new-parts and unchanged-membership paths.
         let mut claimed = match self.play.as_mut() {
@@ -2959,6 +3015,7 @@ impl Game {
         };
         let mut fresh: Vec<Ref> = Vec::new();
         let mut present: Vec<Ref> = Vec::new();
+        let mut ancestors = HashSet::new();
         let scan_scope = rustudio_core::bench::scope("p1_streamed_scan");
         for i in self.doc.dom.descendants_of(ws) {
             if !doc::is_a(&i.class, "BasePart") || i.class == "Terrain" {
@@ -2966,6 +3023,10 @@ impl Game {
             }
             let r = i.referent();
             present.push(r);
+            let mut ancestor = r;
+            while ancestor.is_some() && ancestors.insert(ancestor) {
+                ancestor = self.doc.dom.get_by_ref(ancestor).map(|node| node.parent()).unwrap_or(Ref::none());
+            }
             if !claimed.contains(&r) {
                 fresh.push(r);
             }
@@ -2983,9 +3044,11 @@ impl Game {
                 s.live_claimed_parts += count as u64;
             }
             s.live_claimed = claimed;
-            // Keep the pre-scan stamp: if claiming itself changed the tree,
+            s.live_claimed_ancestors = ancestors;
+            // Keep the pre-scan stamps: if claiming itself changed the tree,
             // the next frame must check it again.
             s.live_claimed_tree = Some(tree);
+            s.live_claimed_journal = journal_end;
         }
         if count == 0 {
             return;

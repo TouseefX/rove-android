@@ -826,6 +826,9 @@ impl ParentIndex {
 #[derive(Clone)]
 struct WorldData {
     sequence: u64,
+    /// Changes only when received instance identity/membership changes.
+    /// Property-only revisions share this token for generation-aware caches.
+    identity_epoch: Arc<()>,
     metadata: Arc<BTreeMap<Arc<str>, Arc<Value>>>,
     shards: Vec<Arc<NodeMap>>,
     parents: ParentIndex,
@@ -838,6 +841,7 @@ impl WorldData {
     fn new() -> Self {
         Self {
             sequence: 0,
+            identity_epoch: Arc::new(()),
             metadata: Arc::new(BTreeMap::new()),
             shards: (0..SHARD_COUNT).map(|_| Arc::new(NodeMap::default())).collect(),
             parents: ParentIndex::new(),
@@ -1052,6 +1056,7 @@ impl WorldStore {
         // Stage in a shallow COW copy. No mutation reaches `self` until every
         // action validates, so malformed packets cannot leave partial state.
         let mut next = self.data.as_ref().clone();
+        let mut identity_changed = false;
         let mut compact_by_action = HashMap::with_capacity(compact_properties.len());
         for binding in compact_properties {
             if compact_by_action
@@ -1190,6 +1195,8 @@ impl WorldStore {
                         node.metadata = PackedMetadata::new(&metadata)?;
                     }
                     next.insert(node);
+                    // Even a repeated create advances created_sequence.
+                    identity_changed = true;
                     if next.node_count > MAX_NODES {
                         return Err("world delta exceeds 400000 nodes".into());
                     }
@@ -1288,6 +1295,7 @@ impl WorldStore {
                 }
                 "remove" => {
                     let id = required_string(object.get("id"), "remove id")?;
+                    identity_changed |= next.get(&id).is_some();
                     remove_subtree(&mut next, &id);
                 }
                 "attribute" => {
@@ -1345,6 +1353,7 @@ impl WorldStore {
             return Err("compact create binding did not match an action".into());
         }
         next.sequence = target_sequence;
+        if identity_changed { next.identity_epoch = Arc::new(()); }
         self.data = Arc::new(next);
         self.prune_interns();
         Ok(())
@@ -1532,6 +1541,13 @@ pub struct WorldView {
 }
 
 impl WorldView {
+    /// An identity-generation token for untouched views. Local overlays may
+    /// hide or replace nodes, so consumers must fall back to a full check.
+    pub(crate) fn identity_epoch(&self) -> Option<&Arc<()>> {
+        (self.overlay.is_empty() && self.removed.is_empty() && self.new_order.is_empty())
+            .then_some(&self.base.identity_epoch)
+    }
+
     fn node(&self, id: &str) -> Option<&NodeRecord> {
         if self.removed.contains(id) {
             return None;
