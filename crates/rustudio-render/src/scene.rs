@@ -426,6 +426,10 @@ fn non_visual_prop(name: &str) -> bool {
             | "Velocity"
             | "RotVelocity"
             | "RootPriority"
+            // Replication/physics metadata, not part appearance. Other
+            // journal readers still receive these marks for ownership updates.
+            | "NetworkOwnerV3"
+            | "ReceiveAge"
             | "Locked"
             | "Attributes"
             | "Tags"
@@ -1751,6 +1755,42 @@ mod tests {
         assert_eq!(scene.take_changes().moved, vec![second]);
         assert_eq!(scene.scratch_moved.capacity(), capacity);
         assert!(scene.scratch_moved.is_empty());
+    }
+
+    #[test]
+    fn scene_network_metadata_does_not_rebuild_part_but_visual_marks_do() {
+        use rbx_dom_weak::ustr;
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let part = doc.find_named(ws, "Baseplate").unwrap();
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        scene.take_changes();
+        doc.marks_for(doc::Reader::Physics);
+
+        doc.set_prop_live(part, ustr("NetworkOwnerV3"), Variant::Int64(42));
+        doc.set_prop_live(part, ustr("ReceiveAge"), Variant::Float32(0.25));
+        scene.sync(&mut doc);
+        let changes = scene.take_changes();
+        assert!(!changes.full);
+        assert!(changes.changed.is_empty());
+        assert!(changes.moved.is_empty());
+        assert!(changes.restyled.is_empty());
+        assert_eq!(doc.prop(part, "NetworkOwnerV3"), Some(Variant::Int64(42)));
+        let doc::Marks::Some(physics_marks) = doc.marks_for(doc::Reader::Physics) else {
+            panic!("physics should receive incremental ownership marks");
+        };
+        assert!(physics_marks.iter().any(|m| matches!(m, doc::Mark::Prop(r, n) if *r == part && n.as_str() == "NetworkOwnerV3")));
+
+        // Ownership is ignored only for drawing; motion must still update the
+        // transform, and Name can change character meshes.
+        doc.mark_prop(part, ustr("NetworkOwnerV3"));
+        doc.mark_prop(part, ustr("CFrame"));
+        scene.sync(&mut doc);
+        assert_eq!(scene.take_changes().moved, vec![part]);
+        doc.rename(part, "Head");
+        scene.sync(&mut doc);
+        assert!(scene.take_changes().changed.contains(&part));
     }
 
     #[test]

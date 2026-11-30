@@ -162,6 +162,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test -p rustudio-render --lib --locked scene_reuses_change_sets_without_replaying_previous_marks -- --nocapture 2>&1 | tee out/scene-scratch.log
+          cargo test -p rustudio-render --lib --locked scene_network_metadata_does_not_rebuild_part_but_visual_marks_do -- --nocapture 2>&1 | tee out/scene-network-metadata.log
           cargo test -p rustudio-render --lib --locked material_variant_surface_lookup_preserves_textured_and_plain_parts -- --nocapture 2>&1 | tee out/scene-variant.log
           cargo test -p rustudio-render --lib --locked material_ref_identity_matches_the_previous_display_based_seed -- --nocapture 2>&1 | tee out/material-identity.log
 
@@ -208,7 +209,7 @@ jobs:
         run: |
           ls -l out/ || true
           found=0
-          for log in out/live-tests.log out/scene-scratch.log out/name-normalizer.log out/name-luau.log out/character-replacement.log out/gui-prompts.log out/live-remote.log out/live-drain.log out/character-weld.log out/live-sound.log out/live-touch.log out/build.log; do
+          for log in out/live-tests.log out/scene-scratch.log out/scene-network-metadata.log out/name-normalizer.log out/name-luau.log out/character-replacement.log out/gui-prompts.log out/live-remote.log out/live-drain.log out/character-weld.log out/live-sound.log out/live-touch.log out/build.log; do
             [ -f "$log" ] || continue
             found=$((found+1))
             echo "=== $log"
