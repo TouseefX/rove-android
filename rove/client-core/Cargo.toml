@@ -11,6 +11,8 @@ crate-type = ["rlib", "cdylib"]
 [features]
 default = []
 paged-properties = []
+# Exercise the feature-unified map representation used by rustudio/Android.
+ordered-json-test = ["serde_json/preserve_order"]
 transport = ["dep:tokio", "dep:quinn", "dep:quinn-proto", "dep:rustls", "dep:sha2", "dep:bytes", "dep:wtransport"]
 transport-test = ["transport", "wtransport/self-signed"]
 

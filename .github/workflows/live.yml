@@ -100,6 +100,15 @@ jobs:
           check rpc::tests
           check session::tests
           check wire::tests
+      - name: Test Android insertion-ordered JSON compatibility
+        run: |
+          set -o pipefail
+          if cargo test -p rove-client-core --lib --locked --features ordered-json-test 2>&1 | tee /tmp/rove-ordered-json-test.log; then
+            exit 0
+          else
+            python3 tools/ci/annotate.py /tmp/rove-ordered-json-test.log || true
+            exit 1
+          fi
       - name: Test streaming focus wire and gating
         run: |
           set -o pipefail

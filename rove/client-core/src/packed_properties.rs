@@ -174,26 +174,32 @@ fn key_prefix_be(s: &str) -> u64 {
     }
 }
 
-/// Sorted list of interned property names shared across all nodes with the
-/// same typed property set (e.g. 20,000 `Part` or `Attachment` instances).
-/// `prefixes` stores big-endian 8-byte prefixes in one contiguous L1 cache line
-/// so hits and misses avoid chasing `Arc<str>` pointers across the heap.
+/// Interned property names in the same order as the encoded values. JSON maps
+/// may be insertion-ordered when serde_json's `preserve_order` feature is
+/// unified by a consumer, so this order is not necessarily sorted.
 #[derive(Debug)]
 struct PropertyShape {
     prefixes: Box<[u64]>,
     keys: Box<[Arc<str>]>,
+    sorted: bool,
 }
 
 impl PropertyShape {
     fn new(keys: Box<[Arc<str>]>) -> Self {
+        let sorted = keys.windows(2).all(|pair| pair[0].as_ref() < pair[1].as_ref());
         let prefixes = keys.iter().map(|k| key_prefix_be(k)).collect();
-        Self { prefixes, keys }
+        Self { prefixes, keys, sorted }
     }
 
     #[inline]
     fn index_of(&self, target: &str) -> Option<usize> {
         let target_prefix = key_prefix_be(target);
         let prefixes = &*self.prefixes;
+        if !self.sorted {
+            return prefixes.iter().enumerate().find_map(|(idx, &prefix)| {
+                (prefix == target_prefix && self.keys[idx].as_ref() == target).then_some(idx)
+            });
+        }
         if prefixes.len() <= 16 {
             for (idx, &p) in prefixes.iter().enumerate() {
                 if p == target_prefix && self.keys[idx].as_ref() == target {
@@ -1504,11 +1510,11 @@ fn lookup_flat_meta_map(bytes: &[u8], target: &str) -> Option<Value> {
     for _ in 0..count {
         let (k, k_len) = decode_inline_str(&bytes[pos..]);
         pos += k_len;
-        match k.cmp(target) {
-            std::cmp::Ordering::Equal => return Some(decode_flat_meta_val(&bytes[pos..]).0),
-            std::cmp::Ordering::Greater => return None,
-            std::cmp::Ordering::Less => pos += flat_meta_val_len(bytes[pos]),
+        if k == target {
+            return Some(decode_flat_meta_val(&bytes[pos..]).0);
         }
+        // Metadata maps also inherit serde_json's insertion order.
+        pos += flat_meta_val_len(bytes[pos]);
     }
     None
 }
@@ -1519,26 +1525,23 @@ fn lookup_flat_meta_u64(bytes: &[u8], target: &str) -> Option<u64> {
     for _ in 0..count {
         let (k, k_len) = decode_inline_str(&bytes[pos..]);
         pos += k_len;
-        match k.cmp(target) {
-            std::cmp::Ordering::Equal => {
-                return match bytes[pos] {
-                    2 => Some(u64::from(bytes[pos + 1])),
-                    3 => Some(u64::from(u16::from_le_bytes([
-                        bytes[pos + 1],
-                        bytes[pos + 2],
-                    ]))),
-                    4 => Some(u64::from(u32::from_le_bytes(
-                        bytes[pos + 1..pos + 5].try_into().unwrap(),
-                    ))),
-                    5 => Some(u64::from_le_bytes(
-                        bytes[pos + 1..pos + 9].try_into().unwrap(),
-                    )),
-                    _ => None,
-                };
-            }
-            std::cmp::Ordering::Greater => return None,
-            std::cmp::Ordering::Less => pos += flat_meta_val_len(bytes[pos]),
+        if k == target {
+            return match bytes[pos] {
+                2 => Some(u64::from(bytes[pos + 1])),
+                3 => Some(u64::from(u16::from_le_bytes([
+                    bytes[pos + 1],
+                    bytes[pos + 2],
+                ]))),
+                4 => Some(u64::from(u32::from_le_bytes(
+                    bytes[pos + 1..pos + 5].try_into().unwrap(),
+                ))),
+                5 => Some(u64::from_le_bytes(
+                    bytes[pos + 1..pos + 9].try_into().unwrap(),
+                )),
+                _ => None,
+            };
         }
+        pos += flat_meta_val_len(bytes[pos]);
     }
     None
 }
@@ -4438,10 +4441,13 @@ impl PackedProperties {
     fn upsert_typed_encoded(&mut self, key: &str, item_bytes: &[u8]) {
         if let Some(shape) = &self.shape {
             let old_bytes = self.typed.as_slice();
-            match shape
-                .keys
-                .binary_search_by(|probe| probe.as_ref().cmp(key))
-            {
+            let position = if shape.sorted {
+                shape.keys.binary_search_by(|probe| probe.as_ref().cmp(key))
+            } else {
+                // Keep encoded values aligned with their insertion-ordered keys.
+                shape.index_of(key).ok_or(shape.keys.len())
+            };
+            match position {
                 Ok(idx) => {
                     // Hot path: existing typed property updated with new typed value.
                     // Shape Arc stays untouched; splice only the updated item bytes.
@@ -4897,6 +4903,42 @@ mod tests {
         assert_eq!(changed.get("float"), Some(json!(99)));
         assert_eq!(first.get("null"), Some(Value::Null));
         assert_eq!(first.get("absent"), None);
+    }
+
+    #[cfg(feature = "ordered-json-test")]
+    #[test]
+    fn insertion_ordered_shapes_and_metadata_support_reads_and_updates() {
+        let mut source = Map::new();
+        for i in (0..24).rev() {
+            source.insert(format!("Field{i:02}"), json!(i));
+        }
+        source.insert("Name".into(), json!("example"));
+        source.insert("Shared".into(), Value::Null);
+        let mut metadata = Map::new();
+        metadata.insert("Zulu".into(), json!(9));
+        metadata.insert("Alpha".into(), json!(3));
+        source.insert("property_revisions".into(), Value::Object(metadata));
+        let mut packed = PackedProperties::new(&source).unwrap();
+        for (key, value) in &source {
+            assert_eq!(packed.get(key).as_ref(), Some(value), "{key}");
+            assert!(packed.contains_key(key));
+        }
+        assert_eq!(packed.get_path_u64("property_revisions", "Alpha"), Some(3));
+        assert_eq!(packed.get_path(&["property_revisions", "Alpha"]), Some(json!(3)));
+        packed.set("Field03", json!(300)).unwrap();
+        packed.set("Extra", json!(100)).unwrap();
+        packed.set("Shared", json!("resolved")).unwrap();
+        source.insert("Field03".into(), json!(300));
+        source.insert("Extra".into(), json!(100));
+        source.insert("Shared".into(), json!("resolved"));
+        for (key, value) in &source {
+            assert_eq!(packed.get(key).as_ref(), Some(value), "{key}");
+        }
+        assert_eq!(packed.unpack(), source);
+        let filtered = packed.filter_retained(|key| key != "Field19").unwrap();
+        assert_eq!(filtered.get("Field19"), None);
+        assert_eq!(filtered.get("Field03"), Some(json!(300)));
+        assert_eq!(filtered.get("Name"), Some(json!("example")));
     }
 
     #[test]

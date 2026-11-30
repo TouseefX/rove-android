@@ -3271,7 +3271,9 @@ mod tests {
         let mut packet=vec![131,2,1];
         packet.extend_from_slice(&7u32.to_le_bytes());
         packet.extend_from_slice(&0u16.to_le_bytes());
-        for id in 0..32u8 {
+        // Wire property order need not match lexical order. In rustudio,
+        // serde_json's preserve_order feature is unified into this decoder.
+        for id in (0..32u8).rev() {
             packet.push(id);
             let value=if id==0 {-0.0f32} else if id==1 {f32::NAN} else {f32::from(id)/3.0};
             packet.extend_from_slice(&value.to_le_bytes());
