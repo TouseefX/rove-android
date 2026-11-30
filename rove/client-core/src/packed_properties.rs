@@ -1546,10 +1546,29 @@ fn lookup_flat_meta_u64(bytes: &[u8], target: &str) -> Option<u64> {
     None
 }
 
+// Some callers enable serde_json/preserve_order for the entire dependency
+// graph. Detect that without imposing the feature on standalone consumers.
+fn json_maps_preserve_order() -> bool {
+    static PRESERVES_ORDER: OnceLock<bool> = OnceLock::new();
+    *PRESERVES_ORDER.get_or_init(|| {
+        let mut probe = Map::new();
+        probe.insert("z".to_owned(), Value::Null);
+        probe.insert("a".to_owned(), Value::Null);
+        probe.keys().next().is_some_and(|key| key == "z")
+    })
+}
+
+fn contains_multi_key_object(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.len() > 1 || map.values().any(contains_multi_key_object),
+        Value::Array(items) => items.iter().any(contains_multi_key_object),
+        _ => false,
+    }
+}
+
 /// Encode `value` into `out` if and only if `decode_typed_value` reproduces the
 /// exact JSON representation bit-for-bit. Assumes `!large(value)`.
 fn encode_typed_value(value: &Value, out: &mut Vec<u8>) -> bool {
-    #[cfg(debug_assertions)]
     let start_len = out.len();
 
     let encoded = match value {
@@ -1652,6 +1671,18 @@ fn encode_typed_value(value: &Value, out: &mut Vec<u8>) -> bool {
         Value::Array(_) => false,
         Value::Object(map) => encode_typed_object(map, out),
     };
+
+    // Typed object tags reconstruct their fields in a fixed order. Fall back
+    // to JSON storage if that would change an insertion-ordered value.
+    if encoded && matches!(value, Value::Object(_)) && json_maps_preserve_order()
+        && contains_multi_key_object(value)
+    {
+        let roundtrip = decode_typed_value(&out[start_len..]);
+        if serde_json::to_vec(&roundtrip).ok() != serde_json::to_vec(value).ok() {
+            out.truncate(start_len);
+            return false;
+        }
+    }
 
     #[cfg(debug_assertions)]
     if encoded {
@@ -4918,7 +4949,11 @@ mod tests {
         metadata.insert("Zulu".into(), json!(9));
         metadata.insert("Alpha".into(), json!(3));
         source.insert("property_revisions".into(), Value::Object(metadata));
+        let reordered_object = json!({"$enum": {"type": "Material", "name": "Plastic", "value": 256}});
+        source.insert("Material".into(), reordered_object.clone());
         let mut packed = PackedProperties::new(&source).unwrap();
+        assert_eq!(serde_json::to_vec(&packed.get("Material").unwrap()).unwrap(),
+                   serde_json::to_vec(&reordered_object).unwrap());
         for (key, value) in &source {
             assert_eq!(packed.get(key).as_ref(), Some(value), "{key}");
             assert!(packed.contains_key(key));

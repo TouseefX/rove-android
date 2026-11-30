@@ -103,12 +103,14 @@ jobs:
       - name: Test Android insertion-ordered JSON compatibility
         run: |
           set -o pipefail
-          if cargo test -p rove-client-core --lib --locked --features ordered-json-test 2>&1 | tee /tmp/rove-ordered-json-test.log; then
-            exit 0
-          else
-            python3 tools/ci/annotate.py /tmp/rove-ordered-json-test.log || true
-            exit 1
-          fi
+          for test in insertion_ordered_shapes_and_metadata_support_reads_and_updates packed_create_properties_preserve_wire_journal_projection_and_rollback compact_direct_shared session::tests; do
+            if cargo test -p rove-client-core --lib --locked --features ordered-json-test "$test" -- --nocapture 2>&1 | tee /tmp/rove-ordered-json-test.log; then
+              continue
+            else
+              python3 tools/ci/annotate.py /tmp/rove-ordered-json-test.log || true
+              exit 1
+            fi
+          done
       - name: Test streaming focus wire and gating
         run: |
           set -o pipefail

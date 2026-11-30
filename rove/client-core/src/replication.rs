@@ -3297,6 +3297,11 @@ mod tests {
             &compact.shared_properties,&compact.created_properties).unwrap();
         assert_eq!(actual.to_snapshot(),expected.to_snapshot());
         let before=actual.to_snapshot();
+        let mut tampered = compact.packet.world_delta.clone();
+        tampered["actions"][0]["node"]["properties"]["Source"] = json!("not the backing placeholder");
+        assert!(actual.apply_compact_delta_with_creates(&tampered,None,
+            &compact.shared_properties,&compact.created_properties).is_err());
+        assert_eq!(actual.to_snapshot(),before);
         let mut bad=compact.created_properties.clone();bad.push(bad[0].clone());
         assert!(actual.apply_compact_delta_with_creates(&compact.packet.world_delta,None,&compact.shared_properties,&bad).is_err());
         assert_eq!(actual.to_snapshot(),before);
