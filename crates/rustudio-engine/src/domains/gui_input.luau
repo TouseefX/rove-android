@@ -3305,27 +3305,27 @@ end
 
 local last_prune_rev = -1
 local function step_all(dt)
-    refresh_game()
+    G.profile_step(11, refresh_game)
     local tree_rev, style_rev, vw, vh, hover_sig = G.style_state()
     if tree_rev ~= last_prune_rev then
         last_prune_rev = tree_rev
         G.profile_step(1, prune)
     end
-    step_fx()
+    G.profile_step(13, step_fx)
     if not G.is_client() then return end
     local edit = G.is_edit()
-    if not edit then step_inspect() end
-    start_tracking()
+    if not edit then G.profile_step(14, step_inspect) end
+    G.profile_step(15, start_tracking)
     if not edit then G.profile_step(10, step_topbar) end
     G.profile_step(9, step_focus)
-    if not edit then step_tools() end
-    step_pages(dt)
-    step_drags()
-    step_adorns()
+    if not edit then G.profile_step(16, step_tools) end
+    G.profile_step(17, step_pages, dt)
+    G.profile_step(18, step_drags)
+    G.profile_step(19, step_adorns)
     G.profile_step(8, step_mouse)
     if not edit then
         G.profile_step(7, step_prompts)
-        start_touch_buttons()
+        G.profile_step(20, start_touch_buttons)
     end
     G.profile_step(2, step_styles, style_rev, vw, vh, hover_sig)
     return styles_dirty

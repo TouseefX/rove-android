@@ -29,6 +29,14 @@ mean reached 552.6–1,761 ms with maxima of 5,395–6,134 ms; those figures
 exclude wire transit before the read and cannot establish total packet latency.
 A candidate build and same-device comparison are still needed.
 
+A subsequent capture with the first GUI breakdown showed roughly 19–22 ms/frame
+in `input_step_client`; in representative settled windows `input_styles` was
+0–0.8 ms/frame, `input_prune` 0–0.4, and `input_prompts` about 0.1. Mouse,
+focus and topbar each rounded to 0.0. These scopes do not explain the remaining
+GUI time. Additional instrumentation now covers roots, state, haptics, inspect,
+tracking, tools, page layouts, drags, adornments and touch-button startup. The
+capture is a new diagnostic baseline, not evidence of an improvement.
+
 ## Repeatable comparison
 
 Use the same release build configuration, device, graphics settings, game,
@@ -46,8 +54,9 @@ New 10-second aggregate diagnostics:
   waits, can include work handed back by the gameplay worker, and is not GPU
   time. `p6b_rt_step` includes the normal client RunService path. GUI
   subscopes expose pruning, styles (including nested rule/index/match/apply
-  work and watch reset), prompts, mouse, focus and topbar. Unlisted GUI
-  steps still contribute to `dstep_gui_input`; zero can also mean no calls
+  work and watch reset), prompts, mouse, focus, topbar, roots, state, effects,
+  inspect, tracking, tools, pages, drags, adornments and touch buttons. Unlisted
+  overhead still contributes to `dstep_gui_input`; zero can also mean no calls
   in that window. The scopes add instrumentation overhead.
 * `Live: sampled client update` compares wall time to CPU time on the thread
   executing the client update, sampled once per 16 display-frame numbers. It

@@ -586,6 +586,8 @@ impl Editor {
                 "input_step_client", "input_prune", "input_styles", "input_styles_rules",
                 "input_styles_index", "input_styles_match", "input_styles_apply", "input_style_watch_reset",
                 "input_prompts", "input_mouse", "input_focus", "input_topbar",
+                "input_roots", "input_state", "input_fx", "input_inspect", "input_tracking",
+                "input_tools", "input_pages", "input_drags", "input_adorns", "input_touch_buttons",
                 "p6c_requests", "p6d_client_joints", "p6e_client_physics",
                 "scene_sync", "gui_draw", "viewport", "vp_render",
             ];

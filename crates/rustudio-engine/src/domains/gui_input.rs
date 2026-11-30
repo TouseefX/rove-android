@@ -1004,6 +1004,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 8 => "input_mouse",
                 9 => "input_focus",
                 10 => "input_topbar",
+                11 => "input_roots",
+                13 => "input_fx",
+                14 => "input_inspect",
+                15 => "input_tracking",
+                16 => "input_tools",
+                17 => "input_pages",
+                18 => "input_drags",
+                19 => "input_adorns",
+                20 => "input_touch_buttons",
                 _ => return Err(rt_err("unknown GUI step phase")),
             };
             let _scope = rustudio_core::bench::scope(name);
@@ -1182,6 +1191,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "style_state",
         lua.create_function(|lua, ()| {
+            let _scope = rustudio_core::bench::scope("input_state");
             use std::hash::{Hash, Hasher};
             let (tree_rev, style_rev, vw, vh) = {
                 let w = world(lua)?;

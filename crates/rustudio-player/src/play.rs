@@ -54,6 +54,12 @@ fn live_root_is_owned(doc: &Document, part: Ref, root: Ref) -> bool {
         && doc.owner().is_none_or(|owner| owner.owns(doc, part, root))
 }
 
+/// A joined client uses the replicated document's own refs, unlike Play Solo
+/// where these refs must be translated into the separate client document.
+fn client_phase_ref(live: bool, map: &rustudio_core::RefMap, r: Ref) -> Option<Ref> {
+    if live { Some(r) } else { map.get(&r).copied() }
+}
+
 /// The pre-created local Terrain is not evidence of the server's owner. Only
 /// report a Terrain that the replication stream actually bound or created.
 fn live_terrain_owner(doc: &Document) -> Option<Variant> {
@@ -5952,6 +5958,26 @@ impl Game {
                 ch.touch_pairs = now;
             }
         }
+        if mode == RunMode::Client {
+            // A server listener is normally represented by a received
+            // TouchTransmitter. Count observed transitions without logging
+            // instance names or claiming that anything reached the server.
+            // This only diagnoses the character snapshot; other contact paths
+            // and brief crossings may require separate investigation.
+            static OBSERVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let listeners = part_touches[character_touch_start..].iter().filter(|&&(a, b, _)| {
+                self.doc.replicated_peer.contains_key(&a)
+                    && self.doc.replicated_peer.contains_key(&b)
+                    && self.doc.find_child(b, "TouchTransmitter").is_some_and(|t| self.doc.replicated_peer.contains_key(&t))
+            }).count();
+            if listeners != 0 {
+                let old = OBSERVED.fetch_add(listeners, std::sync::atomic::Ordering::Relaxed);
+                let total = old.saturating_add(listeners);
+                if old == 0 || total.checked_next_power_of_two() != old.checked_next_power_of_two() {
+                    log::info!("Live: {total} character touch transition(s) observed against received touch listeners; server delivery not implemented");
+                }
+            }
+        }
         let velocities = self
             .play
             .as_ref()
@@ -6109,7 +6135,7 @@ impl Game {
                         .chain(velocities.keys().copied())
                         .chain(state_names.keys().copied())
                         .chain(s.character.as_ref().map(|c| c.rig.root))
-                        .filter_map(|r| full.get(&r).map(|c| (r, *c)))
+                        .filter_map(|r| client_phase_ref(live, full, r).map(|c| (r, c)))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -8520,6 +8546,41 @@ mod character_set_tests {
         PLR.CharacterAdded:Connect(function(c) table.insert(_G.added, c) end)
         PLR.CharacterRemoving:Connect(function(c) table.insert(_G.removing, c) end)
     "#;
+
+    #[test]
+    fn live_touch_delivery_uses_the_replicated_document_refs() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let ws = game.doc.workspace().unwrap();
+        let a = game.doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("TouchA"));
+        let b = game.doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("TouchB"));
+        game.with_live_client(|rt| {
+            rt.lua.globals().set("A", rt.inst(a)).unwrap();
+            rt.lua.globals().set("B", rt.inst(b)).unwrap();
+            rt.lua.load(r#"
+                _G.touchLog = {}
+                A.Touched:Connect(function(other) table.insert(_G.touchLog, other == B and "begin" or "wrong") end)
+                A.TouchEnded:Connect(function(other) table.insert(_G.touchLog, other == B and "end" or "wrong") end)
+            "#).exec().unwrap();
+        }).unwrap();
+        let empty = rustudio_core::RefMap::default();
+        assert_eq!(super::client_phase_ref(false, &empty, a), None, "solo requires a copied ref");
+        let map: rustudio_core::RefMap = [a, b].into_iter()
+            .filter_map(|r| super::client_phase_ref(true, &empty, r).map(|mapped| (r, mapped)))
+            .collect();
+        let phase = super::ServerPhase {
+            mode: RunMode::Client, dt: 0.0, realtime: false,
+            part_touches: vec![(a, b, true), (a, b, false)], character_touch_start: 0,
+            client_only: Default::default(), velocities: Default::default(), state_names: Default::default(),
+            npc_events: Vec::new(), state_change: None, seat_change: None, move_event: None,
+            running_speed: None, humanoid_server: None, seat_server: None, server_out: Default::default(),
+        };
+        game.with_live_client(|rt| {
+            phase.fire_touches(rt, Some(&map));
+            rt.dispatch();
+            rt.lua.load(r#"assert(table.concat(_G.touchLog, ",") == "begin,end", table.concat(_G.touchLog, ","))"#).exec().unwrap();
+        }).unwrap();
+    }
 
     #[test]
     fn live_manual_character_replacement_delivers_lifecycle_before_humanoid() {
