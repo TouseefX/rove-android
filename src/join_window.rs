@@ -223,6 +223,14 @@ fn replicated_local_player(
     })
 }
 
+/// The safety gates on a live handover are not interchangeable with a
+/// timeout: make the actual missing prerequisite visible on the cover.
+fn handover_wait_reason(initial_tag: bool, local_player: bool) -> Option<&'static str> {
+    if !initial_tag { Some("waiting for the initial world marker") }
+    else if !local_player { Some("waiting for your replicated player") }
+    else { None }
+}
+
 /// What the cover draws this frame.
 struct CoverPhase {
     steps: Vec<(String, CoverStep)>,
@@ -581,6 +589,21 @@ impl Editor {
         if live.stop_requested() {
             return;
         }
+        // The handover is an ordered delta stream, not a snapshot. Once a
+        // batch is lost, a create or the JoinData marker may never arrive
+        // again: waiting for Play can hang forever, and proceeding with an
+        // incomplete world would be unsafe. Stop and expose the report instead.
+        let dropped = live.dropped();
+        if dropped != 0 {
+            live.request_stop();
+            crate::live_remote::fail_active_invokes(&mut self.game, "Live world updates were lost");
+            self.join_win.cover_until_played = false;
+            self.join_win.play_next_tick = false;
+            self.join_win.open = true;
+            self.join_win.show_text = true;
+            self.error(format!("join: lost {dropped} world update batch(es); the live world is incomplete. Stop and retry the join."));
+            return;
+        }
         if !self.join_win.cover_until_played
             && self.game.play.as_ref().is_some_and(|p| p.mode == rustudio_engine::runtime::RunMode::Client)
         {
@@ -870,6 +893,11 @@ impl Editor {
     /// Advance even on frames with no incoming batches: the quiet period and
     /// timeout are measured from the last batch, not from a subsequent one.
     fn advance_live_handover(&mut self) {
+        // A drop can race the beginning of the frame; don't start or mark a
+        // lossy stream loaded before the next frame reports it and stops it.
+        if self.join_win.live_world.as_ref().is_some_and(|live| live.dropped() != 0) {
+            return;
+        }
         // **And enter it — once the world has stopped arriving in bursts.**
         // Installing the world is not playing it: the document sits in the
         // editor looking like an opened `.rbxl`, with the explorer, the tabs and
@@ -1860,6 +1888,12 @@ impl Editor {
             );
             if playing {
                 line.push_str(" · the rest of the place streams in as you play");
+            } else if let Some(reason) = handover_wait_reason(
+                self.join_win.live_initial_tag,
+                replicated_local_player(&self.game.doc, self.game.account.user_id()).is_some(),
+            ) {
+                line.push_str(" · ");
+                line.push_str(reason);
             }
             line
         });
@@ -2272,6 +2306,14 @@ impl Editor {
 
     /// Start the join the window's own **Join** button asks for.
     fn start_join(&mut self, place: u64) {
+        // Don't replace the document while a play session or another join is
+        // still using it. Otherwise the live handover sees an existing Play,
+        // never starts its client, and the running VM loses its document.
+        if self.game.is_playing() || self.join_win.running() {
+            self.warn("join: stop the current play session or cancel the current join before starting another");
+            self.join_win.open = true;
+            return;
+        }
         self.join_win.place_text = place.to_string();
         self.join_win.direct_place = Some(place);
         self.join_win.metadata_universe = None;
@@ -2637,6 +2679,14 @@ mod live_handover_tests {
         assert_eq!(live_handover(quiet, false, false), LiveHandover::StartPlay);
         assert_eq!(live_handover(quiet, true, false), LiveHandover::FinishLoading);
         assert_eq!(live_handover(quiet, true, true), LiveHandover::Wait);
+    }
+
+    #[test]
+    fn join_cover_reports_which_handover_prerequisite_is_missing() {
+        assert_eq!(handover_wait_reason(false, false), Some("waiting for the initial world marker"));
+        assert_eq!(handover_wait_reason(false, true), Some("waiting for the initial world marker"));
+        assert_eq!(handover_wait_reason(true, false), Some("waiting for your replicated player"));
+        assert_eq!(handover_wait_reason(true, true), None);
     }
 
     #[test]

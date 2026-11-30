@@ -158,6 +158,12 @@ jobs:
           cp /tmp/live-tests.log out/live-tests.log 2>/dev/null || echo "could not copy the test log"
           exit "$status"
 
+      - name: Live local weld regressions
+        run: |
+          set -o pipefail
+          cargo test -p rustudio-physics --lib --locked live_local_welds_follow_replicated_parts_without_moving_server_parts -- --nocapture 2>&1 | tee out/live-local-weld-physics.log
+          cargo test -p rustudio-player --lib --locked live_client_tick_places_local_weld_without_moving_replicated_anchor -- --nocapture 2>&1 | tee out/live-local-weld-tick.log
+
       - name: Scene scratch-set regression
         run: |
           set -o pipefail
@@ -189,14 +195,12 @@ jobs:
         run: |
           set -o pipefail
           cargo test -p rustudio --features live --lib --locked live_remote::tests -- --nocapture 2>&1 | tee out/live-remote.log
-          cargo test -p rustudio --features live --lib --locked frame_pacing_reports_wall_clock_intervals_and_resets -- --nocapture 2>&1 | tee out/live-drain.log
+          cargo test -p rustudio --features live --lib --locked live_handover_tests -- --nocapture 2>&1 | tee out/live-drain.log
 
       - name: Character weld property changes and live sounds
         run: |
           set -o pipefail
           cargo test -p rustudio-player --lib --locked character_attachment_refreshes_when_existing_weld_changes -- --nocapture 2>&1 | tee out/character-weld.log
-          cargo test -p rustudio-physics --lib --locked live_local_welds_follow_replicated_parts_without_moving_server_parts -- --nocapture 2>&1 | tee out/live-local-weld-physics.log
-          cargo test -p rustudio-player --lib --locked live_client_tick_places_local_weld_without_moving_replicated_anchor -- --nocapture 2>&1 | tee out/live-local-weld-tick.log
           cargo test -p rustudio-player --lib --locked live_sound_tests -- --nocapture 2>&1 | tee out/live-sound.log
 
       - name: Live client touch delivery
