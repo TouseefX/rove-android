@@ -171,8 +171,9 @@ impl ClientJoints {
 
     /// Additionally present only rigs with active live-mirrored Animator
     /// tracks. This is a client-side pose, not ownership of the assembly and
-    /// not an outbound physics update. Only joints internal to the chosen rig
-    /// are traversed; roots, anchored parts and other models remain fixed.
+    /// not an outbound physics update. Frame-defined joints internal to the
+    /// chosen rig carry welded accessories too; roots, anchored parts and other
+    /// models remain fixed.
     pub fn solve_live_animated(&mut self, doc: &mut Document, models: &rustc_hash::FxHashSet<Ref>) {
         let marks = doc.marks_for(doc::Reader::ClientJoints);
         if models.is_empty() {
@@ -566,7 +567,15 @@ impl ClientJoints {
                     reads.push(j);
                 }
                 let Some(joint) = cd.dom.get_by_ref(j) else { continue };
-                if live_internal_only && !matches!(joint.class.as_str(), "Motor6D" | "AnimationConstraint") {
+                // A server-made Weld/rigid attachment is part of the same
+                // visual rig as its animated limb. Traverse only frame-defined
+                // links, and only when both endpoints are inside this model
+                // (checked below). WeldConstraint is deliberately excluded here:
+                // its offset may not have arrived and guessing from two
+                // independently streamed poses would permanently capture a bad
+                // offset. The server remains authoritative for all physics.
+                if live_internal_only && !matches!(joint.class.as_str(),
+                    "Motor6D" | "Motor" | "AnimationConstraint" | "Weld" | "ManualWeld" | "Snap" | "Glue" | "RigidConstraint") {
                     continue;
                 }
                 if track {
@@ -854,6 +863,43 @@ mod tests {
         assert_eq!(cframe(&d, root, ukey!("CFrame")).unwrap().pos, Vec3::new(10.0, 0.0, 0.0));
         assert_eq!(cframe(&d, limb, ukey!("CFrame")).unwrap().pos, Vec3::new(10.0, 2.0, 0.0));
         assert_eq!(cframe(&d, other, ukey!("CFrame")).unwrap().pos, Vec3::new(50.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn live_animated_rig_carries_internal_replicated_welds_only() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let root = d.dom.insert(model, InstanceBuilder::new("Part").with_name("HumanoidRootPart")
+            .with_property("CFrame", at(10.0, 0.0, 0.0)));
+        let limb = d.dom.insert(model, InstanceBuilder::new("Part").with_property("CFrame", at(0.0, 0.0, 0.0)));
+        let attached = d.dom.insert(model, InstanceBuilder::new("Part").with_property("CFrame", at(0.0, 0.0, 0.0)));
+        let outside = d.dom.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", at(50.0, 0.0, 0.0)));
+        d.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let motor = d.dom.insert(root, InstanceBuilder::new("Motor6D")
+            .with_property("Part0", root).with_property("Part1", limb).with_property("Transform", at(0.0, 2.0, 0.0)));
+        let weld = d.dom.insert(attached, InstanceBuilder::new("Weld")
+            .with_property("Part0", limb).with_property("Part1", attached).with_property("C0", at(1.0, 0.0, 0.0)));
+        let external_weld = d.dom.insert(limb, InstanceBuilder::new("Weld")
+            .with_property("Part0", limb).with_property("Part1", outside).with_property("C0", at(3.0, 0.0, 0.0)));
+        for r in [model, root, limb, attached, outside, motor, weld, external_weld] { d.replicated_peer.insert(r, 1); }
+        d.mark_all();
+        let mut cj = ClientJoints::default();
+        let models = [model].into_iter().collect();
+        cj.solve_live_animated(&mut d, &models);
+        let pos = |d: &Document, p| cframe(d, p, ukey!("CFrame")).unwrap().pos;
+        assert_eq!(pos(&d, root), Vec3::new(10.0, 0.0, 0.0));
+        assert_eq!(pos(&d, limb), Vec3::new(10.0, 2.0, 0.0));
+        assert_eq!(pos(&d, attached), Vec3::new(11.0, 2.0, 0.0));
+        assert_eq!(pos(&d, outside), Vec3::new(50.0, 0.0, 0.0));
+        d.set_prop_live(weld, ustr("C0"), Variant::CFrame(at(2.0, 0.0, 0.0)));
+        cj.solve_live_animated(&mut d, &models);
+        assert_eq!(pos(&d, attached), Vec3::new(12.0, 2.0, 0.0), "property-only weld updates invalidate the pose");
+        d.set_prop_live(weld, ustr("Enabled"), Variant::Bool(false));
+        d.set_prop_live(motor, ustr("Transform"), Variant::CFrame(at(0.0, 3.0, 0.0)));
+        cj.solve_live_animated(&mut d, &models);
+        assert_eq!(pos(&d, attached), Vec3::new(12.0, 2.0, 0.0), "disabled weld no longer follows");
+        assert_eq!(pos(&d, outside), Vec3::new(50.0, 0.0, 0.0));
     }
 
     #[test]

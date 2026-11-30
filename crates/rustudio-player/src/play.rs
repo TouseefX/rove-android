@@ -2746,7 +2746,13 @@ impl Game {
             // rig's Humanoid streams in. A later model with the same Ref after
             // a nil transition is a new lifecycle, not an already-bound rig.
             if let Some(s) = self.play.as_mut() {
-                s.character = None;
+                if let Some(old) = s.character.take() {
+                    s.physics.remove_humanoid(old.model);
+                    let released: Vec<Ref> = old.carried.into_iter().filter(|r| s.physics.skip.remove(r)).collect();
+                    s.physics.refresh(released);
+                }
+                // A destination belongs to the old Humanoid, not a replacement.
+                s.game.move_target = None;
                 s.live_notified_character = current;
                 s.live_camera_pending = None;
                 s.live_character_wait_logged = false;

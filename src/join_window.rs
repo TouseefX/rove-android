@@ -1087,6 +1087,24 @@ impl Editor {
             // phone shows "the world arrived and I cannot see it", which the
             // top-ten lists below cannot tell apart.
             lines.push(workspace_summary(doc));
+            // Distinguish missing wire slots from tracks that received data but
+            // could not bind or load. Count only; never log asset IDs.
+            let (mut animators, mut id_slots, mut playing_slots) = (0usize, 0usize, 0usize);
+            if let Some(ws) = doc.workspace() {
+                for animator in doc.dom.descendants_of(ws).filter(|i| i.class == "Animator" && doc.replicated_peer.contains_key(&i.referent())) {
+                    animators += 1;
+                    for (name, value) in &animator.properties {
+                        use rustudio_core::live_animation::{field, Field};
+                        match (field(name.as_str()), value) {
+                            (Some((Field::Id, _)), Variant::String(id)) if !id.is_empty() => id_slots += 1,
+                            (Some((Field::PlayState, _)), Variant::BinaryString(state))
+                                if AsRef::<[u8]>::as_ref(state).first() == Some(&1) => playing_slots += 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            lines.push(format!("join animation: replicated_animators={animators} id_slots={id_slots} playing_slots={playing_slots}"));
             // Counts only: do not log game source, bytecode, or account data.
             // A received script instance is not necessarily executable code.
             let (mut scripts, mut text, mut binary, mut missing, mut player_modules, mut screens) = (0, 0, 0, 0, 0, 0);
@@ -1289,6 +1307,11 @@ impl Editor {
         };
         for line in lines {
             self.info(line);
+        }
+        if let Some((pending, slots, active, ready)) = self.game.with_live_client(|rt| {
+            rustudio_engine::anim_replicate::live_animation_counts(&rt.lua)
+        }) {
+            self.info(format!("join animation: pending_slots={pending} mirrored_slots={slots} active_tracks={active} decoded_tracks={ready}"));
         }
     }
 

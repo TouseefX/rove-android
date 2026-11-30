@@ -555,7 +555,11 @@ impl Game {
                 if let Some(s) = self.play.as_mut() {
                     s.game.move_target = None;
                 }
-                self.with_side(Side::Server, |rt, _, _| rt.fire(humanoid, "MoveToFinished", vec![Value::Boolean(true)]));
+                // A live session has no server runtime: this Humanoid is in
+                // the client document, so completing its local MoveTo must
+                // notify that runtime rather than silently firing nowhere.
+                let side = if self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client) { Side::Client } else { Side::Server };
+                self.with_side(side, |rt, _, _| rt.fire(humanoid, "MoveToFinished", vec![Value::Boolean(true)]));
                 dir = Vec3::ZERO;
                 mag = 0.0;
             } else {

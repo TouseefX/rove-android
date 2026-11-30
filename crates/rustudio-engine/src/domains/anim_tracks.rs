@@ -1452,6 +1452,19 @@ pub fn replicated_state(lua: &Lua) -> Vec<TrackRep> {
         .collect()
 }
 
+/// Active mirrored tracks and how many have a decoded animation sequence.
+/// Counts only, so diagnostics never expose animation IDs or payloads.
+pub fn mirrored_track_counts(lua: &Lua) -> (usize, usize) {
+    let tracks = tracks(lua);
+    let mut active = 0;
+    let mut ready = 0;
+    for track in tracks.all.values().filter(|track| track.mirrored && track.active) {
+        active += 1;
+        if track.seq.is_some() { ready += 1; }
+    }
+    (active, ready)
+}
+
 /// Marks a track created by anim_replicate::sync so it is never echoed back.
 pub fn mark_mirrored(lua: &Lua, track: &Value) {
     if let Some(r) = me_ref(track) {

@@ -394,6 +394,19 @@ fn apply_snap(lua: &Lua, helper: &Function, animator: Ref, slot: usize, snap: Sn
 #[derive(Default)]
 struct LivePending(std::collections::HashSet<(Ref, usize)>);
 
+/// Count retry failures without printing asset IDs or flooding every frame.
+#[derive(Default)]
+struct LiveFailures(std::collections::HashSet<(Ref, usize)>);
+
+/// Counts for the live diagnostic report: pending slots, mirrored slots,
+/// active mirrored tracks and those with a decoded animation sequence.
+pub fn live_animation_counts(lua: &Lua) -> (usize, usize, usize, usize) {
+    let pending = lua.app_data_ref::<LivePending>().map_or(0, |p| p.0.len());
+    let slots = lua.app_data_ref::<Mirrored>().map_or(0, |m| m.slots.len());
+    let (active, ready) = anim_tracks::mirrored_track_counts(lua);
+    (pending, slots, active, ready)
+}
+
 /// Apply live wire slots, never Studio's BinaryString layouts. The wire's
 /// reference-step values are retained in the document but cannot be treated
 /// as seconds without the server simulation clock. Until that clock is wired,
@@ -431,9 +444,21 @@ pub fn sync_live(lua: &Lua, dirty: impl IntoIterator<Item = (Ref, usize)>) {
     };
     let Some(helper) = helper else { return };
     let slots: Vec<_> = lua.app_data_ref::<LivePending>().expect("live animation pending").0.iter().copied().collect();
+    if lua.app_data_ref::<LiveFailures>().is_none() { lua.set_app_data(LiveFailures::default()); }
     for (animator, slot) in slots {
-        if sync_live_slot(lua, &helper, animator, slot).is_ok() {
-            lua.app_data_mut::<LivePending>().expect("live animation pending").0.remove(&(animator, slot));
+        match sync_live_slot(lua, &helper, animator, slot) {
+            Ok(()) => {
+                lua.app_data_mut::<LivePending>().expect("live animation pending").0.remove(&(animator, slot));
+                lua.app_data_mut::<LiveFailures>().expect("live animation failures").0.remove(&(animator, slot));
+            }
+            Err(e) => {
+                // Missing parent while streaming is expected; other failures
+                // need to be visible but must not be logged every frame.
+                if !e.to_string().contains("live animation rig not streamed yet") {
+                    let first = lua.app_data_mut::<LiveFailures>().expect("live animation failures").0.insert((animator, slot));
+                    if first { log::warn!("Live animation: could not bind replicated track slot; retrying"); }
+                }
+            }
         }
     }
 }
@@ -507,6 +532,9 @@ pub fn forget_live(lua: &Lua, animators: &std::collections::HashSet<Ref>) {
     if animators.is_empty() { return; }
     if let Some(mut pending) = lua.app_data_mut::<LivePending>() {
         pending.0.retain(|(animator, _)| !animators.contains(animator));
+    }
+    if let Some(mut failures) = lua.app_data_mut::<LiveFailures>() {
+        failures.0.retain(|(animator, _)| !animators.contains(animator));
     }
     let (helper, removed) = if let Some(mut mirrored) = lua.app_data_mut::<Mirrored>() {
         let keys: Vec<_> = mirrored.slots.keys().copied().filter(|(a, _)| animators.contains(a)).collect();
@@ -694,4 +722,53 @@ fn sync_from_client_inner(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use crate::runtime::{RunMode, Runtime, World};
+    use rbx_dom_weak::InstanceBuilder;
+    use rustudio_core::doc::Document;
+
+    #[test]
+    fn live_animator_retries_after_rig_streams_in() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let storage = doc.find_child(doc.dom.root_ref(), "ReplicatedStorage").unwrap();
+        let model = doc.dom.insert(storage, InstanceBuilder::new("Model"));
+        let hum = doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let animator = doc.dom.insert(hum, InstanceBuilder::new("Animator"));
+        doc.replicated_peer.insert(animator, 1);
+        let mut state = vec![1];
+        state.extend_from_slice(&1.0f32.to_le_bytes());
+        state.extend_from_slice(&0.0f64.to_le_bytes());
+        doc.set_prop_live(animator, ustr("AnimationId0"), Variant::String("rbxassetid://12345".into()));
+        doc.set_prop_live(animator, ustr("AnimTrackPlayState0"), Variant::BinaryString(BinaryString::from(state)));
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(doc, RunMode::Client);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        // Avoid any real asset/network dependency while still exercising the
+        // track API, mirroring and native animation sequence loading.
+        rt.lua.load(r#"
+            __rs_anim_load = function()
+                return {joints = {}, frames = {}, length = 1, loop = true, priority = Enum.AnimationPriority.Core}, false
+            end
+        "#).exec().unwrap();
+        sync_live(&rt.lua, [(animator, 0)]);
+        assert_eq!(live_animation_counts(&rt.lua).0, 1, "slot waits for a workspace rig");
+        {
+            let mut w = crate::runtime::world(&rt.lua).unwrap();
+            w.dm().dom.transfer_within(model, ws);
+            w.dm().mark_tree(model);
+        }
+        sync_live(&rt.lua, std::iter::empty());
+        let (pending, slots, active, decoded) = live_animation_counts(&rt.lua);
+        assert_eq!((pending, slots, active, decoded), (0, 1, 1, 1));
+        assert!(live_animated_models(&rt.lua).contains(&model));
+        forget_live(&rt.lua, &[animator].into_iter().collect());
+        assert_eq!(live_animation_counts(&rt.lua).1, 0);
+    }
 }
