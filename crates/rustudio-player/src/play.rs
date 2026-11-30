@@ -236,6 +236,80 @@ mod live_ownership_tests {
     use rbx_dom_weak::InstanceBuilder;
 
     #[test]
+    fn live_streamed_claim_watch_handles_structure_changes_and_late_owner() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let ws = game.doc.workspace().unwrap();
+        let root = game.doc.dom.root_ref();
+        let part = game.doc.dom.insert(ws, InstanceBuilder::new("Part").with_property("Anchored", true));
+        game.doc.mark_tree(part);
+        game.claim_streamed_parts();
+        assert!(game.play.as_ref().unwrap().live_claimed_tree.is_none(), "no replicated owner yet");
+        game.doc.replicated_peer.insert(ws, 1);
+        game.claim_streamed_parts();
+        assert!(game.play.as_ref().unwrap().live_claimed.contains(&part));
+        let (wall_before, calls_before) = rustudio_core::bench::section_total("p1_streamed_scan");
+        game.claim_streamed_parts();
+        game.doc.set_prop_live(part, ustr("CanCollide"), Variant::Bool(false));
+        game.claim_streamed_parts();
+        let (wall_after, calls_after) = rustudio_core::bench::section_total("p1_streamed_scan");
+        assert_eq!((wall_before, calls_before), (wall_after, calls_after), "no tree walk when membership is unchanged");
+        let group = game.doc.dom.insert(root, InstanceBuilder::new("Folder"));
+        let nested = game.doc.dom.insert(group, InstanceBuilder::new("Part").with_property("Anchored", true));
+        game.doc.mark_tree(group);
+        game.claim_streamed_parts();
+        assert!(!game.play.as_ref().unwrap().live_claimed.contains(&nested));
+        game.doc.dom.transfer_within(group, ws);
+        game.doc.mark_tree(group);
+        game.claim_streamed_parts();
+        assert!(game.play.as_ref().unwrap().live_claimed.contains(&nested));
+        let count = game.play.as_ref().unwrap().live_claimed_parts;
+        game.doc.dom.transfer_within(group, root);
+        game.doc.mark_tree(group);
+        game.claim_streamed_parts();
+        assert!(!game.play.as_ref().unwrap().live_claimed.contains(&nested));
+        game.doc.dom.transfer_within(group, ws);
+        game.doc.mark_tree(group);
+        game.claim_streamed_parts();
+        assert!(game.play.as_ref().unwrap().live_claimed.contains(&nested));
+        assert_eq!(game.play.as_ref().unwrap().live_claimed_parts, count + 1);
+        game.doc.dom.destroy(part);
+        game.doc.mark_tree(part);
+        game.claim_streamed_parts();
+        assert!(!game.play.as_ref().unwrap().live_claimed.contains(&part));
+    }
+
+    #[test]
+    fn streamed_claim_scan_synthetic_benchmark() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        for _ in 0..10_000 {
+            doc.dom.insert(ws, InstanceBuilder::new("Part"));
+        }
+        let mut claimed = HashSet::new();
+        let start = std::time::Instant::now();
+        for _ in 0..30 {
+            let mut present = Vec::new();
+            for i in doc.dom.descendants_of(ws) {
+                if doc::is_a(&i.class, "BasePart") && i.class != "Terrain" {
+                    present.push(i.referent());
+                    std::hint::black_box(claimed.contains(&i.referent()));
+                }
+            }
+            claimed.clear();
+            claimed.extend(present);
+        }
+        let baseline = start.elapsed().as_secs_f64() * 1000.0;
+        let stamp = (doc.id, ws, doc.tree_revision);
+        let start = std::time::Instant::now();
+        for _ in 0..30 {
+            std::hint::black_box((doc.id, ws, doc.tree_revision) == stamp);
+        }
+        let cached = start.elapsed().as_secs_f64() * 1000.0;
+        println!("streamed scan synthetic (10k parts, 30 stable frames): baseline={baseline:.3}ms revision-check={cached:.3}ms");
+    }
+
+    #[test]
     fn replicated_root_requires_a_known_matching_owner() {
         let mut doc = Document::new_place();
         let workspace = doc.workspace().unwrap();
@@ -928,6 +1002,9 @@ pub struct PlaySession {
     /// set is what keeps the walk incremental: only parts that were not here on
     /// the previous frame are claimed, so nothing is rebuilt twice.
     live_claimed: HashSet<Ref>,
+    /// Document, Workspace and structural revision of the last completed
+    /// streamed-part walk. Property-only changes do not alter its membership.
+    live_claimed_tree: Option<(u64, Ref, u64)>,
     /// Parts handed over since Play started (the report's number).
     live_claimed_parts: u64,
     /// Which DataModel the editor shows (Explorer, Properties, viewport).
@@ -1036,6 +1113,7 @@ impl PlaySession {
             live_ownership_at: None,
             live_ownership_logged: false,
             live_claimed: HashSet::new(),
+            live_claimed_tree: None,
             live_claimed_parts: 0,
             // **A live client is the client side, always.** `showing` is which
             // of the two documents `self.doc` is; `RunMode::Client` has one
@@ -2819,21 +2897,27 @@ impl Game {
     /// times a second. A part that is destroyed is dropped from the set on the
     /// next walk, so a freed ref is never handed over twice.
     fn claim_streamed_parts(&mut self) {
-        let Some(owner) = self.doc.owner() else {
-            return;
-        };
         let Some(ws) = self.doc.workspace() else {
             return;
         };
-        // The set is *taken* rather than cloned: this runs every frame of a
-        // live client, and a few thousand refs copied per frame is a phone
-        // spending its budget on bookkeeping. It goes back below, on both paths.
+        let tree = (self.doc.id, ws, self.doc.tree_revision);
+        if self.play.as_ref().is_none_or(|s| s.live_claimed_tree == Some(tree)) {
+            return;
+        }
+        // Do not mark this revision complete until an owner exists and the
+        // scan succeeds: received ownership may arrive without a tree change.
+        let Some(owner) = self.doc.owner() else {
+            return;
+        };
+        // The set is taken rather than cloned; it goes back below on both
+        // the new-parts and unchanged-membership paths.
         let mut claimed = match self.play.as_mut() {
             Some(s) => std::mem::take(&mut s.live_claimed),
             None => return,
         };
         let mut fresh: Vec<Ref> = Vec::new();
         let mut present: Vec<Ref> = Vec::new();
+        let scan_scope = rustudio_core::bench::scope("p1_streamed_scan");
         for i in self.doc.dom.descendants_of(ws) {
             if !doc::is_a(&i.class, "BasePart") || i.class == "Terrain" {
                 continue;
@@ -2848,13 +2932,18 @@ impl Game {
         // may hand that ref to a later instance.
         claimed.clear();
         claimed.extend(present);
+        drop(scan_scope);
         let count = fresh.len();
         if let Some(s) = self.play.as_mut() {
             if count > 0 {
+                let _scope = rustudio_core::bench::scope("p1_streamed_claim");
                 s.physics.claim_owned(&mut self.doc, owner, &fresh);
                 s.live_claimed_parts += count as u64;
             }
             s.live_claimed = claimed;
+            // Keep the pre-scan stamp: if claiming itself changed the tree,
+            // the next frame must check it again.
+            s.live_claimed_tree = Some(tree);
         }
         if count == 0 {
             return;

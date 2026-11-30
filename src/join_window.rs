@@ -580,7 +580,8 @@ impl Editor {
             // not GPU timings or additive CPU costs.
             const SECTIONS: &[&str] = &[
                 "frame", "live_apply_ordered", "live_replay", "play_tick",
-                "p2_character", "p3_physics_step", "p6_client_lua", "p6a_prep", "p6b_lua",
+                "p1_streamed_scan", "p1_streamed_claim", "p1_physics_sync", "ps_marks", "ps_build",
+                "p2_character", "p3_physics_step", "physics_solve", "p6_client_lua", "p6a_prep", "p6b_lua",
                 "p6b_rt_step", "rt_domains_step", "rt_dispatch1", "rt_timers", "rt_dispatch2",
                 "dstep_anim", "dstep_world", "dstep_gui_input", "dstep_media", "dstep_services",
                 "input_step_client", "input_prune", "input_styles", "input_styles_rules",
@@ -590,7 +591,10 @@ impl Editor {
                 "input_tools", "input_tools_watch", "input_tools_player", "input_tools_character", "input_tools_find", "input_tools_events",
                 "input_pages", "input_drags", "input_adorns", "input_touch_buttons",
                 "p6c_requests", "p6d_client_joints", "p6e_client_physics",
-                "scene_sync", "gui_draw", "viewport", "vp_render",
+                "scene_sync", "ss_marks", "ss_part_draw", "gui_draw", "viewport", "vp_input", "vp_scene_sync",
+                "vp_pick", "vp_prepare", "vp_sync_draws", "lighting", "env_probe", "vp_render",
+                "render_static_rebuild", "r_occlusion", "r_static_cull", "r_per_frame_cull", "r_sort_upload",
+                "r_scene_encode", "r_submit",
             ];
             let timing = &mut self.join_win.live_frame_timing;
             if timing.sections.is_none() {

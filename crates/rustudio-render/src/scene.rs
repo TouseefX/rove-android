@@ -1049,7 +1049,8 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
     }
     // A MaterialVariant's ColorMap covers every face, tiled every StudsPerTile,
     // except when a SurfaceAppearance or MeshPart TextureID owns the surface.
-    let variant = if has_active_sa || texture_id.is_some() {
+    let variant_obscured = has_active_sa || texture_id.is_some();
+    let variant = if variant_obscured {
         None
     } else {
         material_variant(doc, r, material_id)
@@ -1387,7 +1388,10 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
     let surfaces = if part_class
         && mesh == MeshKind::Block
         && material_id == 256
-        && material_variant(doc, r, material_id).is_none()
+        // `variant` already performed this lookup for an unobscured part.
+        // An active SurfaceAppearance/texture suppresses the visible variant,
+        // but does not change the independent legacy-surface rule.
+        && !(if variant_obscured { material_variant(doc, r, material_id).is_some() } else { has_variant })
         && !placeholder
         && mesh_asset.is_none()
         && draw_size == size
@@ -1693,6 +1697,38 @@ fn studio_avatar_mesh(rel: &str) -> Option<String> {
 mod tests {
     use super::*;
     use rbx_dom_weak::InstanceBuilder;
+
+    #[test]
+    fn material_variant_surface_lookup_preserves_textured_and_plain_parts() {
+        use rbx_dom_weak::types::{ContentId, Enum, Variant};
+        use rbx_dom_weak::ustr;
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let ws = doc.workspace().unwrap();
+        let ms = doc.find_child(root, "MaterialService").unwrap();
+        doc.dom.insert(ms, InstanceBuilder::new("MaterialVariant")
+            .with_name("CustomPlastic")
+            .with_property("BaseMaterial", Enum::from_u32(256))
+            .with_property("ColorMap", ContentId::from("rbxassetid://123")));
+        let part = doc.dom.insert(ws, InstanceBuilder::new("Part")
+            .with_property("Material", Enum::from_u32(256))
+            .with_property("TopSurface", Enum::from_u32(3))
+            .with_property("MaterialVariant", "CustomPlastic".to_string()));
+        let draw = |d: &Document| part_draw(d, d.dom.get_by_ref(part).unwrap()).unwrap();
+        let plain_variant = draw(&doc);
+        assert!(plain_variant.variant);
+        assert_eq!(plain_variant.draw.surfaces, 0);
+        doc.set_prop_live(part, ustr("MaterialVariant"), Variant::String(String::new()));
+        let plain = draw(&doc);
+        assert!(!plain.variant);
+        assert_ne!(plain.draw.surfaces, 0);
+        doc.set_prop_live(part, ustr("MaterialVariant"), Variant::String("CustomPlastic".into()));
+        doc.dom.insert(part, InstanceBuilder::new("SurfaceAppearance")
+            .with_property("ColorMap", ContentId::from("rbxassetid://456")));
+        let textured = draw(&doc);
+        assert!(!textured.variant, "SurfaceAppearance overrides the visible variant");
+        assert_eq!(textured.draw.surfaces, 0, "the hidden variant still suppresses legacy surfaces");
+    }
 
     #[test]
     fn scene_reuses_change_sets_without_replaying_previous_marks() {

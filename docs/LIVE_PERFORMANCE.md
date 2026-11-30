@@ -53,6 +53,48 @@ baseline and cached loop times with both a stable document and unrelated
 property churn; it is not a substitute for the same-device MM2 comparison.
 No Android improvement is assumed until that comparison is collected.
 
+### Other MM2 scopes and interpretation
+
+In that same capture, the 12:47:44 window recorded `scene_sync=5.1`,
+`viewport=8.2` and nested `vp_render=2.1` ms/frame; at 12:48:34 those
+were 9.0, 15.5 and 3.1 respectively. `p2_character` / `p3_physics_step`
+were 3.2 / 5.8 and 4.3 / 9.9. These are wall scopes, not GPU timestamps;
+`vp_render` itself includes renderer-side CPU culling and command encoding,
+not just GPU execution. The difference from `viewport` does not isolate
+culling. Scene sync already uses document journal marks, including tree and
+non-BasePart dependencies (meshes, decals, clothing and terrain); a queue
+limited to five part properties would miss visible changes. The solver already
+uses fixed colliders for anchored assemblies. Streamed-claim log counts report
+new parts checked for ownership, not evidence that sleeping bodies woke.
+
+The 12:48:24 worker-to-editor line reports 785 **batches consumed during the
+window**, not a 785-batch backlog, with a mean age of 52.9 ms and max 228.4 ms.
+The worker's 10-second decode+commit **wall** total reached 4,900.7 ms in one
+window; sampled thread CPU was 233.2 ms for 53 packets, not a measurement of
+10-second total CPU. Neither establishes CPU starvation. Coalescing ordered
+property changes or delaying the queue behind a hard per-frame budget can
+change script-observable signals and remote ordering or increase lag, so it
+requires a proven safe boundary and latency measurements.
+
+Additional candidate-build diagnostics expose the existing viewport, scene
+and physics subscopes, plus streamed-part scanning and claim time. The
+streamed-part pass now skips its Workspace walk when the document, Workspace
+and tree revision are unchanged; a changed tree still triggers the same full
+scan. A synthetic CI comparison measures the old walk against the revision
+check for a stable 10,000-part document. The Android before/after time and
+fraction of frames with unchanged trees are not yet measured. The existing
+claim code processes newly present parts, not all subsequent ownership-only
+changes; the revision gate does not fix that separate ownership gap.
+
+The actual SSAO apply shader samples `scene_copy` via `ssao_encoded_scene`:
+removing the copy without changing that shader would use stale scene data.
+SSAO cost and policy therefore need GPU timing and visual comparisons. The
+candidate avoids the second MaterialVariant lookup for unobscured Plastic
+parts and avoids allocating/formatting a referent string per renderer item
+update, retaining the prior material seed; parity tests cover both. A CI
+microbenchmark compares the old and new identity calculation on the same
+synthetic inputs, but does not measure the full Android frame.
+
 ## Repeatable comparison
 
 Use the same release build configuration, device, graphics settings, game,

@@ -1120,6 +1120,53 @@ impl std::hash::Hasher for RefHasher {
 pub type RefMap<V> = HashMap<Ref, V, std::hash::BuildHasherDefault<RefHasher>>;
 pub type RefSet = HashSet<Ref, std::hash::BuildHasherDefault<RefHasher>>;
 
+/// Low 64 bits used by the material UV seed. The pinned rbx_types Ref hashes
+/// its Option discriminant followed by the NonZeroU128 value; ignore the
+/// discriminant and capture that value without formatting/allocating a String.
+/// `none` hashes only the discriminant and therefore remains zero. A parity
+/// test against Ref's Display representation guards this dependency contract.
+fn material_ref_identity(r: Ref) -> u64 {
+    use std::hash::{Hash, Hasher};
+    #[derive(Default)]
+    struct LowBits(u64);
+    impl Hasher for LowBits {
+        fn finish(&self) -> u64 { self.0 }
+        fn write(&mut self, _: &[u8]) {}
+        fn write_u128(&mut self, value: u128) { self.0 = value as u64; }
+    }
+    let mut h = LowBits::default();
+    r.hash(&mut h);
+    h.finish()
+}
+
+#[test]
+fn material_ref_identity_matches_the_previous_display_based_seed() {
+    let mut refs = vec![Ref::none(), "00000000000000000000000000000001".parse().unwrap(),
+        "ffffffffffffffffffffffffffffffff".parse().unwrap(),
+        "deadbeef123456780000000000000001".parse().unwrap()];
+    refs.extend((0..256).map(|_| Ref::new()));
+    for &r in &refs {
+        let old = u64::from_str_radix(&r.to_string()[16..], 16).unwrap();
+        assert_eq!(material_ref_identity(r), old);
+    }
+    // Same synthetic identities, old and new path. This is not a prediction
+    // of Android frame time; actual item-update frequency varies by scene.
+    let time = |old: bool| {
+        let start = std::time::Instant::now();
+        let mut sum = 0u64;
+        for _ in 0..100 {
+            for &r in &refs {
+                sum ^= if old { u64::from_str_radix(&r.to_string()[16..], 16).unwrap() }
+                    else { material_ref_identity(r) };
+            }
+        }
+        std::hint::black_box(sum);
+        start.elapsed().as_secs_f64() * 1000.0
+    };
+    println!("material identity synthetic: display={:.3}ms cached-bits={:.3}ms for {} updates",
+        time(true), time(false), refs.len() * 100);
+}
+
 /// `f32::total_cmp`'s order as unsigned integers.
 fn total_order_bits(r: f32) -> u32 {
     let b = r.to_bits() as i32;
@@ -7253,13 +7300,16 @@ impl Renderer {
         self.items_generation = self.items_generation.wrapping_add(1);
         // Studio seeds material offsets from an allocation address. A DOM
         // referent supplies the equivalent stable per-instance identity here.
-        let identity = u64::from_str_radix(&r.to_string()[16..], 16).unwrap_or(0);
+        let mut identity = None;
         for d in &mut draws {
             if d.mat_layer >= 0 && d.custom_mesh.is_none() && d.tex_mode == TexMode::None {
-                // Studio returns no offset for a MaterialVariant.
+                // Studio returns no offset for a MaterialVariant. Most items
+                // need no seed at all; calculate it only for an eligible draw.
                 let variant = self.materials.cpu.get(d.mat_layer as usize)
                     .is_some_and(|m| rustudio_core::texture_pack::is_variant_pack(m.pack));
-                let off = if variant { [0.0; 2] } else { crate::matpack::uv_offset(d.size, d.material_id, identity) };
+                let off = if variant { [0.0; 2] } else {
+                    crate::matpack::uv_offset(d.size, d.material_id, *identity.get_or_insert_with(|| material_ref_identity(r)))
+                };
                 d.uvt[2] = off[0];
                 d.uvt[3] = off[1];
             }

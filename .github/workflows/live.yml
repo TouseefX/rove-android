@@ -162,6 +162,8 @@ jobs:
         run: |
           set -o pipefail
           cargo test -p rustudio-render --lib --locked scene_reuses_change_sets_without_replaying_previous_marks -- --nocapture 2>&1 | tee out/scene-scratch.log
+          cargo test -p rustudio-render --lib --locked material_variant_surface_lookup_preserves_textured_and_plain_parts -- --nocapture 2>&1 | tee out/scene-variant.log
+          cargo test -p rustudio-render --lib --locked material_ref_identity_matches_the_previous_display_based_seed -- --nocapture 2>&1 | tee out/material-identity.log
 
       - name: Replicated constructor names through Luau
         run: |
@@ -174,6 +176,8 @@ jobs:
           set -o pipefail
           cargo test -p rustudio-player --lib --locked live_manual_character_replacement_delivers_lifecycle_before_humanoid -- --nocapture 2>&1 | tee out/character-replacement.log
           cargo test -p rustudio-player --lib --locked solo_death_still_schedules_and_creates_a_replacement -- --nocapture 2>&1 | tee out/solo-respawn.log
+          cargo test -p rustudio-player --lib --locked live_streamed_claim_watch_handles_structure_changes_and_late_owner -- --nocapture 2>&1 | tee out/live-stream-watch.log
+          cargo test -p rustudio-player --lib --locked streamed_claim_scan_synthetic_benchmark -- --nocapture 2>&1 | tee out/live-stream-bench.log
           cargo test -p rustudio-engine --lib --locked gui_tool_tracking_observes_reparent_and_character_replacement -- --nocapture 2>&1 | tee out/gui-tool-tracking.log
           cargo test -p rustudio-engine --lib --locked tool_watch_invalidates_only_for_relevant_inputs -- --nocapture 2>&1 | tee out/gui-tool-watch.log
           cargo test -p rustudio-engine --lib --locked gui_tool_tracking_cache_benchmark -- --nocapture 2>&1 | tee out/gui-tool-bench.log
