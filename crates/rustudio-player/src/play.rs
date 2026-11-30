@@ -2145,6 +2145,9 @@ impl Game {
                 s.live_core = core_scripts.take();
             }
             self.setup_live_client_player(core_scripts.take());
+            // Animators can arrive in the initial snapshot before a client
+            // runtime exists; replay those slots once after player binding.
+            self.with_live_client(|rt| rustudio_engine::anim_replicate::sync_live_initial(&rt.lua));
             rustudio_core::load_trace::mark("play: live client player set up");
             if self.play_shows_client {
                 self.show_play_side(Side::Client, host);
@@ -6448,6 +6451,9 @@ impl Game {
             let lua_sc = rustudio_core::bench::scope("p6b_lua");
             let server_doc_id = self.doc.id;
             self.with_side(Side::Client, |rt, _, _| {
+                if live {
+                    rustudio_engine::anim_replicate::sync_live(&rt.lua, std::iter::empty());
+                }
                 if let Some((seat, cseat, tf, sf)) = vehicle_input {
                     let ti = if tf > 0.0 { 1 } else if tf < 0.0 { -1 } else { 0 };
                     let si = if sf > 0.0 { 1 } else if sf < 0.0 { -1 } else { 0 };
@@ -6879,13 +6885,17 @@ impl Game {
                 });
             }
             drop(req);
-            // Client-only welds (effects, view models, equipment) ride their
-            // replicated anchors locally. A joined client has one document,
-            // not Solo's c2s map; never pose its server-replicated parts here.
+            // Pose only remote rigs with active mirrored tracks, then carry
+            // client-only welds from their resulting limb positions. This is
+            // local presentation, never an ownership grant or network upload.
             let _cj = rustudio_core::bench::scope("p6d_client_joints");
+            let mut animated = if live {
+                self.with_live_client(|rt| rustudio_engine::anim_replicate::live_animated_models(&rt.lua)).unwrap_or_default()
+            } else { Default::default() };
             if let Some(s) = self.play.as_mut() {
                 if live {
-                    s.client_joints.solve_live_local(&mut self.doc);
+                    if let Some(character) = &s.character { animated.remove(&character.model); }
+                    s.client_joints.solve_live_animated(&mut self.doc, &animated);
                 } else if let Some(cd) = s.other_doc.as_mut() {
                     s.client_joints.solve(cd, &s.map.c2s);
                 }

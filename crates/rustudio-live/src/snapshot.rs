@@ -192,6 +192,13 @@ impl ValueConverter {
     /// bridge does not know is not a dead end either — `via_place_value` reads
     /// the payload as the property's declared type before anything is refused.
     pub fn value(&mut self, property: &str, class: &str, v: &J) -> Result<Variant, String> {
+        // The live wire uses distinct Animator structs; do not parse them as
+        // Studio's BinaryString slots or as ordinary script-visible properties.
+        if class == "Animator" {
+            if let Some((field, _)) = rustudio_core::live_animation::field(property) {
+                return rustudio_core::live_animation::convert(field, v);
+            }
+        }
         // **`NetworkOwnerV3`** is the network-ownership word the server writes on
         // an assembly's root: `1` (rove's server) for a part it simulates, our
         // own session scope (`self.core.scope()`) for one it has handed to this

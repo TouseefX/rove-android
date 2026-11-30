@@ -59,10 +59,31 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
             }
         }
     }
+    let departing_animators: std::collections::HashSet<Ref> = departing.iter().copied()
+        .filter(|r| game.doc.class_of(*r).is_some_and(|c| c == "Animator")).collect();
     // StarterPlayerScripts may continue streaming after their initial copy.
     // Only touch tracked, unchanged copies; leave same-named overrides alone.
     let mut copied_children = Vec::with_capacity(changes.len());
     let mut copied_code = Vec::new();
+    let mut animation_slots = Vec::new();
+    for change in changes {
+        match *change {
+            LiveChange::Created { child, .. } if !departing.contains(&child) => {
+                if let Some(i) = game.doc.dom.get_by_ref(child).filter(|i| i.class == "Animator") {
+                    animation_slots.extend(i.properties.keys().filter_map(|name| {
+                        rustudio_engine::anim_replicate::is_slot_prop(name.as_str()).map(|slot| (child, slot))
+                    }));
+                }
+            }
+            LiveChange::Property { instance, name } if !departing.contains(&instance)
+                && game.doc.class_of(instance).is_some_and(|c| c == "Animator") => {
+                if let Some(slot) = rustudio_engine::anim_replicate::is_slot_prop(name.as_str()) {
+                    animation_slots.push((instance, slot));
+                }
+            }
+            _ => {}
+        }
+    }
     for change in changes {
         copied_children.push(match change {
             LiveChange::Created { child, .. } | LiveChange::Reparented { child, .. } if !departing.contains(child) => {
@@ -78,6 +99,7 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
         });
     }
     game.with_live_client(|rt| {
+        rustudio_engine::anim_replicate::forget_live(&rt.lua, &departing_animators);
         for (change, copied) in changes.iter().zip(copied_children) {
             match *change {
                 // **A create is a parent edge, not a new instance.** The
@@ -120,7 +142,9 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                     // binding, but the replicated property change must not
                     // wait for a Humanoid (or disappear for non-local players).
                     if rt.has(instance) {
-                        rt.notify_prop(instance, name.as_str());
+                        let hidden_anim_slot = rustudio_engine::anim_replicate::is_slot_prop(name.as_str())
+                            .is_some_and(|slot| animation_slots.contains(&(instance, slot)));
+                        if !hidden_anim_slot { rt.notify_prop(instance, name.as_str()); }
                     }
                 }
                 LiveChange::Attribute { instance, name } => {
@@ -155,6 +179,7 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                 rt.start_scripts_in(script);
             }
         }
+        rustudio_engine::anim_replicate::sync_live(&rt.lua, animation_slots);
         rt.dispatch();
     });
 }

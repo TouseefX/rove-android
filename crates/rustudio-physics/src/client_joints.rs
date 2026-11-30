@@ -152,7 +152,7 @@ impl ClientJoints {
         let marks = cd.marks_for(doc::Reader::ClientJoints);
         self.note_rig_trees(cd, &marks);
         self.rig_marks(cd, &marks);
-        self.pose_rigs_with(cd, |root, _model| c2s.contains_key(&root));
+        self.pose_rigs_with(cd, |root, _model| c2s.contains_key(&root), false);
         self.solve_rest(cd, |_, r| c2s.contains_key(&r), marks);
         // What this solve wrote is its own output, not news to it: only the
         // CFrames of the parts it placed (no tree changes), all already in
@@ -166,7 +166,28 @@ impl ClientJoints {
     /// Do not pose replicated rigs here: their ownership and animation have a
     /// separate live path, and their network poses must not be overwritten.
     pub fn solve_live_local(&mut self, doc: &mut Document) {
+        self.solve_live_animated(doc, &Default::default());
+    }
+
+    /// Additionally present only rigs with active live-mirrored Animator
+    /// tracks. This is a client-side pose, not ownership of the assembly and
+    /// not an outbound physics update. Only joints internal to the chosen rig
+    /// are traversed; roots, anchored parts and other models remain fixed.
+    pub fn solve_live_animated(&mut self, doc: &mut Document, models: &rustc_hash::FxHashSet<Ref>) {
         let marks = doc.marks_for(doc::Reader::ClientJoints);
+        if models.is_empty() {
+            // Marks discarded while idle cannot be used to retain rig caches.
+            self.controllers_dirty = true;
+            self.rig_joints.clear();
+            self.joint_rig.clear();
+            self.posed.clear();
+            self.read_by.clear();
+            self.reads_of.clear();
+        } else {
+            self.note_rig_trees(doc, &marks);
+            self.rig_marks(doc, &marks);
+            self.pose_rigs_with(doc, |_root, model| models.contains(&model), true);
+        }
         self.solve_rest(doc, |d, r| d.replicated_peer.contains_key(&r), marks);
         doc.discard_marks_for(doc::Reader::ClientJoints);
     }
@@ -183,7 +204,7 @@ impl ClientJoints {
         let marks = doc.marks_for(doc::Reader::ServerJoints);
         self.note_rig_trees(doc, &marks);
         self.rig_marks(doc, &marks);
-        self.pose_rigs_with(doc, |_root, model| !skip_models.contains(&model));
+        self.pose_rigs_with(doc, |_root, model| !skip_models.contains(&model), false);
         self.doc_id = doc.id;
         doc.discard_marks_for(doc::Reader::ServerJoints);
     }
@@ -448,7 +469,7 @@ impl ClientJoints {
     /// Animator wrote, replicated), outward from the root part the server
     /// moves. Studio animates NPCs on every peer; without this a server
     /// NPC's limbs stayed in the rest pose on the client.
-    fn pose_rigs_with(&mut self, cd: &mut Document, include_rig: impl Fn(Ref, Ref) -> bool) {
+    fn pose_rigs_with(&mut self, cd: &mut Document, include_rig: impl Fn(Ref, Ref) -> bool, live_internal_only: bool) {
         if self.controllers_dirty || self.frame % 60 == 0 || cd.id != self.doc_id {
             // The controllers in document order move only by a tree change
             // that has one in it (`note_rig_trees`); otherwise only the roots
@@ -545,6 +566,9 @@ impl ClientJoints {
                     reads.push(j);
                 }
                 let Some(joint) = cd.dom.get_by_ref(j) else { continue };
+                if live_internal_only && !matches!(joint.class.as_str(), "Motor6D" | "AnimationConstraint") {
+                    continue;
+                }
                 if track {
                     for k in [ukey!("Part0"), ukey!("Part1"), ukey!("Attachment0"), ukey!("Attachment1")] {
                         if let Some(Variant::Ref(r)) = joint.properties.get(&k) {
@@ -557,6 +581,9 @@ impl ClientJoints {
                 let Some((p0, p1, c0, c1)) = self.frames(cd, joint) else {
                     continue;
                 };
+                if live_internal_only && (!cd.is_ancestor(model, p0) || !cd.is_ancestor(model, p1)) {
+                    continue;
+                }
                 if track {
                     reads.extend([p0, p1]);
                 }
@@ -801,6 +828,32 @@ mod tests {
         d.mark_prop(limb, ustr("CFrame"));
         cj.solve(&mut d, &replicated);
         assert!((pos(&d, aura) - Vec3::new(25.0, 5.0, -4.0)).length() < 1e-4, "{:?}", pos(&d, aura));
+    }
+
+    #[test]
+    fn live_animated_rigs_pose_only_selected_internal_motors() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let root = d.dom.insert(model, InstanceBuilder::new("Part").with_name("HumanoidRootPart")
+            .with_property("Anchored", true).with_property("CFrame", at(10.0, 0.0, 0.0)));
+        let limb = d.dom.insert(model, InstanceBuilder::new("Part").with_property("CFrame", at(0.0, 0.0, 0.0)));
+        let other = d.dom.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", at(50.0, 0.0, 0.0)));
+        d.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let motor = d.dom.insert(root, InstanceBuilder::new("Motor6D").with_property("Part0", root)
+            .with_property("Part1", limb).with_property("C0", at(0.0, 0.0, 0.0))
+            .with_property("C1", at(0.0, 0.0, 0.0)).with_property("Transform", at(0.0, 2.0, 0.0)));
+        let outside = d.dom.insert(root, InstanceBuilder::new("Motor6D").with_property("Part0", root)
+            .with_property("Part1", other).with_property("C0", at(0.0, 3.0, 0.0)));
+        for r in [model, root, limb, other, motor, outside] { d.replicated_peer.insert(r, 1); }
+        d.mark_all();
+        let mut cj = ClientJoints::default();
+        cj.solve_live_animated(&mut d, &Default::default());
+        assert_eq!(cframe(&d, limb, ukey!("CFrame")).unwrap().pos, Vec3::ZERO);
+        cj.solve_live_animated(&mut d, &[model].into_iter().collect());
+        assert_eq!(cframe(&d, root, ukey!("CFrame")).unwrap().pos, Vec3::new(10.0, 0.0, 0.0));
+        assert_eq!(cframe(&d, limb, ukey!("CFrame")).unwrap().pos, Vec3::new(10.0, 2.0, 0.0));
+        assert_eq!(cframe(&d, other, ukey!("CFrame")).unwrap().pos, Vec3::new(50.0, 0.0, 0.0));
     }
 
     #[test]

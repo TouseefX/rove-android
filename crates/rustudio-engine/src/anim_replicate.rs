@@ -326,6 +326,10 @@ fn sync_slot(lua: &Lua, helper: &Function, animator: Ref, slot: usize) -> mlua::
             f64_at(&ps, 0),
         )
     };
+    apply_snap(lua, helper, animator, slot, snap, time)
+}
+
+fn apply_snap(lua: &Lua, helper: &Function, animator: Ref, slot: usize, snap: Snap, time: f64) -> mlua::Result<()> {
     let me = crate::runtime::inst_value(lua, animator)?;
     let old = lua.app_data_mut::<Mirrored>().and_then(|mut m| m.slots.remove(&(animator, slot)));
     let call = |op: &str, track: &Value, s: &Snap| -> mlua::Result<Value> {
@@ -383,6 +387,140 @@ fn sync_slot(lua: &Lua, helper: &Function, animator: Ref, slot: usize) -> mlua::
         m.slots.insert((animator, slot), (track, snap));
     }
     Ok(())
+}
+
+/// Slots awaiting a usable animator/rig after an ordered live update. Tracks
+/// can arrive before their parents; retry without losing the received state.
+#[derive(Default)]
+struct LivePending(std::collections::HashSet<(Ref, usize)>);
+
+/// Apply live wire slots, never Studio's BinaryString layouts. The wire's
+/// reference-step values are retained in the document but cannot be treated
+/// as seconds without the server simulation clock. Until that clock is wired,
+/// a newly received track starts at zero; subsequent speed/weight changes do
+/// not reset it. This is an approximation, not synchronized seeking.
+pub fn sync_live(lua: &Lua, dirty: impl IntoIterator<Item = (Ref, usize)>) {
+    if lua.app_data_ref::<LivePending>().is_none() { lua.set_app_data(LivePending::default()); }
+    {
+        let mut pending = lua.app_data_mut::<LivePending>().expect("live animation pending");
+        pending.0.extend(dirty);
+        if pending.0.is_empty() { return; }
+    }
+    if lua.app_data_ref::<Mirrored>().is_none() { lua.set_app_data(Mirrored::default()); }
+    let helper = {
+        let mut mirrored = lua.app_data_mut::<Mirrored>().expect("mirrored slots");
+        if mirrored.helper.is_none() {
+            mirrored.helper = lua.load(HELPER).set_name("=rustudio.live_anim_replicate").eval::<Function>().ok();
+        }
+        mirrored.helper.clone()
+    };
+    let Some(helper) = helper else { return };
+    let slots: Vec<_> = lua.app_data_ref::<LivePending>().expect("live animation pending").0.iter().copied().collect();
+    for (animator, slot) in slots {
+        if sync_live_slot(lua, &helper, animator, slot).is_ok() {
+            lua.app_data_mut::<LivePending>().expect("live animation pending").0.remove(&(animator, slot));
+        }
+    }
+}
+
+/// Include slots received before the client runtime existed. Later creations
+/// and property updates arrive through the live bridge.
+pub fn sync_live_initial(lua: &Lua) {
+    let slots = {
+        let Ok(w) = crate::runtime::world(lua) else { return };
+        let d = w.d();
+        d.dom.descendants_of(d.dom.root_ref()).filter(|i| i.class == "Animator" && d.replicated_peer.contains_key(&i.referent()))
+            .flat_map(|i| i.properties.keys().filter_map(move |name| is_slot_prop(name.as_str()).map(|slot| (i.referent(), slot))))
+            .collect::<Vec<_>>()
+    };
+    sync_live(lua, slots);
+}
+
+fn sync_live_slot(lua: &Lua, helper: &Function, animator: Ref, slot: usize) -> mlua::Result<()> {
+    let local_character = {
+        let w = crate::runtime::world(lua)?;
+        let d = w.d();
+        let mine = d.find_child(d.dom.root_ref(), "Players")
+            .and_then(|p| match d.prop(p, "LocalPlayer") { Some(Variant::Ref(r)) => Some(r), _ => None })
+            .and_then(|p| match d.prop(p, "Character") { Some(Variant::Ref(r)) if d.exists(r) => Some(r), _ => None });
+        mine.is_some_and(|model| animator == model || d.is_ancestor(model, animator))
+    };
+    if local_character {
+        forget_live(lua, &[animator].into_iter().collect());
+        return Ok(());
+    }
+    let snap = {
+        let w = crate::runtime::world(lua)?;
+        let d = w.d();
+        let Some(i) = d.dom.get_by_ref(animator) else { return Ok(()) };
+        if i.class != "Animator" || !d.replicated_peer.contains_key(&animator) { return Ok(()); }
+        // Animator creation can precede either parent edge. Do not load a
+        // track bound to a nil rig; retry after later streaming/tree changes.
+        let controller = d.dom.get_by_ref(i.parent());
+        let ready = controller.is_some_and(|c| {
+            matches!(c.class.as_str(), "Humanoid" | "AnimationController")
+                && d.class_of(c.parent()).is_some_and(|class| class == "Model")
+                && d.workspace().is_some_and(|ws| d.is_ancestor(ws, c.parent()))
+        });
+        if !ready { return Err(mlua::Error::RuntimeError("live animation rig not streamed yet".into())); }
+        let prop = |n: &str| i.properties.get(&ustr(&format!("{n}{slot}")));
+        let Some(Variant::String(id)) = prop("AnimationId") else { return Ok(()) };
+        let ps = bytes(prop("AnimTrackPlayState"));
+        // An empty ID removes the slot even if the play-state hasn't arrived.
+        if !id.is_empty() && ps.len() != 13 { return Ok(()) }
+        let wt = bytes(prop("AnimTrackWeight"));
+        let md = bytes(prop("AnimTrackMetadata"));
+        let priority = md.get(1..3).map(|b| i16::from_le_bytes([b[0], b[1]])).unwrap_or(0);
+        Snap {
+            id: id.clone(),
+            playing: ps.first().is_some_and(|b| *b != 0),
+            speed: if ps.len() == 13 { f32_at(&ps, 1) } else { 1.0 },
+            target: if wt.len() == 16 { f32_at(&wt, 0) } else { 1.0 },
+            fade: if wt.len() == 16 { f32_at(&wt, 4).max(0.0) } else { 0.0 },
+            looped: md.first().is_some_and(|b| *b != 0),
+            priority: u16::try_from(priority).unwrap_or(0),
+            // The network play state has no Studio restart generation.
+            play_gen: 0,
+        }
+    };
+    apply_snap(lua, helper, animator, slot, snap, 0.0)
+}
+
+/// Release mirrored tracks and deferred updates when their replicated
+/// Animator streams out, so old tracks cannot survive a respawn or stream-in.
+pub fn forget_live(lua: &Lua, animators: &std::collections::HashSet<Ref>) {
+    if animators.is_empty() { return; }
+    if let Some(mut pending) = lua.app_data_mut::<LivePending>() {
+        pending.0.retain(|(animator, _)| !animators.contains(animator));
+    }
+    let (helper, removed) = if let Some(mut mirrored) = lua.app_data_mut::<Mirrored>() {
+        let keys: Vec<_> = mirrored.slots.keys().copied().filter(|(a, _)| animators.contains(a)).collect();
+        let removed = keys.into_iter().filter_map(|key| mirrored.slots.remove(&key)).collect::<Vec<_>>();
+        (mirrored.helper.clone(), removed)
+    } else { return };
+    if let Some(helper) = helper {
+        for (track, s) in removed {
+            if s.playing {
+                let _: mlua::Result<Value> = helper.call(("stop", Value::Nil, track, s.id, s.looped, s.priority, 0.0_f32, s.target, s.speed, 0.0_f64));
+            }
+        }
+    }
+}
+
+/// The models whose local mirrored Animator tracks are actually active. Used
+/// only for local pose presentation, never for the network physics uplink.
+pub fn live_animated_models(lua: &Lua) -> rustc_hash::FxHashSet<Ref> {
+    let tracks = anim_tracks::replicated_state(lua);
+    let Ok(w) = crate::runtime::world(lua) else { return Default::default() };
+    let d = w.d();
+    tracks.into_iter().filter(|t| t.mirrored).filter_map(|t| {
+        let animator = d.dom.get_by_ref(t.owner)?;
+        if animator.class != "Animator" || !d.replicated_peer.contains_key(&t.owner) { return None; }
+        let controller = d.dom.get_by_ref(animator.parent())?;
+        if !matches!(controller.class.as_str(), "Humanoid" | "AnimationController") { return None; }
+        let model = controller.parent();
+        (d.class_of(model).is_some_and(|c| c == "Model")).then_some(model)
+    }).collect()
 }
 
 /// Client: collects non-mirrored active tracks playing on the local player's

@@ -466,6 +466,72 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn live_animation_wire_reaches_runtime_and_poses_remote_rig() {
+        use rbx_dom_weak::types::Variant;
+        use rustudio_engine::runtime::RunMode;
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        // Deterministic local clip behind a numeric asset ID: exercise the
+        // real Animator loader and pose pipeline without an HTTP request.
+        game.with_live_client(|rt| rt.lua.load(r#"
+            local seq = Instance.new("KeyframeSequence"); seq.Loop = true
+            for i = 0, 1 do
+                local k = Instance.new("Keyframe", seq); k.Time = i
+                local p = Instance.new("Pose", k); p.Name = "HumanoidRootPart"
+                local q = Instance.new("Pose", p); q.Name = "Limb"; q.CFrame = CFrame.new(0, 2, 0)
+            end
+            local localId = game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(seq)
+            local load = __rs_anim_load
+            __rs_anim_load = function(id)
+                if id == "rbxassetid://12345" then return load(localId) end
+                return load(id)
+            end
+        "#).exec().unwrap()).unwrap();
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        let mut pending = Pending::default();
+        let mut changes = Vec::new();
+        let actions = vec![
+            json!({"kind":"create", "id":"1:1", "node":{"id":"1:1", "class_name":"Workspace", "properties":{}}}),
+            json!({"kind":"create", "id":"1:2", "node":{"id":"1:2", "class_name":"Model", "name":"RemoteRig", "parent":"1:1", "properties":{}}}),
+            json!({"kind":"create", "id":"1:3", "node":{"id":"1:3", "class_name":"Part", "name":"HumanoidRootPart", "parent":"1:2", "properties":{"Anchored":true,"CFrame":{"$cframe":{"position":[10,0,0],"rotation_id":2}}}}}),
+            json!({"kind":"create", "id":"1:4", "node":{"id":"1:4", "class_name":"Part", "name":"Limb", "parent":"1:2", "properties":{"CFrame":{"$cframe":{"position":[0,0,0],"rotation_id":2}}}}}),
+            json!({"kind":"create", "id":"1:5", "node":{"id":"1:5", "class_name":"Motor6D", "parent":"1:3", "properties":{"Part0":{"$ref":"1:3"},"Part1":{"$ref":"1:4"}}}}),
+            json!({"kind":"create", "id":"1:6", "node":{"id":"1:6", "class_name":"AnimationController", "parent":"1:2", "properties":{}}}),
+            json!({"kind":"create", "id":"1:7", "node":{"id":"1:7", "class_name":"Animator", "parent":"1:6", "properties":{
+                "AnimationId0":12345,
+                "AnimTrackPlayState0":{"anim_track_play_state":{"playing":true,"playback_speed":1.0,"ref_step_id_for_time_position":99.0}},
+                "AnimTrackMetadata0":{"anim_track_metadata":{"looped":true,"priority":0}},
+                "AnimTrackWeight0":{"anim_track_weight":{"weight_target":1.0,"weighted_fade_time":0.0,"ref_step_id_for_weight":100.0}}
+            }}}),
+        ];
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &actions);
+        assert!(live.refused_properties().is_empty(), "{:?}", live.refused_properties());
+        crate::live_bridge::replay(&mut game, &changes);
+        let animator = live.referent("1:7").unwrap();
+        game.with_live_client(|rt| {
+            let tracks = rustudio_engine::runtime::domains::anim::anim_tracks::replicated_state(&rt.lua);
+            assert_eq!(tracks.iter().filter(|t| t.owner == animator && t.mirrored && t.playing).count(), 1);
+        }).unwrap();
+        let ctx = egui::Context::default();
+        for _ in 0..4 { game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false); }
+        let root = live.referent("1:3").unwrap();
+        let limb = live.referent("1:4").unwrap();
+        let frame = |r| match game.doc.prop(r, "CFrame") { Some(Variant::CFrame(cf)) => cf.position, _ => panic!("missing frame") };
+        assert_eq!(frame(root).x, 10.0);
+        assert!((frame(limb).x - 10.0).abs() < 0.01 && (frame(limb).y - 2.0).abs() < 0.01, "remote rig follows mirrored animation: {:?}", frame(limb));
+        changes.clear();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"set", "id":"1:7", "fields":{"AnimTrackPlayState0":{"anim_track_play_state":{"playing":false,"playback_speed":1.0,"ref_step_id_for_time_position":101.0}}}})
+        ]);
+        crate::live_bridge::replay(&mut game, &changes);
+        game.with_live_client(|rt| {
+            let tracks = rustudio_engine::runtime::domains::anim::anim_tracks::replicated_state(&rt.lua);
+            assert!(!tracks.iter().any(|t| t.owner == animator && t.mirrored && t.playing));
+        }).unwrap();
+    }
+
+    #[test]
     fn client_fire_server_is_queued_without_guessing_a_remote() {
         use rbx_dom_weak::InstanceBuilder;
         use rustudio_engine::runtime::RunMode;
