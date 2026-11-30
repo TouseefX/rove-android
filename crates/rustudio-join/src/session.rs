@@ -83,18 +83,17 @@ pub const CLOCK_CHANNEL: u32 = 3;
 /// without bound.
 pub const MAX_DATAGRAM_CHANNELS: usize = 16;
 
-/// The radius a streaming server is asked to keep loaded, and how long the
-/// focus stands before it lapses. rove's own client sends exactly these
-/// (`live_session.rs`: `512.0`, `4000`). The effect of disabling focus on
-/// different streaming places remains to be measured.
+/// Focus radius and final u32 field used by upstream rove (`512.0`, `4000`).
+/// The decoder calls the latter a timeout, while the new focus encoder calls it
+/// a step ID; its server-side meaning and units still need wire/device evidence.
 pub const FOCUS_RADIUS_STUDS: f32 = 512.0;
 pub const FOCUS_TIMEOUT_MS: u32 = 4000;
 
 /// How far the focus must move before the server is asked again.
 pub const FOCUS_MOVE_STUDS: f32 = 64.0;
 
-/// How long a focus stands before it is re-sent: comfortably inside
-/// [`FOCUS_TIMEOUT_MS`], so the region never lapses between refreshes.
+/// Local interval for re-sending a stationary focus. Whether this prevents a
+/// server-side expiry is not yet established.
 pub const FOCUS_REFRESH: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How many journal rows one read takes. The journal is read in batches and

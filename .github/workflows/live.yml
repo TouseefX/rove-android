@@ -100,6 +100,15 @@ jobs:
           check rpc::tests
           check session::tests
           check wire::tests
+      - name: Test streaming focus wire and gating
+        run: |
+          set -o pipefail
+          if cargo test -p rustudio-join --locked --test focus_only_when_streaming -- --nocapture 2>&1 | tee /tmp/rove-focus-test.log; then
+            exit 0
+          else
+            python3 tools/ci/annotate.py /tmp/rove-focus-test.log || true
+            exit 1
+          fi
 
   audit-player-content:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.audit_player_content }}
