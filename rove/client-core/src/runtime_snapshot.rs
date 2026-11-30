@@ -309,7 +309,7 @@ pub fn normalize_node_values(
         if let Some(property_types) = property_types {
             for (name, value) in properties.iter_mut() {
                 if let Some(type_id @ (27 | 51 | 57)) = property_types.get(name).copied() {
-                    *value = normalize_cframe(value, type_id);
+                    normalize_cframe_in_place(value, type_id);
                 }
             }
         }
@@ -679,16 +679,15 @@ fn projected_revision(node: &ReadOnlyNode, key: &str) -> Result<u64, String> {
 }
 
 fn normalize_cframe(value: &Value, type_id: u8) -> Value {
-    if value
-        .as_object()
-        .is_some_and(|object| object.len() == 1 && object.contains_key("$cframe"))
-    {
-        return value.clone();
-    }
-    let Some(source) = value.as_object() else {
-        return value.clone();
-    };
-    let mut frame = source.clone();
+    let mut result = value.clone();
+    normalize_cframe_in_place(&mut result, type_id);
+    result
+}
+
+/// Normalize an owned value without cloning its complete frame and velocity map.
+pub(crate) fn normalize_cframe_in_place(value: &mut Value, type_id: u8) {
+    let Some(frame) = value.as_object_mut() else { return };
+    if frame.len() == 1 && frame.contains_key("$cframe") { return; }
     let selector = match type_id {
         27 => frame.get("rotation_id").and_then(Value::as_u64),
         51 | 57 => frame.get("rotation").and_then(Value::as_u64),
@@ -707,7 +706,10 @@ fn normalize_cframe(value: &Value, type_id: u8) -> Value {
         );
         frame.insert("rotation_mapping".into(), json!("native_745_identity"));
     }
-    json!({"$cframe":Value::Object(frame)})
+    let frame = std::mem::take(frame);
+    let mut wrapper = Map::new();
+    wrapper.insert("$cframe".into(), Value::Object(frame));
+    *value = Value::Object(wrapper);
 }
 
 fn frame_position(value: &Value) -> Option<&Value> {

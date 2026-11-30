@@ -38,7 +38,31 @@ impl From<Value> for SessionDelta {
     }
 }
 
+/// Index compact bindings once per normalization instead of scanning every
+/// binding for every action in a large create/shared-property packet. Tiny or
+/// empty binding lists stay allocation-free.
+pub(crate) struct SessionDeltaActions<'a> {
+    delta: &'a SessionDelta,
+    creates: Option<std::collections::HashMap<usize, &'a crate::packed_properties::CompactCreatedProperties>>,
+    shared: Option<std::collections::HashMap<usize, Vec<&'a crate::packed_properties::CompactSharedProperty>>>,
+}
+
 impl SessionDelta {
+    pub(crate) fn indexed_actions(&self) -> SessionDeltaActions<'_> {
+        const INDEX_THRESHOLD: usize = 8;
+        let creates = (self.creates.len() > INDEX_THRESHOLD).then(|| {
+            let mut index = std::collections::HashMap::with_capacity(self.creates.len());
+            for binding in &self.creates { index.entry(binding.action_index).or_insert(binding); }
+            index
+        });
+        let shared = (self.shared.len() > INDEX_THRESHOLD).then(|| {
+            let mut index: std::collections::HashMap<usize, Vec<_>> = std::collections::HashMap::new();
+            for binding in &self.shared { index.entry(binding.action_index).or_default().push(binding); }
+            index
+        });
+        SessionDeltaActions { delta: self, creates, shared }
+    }
+
     pub(crate) fn compact(&self) -> &Value {
         &self.compact
     }
@@ -47,37 +71,6 @@ impl SessionDelta {
     /// private to the shared runtime; use Deref for complete property values.
     pub fn lifecycle_actions(&self) -> Option<&[Value]> {
         self.compact.get("actions")?.as_array().map(Vec::as_slice)
-    }
-
-    pub(crate) fn has_shared_field(&self, index: usize, key: &str) -> bool {
-        self.shared
-            .iter()
-            .any(|binding| binding.action_index == index && binding.property == key)
-    }
-
-    pub(crate) fn action_owned(&self, index: usize) -> Result<Value, String> {
-        let mut action = self
-            .compact
-            .get("actions")
-            .and_then(Value::as_array)
-            .and_then(|actions| actions.get(index))
-            .ok_or("journal action missing")?
-            .clone();
-        if let Some(binding) = self.creates.iter().find(|binding| binding.action_index == index) {
-            crate::replication::materialize_created_properties(&mut action, binding)
-                .map_err(|error| error.to_string())?;
-        }
-        for binding in self
-            .shared
-            .iter()
-            .filter(|binding| binding.action_index == index)
-        {
-            if crate::lightweight::omitted(&binding.property) { continue; }
-            crate::replication::materialize_shared_property(&mut action, binding)
-                .map_err(|error| error.to_string())?;
-        }
-        crate::lightweight::filter_action(&mut action);
-        Ok(action)
     }
 
     fn estimated_bytes(&self) -> usize {
@@ -92,6 +85,47 @@ impl SessionDelta {
                     .saturating_add(binding.payload.len().saturating_mul(2))
                     .saturating_add(128)
             })
+    }
+}
+
+impl SessionDeltaActions<'_> {
+    pub(crate) fn has_shared_field(&self, index: usize, key: &str) -> bool {
+        match &self.shared {
+            Some(bindings) => bindings.get(&index).is_some_and(|items| items.iter().any(|b| b.property == key)),
+            None => self.delta.shared.iter().any(|b| b.action_index == index && b.property == key),
+        }
+    }
+
+    pub(crate) fn action_owned(&self, index: usize) -> Result<Value, String> {
+        let mut action = self.delta.compact.get("actions").and_then(Value::as_array)
+            .and_then(|actions| actions.get(index)).ok_or("journal action missing")?.clone();
+        let create = match &self.creates {
+            Some(bindings) => bindings.get(&index).copied(),
+            None => self.delta.creates.iter().find(|b| b.action_index == index),
+        };
+        if let Some(binding) = create {
+            crate::replication::materialize_created_properties(&mut action, binding)
+                .map_err(|error| error.to_string())?;
+        }
+        let mut materialize = |binding: &crate::packed_properties::CompactSharedProperty| -> Result<(), String> {
+            if !crate::lightweight::omitted(&binding.property) {
+                crate::replication::materialize_shared_property(&mut action, binding)
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        };
+        match &self.shared {
+            Some(bindings) => {
+                if let Some(items) = bindings.get(&index) {
+                    for binding in items { materialize(binding)?; }
+                }
+            }
+            None => {
+                for binding in self.delta.shared.iter().filter(|b| b.action_index == index) { materialize(binding)?; }
+            }
+        }
+        crate::lightweight::filter_action(&mut action);
+        Ok(action)
     }
 }
 
@@ -609,6 +643,45 @@ pub(crate) fn estimate_value(value: &Value) -> usize {
 mod tests {
     use super::*;
     use crate::schema::{ClassDesc, EnumDesc, EventDesc, PropertyDesc};
+
+    #[test]
+    fn indexed_action_bindings_match_eager_for_small_and_large_packets() {
+        use crate::packed_properties::{CompactCreatedProperties, CompactSharedProperty, PackedProperties};
+        use crate::shared_payload::SharedPayload;
+        for count in [3, 24] {
+            let actions: Vec<Value> = (0..count).map(|i| json!({"kind":"create","sequence":i+1,
+                "id":format!("item-{i}"), "node":{"id":format!("item-{i}"),"class_name":"Part",
+                "properties":{"SharedA":null,"SharedB":null}}})).collect();
+            let mut creates = Vec::new();
+            let mut shared = Vec::new();
+            for i in (0..count).rev() {
+                let properties = json!({"Field":i,"SharedA":null,"SharedB":null});
+                creates.push(CompactCreatedProperties { action_index: i,
+                    properties: Arc::new(PackedProperties::new(properties.as_object().unwrap()).unwrap()), eager_bytes: 0 });
+                for name in ["SharedA", "SharedB"] {
+                    shared.push(CompactSharedProperty { action_index:i, property:name.into(),
+                        payload:SharedPayload::from_raw(format!("{name}-{i}").into_bytes()), force_bytes:false });
+                }
+            }
+            let delta = SessionDelta { compact: json!({"version":1,"delta":true,"sequence":count,"actions":actions}),
+                shared, creates, eager:OnceLock::new() };
+            let index = delta.indexed_actions();
+            assert_eq!(index.creates.is_some(), count > 8);
+            assert_eq!(index.shared.is_some(), count > 8);
+            let actual: Vec<_> = (0..count).map(|i| {
+                assert!(index.has_shared_field(i, "SharedA"));
+                assert!(!index.has_shared_field(i, "absent"));
+                index.action_owned(i).unwrap()
+            }).collect();
+            assert!(index.action_owned(count).is_err());
+            assert!(delta.eager.get().is_none(), "indexing must not eagerly expand the record");
+            let expected: Vec<_> = delta.deref()["actions"].as_array().unwrap().iter().cloned().map(|mut action| {
+                crate::lightweight::filter_action(&mut action);
+                action
+            }).collect();
+            assert_eq!(actual, expected);
+        }
+    }
 
     fn test_schema(with_event: bool) -> Schema {
         Schema {

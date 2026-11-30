@@ -70,6 +70,11 @@ jobs:
           cache-workspace-crates: true
       - name: Test ordered create, reparent and removal bursts
         run: cargo test -p rove-client-core --lib --locked indexed_removals -- --nocapture
+      - name: Test runtime normalization and snapshot parity
+        run: |
+          cargo test -p rove-client-core --lib --locked runtime_delta::tests -- --nocapture
+          cargo test -p rove-client-core --lib --locked runtime_snapshot::tests -- --nocapture
+          cargo test -p rove-client-core --lib --locked indexed_action_bindings_match_eager_for_small_and_large_packets -- --nocapture
 
   audit-player-content:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.audit_player_content }}
@@ -238,7 +243,7 @@ jobs:
         run: |
           ls -l out/ || true
           found=0
-          for log in out/live-tests.log out/scene-scratch.log out/scene-network-metadata.log out/scene-material-cache.log out/name-normalizer.log out/name-luau.log out/character-replacement.log out/gui-prompts.log out/live-remote.log out/live-drain.log out/character-weld.log out/runtime-startup.log out/live-local-weld-physics.log out/live-local-weld-tick.log out/live-sound.log out/live-touch.log out/build.log; do
+          for log in out/core-gui-layer.log out/core-gui-visibility.log out/live-tests.log out/scene-scratch.log out/scene-network-metadata.log out/scene-material-cache.log out/name-normalizer.log out/name-luau.log out/character-replacement.log out/gui-prompts.log out/live-remote.log out/live-drain.log out/character-weld.log out/runtime-startup.log out/live-local-weld-physics.log out/live-local-weld-tick.log out/live-sound.log out/live-touch.log out/build.log; do
             [ -f "$log" ] || continue
             found=$((found+1))
             echo "=== $log"

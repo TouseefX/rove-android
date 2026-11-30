@@ -3,7 +3,7 @@
 //! so this path never rebuilds or serializes the whole world.
 
 use crate::{
-    runtime_snapshot::{normalize_node_values, validate_normalized_node_values},
+    runtime_snapshot::{normalize_cframe_in_place, normalize_node_values, validate_normalized_node_values},
     schema::Schema,
     session::SessionRecord,
     world::WorldView,
@@ -272,6 +272,7 @@ impl RuntimeDeltaNormalizer {
         let mut next_service_roots = std::borrow::Cow::Borrowed(&self.service_roots);
         let mut service_updates = Map::new();
         let mut last_sequence = None;
+        let action_bindings = record.world_delta.indexed_actions();
         for (action_index, source) in actions.iter().enumerate() {
             let object = source
                 .as_object()
@@ -308,14 +309,14 @@ impl RuntimeDeltaNormalizer {
             let mut action = if let Some(compacted_id) = compacted_create_id.as_deref() {
                 // Name participates in the compact header itself. Other shared
                 // properties are read from the exact post-receipt Rust record.
-                if record.world_delta.has_shared_field(action_index, "Name") {
-                    let expanded = record.world_delta.action_owned(action_index)?;
+                if action_bindings.has_shared_field(action_index, "Name") {
+                    let expanded = action_bindings.action_owned(action_index)?;
                     compact_create_action(&expanded, sequence, next_service_roots.get(compacted_id))?
                 } else {
                     compact_create_action(source, sequence, next_service_roots.get(compacted_id))?
                 }
             } else {
-                record.world_delta.action_owned(action_index)?
+                action_bindings.action_owned(action_index)?
             };
             match kind {
                 "create" => {
@@ -413,11 +414,17 @@ impl RuntimeDeltaNormalizer {
                     if let Some(blob) = action.get("fields").and_then(|f| f.get("Tags")) {
                         action["tag_snapshot"] = Value::Object(crate::received_tags::snapshot(blob));
                     }
-                    let class_name = created_classes.get(id).map(String::as_str).or_else(|| {
-                        (!removed.contains(id))
-                            .then(|| pre_receipt_view.class_name(id))
-                            .flatten()
-                    });
+                    // Most movement-only packets never create or remove an
+                    // instance. Empty maps allocate nothing; skip their hash
+                    // lookups as well without changing mixed-action ordering.
+                    let class_name = (!created_classes.is_empty())
+                        .then(|| created_classes.get(id).map(String::as_str))
+                        .flatten()
+                        .or_else(|| {
+                            (removed.is_empty() || !removed.contains(id))
+                                .then(|| pre_receipt_view.class_name(id))
+                                .flatten()
+                        });
                     if let Some(class_name) = class_name {
                         normalize_set_fields(
                             &mut action,
@@ -941,20 +948,23 @@ fn normalize_set_fields(
         .ok_or("set action fields must be an object")?;
     for (name, value) in fields.iter_mut() {
         if let Some(type_id @ (27 | 51 | 57)) = types.and_then(|types| types.get(name)).copied() {
-            *value = normalize_cframe(value, type_id);
+            normalize_cframe_in_place(value, type_id);
         }
     }
     if types.and_then(|types| types.get("ReplicationPV")) == Some(&57) {
-        if let Some(pv) = fields.get("ReplicationPV").cloned() {
-            // Preserve physics provenance for notification planning. These
-            // values still replace local overrides and update Actor reads.
+        if fields.contains_key("ReplicationPV") {
+            // Preserve physics provenance for notification planning. Clone the
+            // PV only when its CFrame alias is actually needed; velocities can
+            // be read directly from the original between map insertions.
             physics_fields.push("ReplicationPV");
             if !fields.contains_key("CFrame") {
-                fields.insert("CFrame".into(), pv.clone());
+                let pv = fields.get("ReplicationPV").unwrap().clone();
+                fields.insert("CFrame".into(), pv);
                 physics_fields.push("CFrame");
             }
             for key in ["AssemblyLinearVelocity", "Velocity", "AssemblyAngularVelocity", "RotVelocity"] {
-                if let Some(value) = crate::runtime_snapshot::received_velocity(&pv, key)? {
+                let value = crate::runtime_snapshot::received_velocity(fields.get("ReplicationPV").unwrap(), key)?;
+                if let Some(value) = value {
                     if !fields.contains_key(key) {
                         fields.insert(key.into(), value);
                         physics_fields.push(key);
@@ -972,38 +982,6 @@ fn normalize_set_fields(
         action["_physics_fields"] = json!(physics_fields);
     }
     Ok(())
-}
-
-fn normalize_cframe(value: &Value, type_id: u8) -> Value {
-    if value
-        .as_object()
-        .is_some_and(|object| object.len() == 1 && object.contains_key("$cframe"))
-    {
-        return value.clone();
-    }
-    let Some(source) = value.as_object() else {
-        return value.clone();
-    };
-    let mut frame = source.clone();
-    let selector = match type_id {
-        27 => frame.get("rotation_id").and_then(Value::as_u64),
-        51 | 57 => frame.get("rotation").and_then(Value::as_u64),
-        _ => None,
-    };
-    let identity_selector = match type_id {
-        27 | 51 => Some(2),
-        57 => Some(1),
-        _ => None,
-    };
-    if selector == identity_selector {
-        frame.insert("rotation_selector".into(), json!(selector));
-        frame.insert(
-            "rotation".into(),
-            json!([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
-        );
-        frame.insert("rotation_mapping".into(), json!("native_745_identity"));
-    }
-    json!({"$cframe":Value::Object(frame)})
 }
 
 fn decode_name_hex(hex: &str) -> Result<String, String> {
@@ -1138,6 +1116,36 @@ mod tests {
     }
 
     #[test]
+    fn in_place_cframe_matches_previous_owned_normalization() {
+        fn previous(value: &Value, type_id: u8) -> Value {
+            if value.as_object().is_some_and(|o| o.len() == 1 && o.contains_key("$cframe")) { return value.clone(); }
+            let Some(source) = value.as_object() else { return value.clone() };
+            let mut frame = source.clone();
+            let selector = match type_id {
+                27 => frame.get("rotation_id").and_then(Value::as_u64),
+                51 | 57 => frame.get("rotation").and_then(Value::as_u64),
+                _ => None,
+            };
+            let identity = match type_id { 27 | 51 => Some(2), 57 => Some(1), _ => None };
+            if selector == identity {
+                frame.insert("rotation_selector".into(), json!(selector));
+                frame.insert("rotation".into(), json!([1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0]));
+                frame.insert("rotation_mapping".into(), json!("native_745_identity"));
+            }
+            json!({"$cframe":frame})
+        }
+        for value in [json!(null), json!(7), json!([]), json!({}), json!({"$cframe":{"x":1}}),
+            json!({"$cframe":{},"extra":true}), json!({"rotation_id":2,"position":[1,2,3]}),
+            json!({"rotation":1,"decoded_velocities":[[1,2,3],[4,5,6]]}), json!({"rotation":2})] {
+            for type_id in [0, 27, 51, 57] {
+                let mut actual = value.clone();
+                normalize_cframe_in_place(&mut actual, type_id);
+                assert_eq!(actual, previous(&value, type_id), "type {type_id}, input {value}");
+            }
+        }
+    }
+
+    #[test]
     fn physics_projection_marks_only_fields_derived_from_typed_pv() {
         let types = HashMap::from([("ReplicationPV".into(), 57)]);
         let pv = json!({"position":[10,0,0],"rotation":1,"decoded_velocities":[[3,0,0],[0,4,0]]});
@@ -1191,6 +1199,18 @@ mod tests {
         assert_eq!(action["_physics_fields"],json!(["ReplicationPV","Velocity","AssemblyAngularVelocity","RotVelocity"]));
         assert_eq!(action["fields"]["CFrame"]["$cframe"]["position"],json!([20,0,0]));
         assert_eq!(action["fields"]["AssemblyLinearVelocity"],json!({"$vector3":[7,0,0]}));
+    }
+
+    #[test]
+    fn typed_pv_still_validates_malformed_velocity_even_with_explicit_fields() {
+        let mut action = json!({"kind":"set","fields":{
+            "ReplicationPV":{"position":[0,0,0],"rotation":1,"decoded_velocities":[[1,2], [0,0,0]]},
+            "CFrame":{"$cframe":{"position":[1,2,3]}},
+            "AssemblyLinearVelocity":{"$vector3":[7,8,9]}, "Velocity":{"$vector3":[7,8,9]}
+        }});
+        let types = HashMap::from([("ReplicationPV".into(), 57)]);
+        assert!(normalize_set_fields(&mut action, Some(&types)).is_err());
+        assert_eq!(action["fields"]["CFrame"], json!({"$cframe":{"position":[1,2,3]}}));
     }
 
     #[test]
@@ -1752,10 +1772,9 @@ mod tests {
         ))
         .unwrap();
         for vector in vectors.as_object().unwrap().values() {
-            assert_eq!(
-                normalize_cframe(&vector["input"], vector["type"].as_u64().unwrap() as u8),
-                vector["expected"]
-            );
+            let mut value = vector["input"].clone();
+            normalize_cframe_in_place(&mut value, vector["type"].as_u64().unwrap() as u8);
+            assert_eq!(value, vector["expected"]);
         }
     }
 
