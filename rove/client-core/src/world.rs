@@ -366,7 +366,7 @@ impl NodeRecord {
             Some(Value::Object(values)) if crate::lightweight::enabled() =>
                 PackedProperties::new_with_shared(&crate::lightweight::filter_map(values), shared)?,
             Some(Value::Object(values)) => PackedProperties::new_with_shared(values, shared)?,
-            None | Some(Value::Null) => PackedProperties::new(&Map::new())?,
+            None | Some(Value::Null) => PackedProperties::empty(),
             Some(_) => return Err(format!("node {id:?} properties must be an object or null")),
         };
 
@@ -1136,7 +1136,7 @@ impl WorldStore {
                             }
                         }
                         node.properties = if crate::lightweight::enabled() {
-                            PackedProperties::new(&crate::lightweight::filter_map(&binding.properties.unpack()))?
+                            binding.properties.filter_retained(|key| !crate::lightweight::omitted(key))?
                         } else { binding.properties.as_ref().clone() };
                         node.flags = (node.flags | PROPERTIES_PRESENT) & !PROPERTIES_NULL;
                     }
@@ -1150,7 +1150,7 @@ impl WorldStore {
                             {
                                 if crate::lightweight::omitted(property) { continue; }
                                 shared_values.push(SharedPropertyValue {
-                                    key: property.clone(),
+                                    key: crate::packed_properties::intern_property_key(property),
                                     payload,
                                     force_bytes,
                                 });
