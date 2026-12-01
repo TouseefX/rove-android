@@ -1,0 +1,16 @@
+name: Player content metadata audit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - name: Inspect pinned Player content
+        run: python3 tools/ci/audit_universal_app.py
