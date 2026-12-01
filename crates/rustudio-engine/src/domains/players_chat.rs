@@ -1314,6 +1314,35 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             inst_value(lua, cg)
         })?,
     )?;
+    // Legacy chat must notice a competing CoreGui on the very next step,
+    // including when it is renamed, enabled, removed or replaced. Inspect the
+    // direct children in the document rather than creating a Luau array and
+    // wrapping every unrelated CoreGui child on every frame.
+    r.set(
+        "other_core_chat_present",
+        lua.create_function(|lua, (core, root, legacy, topbar): (Value, Value, Value, Value)| {
+            let _s = rustudio_core::bench::scope("pc_chat_scan");
+            let Some(core) = opt_inst(&core) else { return Ok(false) };
+            let owned = [opt_inst(&root), opt_inst(&legacy), opt_inst(&topbar)];
+            let w = world(lua)?;
+            let d = w.d();
+            let Some(parent) = d.dom.get_by_ref(core) else { return Ok(false) };
+            Ok(parent.children().iter().any(|&r| {
+                let Some(child) = d.dom.get_by_ref(r) else { return false };
+                matches!(child.name.as_str(), "ExperienceChat" | "LegacyChat" | "Chat")
+                    && !owned.contains(&Some(r))
+                    && rustudio_core::doc::is_a(&child.class, "ScreenGui")
+                    && matches!(d.prop(r, "Enabled"), Some(Variant::Bool(true)))
+            }))
+        })?,
+    )?;
+    r.set(
+        "profile_ui_step",
+        lua.create_function(|_, (f, dt): (Function, f64)| {
+            let _s = rustudio_core::bench::scope("pc_ui_step");
+            f.call::<()>(dt)
+        })?,
+    )?;
     r.set(
         "core_gui_enabled",
         lua.create_function(|lua, name: String| {
@@ -1671,9 +1700,39 @@ mod tests {
         assert_eq!(world(&rt.lua).unwrap().d().prop(fallback, "Enabled"), Some(Variant::Bool(false)));
         world(&rt.lua).unwrap().dm().set_prop_live(other, rbx_dom_weak::ustr("Enabled"), Variant::Bool(false));
         step(&rt.lua, 1.0 / 60.0).unwrap();
-        let w = world(&rt.lua).unwrap();
-        assert_eq!(w.d().find_named(core, "LegacyChat"), Some(fallback));
-        assert_eq!(w.d().prop(fallback, "Enabled"), Some(Variant::Bool(true)));
+        {
+            let w = world(&rt.lua).unwrap();
+            assert_eq!(w.d().find_named(core, "LegacyChat"), Some(fallback));
+            assert_eq!(w.d().prop(fallback, "Enabled"), Some(Variant::Bool(true)));
+        }
+        // A renamed or removed competing GUI must be observed immediately;
+        // duplicate names and an enabled default must work too.
+        {
+            let mut w = world(&rt.lua).unwrap();
+            let d = w.dm();
+            d.set_prop_live(other, rbx_dom_weak::ustr("Enabled"), Variant::Bool(true));
+            d.dom.get_by_ref_mut(other).unwrap().name = "Unrelated".into();
+        }
+        step(&rt.lua, 1.0 / 60.0).unwrap();
+        assert_eq!(world(&rt.lua).unwrap().d().prop(fallback, "Enabled"), Some(Variant::Bool(true)));
+        {
+            let mut w = world(&rt.lua).unwrap();
+            w.dm().dom.get_by_ref_mut(other).unwrap().name = "LegacyChat".into();
+        }
+        step(&rt.lua, 1.0 / 60.0).unwrap();
+        assert_eq!(world(&rt.lua).unwrap().d().prop(fallback, "Enabled"), Some(Variant::Bool(false)));
+        world(&rt.lua).unwrap().dm().dom.destroy(other);
+        step(&rt.lua, 1.0 / 60.0).unwrap();
+        assert_eq!(world(&rt.lua).unwrap().d().prop(fallback, "Enabled"), Some(Variant::Bool(true)));
+        let default_enabled = world(&rt.lua).unwrap().dm().dom.insert(
+            core, rbx_dom_weak::InstanceBuilder::new("ScreenGui").with_name("Chat"),
+        );
+        let competing = matches!(world(&rt.lua).unwrap().d().prop(default_enabled, "Enabled"), Some(Variant::Bool(true)));
+        step(&rt.lua, 1.0 / 60.0).unwrap();
+        assert_eq!(world(&rt.lua).unwrap().d().prop(fallback, "Enabled"), Some(Variant::Bool(!competing)));
+        world(&rt.lua).unwrap().dm().dom.destroy(default_enabled);
+        step(&rt.lua, 1.0 / 60.0).unwrap();
+        assert_eq!(world(&rt.lua).unwrap().d().prop(fallback, "Enabled"), Some(Variant::Bool(true)));
     }
 
     #[test]

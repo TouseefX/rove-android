@@ -338,14 +338,9 @@ end
 local function other_core_chat_present()
 	local core = R.core_gui and R.core_gui()
 	if not core then return false end
-	for _, child in core:GetChildren() do
-		if child:IsA("ScreenGui") and child.Enabled
-			and (child.Name == "ExperienceChat" or child.Name == "LegacyChat" or child.Name == "Chat")
-			and (not UI or not UI.owns_gui(child)) then
-			return true
-		end
-	end
-	return false
+	local root, legacy, topbar
+	if UI then root, legacy, topbar = UI.owned_guis() end
+	return R.other_core_chat_present(core, root, legacy, topbar)
 end
 
 local function ensure_ui()
@@ -1292,7 +1287,7 @@ local last_tabs_enabled = false
 local last_local_team = nil
 local function client_setup(dt)
 	local ui = ensure_ui()
-	if ui then ui.step(dt) end
+	if ui then R.profile_ui_step(ui.step, dt) end
 	if not tcs_enabled() then return end
 
 	local bar = svc.TextChatService:FindFirstChildOfClass("ChatInputBarConfiguration")

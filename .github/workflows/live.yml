@@ -83,6 +83,9 @@ jobs:
       - name: Test streamed character rig and ownership
         run: |
           set -o pipefail
+          python3 -m unittest discover -s tools/probes -p test_live_log_summary.py -v
+          cargo test -p rustudio-engine --lib --locked legacy_fallback_stays_until_another_core_chat_gui_appears -- --nocapture 2>&1 | tee /tmp/live-legacy-chat.log
+          cargo test -p rustudio-engine --lib --locked live_core_scripts_suppress_preexisting_fallback_chat_and_restore_it -- --nocapture 2>&1 | tee /tmp/live-chat-handover.log
           cargo test -p rustudio-player --lib --locked live_character_refreshes_late_root_and_joint_endpoints_without_granting_ownership -- --nocapture 2>&1 | tee /tmp/live-character-rig.log
           cargo test -p rustudio-player --lib --locked live_camera_binds_streamed_humanoid_without_root_and_respects_game_control -- --nocapture 2>&1 | tee /tmp/live-camera-subject.log
           cargo test -p rustudio-player --lib --locked live_confirmed_menu_reset_is_handed_off_without_local_death -- --nocapture 2>&1 | tee /tmp/live-menu-reset.log
@@ -117,11 +120,10 @@ jobs:
       - name: Report regression failure details
         if: failure()
         run: |
-          for log in /tmp/live-touch-gestures.log /tmp/live-external-attachments.log /tmp/live-animation-send.log /tmp/live-animation-owner.log /tmp/live-aac.log /tmp/live-weld-offset.log /tmp/live-server-pose.log /tmp/live-animator-retry.log /tmp/live-internal-weld.log /tmp/live-sound-bridge.log /tmp/live-sound-pending.log /tmp/live-sound-replication.log /tmp/live-mapping-probe.log /tmp/live-joint-alias.log /tmp/live-combined-bridge.log /tmp/live-renamed-workspace.log /tmp/live-zero-scale.log /tmp/live-text-constraint.log /tmp/live-combined-upstream.log /tmp/live-physics-presentation.log /tmp/live-remote-presentation.log /tmp/live-move-to.log /tmp/live-contact-validation.log /tmp/live-contact-queue.log /tmp/live-contact-filter.log /tmp/live-menu-reset.log /tmp/live-camera-subject.log /tmp/live-character-rig.log; do
-            if [ -f "$log" ]; then
+          for log in /tmp/live-*.log; do
+            if [ -f "$log" ] && grep -Eq '(^error(\[|:)|FAILED|test result: FAILED)' "$log"; then
               python3 tools/ci/linker_diagnostic.py "$log"
               python3 tools/ci/annotate.py "$log"
-              break
             fi
           done
 
