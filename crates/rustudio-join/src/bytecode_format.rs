@@ -573,7 +573,7 @@ pub fn normalize_live_script(data: &[u8], requested: Option<u8>) -> Result<Norma
     normalize_module(data, requested, parse_bounded(data, crate::program_check::MAX_LIVE_SCRIPT_BYTES)?)
 }
 
-/// Offline probe for modules from the separately hash-pinned Player model.
+/// For modules from the separately hash-pinned Player model only.
 /// The large LuauForge chunks require a separate bound, never applicable to
 /// network scripts. This parser is not authentication or a full VM verifier.
 #[cfg(feature = "player-app-probe")]

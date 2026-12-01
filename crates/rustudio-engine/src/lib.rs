@@ -34,6 +34,7 @@ pub mod anim_replicate;
 pub mod rig;
 pub mod runtime;
 pub mod play_teleport;
+pub mod player_experience;
 pub mod tool_grip;
 pub mod script_profiler;
 pub mod globals_parity;

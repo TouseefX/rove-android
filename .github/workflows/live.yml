@@ -168,6 +168,7 @@ jobs:
     timeout-minutes: 90
     env:
       RUSTUDIO_UNIVERSAL_APP_TEST_MODEL: /tmp/rustudio-universal-app-audit.rbxm
+      RUSTUDIO_IN_EXPERIENCE_TEST_MODEL: /tmp/rustudio-in-experience-audit.rbxm
     steps:
       - uses: actions/checkout@v5
       - run: python3 tools/ci/audit_universal_app.py
@@ -193,6 +194,12 @@ jobs:
         run: |
           set -o pipefail
           cargo test -p rustudio-engine --lib --locked system_theme_fallback_is_available_only_to_core_scripts -- --nocapture 2>&1 | tee /tmp/system-theme-test.log
+      - name: Verify and install Player in-experience CoreGui
+        if: ${{ !inputs.audit_metadata_only }}
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p rustudio-engine --lib --locked optional_pinned_in_experience_prepares_and_installs -- --nocapture 2>&1 | tee /tmp/in-experience-probe.log
       - name: Probe verified app in a signed-out isolated world
         if: ${{ !inputs.audit_metadata_only }}
         shell: bash
@@ -202,6 +209,11 @@ jobs:
       - name: Report probe output
         if: always()
         run: |
+          if [ -f /tmp/in-experience-probe.log ]; then
+            { grep -E -A 4 'error\[|^error:|panicked at|^thread .*panicked|^test result:|^InExperience (probe|startup):' /tmp/in-experience-probe.log | tail -n 12 || true; } | while IFS= read -r line; do
+              printf '::notice::%s\n' "${line//%/%25}"
+            done
+          fi
           if [ -f /tmp/system-theme-test.log ]; then
             { grep -E -A 4 'error\[|^error:|panicked at|^thread .*panicked|^test result:' /tmp/system-theme-test.log | tail -n 10 || true; } | while IFS= read -r line; do
               printf '::notice::%s\n' "${line//%/%25}"

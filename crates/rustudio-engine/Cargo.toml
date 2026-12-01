@@ -15,7 +15,7 @@ rustudio-render = { path = "../rustudio-render" }
 rustudio-account = { path = "../rustudio-account" }
 # Verify replicated script bytecode with the same pinned trust and normalizer
 # as the join's signed challenge programs; unsigned network code is refused.
-rustudio-join = { path = "../rustudio-join" }
+rustudio-join = { path = "../rustudio-join", features = ["player-app-probe"] }
 log = "0.4"
 # luau-jit: Luau's code generator for --!native scripts (vendor mlua: only
 # those, as Roblox; RUSTUDIO_NO_NATIVE=1 turns it off).

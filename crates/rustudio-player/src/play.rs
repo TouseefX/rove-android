@@ -1917,54 +1917,23 @@ impl Game {
             (None, RepMap::default())
         };
         rustudio_core::load_trace::mark("play: client DataModel replicated");
-        // Roblox's own CoreScripts (core_scripts.rs): CorePackages and
-        // CoreGui.RobloxGui from Studio's data model patch. Install into the
-        // client DataModel before server scripts start so decoding/cloning
-        // DataModelPatch.rbxm does not stall wall-clock time between server
-        // startup and client join. CoreScripts still start in
-        // `setup_client_player` once LocalPlayer exists.
-        //
-        // **A live client has no `client_doc`.** In `RunMode::Client` the
-        // replicated place *is* `self.doc` and `client_doc` is `None` — the
-        // local server that would have needed a second copy does not exist — so
-        // this whole block used to be skipped, and a joined game had no
-        // `CoreGui.RobloxGui`, no `CorePackages`, no `Stats.PerformanceStats`
-        // and no CoreScripts. Roblox's TopBar, its Esc menu, chat and the player
-        // list are all CoreGui, which is why a join was a bare 3D view. The
-        // document to install into is therefore `self.doc` in that mode, taken
-        // by a re-borrow here and given back below.
+        // Live sessions use the verified Player InExperience patch; Play Solo
+        // continues using Studio's DataModelPatch. The live join prepares the
+        // Player patch on a worker before reaching this point.
         let live_client = network_client && !two;
         let mut core_scripts = if live_client {
-            if rustudio_core::rustudio_settings::core_scripts()
-                && (rustudio_core::core_scripts::patch_path().is_some()
-                    || rustudio_core::rustudio_settings::core_scripts_forced())
-            {
-                // The replicated document, in place: this is the install the
-                // join's report is read against (`CoreGui 1234`, `CorePackages
-                // …`), and it stays here for the whole session instead of being
-                // written into a placeholder that was then dropped.
-                let lines = install_client_core(&mut self.doc);
-                // Said out loud either way: "CoreGui is missing" and "CoreGui
-                // could not be decoded" are different faults, and the only
-                // place they can be told apart is the phone's log.
+            if rustudio_core::rustudio_settings::core_scripts() {
+                let lines = install_client_core(&mut self.doc, true);
                 match &lines {
                     Ok((got, line)) => self.info(format!(
                         "Live: CoreGui installed into the replicated place ({} CoreScript(s), {} module(s)): {}",
-                        got.scripts.len(),
-                        got.modules.len(),
-                        line
+                        got.scripts.len(), got.modules.len(), line
                     )),
                     Err(why) => self.warn(format!("Live: CoreScripts could not be installed: {why}")),
                 }
                 Some(lines)
             } else {
-                // Said out loud, because the alternative reading of "a join has
-                // no menus and no chat" is that CoreGui is broken.
-                self.info(
-                    "Live: no CoreScripts (this device has no Studio content: \
-                     CoreGui's TopBar, menu and chat need \
-                     ExtraContent/models/DataModelPatch)",
-                );
+                self.info("Live: CoreScripts disabled by settings; using native fallback UI");
                 None
             }
         } else if client_doc.is_some() {
@@ -1973,7 +1942,7 @@ impl Game {
                 && (rustudio_core::core_scripts::patch_path().is_some()
                     || rustudio_core::rustudio_settings::core_scripts_forced())
             {
-                Some(install_client_core(cdoc))
+                Some(install_client_core(cdoc, false))
             } else {
                 None
             }
@@ -7522,7 +7491,7 @@ fn kept_on_spawn(d: &Document, r: Ref) -> bool {
 /// copy and a live join installs into `self.doc`, which *is* its client copy.
 /// Two copies of this used to exist and the live half had none at all, which is
 /// why a joined place had no TopBar, no Esc menu and no chat.
-fn install_client_core(cdoc: &mut Document) -> Result<(rustudio_core::core_scripts::Installed, String), String> {
+fn install_client_core(cdoc: &mut Document, live: bool) -> Result<(rustudio_core::core_scripts::Installed, String), String> {
     let root = cdoc.dom.root_ref();
     let stats = cdoc.find_child(root, "Stats").unwrap_or_else(|| {
         cdoc.dom
@@ -7557,6 +7526,22 @@ fn install_client_core(cdoc: &mut Document) -> Result<(rustudio_core::core_scrip
                     .with_name(n)
                     .with_property("DisplayName", rbx_dom_weak::types::Variant::String(n.into())),
             );
+        }
+    }
+    if live {
+        let started = std::time::Instant::now();
+        match rustudio_engine::player_experience::install(cdoc) {
+            Ok(installed) => {
+                let note = format!("Player InExperience CoreGui: {} modules and {} CoreScripts ({} ms)",
+                    installed.modules.len(), installed.scripts.len(), started.elapsed().as_millis());
+                rustudio_core::load_trace::mark("play: Player InExperience core scripts installed");
+                return Ok((installed, note));
+            }
+            Err(why) => {
+                log::warn!("Live: Player InExperience unavailable ({why}); falling back to Studio CoreGui");
+                return load_core_scripts(cdoc).map(|(installed, note)|
+                    (installed, format!("Player InExperience unavailable ({why}); Studio fallback: {note}")));
+            }
         }
     }
     load_core_scripts(cdoc)

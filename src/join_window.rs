@@ -1873,6 +1873,14 @@ impl Editor {
                 // The scheduled handover runs a frame later; the Player may
                 // have disappeared in between. Recheck before starting scripts.
                 self.join_win.play_next_tick = true;
+            } else if rustudio_core::rustudio_settings::core_scripts()
+                && matches!(rustudio_engine::player_experience::status(), rustudio_engine::player_experience::Status::Preparing)
+                && self.join_win.started.is_some_and(|started| started.elapsed() < Duration::from_secs(90))
+            {
+                // Keep applying replication while Player content downloads and
+                // validates. Bound the wait so a broken CDN cannot trap a join.
+                self.join_win.play_next_tick = true;
+                ctx.request_repaint_after(Duration::from_millis(150));
             } else if self.join_win.waiting_for_universe(Instant::now()) {
                 // Early scripts may read game.GameId once and never retry.
                 // Give the independent lookup a bounded chance to finish.
@@ -2249,6 +2257,11 @@ impl Editor {
             self.warn("join: stop the current play session or cancel the current join before starting another");
             self.join_win.open = true;
             return;
+        }
+        if rustudio_core::rustudio_settings::core_scripts() {
+            // Download, authenticate and normalize Player CoreGui off-thread
+            // while the network session and initial world are being prepared.
+            rustudio_engine::player_experience::start();
         }
         self.join_win.place_text = place.to_string();
         self.join_win.direct_place = Some(place);

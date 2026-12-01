@@ -419,9 +419,22 @@ pub fn install(doc: &mut Document, mut patch: Patch) -> Result<Installed, String
 }
 
 /// Clones a cached [`Patch`] into `doc` without mutating the cached tree.
-fn install_cloned(doc: &mut Document, patch: &Patch) -> Result<Installed, String> {
+/// Install a previously decoded patch without mutating it. Callers are
+/// responsible for authenticating any privileged bytecode before use.
+pub fn install_cloned(doc: &mut Document, patch: &Patch) -> Result<Installed, String> {
     let patch_root = named(&patch.dom, patch.dom.root_ref(), "PatchRoot").ok_or("the patch has no PatchRoot")?;
     let instances = named(&patch.dom, patch_root, "DataModelInstances").unwrap_or(patch_root);
+    // Validate every service before mutating the destination, so callers can
+    // safely fall back to another patch if the model layout is unsupported.
+    if let Some(node) = patch.dom.get_by_ref(instances) {
+        for &top in node.children() {
+            if let Some(instance) = patch.dom.get_by_ref(top) {
+                if !crate::doc::is_service(&instance.name) {
+                    return Err(format!("DataModelInstances.{} is not a service", instance.name));
+                }
+            }
+        }
+    }
     let root = doc.dom.root_ref();
     let service = |doc: &mut Document, class: &str| {
         doc.find_child(root, class)

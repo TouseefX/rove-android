@@ -42,8 +42,9 @@ optional = true
 
 [features]
 default = []
-# Offline tests of the separately hash-pinned Player model only. This must not
-# be used for replicated/place bytecode or production privilege decisions.
+# Bounded Player bytecode parsing/signature verification. Production callers
+# must authenticate the pinned complete Player model before using this API;
+# never use its larger limits for replicated/place bytecode.
 player-app-probe = []
 # The real session: rove's QUIC/WebTransport client (wtransport, quinn, rustls).
 transport = ["rove-client-core/transport", "dep:tokio"]

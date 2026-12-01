@@ -57,6 +57,7 @@ const CDN: &str = "https://setup.rbxcdn.com";
 pub const PLAYER_APP_DEPLOYMENT: &str = "version-2c6fd5e09aaf4cfa";
 const PLAYER_APP_ARCHIVE_SHA256: &str = "0496439a08a1c66cc212dedc8bfaa1ff193767c2e51192a87b73fac22b8c66fd";
 const PLAYER_APP_MODEL_SHA256: &str = "f67ad29ed3fc68bb872dfa059ad9cc7c329771c44d58a2a73865527947912003";
+const PLAYER_EXPERIENCE_MODEL_SHA256: &str = "bd4352c4c984fa5b267a84ccfbdb267acc468aa5ea01ecf03d4d30e8c18a8bcd";
 const PLAYER_APP_MODEL_LIMIT: u64 = 32 * 1024 * 1024;
 const PLAYER_APP_ARCHIVE_LIMIT: u64 = 40 * 1024 * 1024;
 const MARKER: &str = ".rustudio-studio-version";
@@ -99,38 +100,66 @@ pub fn read_verified_universal_app(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Download only the pinned Player archive and extract the verified model into
-/// a separate cache. This does not start it or change the current start page.
-/// Call on a worker thread, never the UI thread.
-pub fn install_universal_app() -> Result<PathBuf, String> {
+/// In-experience Player content is kept separate from Studio and UniversalApp.
+pub fn in_experience_path() -> PathBuf {
+    crate::paths::data().join("rustudio/player-app").join(PLAYER_APP_DEPLOYMENT).join("InExperience.rbxm")
+}
+
+/// Read the exact pinned model before decoding or running any privileged code.
+pub fn read_verified_in_experience(path: &Path) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("InExperience cache: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(PLAYER_APP_MODEL_LIMIT + 1).read_to_end(&mut bytes)
+        .map_err(|e| format!("InExperience cache: {e}"))?;
+    if bytes.is_empty() || bytes.len() as u64 > PLAYER_APP_MODEL_LIMIT
+        || crate::studio_target::sha256_hex(&bytes) != PLAYER_EXPERIENCE_MODEL_SHA256 {
+        return Err("InExperience model does not match the pinned Player deployment".into());
+    }
+    Ok(bytes)
+}
+
+/// Download a single model from the authenticated, hash-pinned Player archive.
+/// The sibling checksum is not a trust anchor. Call on a worker thread.
+fn install_player_model(path: &Path, entry_name: &str, read_verified: fn(&Path) -> Result<Vec<u8>, String>) -> Result<PathBuf, String> {
     static INSTALL_LOCK: Mutex<()> = Mutex::new(());
-    let _guard = INSTALL_LOCK.lock().map_err(|_| "UniversalApp cache lock poisoned")?;
-    let path = universal_app_path();
-    if read_verified_universal_app(&path).is_ok() { return Ok(path); }
+    let _guard = INSTALL_LOCK.lock().map_err(|_| "Player content cache lock poisoned")?;
+    if read_verified(path).is_ok() { return Ok(path.to_path_buf()); }
     let url = format!("{CDN}/{PLAYER_APP_DEPLOYMENT}-extracontent-models.zip");
-    let mut response = agent().get(&url).call().map_err(|e| format!("Player app download: {e}"))?;
+    let mut response = agent().get(&url).call().map_err(|e| format!("Player content download: {e}"))?;
     let archive = response.body_mut().with_config().limit(PLAYER_APP_ARCHIVE_LIMIT)
-        .read_to_vec().map_err(|e| format!("Player app download: {e}"))?;
+        .read_to_vec().map_err(|e| format!("Player content download: {e}"))?;
     if crate::studio_target::sha256_hex(&archive) != PLAYER_APP_ARCHIVE_SHA256 {
-        return Err("Player app archive does not match the pinned deployment".into());
+        return Err("Player content archive does not match the pinned deployment".into());
     }
-    let zip = Zip::parse(&archive).map_err(|e| format!("Player app archive: {e}"))?;
-    let mut matching = zip.entries.iter().filter(|e| e.name.replace('\\', "/") == "UniversalApp/UniversalApp.rbxm");
-    let entry = matching.next().ok_or("Player app model is missing")?;
+    let zip = Zip::parse(&archive).map_err(|e| format!("Player content archive: {e}"))?;
+    let mut matching = zip.entries.iter().filter(|e| e.name.replace('\\', "/") == entry_name);
+    let entry = matching.next().ok_or("Player model is missing")?;
     if matching.next().is_some() || entry.size == 0 || entry.size > PLAYER_APP_MODEL_LIMIT {
-        return Err("Player app model entry is invalid or too large".into());
+        return Err("Player model entry is invalid or too large".into());
     }
-    let bytes = zip.read(&archive, entry).map_err(|e| format!("Player app model: {e}"))?;
-    verify_universal_model(&bytes)?;
-    let parent = path.parent().ok_or("invalid UniversalApp cache path")?;
-    std::fs::create_dir_all(parent).map_err(|e| format!("UniversalApp cache: {e}"))?;
-    let partial = parent.join(".UniversalApp.rbxm.partial");
-    std::fs::write(&partial, &bytes).map_err(|e| format!("UniversalApp cache: {e}"))?;
-    // Windows cannot rename over an existing invalid cache file. The verified
-    // replacement is already complete before we remove that stale file.
-    if path.exists() { std::fs::remove_file(&path).map_err(|e| format!("UniversalApp cache: {e}"))?; }
-    std::fs::rename(&partial, &path).map_err(|e| format!("UniversalApp cache: {e}"))?;
-    Ok(path)
+    let bytes = zip.read(&archive, entry).map_err(|e| format!("Player model: {e}"))?;
+    let parent = path.parent().ok_or("invalid Player cache path")?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("Player cache: {e}"))?;
+    let partial = path.with_extension("rbxm.partial");
+    std::fs::write(&partial, &bytes).map_err(|e| format!("Player cache: {e}"))?;
+    if let Err(e) = read_verified(&partial) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(e);
+    }
+    // Windows cannot rename over an existing invalid cache file.
+    if path.exists() { std::fs::remove_file(path).map_err(|e| format!("Player cache: {e}"))?; }
+    std::fs::rename(&partial, path).map_err(|e| format!("Player cache: {e}"))?;
+    Ok(path.to_path_buf())
+}
+
+/// Download and verify the Player Home model without executing it.
+pub fn install_universal_app() -> Result<PathBuf, String> {
+    install_player_model(&universal_app_path(), "UniversalApp/UniversalApp.rbxm", read_verified_universal_app)
+}
+
+/// Download and verify the Player in-experience model on a worker thread.
+pub fn install_in_experience() -> Result<PathBuf, String> {
+    install_player_model(&in_experience_path(), "InExperience/InExperience.rbxm", read_verified_in_experience)
 }
 
 /// Install only a verified model in a caller-owned app document. This is not a
@@ -861,6 +890,7 @@ mod tests {
         let mut doc = crate::doc::Document::new_place();
         let count = doc.dom.len();
         assert!(install_verified_universal_app(&mut doc, &path).is_err());
+        assert!(read_verified_in_experience(&path).is_err());
         assert_eq!(doc.dom.len(), count);
         std::fs::remove_file(path).unwrap();
     }
@@ -871,6 +901,9 @@ mod tests {
         assert!(verify_universal_model(&vec![0; PLAYER_APP_MODEL_LIMIT as usize + 1]).is_err());
         assert!(universal_app_path().ends_with(format!("{PLAYER_APP_DEPLOYMENT}/UniversalApp.rbxm")));
         assert!(!universal_app_path().starts_with(install_dir()));
+        assert!(in_experience_path().ends_with(format!("{PLAYER_APP_DEPLOYMENT}/InExperience.rbxm")));
+        assert!(!in_experience_path().starts_with(install_dir()));
+        assert_eq!(PLAYER_EXPERIENCE_MODEL_SHA256.len(), 64);
         assert_eq!(PLAYER_APP_MODEL_SHA256.len(), 64);
         assert_eq!(PLAYER_APP_ARCHIVE_SHA256.len(), 64);
     }

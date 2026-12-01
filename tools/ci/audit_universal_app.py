@@ -26,7 +26,14 @@ with zipfile.ZipFile(io.BytesIO(data)) as archive:
         if info.file_size > 32 * 1024 * 1024:
             raise ValueError('Player in-experience entry exceeds audit limit')
         content = archive.read(info)
-        print(f'::notice::Player entry: {info.filename} bytes: {len(content)} sha256: {hashlib.sha256(content).hexdigest()}')
+        digest = hashlib.sha256(content).hexdigest()
+        print(f'::notice::Player entry: {info.filename} bytes: {len(content)} sha256: {digest}')
+        if info.filename.replace('\\', '/') == 'InExperience/InExperience.rbxm':
+            if digest != 'bd4352c4c984fa5b267a84ccfbdb267acc468aa5ea01ecf03d4d30e8c18a8bcd':
+                raise ValueError('Player InExperience model does not match the pinned hash')
+            if path := os.environ.get('RUSTUDIO_IN_EXPERIENCE_TEST_MODEL'):
+                with open(path, 'wb') as dest:
+                    dest.write(content)
     found = [info for info in archive.infolist()
              if info.filename.replace('\\', '/').lower().startswith('universalapp/')]
     if not found:

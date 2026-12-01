@@ -213,8 +213,8 @@ impl PublicTrust {
         self.verify_bounded(original, 0x118, MAX_LIVE_SCRIPT_BYTES)
     }
 
-    /// Offline inspection only. The caller must first authenticate the entire
-    /// pinned Player model; this is not a live-session admission policy.
+    /// For a separately authenticated pinned Player model only; this is not a
+    /// live-session admission policy and does not authenticate the model.
     #[cfg(feature = "player-app-probe")]
     pub fn verify_player_app_probe(&self, original: &[u8]) -> Result<()> {
         self.verify_bounded(original, TRAILER + 1, 32 * 1024 * 1024)
