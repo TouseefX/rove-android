@@ -614,7 +614,8 @@ local function load_sequence(id)
             if state == true then
                 -- Decoded natively (anim domain): Studio's Animator loads its
                 -- clips on either side, without InsertService.
-                local ok, model = pcall(__rs_anim_asset, n)
+                local ok, model, pending = pcall(__rs_anim_asset_async, n)
+                if ok and pending then return nil, true end
                 if ok and model then
                     kfs = model:FindFirstChildWhichIsA("KeyframeSequence", true)
                         or model:FindFirstChildWhichIsA("CurveAnimation", true)

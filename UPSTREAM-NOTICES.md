@@ -30,3 +30,10 @@ The `Players.LocalPlayer` fast path from rustudio commit
 was evaluated and reverted here: it skipped lazy service creation. The upstream
 native pruning change has not been ported because this branch also tracks
 prompt counts.
+
+## Terrain water rebuild
+
+The terrain-water rebuild fix and regression test in
+`crates/rustudio-player/src/game_view.rs` are adapted from rustudio commit
+[`83b35c27`](https://github.com/rustudio-org/rustudio/commit/83b35c27)
+(rustudio contributors; GPL-3.0-only).

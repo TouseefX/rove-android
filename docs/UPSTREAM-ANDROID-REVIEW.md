@@ -59,3 +59,37 @@ all externally downloaded components bundled in an APK (including the Mesa
 and adrenotools binaries), as well as artifact retention and permanent release
 hosting; the repository archive alone does not establish full compliance for
 those binaries.
+
+## Follow-up: desktop and mobile heads
+
+Compared rustudio `91e58709d9696283066abcc9b70c8c14bbd56246` and
+rustudio-mobile `c4fbb4e1642f8053b1c41e1e904e7532f4e81bae`. The desktop
+head is six commits after the reviewed desktop baseline; the terrain water
+rebuild fix `83b35c27` and its test are adapted here. The other recent desktop
+changes include broad visual/editor changes and were not imported wholesale.
+The mobile head includes separate IME, editor and GPU changes; this branch has
+its own implementations and GPU crash mitigations, so their behavioral parity
+and any safe incremental ports still need individual review.
+
+The Animator's downloaded model **decode** now uses the existing bounded asset
+worker pool for nondeterministic Play; document transfer, clip extraction and
+VM state remain on the gameplay thread. This is a narrower adaptation of the
+worker approach in upstream `3eaf363f`, not that commit's full native track
+parser. Registered clips and the yielding `AnimationClipProvider` path are
+unchanged, deterministic runs decode synchronously, and pending jobs are scoped
+to the VM. It targets a source of loading hitches; no device improvement has
+been measured yet. The existing Android frame performance hint/display priority
+and two-worker physics default remain in place; Android chooses core placement.
+Hard-coded 4+4 affinity and increasing worker counts without phone measurements
+could worsen contention and thermal behavior.
+
+Both reviewed upstreams still ship Luau 745. A separate comparison against
+mlua-rs/luau `3d91c9d` (Luau 748) found thirteen locally modified source files,
+including the Android AArch64 instruction-cache workaround and VM security,
+import resolution and profiler hooks. A trial patch onto 748 did not apply
+cleanly to `ldebug.cpp` or `lvmload.cpp`. The VM is therefore **not upgraded**:
+a safe port must reconcile and test these changes, bytecode compatibility,
+Android linkage, script environments, yields and native code on device before
+replacing the working VM. `vendor/luau0-src/update.sh` alone replaces the
+component trees and does not preserve these patches; do not use it as a blind
+upgrade.

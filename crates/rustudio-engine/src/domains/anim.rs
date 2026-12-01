@@ -225,6 +225,9 @@ struct AnimState {
     ik: HashMap<Ref, anim_ik::IkState>,
     /// Motors and IKControls, kept from the document's change journal.
     index: Option<rustudio_core::doc::ClassIndex>,
+    /// Downloaded animation models being decoded off the gameplay thread.
+    /// Kept per VM so a stopped session cannot hand its results to the next.
+    clip_decodes: rustudio_core::asset_work::Jobs<Option<rbx_dom_weak::WeakDom>>,
 }
 
 fn state(lua: &Lua) -> mlua::AppDataRefMut<'_, AnimState> {
@@ -232,6 +235,21 @@ fn state(lua: &Lua) -> mlua::AppDataRefMut<'_, AnimState> {
         lua.set_app_data(AnimState::default());
     }
     lua.app_data_mut::<AnimState>().expect("anim state")
+}
+
+/// Starts or polls one decoded clip. The shared asset pool limits CPU workers;
+/// the decoded document is transferred into the live world only on its VM thread.
+fn poll_clip_decode(lua: &Lua, id: u64, bytes: std::sync::Arc<Vec<u8>>) -> Option<Option<rbx_dom_weak::WeakDom>> {
+    let key = id.to_string();
+    let mut s = state(lua);
+    s.clip_decodes.poll();
+    if let Some(result) = s.clip_decodes.take(&key) {
+        return Some(result);
+    }
+    if !s.clip_decodes.running(&key) {
+        s.clip_decodes.start(&key, move || rustudio_core::doc::Document::decode(&bytes).ok());
+    }
+    None
 }
 
 fn mine(class: &str, name: &str) -> bool {
@@ -471,6 +489,31 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 }
             }
             inst_value(lua, r)
+        })?,
+    )?;
+    // The Animator can retry a pending load each frame. Keep the yielding
+    // AnimationClipProvider path above synchronous; it has different semantics.
+    lua.globals().set(
+        "__rs_anim_asset_async",
+        lua.create_function(|lua, id: f64| {
+            let rustudio_core::assets::Fetch::Ready(bytes) = rustudio_core::assets::public_prefetch(id as u64) else {
+                return Ok((Value::Nil, false));
+            };
+            let decoded = if rbx_dom_weak::deterministic() {
+                Some(rustudio_core::doc::Document::decode(&bytes).ok())
+            } else {
+                poll_clip_decode(lua, id as u64, bytes)
+            };
+            let Some(decoded) = decoded else { return Ok((Value::Nil, true)) };
+            let Some(mut tmp) = decoded else { return Ok((Value::Nil, false)) };
+            let r = super::super::ext::create_any(lua, "Model")?;
+            {
+                let mut w = world(lua)?;
+                for child in tmp.root().children().to_vec() {
+                    tmp.transfer(child, &mut w.dm().dom, r);
+                }
+            }
+            Ok((inst_value(lua, r)?, false))
         })?,
     )?;
     // StarterPlayer.AvatarJointUpgrade (rig.rs) and the upgraded joint
@@ -762,9 +805,64 @@ fn after(lua: &Lua, dt: f32) -> mlua::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn animation_clip_decode_jobs_are_per_vm_and_report_failure() {
+        use super::poll_clip_decode;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let a = mlua::Lua::new();
+        let b = mlua::Lua::new();
+        let good = Arc::new(b"<roblox version=\"4\"><Item class=\"KeyframeSequence\" referent=\"RBX1\"><Properties><string name=\"Name\">Walk</string></Properties></Item></roblox>".to_vec());
+        let bad = Arc::new(b"not a model".to_vec());
+        assert!(poll_clip_decode(&a, 42, good.clone()).is_none());
+        assert!(poll_clip_decode(&b, 42, bad.clone()).is_none());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut a_result = None;
+        let mut b_result = None;
+        while (a_result.is_none() || b_result.is_none()) && Instant::now() < deadline {
+            if a_result.is_none() { a_result = poll_clip_decode(&a, 42, good.clone()); }
+            if b_result.is_none() { b_result = poll_clip_decode(&b, 42, bad.clone()); }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let dom = a_result.expect("valid decode completed").expect("valid model");
+        let child = dom.root().children()[0];
+        assert_eq!(dom.get_by_ref(child).unwrap().class.as_str(), "KeyframeSequence");
+        assert!(b_result.expect("invalid decode completed").is_none());
+    }
     use rustudio_core::doc::Document;
     use crate::runtime::{RunMode, Runtime, World};
     use rbx_dom_weak::InstanceBuilder;
+
+    #[test]
+    fn animation_sequence_waits_for_decode_without_caching_pending_as_failure() {
+        let mut doc = Document::new_place();
+        doc.ensure_services();
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(doc, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local model = Instance.new("Model")
+            local clip = Instance.new("KeyframeSequence")
+            clip.Parent = model
+            local key = Instance.new("Keyframe")
+            key.Time = 1
+            key.Parent = clip
+            local calls = 0
+            __rs_asset_ready = function() return true end
+            __rs_anim_asset_async = function()
+                calls += 1
+                if calls == 1 then return nil, true end
+                return model, false
+            end
+            local seq, pending = __rs_anim_load("rbxassetid://987654321")
+            assert(seq == nil and pending == true)
+            seq, pending = __rs_anim_load("rbxassetid://987654321")
+            assert(seq and seq.length == 1 and not pending)
+            assert(calls == 2)
+            assert(__rs_anim_load("rbxassetid://987654321") == seq)
+        "#).exec().unwrap();
+    }
 
     /// Runs a server Script for up to `frames` frames (PreAnimation fired
     /// each one, as Play does) and checks it printed `anim-pass`.

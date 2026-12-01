@@ -621,7 +621,7 @@ impl Game {
             return;
         }
         self.draws_asset_gen = self.asset_gen;
-        let Game { scene, assets, render_state, renderer, meshes, textures, clothing_meshes, draw_cache, .. } = self;
+        let Game { scene, assets, render_state, renderer, meshes, textures, clothing_meshes, draw_cache, terrain_water_look, .. } = self;
         let (Some(renderer), Some(rs)) = (renderer.as_mut(), render_state.as_ref()) else {
             return;
         };
@@ -631,6 +631,10 @@ impl Game {
                 renderer.clear_layered_items();
             } else {
                 renderer.clear_items();
+                // Water is a renderer item too. A full rebuild can clear it
+                // without changing the document or its voxel contents.
+                *terrain_water_look = None;
+                scene.terrain_dirty = true;
             }
             *draw_cache = DrawCache::default();
         }
@@ -1934,7 +1938,8 @@ impl Game {
         self.water_waves.wave_speed = num("WaterWaveSpeed", mech::WATER_WAVE_SPEED_DEFAULT).max(0.0);
         self.water_waves.transparency = transparency;
         let water_dirty = water_dirty
-            || self.terrain_water_look != Some((water_rgb, transparency, reflectance));
+            || self.terrain_water_look != Some((water_rgb, transparency, reflectance))
+            || renderer.item_draws(terrain).is_none();
         self.terrain_water_look = Some((water_rgb, transparency, reflectance));
         if water_dirty {
             renderer.remove_item(terrain);
@@ -3851,5 +3856,90 @@ mod sky_turn_tests {
             }
         }
         assert!((18..=21).contains(&turns), "{turns} turns in 10 s");
+    }
+
+    /// A full scene rebuild on the same `Document` (e.g. `mark_all()` or
+    /// `Reader::Scene` falling behind while hidden on another workspace) calls
+    /// `renderer.clear_items()`, which wipes the terrain water item. `sync_terrain`
+    /// must re-upload water even though `doc.id`, `terrain`, and voxels match.
+    #[test]
+    fn terrain_water_survives_full_scene_rebuild_on_same_doc() {
+        let instance = egui_wgpu::wgpu::Instance::default();
+        let Some(adapter) = rustudio_render::gpu_caps::block_on(
+            instance.request_adapter(&egui_wgpu::wgpu::RequestAdapterOptions::default()),
+        )
+        .ok() else {
+            return;
+        };
+        let limits = rustudio_render::gpu_caps::required_limits(&adapter.limits());
+        let desc = egui_wgpu::wgpu::DeviceDescriptor {
+            required_limits: limits,
+            required_features: adapter.features()
+                & egui_wgpu::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+            ..Default::default()
+        };
+        let (device, queue) =
+            rustudio_render::gpu_caps::block_on(adapter.request_device(&desc)).expect("gpu device");
+        let caps = rustudio_render::gpu_caps::GpuCaps::of_adapter(&adapter, &device);
+        let renderer = rustudio_render::render::Renderer::with_caps(&device, &queue, &caps);
+        let rs = egui_wgpu::RenderState {
+            adapter,
+            available_adapters: Vec::new(),
+            instance,
+            device: device.clone(),
+            queue,
+            target_format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            renderer: std::sync::Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(
+                &device,
+                egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+                Default::default(),
+            ))),
+            surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
+        };
+
+        let mut doc = rustudio_core::doc::Document::new_place();
+        let ws = doc.workspace().expect("Workspace");
+        let terrain = doc
+            .find_child(ws, "Terrain")
+            .unwrap_or_else(|| doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Terrain")));
+        let mut voxels = rustudio_core::terrain::Voxels::empty();
+        for x in 0..4 {
+            for z in 0..4 {
+                voxels.set([x, 0, z], rustudio_core::terrain::WATER, 1.0);
+            }
+        }
+        doc.dom.get_by_ref_mut(terrain).unwrap().properties.insert(
+            rbx_dom_weak::ustr("SmoothGrid"),
+            Variant::BinaryString(rbx_dom_weak::types::BinaryString::from(voxels.encode())),
+        );
+
+        let mut game = Game::new(Some(rs));
+        game.doc = doc;
+        game.renderer = Some(renderer);
+        let ctx = egui::Context::default();
+
+        game.scene.sync(&mut game.doc);
+        game.sync_view_draws(&ctx);
+        assert!(
+            game.renderer
+                .as_ref()
+                .unwrap()
+                .item_draws(terrain)
+                .is_some_and(|d| !d.is_empty()),
+            "initial sync should upload terrain water draws"
+        );
+
+        // Simulate Reader::Scene falling behind JOURNAL_READER_LAG while hidden.
+        game.doc.mark_all();
+        game.scene.sync(&mut game.doc);
+        game.sync_view_draws(&ctx);
+        assert!(
+            game.renderer
+                .as_ref()
+                .unwrap()
+                .item_draws(terrain)
+                .is_some_and(|d| !d.is_empty()),
+            "terrain water must survive a full scene rebuild on the same document"
+        );
     }
 }
