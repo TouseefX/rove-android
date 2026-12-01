@@ -1352,12 +1352,35 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             f.call::<()>(dt)
         })?,
     )?;
-    for (name, section) in [("profile_ensure_ui", "pc_ensure_ui"), ("profile_tcs_enabled", "pc_tcs_enabled")] {
+    r.set("profile_ensure_ui", lua.create_function(|lua, f: Function| {
+        // used_memory is the same VM heap sampled by collectgarbage("count").
+        // Sampling before/after does not prove a GC pause: incremental work can
+        // happen without reducing the heap, or a drop can have other causes.
+        let before = lua.used_memory();
+        let result = {
+            let _s = rustudio_core::bench::scope("pc_ensure_ui");
+            f.call::<Value>(())
+        };
+        let after = lua.used_memory();
+        rustudio_core::bench::add("pc_heap_before_kib", before as f64 / 1024.0, 1);
+        rustudio_core::bench::add("pc_heap_after_kib", after as f64 / 1024.0, 1);
+        rustudio_core::bench::add("pc_heap_decrease", if after < before { 1.0 } else { 0.0 }, 1);
+        result
+    })?)?;
+    for (name, section) in [
+        ("profile_tcs_enabled", "pc_tcs_enabled"),
+        ("profile_core_active", "pc_core_active"),
+        ("profile_other_chat", "pc_other_chat"),
+    ] {
         r.set(name, lua.create_function(move |_, f: Function| {
             let _s = rustudio_core::bench::scope(section);
             f.call::<Value>(())
         })?)?;
     }
+    r.set("profile_suppress", lua.create_function(|_, (f, on): (Function, bool)| {
+        let _s = rustudio_core::bench::scope("pc_suppress");
+        f.call::<()>(on)
+    })?)?;
     r.set(
         "core_gui_enabled",
         lua.create_function(|lua, name: String| {

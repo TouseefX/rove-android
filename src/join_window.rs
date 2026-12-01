@@ -626,7 +626,9 @@ impl Editor {
                 "p2_character", "p3_physics_step", "physics_solve", "p6_client_lua", "p6a_prep", "p6b_lua",
                 "p6b_rt_step", "rt_domains_step", "rt_dispatch1", "rt_timers", "rt_dispatch2",
                 "dstep_pages", "dstep_web_social", "dstep_avatar", "dstep_data", "dstep_anim", "dstep_world",
-                "dstep_geometry", "dstep_gui_input", "dstep_media", "dstep_services", "dstep_players_chat", "pc_ensure_ui", "pc_tcs_enabled", "pc_default_enum", "pc_ui_step", "pc_chat_scan", "dstep_assets_cloud", "dstep_testing",
+                "dstep_geometry", "dstep_gui_input", "dstep_media", "dstep_services", "dstep_players_chat", "pc_ensure_ui", "pc_core_active", "pc_tcs_enabled", "pc_other_chat", "pc_suppress", "pc_default_enum", "pc_ui_step", "pc_chat_scan", "dstep_assets_cloud", "dstep_testing",
+                // These are sums of KiB and decline indicators, not durations.
+                "pc_heap_before_kib", "pc_heap_after_kib", "pc_heap_decrease",
                 "input_step_client", "input_prune", "input_styles", "input_styles_rules",
                 "input_styles_index", "input_styles_match", "input_styles_apply", "input_style_watch_reset",
                 "input_prompts", "input_prompt_start", "input_prompt_holds", "input_prompt_context",
@@ -702,16 +704,20 @@ impl Editor {
                     let previous = timing.sections.take().unwrap_or_default();
                     let mut now = Vec::with_capacity(SECTIONS.len());
                     let mut report = Vec::new();
+                    let mut heap = Vec::new();
                     for (name, old) in previous {
                         let total = rustudio_core::bench::section_total(name).0;
-                        // A benchmark may have drained the shared totals.
+                        // A benchmark may have drained the shared totals. Heap
+                        // sums are samples, not timings, so report separately.
                         if total >= old && frames != 0 {
-                            report.push(format!("{name}={:.1}", (total - old) / frames as f64));
+                            let entry = format!("{name}={:.1}", (total - old) / frames as f64);
+                            if name.starts_with("pc_heap_") { heap.push(entry); } else { report.push(entry); }
                         }
                         now.push((name, total));
                     }
                     timing.sections = Some(now);
                     log::info!("Live: section wall ms/frame (nested, may include worker, not GPU): {}", report.join(" "));
+                    log::info!("Live: chat heap samples per frame (KiB before/after, decrease fraction; not proof of GC time): {}", heap.join(" "));
                 }
             }
         } else {

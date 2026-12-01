@@ -327,8 +327,11 @@ local function utf8_count(s)
 	return #s
 end
 
+-- Reuse the protected lookup closure rather than allocating one each step.
+-- Keep the protected call: a service may not exist yet during a live join.
+local function chat_version() return svc.TextChatService.ChatVersion end
 local function tcs_enabled()
-	local ok, v = pcall(function() return svc.TextChatService.ChatVersion end)
+	local ok, v = pcall(chat_version)
 	return ok and v == Enum.ChatVersion.TextChatService
 end
 
@@ -344,15 +347,15 @@ local function other_core_chat_present()
 end
 
 local function ensure_ui()
-	local core_active = R.core_scripts_active and R.core_scripts_active()
-	if core_active and (tcs_enabled() or other_core_chat_present()) then
+	local core_active = R.core_scripts_active and R.profile_core_active(R.core_scripts_active)
+	if core_active and (R.profile_tcs_enabled(tcs_enabled) or R.profile_other_chat(other_core_chat_present)) then
 		-- The fallback can have been built before a live join starts the
 		-- CoreScripts. Merely returning nil leaves its ScreenGuis and hotkey
 		-- listener alive alongside Roblox's chat.
-		if UI then UI.set_suppressed(true) end
+		if UI then R.profile_suppress(UI.set_suppressed, true) end
 		return nil
 	end
-	if UI then UI.set_suppressed(false) end
+	if UI then R.profile_suppress(UI.set_suppressed, false) end
 	if UI == nil and side() == "Client" and R.load_ui then
 		UI = R.load_ui({
 			get_bubble_settings = function() return bubble_settings end,
