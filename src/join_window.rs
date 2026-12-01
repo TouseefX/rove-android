@@ -424,6 +424,8 @@ pub struct JoinWindow {
     live_initial_tag: bool,
     /// Reliable remote events received before the client runtime exists.
     live_remote_pending: crate::live_remote::Pending,
+    /// Local character Animator state last enqueued in this live session.
+    live_animation_sent: rustudio_engine::anim_replicate::OwnerSent,
     /// The editor's own "Show Core UI" setting when a join turned it on, so it
     /// comes back afterwards (a Roblox client always draws CoreGui, but the
     /// editor's own setting is the person's). `None` = the join left it alone.
@@ -491,6 +493,7 @@ impl JoinWindow {
             live_applied: 0,
             live_initial_tag: false,
             live_remote_pending: Default::default(),
+            live_animation_sent: Default::default(),
             core_gui_was: None,
             play_next_tick: false,
             play_started_at: None,
@@ -622,7 +625,8 @@ impl Editor {
                 "p1_streamed_scan", "p1_streamed_claim", "p1_physics_sync", "ps_marks", "ps_build",
                 "p2_character", "p3_physics_step", "physics_solve", "p6_client_lua", "p6a_prep", "p6b_lua",
                 "p6b_rt_step", "rt_domains_step", "rt_dispatch1", "rt_timers", "rt_dispatch2",
-                "dstep_anim", "dstep_world", "dstep_gui_input", "dstep_media", "dstep_services",
+                "dstep_pages", "dstep_web_social", "dstep_avatar", "dstep_data", "dstep_anim", "dstep_world",
+                "dstep_geometry", "dstep_gui_input", "dstep_media", "dstep_services", "dstep_players_chat", "dstep_assets_cloud", "dstep_testing",
                 "input_step_client", "input_prune", "input_styles", "input_styles_rules",
                 "input_styles_index", "input_styles_match", "input_styles_apply", "input_style_watch_reset",
                 "input_prompts", "input_prompt_start", "input_prompt_holds", "input_prompt_context",
@@ -782,6 +786,7 @@ impl Editor {
         if !rpc_unavailable {
             if let Some(local) = self.join_win.live_local.as_ref() {
                 crate::live_remote::flush_outgoing_events(&mut self.game, local, &live);
+                crate::live_remote::flush_character_animations(&mut self.game, local, &live, &mut self.join_win.live_animation_sent);
             }
         }
         // Nothing waiting: the common case, and the reason this is cheap enough
@@ -1776,6 +1781,7 @@ impl Editor {
         self.join_win.live = None;
         self.join_win.live_initial_tag = false;
         self.join_win.live_remote_pending = Default::default();
+        self.join_win.live_animation_sent = Default::default();
         self.join_win.cover_until_played = false;
         self.join_win.installed = false;
         self.join_win.play_next_tick = false;
@@ -2371,6 +2377,7 @@ impl Editor {
         self.join_win.live_applied = 0;
         self.join_win.live_initial_tag = false;
         self.join_win.live_remote_pending = Default::default();
+        self.join_win.live_animation_sent = Default::default();
         // The world the deltas are applied to has to be the one they were built
         // against: a session starts from an empty DataModel, so the editor's
         // document is emptied the same way. `Document::empty()` and not

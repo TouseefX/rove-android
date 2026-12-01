@@ -1,5 +1,5 @@
 //! Audio engine for Roblox `Sound` instances, built on rodio (symphonia decoders: Ogg Vorbis,
-//! MP3, WAV, FLAC; output through cpal/ALSA, which PipeWire serves).
+//! MP3, M4A/AAC, WAV, FLAC; output through cpal).
 //!
 //! Every sound is keyed by a caller-chosen `u64` (normally the Sound instance's id). Each key
 //! owns one rodio `Player` connected to a shared mixer. The output device is opened lazily on
@@ -77,7 +77,7 @@ fn sniff(b: &[u8]) -> &'static str {
     } else if b.starts_with(b"fLaC") {
         "FLAC"
     } else if b.len() > 8 && &b[4..8] == b"ftyp" {
-        "MP4/M4A, which is not enabled"
+        "MP4/M4A"
     } else if t.starts_with(b"<") || t.starts_with(b"{") {
         "text/HTML/JSON, not audio (an error page from the asset fetch?)"
     } else {
@@ -579,8 +579,12 @@ impl Audio {
                         }
                     };
                     match got {
-                        Ok(m) => Output::Ready(m),
+                        Ok(m) => {
+                            log::info!("audio: output device opened (muted={}, master={:.2})", muted(), master_volume());
+                            Output::Ready(m)
+                        },
                         Err(e) => {
+                            log::warn!("audio: output device unavailable: {e}; playback is silent");
                             eprintln!("rustudio: {e}; sounds will be silent");
                             self.hold = None;
                             Output::Failed(e)
@@ -969,6 +973,14 @@ impl Audio {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn m4a_aac_decodes_and_plays_headlessly() {
+        let bytes = std::sync::Arc::new(include_bytes!("../test-data/tone.m4a").to_vec());
+        let mut audio = super::Audio::silent();
+        let result = audio.play(1, bytes, 1.0, 1.0, false, 0.0, super::Region::default());
+        assert!(result.is_ok(), "AAC in an MP4 container must decode: {result:?}");
+    }
+
     use super::*;
     use std::thread::sleep;
 

@@ -402,6 +402,9 @@ impl ClientJoints {
             let a = |k: Ustr| part_ref(cd, j, k).and_then(|a| cframe(cd, a, ukey!("CFrame"))).unwrap_or(ident);
             return Some((p0, p1, a(ukey!("Attachment0")), a(ukey!("Attachment1"))));
         }
+        if let Some(rel) = rustudio_core::body::weld_offset(cd, j) {
+            return Some((p0, p1, rel, ident));
+        }
         match self.welds.get(&j) {
             Some(&(a, b, rel)) if a == p0 && b == p1 => Some((p0, p1, rel, ident)),
             _ => {
@@ -574,16 +577,15 @@ impl ClientJoints {
                     reads.push(j);
                 }
                 let Some(joint) = cd.dom.get_by_ref(j) else { continue };
-                // A server-made Weld/rigid attachment is part of the same
-                // visual rig as its animated limb. Traverse only frame-defined
-                // links, and only when both endpoints are inside this model
-                // (checked below). WeldConstraint is deliberately excluded here:
-                // its offset may not have arrived and guessing from two
-                // independently streamed poses would permanently capture a bad
-                // offset. The server remains authoritative for all physics.
-                if live_internal_only && !matches!(joint.class.as_str(),
-                    "Motor6D" | "Motor" | "AnimationConstraint" | "Weld" | "ManualWeld" | "Snap" | "Glue" | "RigidConstraint") {
-                    continue;
+                // Only frame-defined links inside the animated rig can affect
+                // its live presentation. WeldConstraint is usable when an
+                // activated saved offset arrived; never infer one from two
+                // independently streamed poses. The server owns the physics.
+                if live_internal_only {
+                    let supported = matches!(joint.class.as_str(),
+                        "Motor6D" | "Motor" | "AnimationConstraint" | "Weld" | "ManualWeld" | "Snap" | "Glue" | "RigidConstraint")
+                        || (joint.class == "WeldConstraint" && rustudio_core::body::weld_offset(cd, j).is_some());
+                    if !supported { continue; }
                 }
                 if track {
                     for k in [ukey!("Part0"), ukey!("Part1"), ukey!("Attachment0"), ukey!("Attachment1")] {
@@ -938,6 +940,32 @@ mod tests {
         cj.solve_live_animated(&mut d, &models);
         assert_eq!(pos(&d, attached), Vec3::new(12.0, 2.0, 0.0), "disabled weld no longer follows");
         assert_eq!(pos(&d, outside), Vec3::new(50.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn live_animated_weld_constraint_uses_only_received_saved_offset() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        d.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let root = d.dom.insert(model, InstanceBuilder::new("Part").with_name("HumanoidRootPart").with_property("CFrame", at(10.0, 0.0, 0.0)));
+        let part = d.dom.insert(model, InstanceBuilder::new("Part").with_property("CFrame", at(50.0, 0.0, 0.0)));
+        let joint = d.dom.insert(model, InstanceBuilder::new("WeldConstraint")
+            .with_property("Part0Internal", root).with_property("Part1Internal", part)
+            .with_property("State", 1i32).with_property("CFrame0", at(0.0, 0.0, 0.0)));
+        for r in [model, root, part, joint] { d.replicated_peer.insert(r, 1); }
+        d.mark_all();
+        let mut solver = ClientJoints::default();
+        let models = [model].into_iter().collect();
+        solver.solve_live_animated(&mut d, &models);
+        let pos = |d: &Document| cframe(d, part, ukey!("CFrame")).unwrap().pos;
+        assert_eq!(pos(&d), Vec3::new(50.0, 0.0, 0.0), "unactivated identity is not a usable offset");
+        d.set_prop_live(joint, ustr("CFrame0"), Variant::CFrame(at(1.0, 2.0, 0.0)));
+        solver.solve_live_animated(&mut d, &models);
+        assert_eq!(pos(&d), Vec3::new(11.0, 2.0, 0.0));
+        d.set_prop_live(joint, ustr("CFrame0"), Variant::CFrame(at(3.0, 0.0, 0.0)));
+        solver.solve_live_animated(&mut d, &models);
+        assert_eq!(pos(&d), Vec3::new(13.0, 0.0, 0.0), "late offset updates invalidate the pose");
     }
 
     #[test]

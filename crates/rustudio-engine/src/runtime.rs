@@ -3241,19 +3241,7 @@ fn weld_snaps(d: &Document, subtree: &[Ref]) -> (Vec<(Ref, Xform)>, Vec<(Ref, Xf
 /// saves State 1 and an identity CFrame0, which holds nothing). A stored
 /// CFrame0 that isn't identity counts too (the live wire carries State 1).
 pub(crate) fn weld_offset(d: &Document, j: Ref) -> Option<Xform> {
-    let i = d.dom.get_by_ref(j)?;
-    let stored = match i.properties.get(&ustr("CFrame0")) {
-        Some(Variant::CFrame(c)) => Some(Xform::from_cframe(c)),
-        _ => None,
-    };
-    let active = matches!(i.properties.get(&ustr("State")), Some(Variant::Int32(s)) if s & 2 != 0);
-    let ident = Xform::from_cframe(&rbx_dom_weak::types::CFrame::identity());
-    match stored {
-        Some(x) if active => Some(x),
-        None if active => Some(ident),
-        Some(x) if !(x.pos.length() < 1e-6 && x.rot.abs_diff_eq(ident.rot, 1e-6)) => Some(x),
-        _ => None,
-    }
+    rustudio_core::body::weld_offset(d, j)
 }
 
 /// Records a WeldConstraint's offset (`Some`: CFrame0 and State bit 2, as

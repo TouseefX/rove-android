@@ -138,6 +138,40 @@ pub(crate) fn flush_outgoing_events(game: &mut crate::game::Game, live: &rustudi
     }
 }
 
+/// Enqueue locally played tracks only for this session's current, owned
+/// character. The worker independently revalidates the received hierarchy and
+/// event signature; enqueue/write are not evidence of server acceptance.
+pub(crate) fn flush_character_animations(
+    game: &mut crate::game::Game,
+    live: &rustudio_live::live::Live,
+    handover: &rustudio_join::live_world::LiveWorld,
+    sent: &mut rustudio_engine::anim_replicate::OwnerSent,
+) {
+    if handover.character_pose().is_none() || game.play_owned_root().is_none() { return; }
+    let Some(model) = game.play.as_ref().and_then(|p| p.character.as_ref()).map(|c| c.model) else { return };
+    let animators: std::collections::HashSet<_> = game.doc.dom.descendants_of(model)
+        .filter(|i| i.class.as_str() == "Animator" && game.doc.replicated_peer.contains_key(&i.referent())
+            && live.id_of(i.referent()).is_some())
+        .map(|i| i.referent()).collect();
+    let mut next = sent.clone();
+    let updates = game.with_live_client(|rt| rustudio_engine::anim_replicate::owner_updates(&rt.lua, &animators, &mut next))
+        .unwrap_or_default();
+    if updates.is_empty() { *sent = next; return; }
+    let batch: Vec<_> = updates.into_iter().filter_map(|(animator, u)| {
+        // An old character may have been removed between frames. Never send a
+        // stale stop to it, or let its missing mapping block the new character.
+        if !animators.contains(&animator) { return None; }
+        Some(rustudio_join::live_world::CharacterAnimation {
+            animator: live.id_of(animator)?.to_owned(), id: u.id, playing: u.playing, fade: u.fade,
+            weight: u.weight, speed: u.speed, time: u.time, priority: u.priority, looped: u.looped, mask: u.mask,
+        })
+    }).collect();
+    if batch.is_empty() { *sent = next; return; }
+    if let Err(reason) = handover.queue_character_animations(batch) {
+        log::warn!("Live: character animations not queued: {reason}");
+    } else { *sent = next; }
+}
+
 /// Unblock live calls if the session ended or its world stream lost ordering.
 pub(crate) fn fail_active_invokes(game: &mut crate::game::Game, reason: &'static str) {
     game.with_live_client(|rt| {

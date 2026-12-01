@@ -63,6 +63,23 @@ pub(crate) enum ClientRemote {
     ResetCharacter(String),
     /// Ordered physics contacts, rechecked against the canonical session world.
     Contacts(Vec<ContactTransition>),
+    CharacterAnimation(Vec<CharacterAnimation>),
+}
+
+/// One locally played character Animator update. The session rechecks the
+/// target and schema against its canonical world immediately before writing.
+#[derive(Debug, Clone)]
+pub struct CharacterAnimation {
+    pub animator: String,
+    pub id: String,
+    pub playing: bool,
+    pub fade: f32,
+    pub weight: f32,
+    pub speed: f32,
+    pub time: f32,
+    pub priority: u32,
+    pub looped: bool,
+    pub mask: i64,
 }
 
 /// One batch of rove's journal actions, with the counters of the moment.
@@ -488,6 +505,14 @@ impl LiveWorld {
                 }) { return Err("invalid contact batch"); }
                 contacts.iter().map(|c| c.part.len() + c.other.len() + c.listener.len() + 1).sum()
             }
+            ClientRemote::CharacterAnimation(updates) => {
+                if updates.is_empty() || updates.len() > 64 || updates.iter().any(|u| {
+                    u.animator.len() > 32 || u.id.is_empty() || u.id.len() > 1024
+                        || ![u.fade, u.weight, u.speed, u.time].iter().all(|x| x.is_finite())
+                        || u.mask <= 0 || u.mask & !0x5f != 0
+                }) { return Err("invalid animation batch"); }
+                updates.iter().map(|u| u.animator.len() + u.id.len() + 64).sum()
+            }
         };
         if bytes > 65_536 { return Err("remote arguments too large"); }
         let mut queue = self.inner.remote_outgoing.lock().map_err(|_| "remote queue unavailable")?;
@@ -500,6 +525,12 @@ impl LiveWorld {
 
     pub fn queue_remote_event(&self, event: ServerEvent) -> Result<(), &'static str> {
         self.queue_remote(ClientRemote::Event(event))
+    }
+
+    /// Enqueue a whole frame atomically: a full queue must not mark only some
+    /// tracks as sent and silently lose the rest.
+    pub fn queue_character_animations(&self, updates: Vec<CharacterAnimation>) -> Result<(), &'static str> {
+        self.queue_remote(ClientRemote::CharacterAnimation(updates))
     }
 
     pub fn queue_server_call(&self, call: ServerCall) -> Result<(), &'static str> {

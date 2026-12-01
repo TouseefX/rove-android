@@ -76,7 +76,7 @@ pollster = "0.4"
 mlua = { version = "0.12", features = ["luau"] }
 rapier3d = { version = "0.36", features = ["parallel", "profiler"] }
 draco-core = { version = "2.3", default-features = false, features = ["decoder", "edgebreaker_valence_decode", "legacy_bitstream_decode"] }
-rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "wav", "flac"] }
+rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "mp4", "wav", "flac"] }
 notify = "8"
 glob = "0.3"
 toml = "0.9"

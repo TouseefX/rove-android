@@ -3076,6 +3076,36 @@ async fn flush_remote_events(
                 };
                 if ok { sent += 1; } else { refused += 1; }
             }
+            crate::live_world::ClientRemote::CharacterAnimation(updates) => {
+                for update in updates {
+                    let encoded = (|| {
+                        if !handover.pinned_session_code() { return Err("session not authorized"); }
+                        let pose = handover.character_pose().ok_or("owned character pose unavailable")?;
+                        let view = session.core.world_view().ok_or("world unavailable")?;
+                        let uid = session.account_user_id.ok_or("account unavailable")?;
+                        let mut players = session.player_ids.iter().filter(|id| {
+                            view.class_name(id) == Some("Player")
+                                && view.get_property(id, "UserId").and_then(|v| v.as_f64()) == Some(uid as f64)
+                        });
+                        let player = players.next().ok_or("local player unavailable")?;
+                        if players.next().is_some() { return Err("ambiguous local player"); }
+                        let root = format!("{}:{}", pose.root >> 32, pose.root as u32);
+                        let schema = session.core.schema().ok_or("schema unavailable")?;
+                        encode_character_animation(schema, &view, player, &root, &update)
+                    })();
+                    match encoded {
+                        Ok(payload) => {
+                            if send_bounded(session, sender, 4, 1, &payload).await.is_ok() {
+                                sent += 1;
+                                static WRITTEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                                let n = WRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                                if n.is_power_of_two() { log::info!("session: {n} character animation update(s) written; server acceptance unconfirmed"); }
+                            } else { refused += 1; log::warn!("session: character animation write failed"); }
+                        }
+                        Err(reason) => { refused += 1; log::warn!("session: character animation not sent: {reason}"); }
+                    }
+                }
+            }
             crate::live_world::ClientRemote::Contacts(contacts) => {
                 let payload = (|| {
                     if !handover.pinned_session_code() { return Err("session not authorized"); }
@@ -3539,6 +3569,51 @@ fn received_descendant(view: &rove_client_core::world::WorldView, id: &str, ance
     false
 }
 
+/// Use only the received Animator descriptor and the account's current
+/// character. A successful encoding/write does not prove server acceptance.
+fn encode_character_animation(
+    schema: &rove_client_core::schema::Schema,
+    view: &rove_client_core::world::WorldView,
+    player: &str,
+    root: &str,
+    update: &crate::live_world::CharacterAnimation,
+) -> Result<Vec<u8>, &'static str> {
+    let character_value = view.get_property(player, "Character").ok_or("character unavailable")?;
+    let character = character_value.get("$ref").and_then(|v| v.as_str()).ok_or("character unavailable")?;
+    if view.class_name(player) != Some("Player") || view.class_name(character) != Some("Model")
+        || view.class_name(&update.animator) != Some("Animator")
+        || !received_descendant(view, root, character)
+        || !received_descendant(view, &update.animator, character) {
+        return Err("animation target is not the current character");
+    }
+    let descriptors: Vec<_> = schema.events.iter().filter(|event| {
+        event.name == "OnCombinedUpdate" && schema.classes.get(event.class).is_some_and(|class|
+            class.name == "Animator" && class.events.contains(&event.id))
+    }).collect();
+    let [descriptor] = descriptors.as_slice() else { return Err("animation signature unavailable") };
+    let types: Vec<u8> = descriptor.arguments.iter().map(|a| a.type_id).collect();
+    // Validate the semantic shape, not just the count: an incompatible schema
+    // must never turn an ordinary track into an unrelated internal signal.
+    if types.len() != 9 || !matches!(types[0], 2 | 8 | 33) || types[1] != 9
+        || !types[2..6].iter().all(|t| matches!(t, 11 | 12))
+        || !matches!(types[6], 7 | 10 | 34) || types[7] != 9
+        || !matches!(types[8], 10 | 34 | 44) {
+        return Err("animation signature incompatible");
+    }
+    if matches!(types[0], 8 | 33) && !schema.strings.iter().take(128).any(|p| update.id.starts_with(p)) {
+        return Err("animation content prefix unavailable");
+    }
+    let args = vec![serde_json::json!(update.id), serde_json::json!(update.playing),
+        serde_json::json!(update.fade), serde_json::json!(update.weight), serde_json::json!(update.speed),
+        serde_json::json!(update.time), serde_json::json!(update.priority), serde_json::json!(update.looped),
+        serde_json::json!(update.mask)];
+    let signal = rove_client_core::rpc::ReflectedSignal {
+        node: update.animator.clone(), name: "OnCombinedUpdate".into(), argument_types: types, arguments: args,
+    };
+    rove_client_core::rpc::encode_reflected_signal(schema, view, &signal, &Default::default())
+        .map_err(|_| "animation signal encoding failed")
+}
+
 fn encode_menu_reset(view: &rove_client_core::world::WorldView, player: &str, character: &str) -> Result<Vec<u8>, &'static str> {
     if view.class_name(player) != Some("Player") || view.class_name(character) != Some("Model") {
         return Err("player or character unavailable");
@@ -3636,6 +3711,42 @@ mod worker_timing_tests {
         assert!(encode_character_contacts(&view, "1:1", "1:3", &[contact("1:4", "1:3", "1:5", true)]).is_err(), "not local character");
         assert!(encode_character_contacts(&view, "1:1", "1:3", &[contact("1:3", "1:4", "1:7", true)]).is_err(), "wrong listener parent");
         assert!(encode_character_contacts(&view, "1:1", "1:3", &[contact("1:3", "1:6", "1:7", true)]).is_err(), "CanTouch false");
+    }
+
+    #[test]
+    fn character_animation_uses_received_signature_and_rejects_stale_targets() {
+        use rove_client_core::schema::{ClassDesc, EventArgument, EventDesc, Schema};
+        let types = [8, 9, 11, 11, 11, 11, 7, 9, 10];
+        let mut schema = Schema { version: 3, flags: 0, enums: vec![], properties: vec![],
+            classes: vec![ClassDesc { id: 0, name: "Animator".into(), properties: vec![], events: vec![0], isr_properties: vec![], unknown_u16: 0 }],
+            events: vec![EventDesc { id: 0, class: 0, name: "OnCombinedUpdate".into(),
+                arguments: types.iter().map(|&type_id| EventArgument { type_id, enum_id: 0 }).collect() }],
+            strings: vec![String::new()], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
+        let store = rove_client_core::world::WorldStore::from_snapshot(&serde_json::json!({
+            "version": 1, "sequence": 0, "nodes": [
+                {"id":"1:1", "class_name":"Player", "parent":null, "properties":{"Character":{"$ref":"1:2"}}},
+                {"id":"1:2", "class_name":"Model", "parent":null, "properties":{}},
+                {"id":"1:3", "class_name":"Part", "parent":"1:2", "properties":{}},
+                {"id":"1:4", "class_name":"Animator", "parent":"1:2", "properties":{}},
+                {"id":"1:5", "class_name":"Animator", "parent":null, "properties":{}}
+            ]
+        })).unwrap();
+        let view = store.view();
+        let mut update = crate::live_world::CharacterAnimation { animator:"1:4".into(), id:"rbxassetid://123".into(), playing:true,
+            fade:0.2, weight:1.0, speed:1.0, time:0.0, priority:2, looped:true, mask:81 };
+        let packet = super::encode_character_animation(&schema, &view, "1:1", "1:3", &update).unwrap();
+        let decoded = rove_client_core::replication::ReplicationDecoder::new(schema.clone()).packet(&packet).unwrap();
+        let args = decoded.events[0]["arguments"].as_array().unwrap();
+        assert_eq!(args[0], "rbxassetid://123");
+        assert_eq!(args[1], true);
+        assert_eq!(args[6], 2);
+        assert_eq!(args[8], 81);
+        update.animator = "1:5".into();
+        assert!(super::encode_character_animation(&schema, &view, "1:1", "1:3", &update).is_err());
+        update.animator = "1:4".into();
+        assert!(super::encode_character_animation(&schema, &view, "1:1", "1:5", &update).is_err());
+        schema.events[0].arguments[1].type_id = 10;
+        assert!(super::encode_character_animation(&schema, &view, "1:1", "1:3", &update).is_err());
     }
 
     #[test]

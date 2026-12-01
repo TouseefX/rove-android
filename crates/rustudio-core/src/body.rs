@@ -72,6 +72,25 @@ pub fn joint_enabled(doc: &Document, j: Ref) -> bool {
     }
 }
 
+/// A WeldConstraint's saved Part0-relative offset, only when the stored
+/// value is known to represent an activated weld. An identity CFrame0 with
+/// State 1 can instead be an unactivated template; do not guess from it.
+pub fn weld_offset(doc: &Document, joint: Ref) -> Option<Xform> {
+    let i = doc.dom.get_by_ref(joint)?;
+    let stored = match i.properties.get(&crate::ukey!("CFrame0")) {
+        Some(Variant::CFrame(c)) => Some(Xform::from_cframe(c)),
+        _ => None,
+    };
+    let active = matches!(i.properties.get(&crate::ukey!("State")), Some(Variant::Int32(s)) if s & 2 != 0);
+    let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
+    match stored {
+        Some(x) if active => Some(x),
+        None if active => Some(ident),
+        Some(x) if !(x.pos.length() < 1e-6 && x.rot.abs_diff_eq(ident.rot, 1e-6)) => Some(x),
+        _ => None,
+    }
+}
+
 /// The part an attachment belongs to (its nearest BasePart ancestor).
 pub fn attachment_part(doc: &Document, a: Ref) -> Option<Ref> {
     let mut cur = doc.dom.get_by_ref(a)?.parent();

@@ -2019,10 +2019,15 @@ impl Game {
                 let Some(s) = self.play.as_mut() else { return };
                 let audio = s.game.audio.get_or_insert_with(Audio::new);
                 if let Some((groups, settings)) = graph {
+                    static LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                    if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                        log::info!("audio: start parameters volume={volume:.3} spatial_gain={:.3} groups={} speed={speed:.3}", settings.gain, groups.len());
+                    }
                     audio.configure(key, groups, settings);
                 }
                 if let Err(e) = audio.play(key, bytes, volume, speed, looped, start, region) {
                     if s.game.warned.insert(id.clone()) {
+                        log::warn!("audio: a sound could not be decoded or played: {e}");
                         // Studio's wording for a sound that fails to load.
                         self.warn(format!("Failed to load sound {id}: {e}"));
                     }
@@ -2069,6 +2074,7 @@ impl Game {
                     .as_mut()
                     .is_some_and(|s| s.game.warned.insert(id.clone()));
                 if first {
+                    log::warn!("audio: a sound asset is unavailable: {why}");
                     self.warn(format!("Sound {id} isn't available: {why}"));
                 }
             }

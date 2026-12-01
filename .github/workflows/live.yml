@@ -89,6 +89,10 @@ jobs:
           cargo test -p rustudio-player --lib --locked live_observed_contacts_require_received_listener_and_parts -- --nocapture 2>&1 | tee /tmp/live-contact-filter.log
           cargo test -p rustudio-join --lib --locked observed_contacts -- --nocapture 2>&1 | tee /tmp/live-contact-queue.log
           cargo test -p rustudio-join --lib --locked observed_character_contacts_validate_current_player_and_listener -- --nocapture 2>&1 | tee /tmp/live-contact-validation.log
+          cargo test -p rustudio-join --lib --locked character_animation_uses_received_signature_and_rejects_stale_targets -- --nocapture 2>&1 | tee /tmp/live-animation-send.log
+          cargo test -p rustudio-engine --lib --locked owner_updates_play_and_stop_on_another_animator -- --nocapture 2>&1 | tee /tmp/live-animation-owner.log
+          cargo test -p rustudio-engine --lib --locked m4a_aac_decodes_and_plays_headlessly -- --nocapture 2>&1 | tee /tmp/live-aac.log
+          cargo test -p rustudio-physics --lib --locked live_animated_weld_constraint_uses_only_received_saved_offset -- --nocapture 2>&1 | tee /tmp/live-weld-offset.log
           cargo test -p rustudio-player --lib --locked live_repeated_move_to_replaces_target_and_fires_on_client -- --nocapture 2>&1 | tee /tmp/live-move-to.log
           cargo test -p rustudio-player --lib --locked live_remote_presentation::tests -- --nocapture 2>&1 | tee /tmp/live-remote-presentation.log
           cargo test -p rustudio-player --lib --locked live_physics_presentation::tests -- --nocapture 2>&1 | tee /tmp/live-physics-presentation.log
@@ -108,7 +112,7 @@ jobs:
       - name: Report regression failure details
         if: failure()
         run: |
-          for log in /tmp/live-server-pose.log /tmp/live-animator-retry.log /tmp/live-internal-weld.log /tmp/live-sound-bridge.log /tmp/live-sound-pending.log /tmp/live-sound-replication.log /tmp/live-mapping-probe.log /tmp/live-joint-alias.log /tmp/live-combined-bridge.log /tmp/live-renamed-workspace.log /tmp/live-zero-scale.log /tmp/live-text-constraint.log /tmp/live-combined-upstream.log /tmp/live-physics-presentation.log /tmp/live-remote-presentation.log /tmp/live-move-to.log /tmp/live-contact-validation.log /tmp/live-contact-queue.log /tmp/live-contact-filter.log /tmp/live-menu-reset.log /tmp/live-camera-subject.log /tmp/live-character-rig.log; do
+          for log in /tmp/live-animation-send.log /tmp/live-animation-owner.log /tmp/live-aac.log /tmp/live-weld-offset.log /tmp/live-server-pose.log /tmp/live-animator-retry.log /tmp/live-internal-weld.log /tmp/live-sound-bridge.log /tmp/live-sound-pending.log /tmp/live-sound-replication.log /tmp/live-mapping-probe.log /tmp/live-joint-alias.log /tmp/live-combined-bridge.log /tmp/live-renamed-workspace.log /tmp/live-zero-scale.log /tmp/live-text-constraint.log /tmp/live-combined-upstream.log /tmp/live-physics-presentation.log /tmp/live-remote-presentation.log /tmp/live-move-to.log /tmp/live-contact-validation.log /tmp/live-contact-queue.log /tmp/live-contact-filter.log /tmp/live-menu-reset.log /tmp/live-camera-subject.log /tmp/live-character-rig.log; do
             if [ -f "$log" ]; then
               python3 tools/ci/linker_diagnostic.py "$log"
               python3 tools/ci/annotate.py "$log"

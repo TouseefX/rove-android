@@ -460,7 +460,7 @@ pub struct CombinedUpdate {
 const CORE: u32 = 1000;
 
 /// What the owner last sent for each (Animator, animation id).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct OwnerSent(HashMap<(Ref, String), Snap>);
 
 /// The owner's side: an update for every change to the tracks of
@@ -477,7 +477,7 @@ pub fn owner_updates(lua: &Lua, animators: &std::collections::HashSet<Ref>, sent
     let Ok(w) = crate::runtime::world(lua) else { return Vec::new() };
     // One state per (Animator, id): a playing track wins over a fading one.
     let mut now: HashMap<(Ref, String), (Snap, f64)> = HashMap::new();
-    for t in reps.iter().filter(|t| animators.contains(&t.owner) && !made.contains(&t.track)) {
+    for t in reps.iter().filter(|t| animators.contains(&t.owner) && !t.mirrored && !made.contains(&t.track)) {
         let Some(id) = t.anim.and_then(|a| rustudio_core::doc::content_string(w.d().prop(a, "AnimationId"))) else { continue };
         let snap = Snap {
             id: id.clone(),
@@ -522,6 +522,9 @@ pub fn owner_updates(lua: &Lua, animators: &std::collections::HashSet<Ref>, sent
                 } else {
                     mask::PLAY
                 }
+            }
+            Some(old) if snap.playing && old.play_gen != snap.play_gen => {
+                mask::PLAY | mask::PRIORITY | mask::LOOPED
             }
             Some(old) if snap.playing => {
                 let mut m = 0;
@@ -749,6 +752,10 @@ return {owner = owner, other = other, track = t, id = a.AnimationId}
         assert_eq!((u.id.as_str(), u.playing, u.mask), (id.as_str(), true, mask::PLAY | mask::PRIORITY | mask::LOOPED));
         assert_eq!((u.priority, u.looped, u.fade, u.weight, u.speed), (2, true, 0.2, 1.0, 1.0));
         assert!(owner_updates(lua, &animators, &mut sent).is_empty(), "nothing changed");
+        lua.load("local t = ... t:Play(0.2, 1, 1)").call::<()>(rigs.get::<Value>("track").unwrap()).unwrap();
+        let restart = owner_updates(lua, &animators, &mut sent);
+        assert_eq!(restart.len(), 1, "restarting a playing track must replicate");
+        assert_ne!(restart[0].1.mask & mask::PLAY, 0);
 
         apply_remote(lua, other, u).unwrap();
         let playing: Vec<String> = lua
