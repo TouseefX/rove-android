@@ -16,6 +16,17 @@ if hashlib.md5(data).hexdigest() != manifest_md5:
     raise ValueError('archive does not match the pinned Player manifest')
 print('::notice::archive matches the pinned Player manifest')
 with zipfile.ZipFile(io.BytesIO(data)) as archive:
+    # The Player deployment can also ship an in-experience patch. Do not
+    # infer its contents from UniversalApp or copy it over Studio's files.
+    experience = [info for info in archive.infolist()
+                  if not info.is_dir() and any(term in info.filename.lower()
+                      for term in ('datamodelpatch', 'corescript', 'inexperience'))]
+    print(f'::notice::Player in-experience candidate entries: {len(experience)}')
+    for info in experience[:40]:
+        if info.file_size > 32 * 1024 * 1024:
+            raise ValueError('Player in-experience entry exceeds audit limit')
+        content = archive.read(info)
+        print(f'::notice::Player entry: {info.filename} bytes: {len(content)} sha256: {hashlib.sha256(content).hexdigest()}')
     found = [info for info in archive.infolist()
              if info.filename.replace('\\', '/').lower().startswith('universalapp/')]
     if not found:
