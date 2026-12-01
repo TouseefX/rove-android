@@ -166,6 +166,14 @@ pub const METHODS: &[(&str, &str)] = &[
     // AppUpdateService
     ("CheckForUpdate", "AppUpdateService"),
     ("CanPerformBinaryUpdate", "AppUpdateService"),
+    // ScriptProfilerService (the Developer Console's Script Profiler tab)
+    ("ClientStart", "ScriptProfilerService"),
+    ("ClientStop", "ScriptProfilerService"),
+    ("ClientRequestData", "ScriptProfilerService"),
+    ("ServerStart", "ScriptProfilerService"),
+    ("ServerStop", "ScriptProfilerService"),
+    ("ServerRequestData", "ScriptProfilerService"),
+    ("DeserializeJSON", "ScriptProfilerService"),
     // PolicyService / SafetyService / PermissionsService / UserGameSettings
     ("GetPolicyInfoForServerRobloxOnlyAsync", "PolicyService"),
     ("DecodeAvatarMovementProto", "SafetyService"),
@@ -586,6 +594,8 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("MessageOut", "Logger"),
     // LocalStorageService:SetItem (services_core.luau).
     ("ItemWasSet", "LocalStorageService"),
+    // ScriptProfilerService:ClientRequestData / ServerRequestData (services_core.luau).
+    ("OnNewData", "ScriptProfilerService"),
     // StarterGui:SetCoreGuiEnabled (runtime_ext.rs).
     ("CoreGuiChangedSignal", "StarterGui"),
     // Connectable for CoreScripts even without a native theme provider; it
@@ -965,7 +975,7 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
             | "VideoCaptureService" | "CoreGui" | "EventIngestService" | "SocialService"
             | "GroupService" | "AvatarCreationService" | "MarketplaceService"
             | "PlayerScripts" | "TelemetryService" | "AudioFocusService" | "SoundService"
-            | "MaterialService", _) => core_members::call(lua, owner, name, args),
+            | "MaterialService" | "ScriptProfilerService", _) => core_members::call(lua, owner, name, args),
         ("DataModel", "OpenScreenshotsFolder")
         | ("RenderSettings", "GetMaxQualityLevel")
         | ("HttpService", "RequestInternal" | "GetHttpEnabled" | "SetHttpEnabled" | "GetUserAgent" | "JSONDecodeAsync" | "JSONEncodeAsync")

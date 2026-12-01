@@ -10231,6 +10231,45 @@ mod tests {
         assert!(out.iter().any(|(_, t)| t.starts_with("fits true false")), "{out:?}");
     }
 
+    /// The Developer Console's Script Profiler tab: ClientStart / ClientStop
+    /// then ClientRequestData answers on OnNewData with the player and a
+    /// session in the console's JSON form, and DeserializeJSON turns the
+    /// wire form's FunctionIds / NodeIds into Children with self Duration.
+    #[test]
+    fn script_profiler_service_answers_the_console() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let r = security::with_main_identity(&rt.lua, security::CORE, || {
+            rt.lua
+                .load(r#"
+                    local sp = game:GetService("ScriptProfilerService")
+                    local me = Instance.new("Folder")
+                    sp.OnNewData:Connect(function(player, json)
+                        local d = sp:DeserializeJSON(json)
+                        print("data", player == me, d.Version, #d.Nodes, d.SessionEndTime >= d.SessionStartTime)
+                    end)
+                    sp:ClientStart(me, 1000)
+                    sp:ClientStop(me)
+                    sp:ClientRequestData(me)
+                    local d = sp:DeserializeJSON('{"Version":2,"Categories":[{"Name":"Heartbeat","NodeId":1}],'
+                        .. '"Nodes":[{"TotalDuration":10,"FunctionIds":[1,2],"NodeIds":[2,3]},{"TotalDuration":4},{"TotalDuration":5}],'
+                        .. '"Functions":[{"Name":"a","TotalDuration":4},{"Name":"b","TotalDuration":5}]}')
+                    print("tree", d.Nodes[1].Children[1], d.Nodes[1].Children[2], d.Nodes[1].Duration,
+                        d.Nodes[2].Children, d.Nodes[2].Duration, d.Nodes[1].FunctionIds, sp:DeserializeJSON(nil))
+                "#)
+                .set_name("=core")
+                .exec()
+        });
+        assert!(r.is_ok(), "{r:?}");
+        rt.step(1.0 / 60.0);
+        let out = rt.leave().output;
+        assert!(out.iter().any(|(_, t)| t.starts_with("tree 2 3 1 nil 4 nil nil")), "{out:?}");
+        assert!(out.iter().any(|(_, t)| t.starts_with("data true 2 0 true")), "{out:?}");
+    }
+
     #[test]
     fn camera_zoom_limits_clamp_the_property_being_set() {
         let mut doc = Document::new_place();
