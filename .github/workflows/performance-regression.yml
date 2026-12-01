@@ -1,0 +1,50 @@
+name: Performance regression checks
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  focused-tests:
+    name: Chat and asset decode regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust-all-crates
+          cache-all-crates: true
+          cache-workspace-crates: true
+      - name: Install build libraries
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev pkg-config
+      - name: Python log parser
+        run: python3 -m unittest discover -s tools/probes -p test_live_log_summary.py -v
+      - name: Compile engine regression tests
+        run: |
+          set -o pipefail
+          cargo test -p rustudio-engine --lib --locked --no-run 2>&1 | tee /tmp/perf-compile.log
+      - name: Chat handover and legacy GUI lifecycle
+        run: |
+          set -o pipefail
+          timeout 120s cargo test -p rustudio-engine --lib --locked legacy_fallback_stays_until_another_core_chat_gui_appears -- --nocapture 2>&1 | tee /tmp/perf-legacy.log
+          timeout 120s cargo test -p rustudio-engine --lib --locked live_core_scripts_suppress_preexisting_fallback_chat_and_restore_it -- --nocapture 2>&1 | tee /tmp/perf-handover.log
+      - name: Animation decode and pending state
+        run: |
+          set -o pipefail
+          timeout 120s cargo test -p rustudio-engine --lib --locked animation_clip_decode_jobs_are_per_vm_and_report_failure -- --nocapture 2>&1 | tee /tmp/perf-decode.log
+          timeout 120s cargo test -p rustudio-engine --lib --locked animation_sequence_waits_for_decode_without_caching_pending_as_failure -- --nocapture 2>&1 | tee /tmp/perf-pending.log
+      - name: Report failing test
+        if: failure()
+        run: |
+          log=$(ls -t /tmp/perf-*.log 2>/dev/null | head -1)
+          if [ -n "$log" ]; then
+            python3 tools/ci/linker_diagnostic.py "$log"
+            python3 tools/ci/annotate.py "$log"
+          fi
