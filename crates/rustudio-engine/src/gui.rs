@@ -713,6 +713,11 @@ fn udim2(d: &Document, r: Ref, name: &str) -> [f32; 4] {
     }
 }
 
+/// Keep an infinite constraint bound infinite when its UIScale is zero.
+pub(crate) fn constraint_bound(bound: f32, scale: f32) -> f32 {
+    if bound.is_infinite() { bound } else { bound * scale }
+}
+
 fn udim(d: &Document, r: Ref, name: &str) -> [f32; 2] {
     match d.prop(r, name) {
         Some(Variant::UDim(u)) => [u.scale, u.offset as f32],
@@ -3218,7 +3223,7 @@ pub fn text_bounds_now(d: &Document, r: Ref, size: [f32; 2], ui_scale: f32) -> O
     let mut ts = num(d, r, "TextSize", 14.0) * ui_scale * legacy_scale;
     if !scaled {
         if let Some(c) = tsc {
-            ts = ts.clamp(num(d, c, "MinTextSize", 1.0) * ui_scale, num(d, c, "MaxTextSize", 100.0) * ui_scale);
+            ts = walk::constrain_font_size(ts, num(d, c, "MinTextSize", 1.0) * ui_scale, num(d, c, "MaxTextSize", 100.0) * ui_scale);
         }
     }
     if text.is_empty() || (rich && content_text(&text).is_empty()) {
@@ -3302,7 +3307,8 @@ impl walk::AutoText for FaceText {
             None => num(d, r, "TextSize", 14.0) * scale * legacy_scale,
         };
         if let Some(c) = child_of_class(d, r, "UITextSizeConstraint") {
-            size = size.clamp(
+            size = walk::constrain_font_size(
+                size,
                 num(d, c, "MinTextSize", 1.0) * scale,
                 num(d, c, "MaxTextSize", 100.0) * scale,
             );

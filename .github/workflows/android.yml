@@ -324,6 +324,21 @@ jobs:
             done
           fi
 
+      - name: Archive corresponding source and notices
+        run: |
+          mkdir -p dist/source
+          git archive --format=tar.gz --prefix=rove-android/ "$GITHUB_SHA" > dist/source/rove-android-source.tar.gz
+          cp LICENSE LICENSE-MIT LICENSE-APACHE UPSTREAM-NOTICES.md dist/source/
+          echo "Source revision: $GITHUB_SHA" > dist/source/REVISION.txt
+
+      - name: Upload corresponding source
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-${{ matrix.arch }}-${{ matrix.profile }}-corresponding-source
+          path: dist/source/
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
@@ -353,6 +368,7 @@ jobs:
           mkdir -p dist
           cp apks/rustudio-arm64-release.apk dist/rustudio-android-arm64-v8a.apk
           cp apks/rustudio-x64-release.apk dist/rustudio-android-x86_64.apk
+          cp apks/rove-android-source.tar.gz apks/LICENSE apks/LICENSE-MIT apks/LICENSE-APACHE apks/UPSTREAM-NOTICES.md dist/
           cd dist && sha256sum * | tee SHA256SUMS-android
       - name: Publish
         env:

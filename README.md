@@ -35,5 +35,11 @@ in the detail it was written with.
 
 ## Licence
 
-rustudio: MIT OR Apache-2.0. rove: see `rove/LICENSE-rove`. Third-party
-notices: `rove/THIRD_PARTY.md` and rustudio's bundled crate licences.
+The combined application, including modifications from rustudio upstream, is
+licensed under **GPL-3.0-only**; see [LICENSE](LICENSE). Upstream copyright,
+source and modification notices are in [UPSTREAM-NOTICES.md](UPSTREAM-NOTICES.md).
+Previously available MIT/Apache-2.0 material retains its original notices in
+`LICENSE-MIT` and `LICENSE-APACHE`; rove is MIT-licensed (see
+`rove/LICENSE-rove`). Other notices: `rove/THIRD_PARTY.md` and `licenses/`.
+The corresponding application source and build scripts are in this repository;
+Android CI also provides a source archive for the exact build revision.

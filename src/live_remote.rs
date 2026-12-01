@@ -168,13 +168,15 @@ pub(crate) fn apply_ordered(
     let mut start = 0;
     for (index, action) in actions.iter().enumerate() {
         let kind = action.get("kind").and_then(Value::as_str);
-        let event = kind == Some("event") && action.get("name").and_then(Value::as_str) == Some("OnClientEvent");
+        let name = action.get("name").and_then(Value::as_str);
+        let event = kind == Some("event") && name == Some("OnClientEvent");
+        let animation = kind == Some("event") && matches!(name, Some("OnCombinedUpdate" | "OnCombinedUpdate2"));
         let invoke_result = kind == Some("live_invoke_result");
         // During play, dispatch each received attribute at its position, before
         // later writes can overwrite the value observed by its signal handler.
         let attribute = game.play.is_some() && (kind == Some("attribute")
             || (kind == Some("set") && action.get("attribute_snapshot").is_some()));
-        if !event && !invoke_result && !attribute { continue; }
+        if !event && !animation && !invoke_result && !attribute { continue; }
         if attribute {
             if start < index {
                 let stats = live.apply(&mut game.doc, &actions[start..index], converter);
@@ -201,6 +203,11 @@ pub(crate) fn apply_ordered(
                 // it borrowed until send knows whether a startup queue size
                 // is needed; immediate delivery never serializes it again.
                 Ok(event) => pending.send(game, event, &action["arguments"]),
+                Err(reason) => pending.refuse(reason),
+            }
+        } else if animation {
+            match AnimationEvent::read(action, live, &game.doc) {
+                Ok(event) => pending.send_animation(game, event),
                 Err(reason) => pending.refuse(reason),
             }
         } else if invoke_result {
@@ -268,11 +275,57 @@ impl Event {
     }
 }
 
+/// One received Animator event, validated before it enters the VM.
+struct AnimationEvent {
+    animator: Ref,
+    update: rustudio_engine::anim_replicate::CombinedUpdate,
+}
+
+impl AnimationEvent {
+    fn read(action: &Value, live: &rustudio_live::live::Live, doc: &rustudio_core::doc::Document) -> Result<Self> {
+        let id = action.get("id").and_then(Value::as_str).ok_or("missing animator id")?;
+        let animator = live.referent(id).filter(|r| doc.exists(*r) && doc.replicated_peer.contains_key(r))
+            .ok_or("animator not received")?;
+        if !doc.class_of(animator).is_some_and(|c| c == "Animator") { return Err("animation target is not an Animator"); }
+        let name = action.get("name").and_then(Value::as_str).ok_or("missing animation event name")?;
+        let args = action.get("arguments").and_then(Value::as_array).ok_or("invalid animation arguments")?;
+        let legacy = name == "OnCombinedUpdate2";
+        if args.len() != if legacy { 8 } else { 9 } { return Err("invalid animation argument count"); }
+        let id = args[0].as_str().filter(|s| !s.is_empty() && s.len() <= 1024).ok_or("invalid animation content")?;
+        let number = |i: usize| -> Result<f32> {
+            let n = args[i].as_f64().ok_or("invalid animation number")? as f32;
+            if n.is_finite() { Ok(n) } else { Err("invalid animation number") }
+        };
+        let priority = args[6].as_u64().and_then(|v| u32::try_from(v).ok()).ok_or("invalid animation priority")?;
+        let mask = args[if legacy { 7 } else { 8 }].as_i64().filter(|v| *v >= 0).ok_or("invalid animation mask")?;
+        Ok(Self { animator, update: rustudio_engine::anim_replicate::CombinedUpdate {
+            id: id.to_owned(), playing: args[1].as_bool().ok_or("invalid animation playing state")?,
+            fade: number(2)?, weight: number(3)?, speed: number(4)?, time: number(5)?, priority,
+            looped: if legacy { false } else { args[7].as_bool().ok_or("invalid animation looping state")? },
+            mask: if legacy { mask & !rustudio_engine::anim_replicate::mask::LOOPED } else { mask },
+        } })
+    }
+    fn deliver(&self, rt: &rustudio_engine::runtime::Runtime) {
+        if !rt.has(self.animator) { return; }
+        rustudio_engine::anim_replicate::queue_live_combined(&rt.lua, self.animator, self.update.clone());
+        rt.dispatch();
+    }
+    fn size(&self) -> usize { self.update.id.len() + 64 }
+}
+
+enum BufferedEvent { Remote(Event), Animation(AnimationEvent) }
+impl BufferedEvent {
+    fn size(&self) -> usize { match self { Self::Remote(e) => e.size, Self::Animation(e) => e.size() } }
+    fn deliver(&self, rt: &rustudio_engine::runtime::Runtime) {
+        match self { Self::Remote(e) => e.deliver(rt), Self::Animation(e) => e.deliver(rt) }
+    }
+}
+
 /// Startup buffer until the client's runtime exists. Reliable events are
 /// bounded globally; unreliable events are deliberately dropped before Play.
 #[derive(Default)]
 pub(crate) struct Pending {
-    queue: VecDeque<Event>,
+    queue: VecDeque<BufferedEvent>,
     bytes: usize,
     dropped: usize,
     refused: usize,
@@ -286,14 +339,30 @@ impl Pending {
 
     // Only `send` may enqueue production events, after assigning their size.
     fn push(&mut self, event: Event) {
-        if !event.reliable { return; }
-        if self.queue.len() >= 256 || self.bytes.saturating_add(event.size) > 4 * 1024 * 1024 {
+        if event.reliable { self.push_buffered(BufferedEvent::Remote(event)); }
+    }
+
+    fn push_buffered(&mut self, event: BufferedEvent) {
+        let size = event.size();
+        if self.queue.len() >= 256 || self.bytes.saturating_add(size) > 4 * 1024 * 1024 {
             self.dropped += 1;
-            if self.dropped <= 3 { log::warn!("join: reliable remote startup queue full ({} dropped)", self.dropped); }
+            if self.dropped <= 3 { log::warn!("join: reliable event startup queue full ({} dropped)", self.dropped); }
             return;
         }
-        self.bytes += event.size;
+        self.bytes += size;
         self.queue.push_back(event);
+    }
+
+    fn send_animation(&mut self, game: &mut crate::game::Game, event: AnimationEvent) {
+        if game.with_live_client(|rt| {
+            while let Some(queued) = self.queue.pop_front() {
+                self.bytes -= queued.size();
+                queued.deliver(rt);
+            }
+            event.deliver(rt);
+        }).is_none() {
+            self.push_buffered(BufferedEvent::Animation(event));
+        }
     }
 
     /// Dispatch in receipt order; if there is no live runtime, retain the
@@ -302,7 +371,7 @@ impl Pending {
         if self.queue.is_empty() { return; }
         game.with_live_client(|rt| {
             while let Some(event) = self.queue.pop_front() {
-                self.bytes -= event.size;
+                self.bytes -= event.size();
                 event.deliver(rt);
             }
         });
@@ -311,7 +380,7 @@ impl Pending {
     pub(crate) fn send(&mut self, game: &mut crate::game::Game, mut event: Event, tuple: &Value) {
         if game.with_live_client(|rt| {
             while let Some(queued) = self.queue.pop_front() {
-                self.bytes -= queued.size;
+                self.bytes -= queued.size();
                 queued.deliver(rt);
             }
             event.deliver(rt);
@@ -583,6 +652,52 @@ mod tests {
             let tracks = rustudio_engine::runtime::domains::anim::anim_tracks::replicated_state(&rt.lua);
             assert!(!tracks.iter().any(|t| t.owner == animator && t.mirrored && t.playing), "late local character must not keep a server mirror");
         }).unwrap();
+    }
+
+    #[test]
+    fn live_combined_update_waits_for_rig_then_plays_and_stops() {
+        use rustudio_engine::runtime::RunMode;
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        game.with_live_client(|rt| rt.lua.load(r#"
+            __rs_anim_load = function()
+                return {joints = {}, frames = {}, length = 1, loop = true, priority = Enum.AnimationPriority.Core}, false
+            end
+        "#).exec().unwrap()).unwrap();
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        let mut pending = Pending::default();
+        let mut changes = Vec::new();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"create", "id":"1:1", "node":{"id":"1:1", "class_name":"Workspace", "properties":{}}}),
+            json!({"kind":"create", "id":"1:2", "node":{"id":"1:2", "class_name":"Model", "name":"RemoteRig", "properties":{}}}),
+            json!({"kind":"create", "id":"1:3", "node":{"id":"1:3", "class_name":"AnimationController", "parent":"1:2", "properties":{}}}),
+            json!({"kind":"create", "id":"1:4", "node":{"id":"1:4", "class_name":"Animator", "parent":"1:3", "properties":{}}}),
+            json!({"kind":"event", "id":"1:4", "name":"OnCombinedUpdate", "arguments":["rbxassetid://12345",true,0.0,1.0,1.0,0.0,2,true,81]}),
+        ]);
+        let animator = live.referent("1:4").unwrap();
+        game.with_live_client(|rt| {
+            assert!(!rustudio_engine::runtime::domains::anim::anim_tracks::replicated_state(&rt.lua).iter().any(|t| t.owner == animator && t.playing));
+        }).unwrap();
+        changes.clear();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"set", "id":"1:2", "fields":{"Parent":{"$ref":"1:1"}}})
+        ]);
+        crate::live_bridge::replay(&mut game, &changes);
+        game.with_live_client(|rt| {
+            let tracks = rustudio_engine::runtime::domains::anim::anim_tracks::replicated_state(&rt.lua);
+            assert_eq!(tracks.iter().filter(|t| t.owner == animator && t.mirrored && t.playing).count(), 1);
+        }).unwrap();
+        changes.clear();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"event", "id":"1:4", "name":"OnCombinedUpdate2", "arguments":["rbxassetid://12345",false,0.0,1.0,1.0,0.0,2,1]}),
+        ]);
+        game.with_live_client(|rt| {
+            let tracks = rustudio_engine::runtime::domains::anim::anim_tracks::replicated_state(&rt.lua);
+            assert!(!tracks.iter().any(|t| t.owner == animator && t.mirrored && t.playing));
+        }).unwrap();
+        let invalid = json!({"id":"1:4", "name":"OnCombinedUpdate", "arguments":["bad"]});
+        assert!(AnimationEvent::read(&invalid, &live, &game.doc).is_err());
     }
 
     #[test]
@@ -915,7 +1030,7 @@ mod tests {
         pending.send(&mut game, event, &tuple);
         assert_eq!(pending.queue.len(), 1);
         assert_eq!(pending.bytes, expected);
-        assert_eq!(pending.queue.front().unwrap().size, expected);
+        assert_eq!(pending.queue.front().unwrap().size(), expected);
         let event = Event { remote: Ref::new(), args: Vec::new(), size: 0, reliable: false };
         pending.send(&mut game, event, &tuple);
         assert_eq!(pending.queue.len(), 1, "unreliable events are still dropped before play");

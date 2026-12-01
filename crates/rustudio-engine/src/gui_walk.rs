@@ -16,7 +16,7 @@ fn safe_font_size(size: f32) -> f32 {
     }
 }
 
-fn constrain_font_size(size: f32, min: f32, max: f32) -> f32 {
+pub(super) fn constrain_font_size(size: f32, min: f32, max: f32) -> f32 {
     let min = safe_font_size(min);
     size.clamp(min, safe_font_size(max).max(min))
 }
@@ -392,10 +392,10 @@ fn apply_cell_constraints(d: &Document, lay: Ref, mut cw: f32, mut ch: f32, scal
         let min = vec2(d, c, "MinSize", [0.0, 0.0]);
         let max = vec2(d, c, "MaxSize", [f32::INFINITY, f32::INFINITY]);
         if min[0] <= max[0] {
-            cw = cw.clamp(min[0] * scale, max[0] * scale);
+            cw = cw.clamp(constraint_bound(min[0], scale), constraint_bound(max[0], scale));
         }
         if min[1] <= max[1] {
-            ch = ch.clamp(min[1] * scale, max[1] * scale);
+            ch = ch.clamp(constraint_bound(min[1], scale), constraint_bound(max[1], scale));
         }
     }
     if let Some(c) = child_of_class(d, lay, "UIAspectRatioConstraint") {
@@ -1800,10 +1800,10 @@ impl<M: AutoText> Sizer<'_, M> {
             let min = vec2(d, c, "MinSize", [0.0, 0.0]);
             let max = vec2(d, c, "MaxSize", [f32::INFINITY, f32::INFINITY]);
             if min[0] <= max[0] {
-                size.x = size.x.clamp(min[0] * scale, max[0] * scale);
+                size.x = size.x.clamp(constraint_bound(min[0], scale), constraint_bound(max[0], scale));
             }
             if min[1] <= max[1] {
-                size.y = size.y.clamp(min[1] * scale, max[1] * scale);
+                size.y = size.y.clamp(constraint_bound(min[1], scale), constraint_bound(max[1], scale));
             }
         }
         if let Some(c) = child_of_class(d, r, "UIAspectRatioConstraint") {

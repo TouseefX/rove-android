@@ -1990,10 +1990,10 @@ impl Session {
                                 serde_json::Value::Object(_) => "object",
                             }).collect::<Vec<_>>().join(",")
                         }).unwrap_or_else(|| "missing".into());
-                        log::info!("session: {name} argument types [{shape}]; playback not supported");
+                        log::info!("session: {name} argument types [{shape}]; forwarding to live runtime");
                     }
                     if n.is_power_of_two() {
-                        log::info!("session: received {n} combined-animation event(s); event playback is not yet supported");
+                        log::info!("session: received {n} combined-animation event(s); playback depends on runtime and asset readiness");
                     }
                 }
                 if matches!(name, "RemoteOnInvokeClient" | "OnClientEvent" | "RemoteOnInvokeSuccess" | "RemoteOnInvokeError") {

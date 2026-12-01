@@ -4214,10 +4214,10 @@ pub(crate) fn abs_now(w: &mut World, r: Ref) -> AbsBox {
             };
             let (mn, mx) = (v("MinSize", 0.0), v("MaxSize", f32::INFINITY));
             if mn[0] <= mx[0] {
-                size[0] = size[0].clamp(mn[0] * scale, mx[0] * scale);
+                size[0] = size[0].clamp(crate::gui::constraint_bound(mn[0], scale), crate::gui::constraint_bound(mx[0], scale));
             }
             if mn[1] <= mx[1] {
-                size[1] = size[1].clamp(mn[1] * scale, mx[1] * scale);
+                size[1] = size[1].clamp(crate::gui::constraint_bound(mn[1], scale), crate::gui::constraint_bound(mx[1], scale));
             }
         }
         if let Some(c) = child_of(x, "UIAspectRatioConstraint") {
@@ -5047,6 +5047,12 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
         // universe or creator ids (0) and version 0.
         ("DataModel", "PlaceId" | "GameId" | "CreatorId" | "PlaceVersion") => {
             stored_or(lua, r, key, |_| Ok(Value::Number(0.0)))
+        }
+        // The Workspace property refers to the service by class, not its
+        // changeable Name. Some live experiences rename the service.
+        ("DataModel", "Workspace") => {
+            let ws = world(lua)?.d().workspace();
+            ws.map(|ws| inst_value(lua, ws)).transpose()
         }
         ("Humanoid", "CameraOffset") => stored_or(lua, r, key, |l| {
             Ok(LVector3(Vec3::ZERO).into_value())
@@ -7077,6 +7083,58 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_workspace_survives_a_renamed_workspace() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        doc.dom.get_by_ref_mut(ws).unwrap().name = "renamed-workspace".into();
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(doc, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            assert(game.Workspace == workspace)
+            assert(game:FindFirstChild("Workspace") == nil)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn text_size_constraint_min_over_max_reads() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = crate::runtime::Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local screen = Instance.new("ScreenGui", workspace)
+            local label = Instance.new("TextLabel", screen)
+            label.AutomaticSize = Enum.AutomaticSize.XY
+            label.Text = ""
+            local c = Instance.new("UITextSizeConstraint", label)
+            c.MaxTextSize = 20
+            c.MinTextSize = 40
+            local _ = label.AbsoluteSize, label.TextBounds
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn absolute_size_under_zero_uiscale() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = crate::runtime::Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local screen = Instance.new("ScreenGui", workspace)
+            local popup = Instance.new("Frame", screen)
+            popup.Size = UDim2.fromOffset(100, 60)
+            Instance.new("UIScale", popup).Scale = 0
+            local inner = Instance.new("Frame", popup)
+            inner.Size = UDim2.fromOffset(80, 40)
+            Instance.new("UISizeConstraint", inner).MinSize = Vector2.new(10, 10)
+            assert(inner.AbsoluteSize == Vector2.zero, tostring(inner.AbsoluteSize))
+        "#).exec().unwrap();
+    }
 
     // The native GetDescendants gives the same Instances, in the same
     // breadth-first order, as walking GetChildren; empty and one-element
