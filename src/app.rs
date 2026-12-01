@@ -821,6 +821,9 @@ impl Editor {
     /// The plugin store's frame: startup loads, folder watching, Roblox jobs;
     /// its lines go to Output.
     pub fn plugins_tick(&mut self) {
+        // `--no-plugins` and the Android Player path must not start the
+        // store's watcher or cloud sync behind a disabled plugin host.
+        if self.harness.no_plugins { return; }
         let client = self.game.account.shared_client();
         let host_on = self.plugins.enabled();
         if let Some(b) = self.plugin_store.runtime.bridge() {

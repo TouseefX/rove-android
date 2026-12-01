@@ -85,6 +85,9 @@ jobs:
           set -o pipefail
           cargo test -p rustudio-player --lib --locked live_character_refreshes_late_root_and_joint_endpoints_without_granting_ownership -- --nocapture 2>&1 | tee /tmp/live-character-rig.log
           cargo test -p rustudio-player --lib --locked live_confirmed_menu_reset_is_handed_off_without_local_death -- --nocapture 2>&1 | tee /tmp/live-menu-reset.log
+          cargo test -p rustudio-player --lib --locked live_observed_contacts_require_received_listener_and_parts -- --nocapture 2>&1 | tee /tmp/live-contact-filter.log
+          cargo test -p rustudio-join --lib --locked observed_contacts -- --nocapture 2>&1 | tee /tmp/live-contact-queue.log
+          cargo test -p rustudio-join --lib --locked observed_character_contacts_validate_current_player_and_listener -- --nocapture 2>&1 | tee /tmp/live-contact-validation.log
           cargo test -p rustudio-player --lib --locked live_repeated_move_to_replaces_target_and_fires_on_client -- --nocapture 2>&1 | tee /tmp/live-move-to.log
           cargo test -p rustudio-player --lib --locked live_remote_presentation::tests -- --nocapture 2>&1 | tee /tmp/live-remote-presentation.log
           cargo test -p rustudio-physics --lib --locked live_animated_rig_carries_internal_replicated_welds_only -- --nocapture 2>&1 | tee /tmp/live-internal-weld.log
@@ -92,7 +95,7 @@ jobs:
       - name: Report regression failure details
         if: failure()
         run: |
-          for log in /tmp/live-animator-retry.log /tmp/live-internal-weld.log /tmp/live-remote-presentation.log /tmp/live-move-to.log /tmp/live-menu-reset.log /tmp/live-character-rig.log; do
+          for log in /tmp/live-animator-retry.log /tmp/live-internal-weld.log /tmp/live-remote-presentation.log /tmp/live-move-to.log /tmp/live-contact-validation.log /tmp/live-contact-queue.log /tmp/live-contact-filter.log /tmp/live-menu-reset.log /tmp/live-character-rig.log; do
             if [ -f "$log" ]; then
               python3 tools/ci/linker_diagnostic.py "$log"
               python3 tools/ci/annotate.py "$log"

@@ -3267,8 +3267,25 @@ end
 -- Read-only empty set: publication never writes to `want`. Reuse it when
 -- idle and while the service is disabled, rather than allocating every frame.
 local empty_prompt_want = {}
+local cached_prompt_service = nil
+local function prompt_service_is_current()
+    return cached_prompt_service.Parent == game
+end
 local function prompt_publication_service()
-    return svc("ProximityPromptService")
+    if cached_prompt_service then
+        local ok, current = pcall(prompt_service_is_current)
+        if ok and current then return cached_prompt_service end
+        cached_prompt_service = nil
+    end
+    local service = svc("ProximityPromptService")
+    -- A destroyed/replaced service or a replaced DataModel must be looked up
+    -- again. Cache only while it remains parented to this runtime's game.
+    if service then
+        cached_prompt_service = service
+        local ok, current = pcall(prompt_service_is_current)
+        if not ok or not current then cached_prompt_service = nil end
+    end
+    return service
 end
 local function prompt_service_enabled(pps)
     return pps.Enabled

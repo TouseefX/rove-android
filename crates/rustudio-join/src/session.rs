@@ -1977,6 +1977,21 @@ impl Session {
                 if matches!(name, "OnCombinedUpdate" | "OnCombinedUpdate2") {
                     self.animation_events_seen = self.animation_events_seen.saturating_add(1);
                     let n = self.animation_events_seen;
+                    if n <= 3 {
+                        // Types only: never log animation asset IDs, names,
+                        // object references, or values from a game session.
+                        let shape = event.get("arguments").and_then(|v| v.as_array()).map(|values| {
+                            values.iter().take(12).map(|v| match v {
+                                serde_json::Value::Null => "null",
+                                serde_json::Value::Bool(_) => "bool",
+                                serde_json::Value::Number(_) => "number",
+                                serde_json::Value::String(_) => "string",
+                                serde_json::Value::Array(_) => "array",
+                                serde_json::Value::Object(_) => "object",
+                            }).collect::<Vec<_>>().join(",")
+                        }).unwrap_or_else(|| "missing".into());
+                        log::info!("session: {name} argument types [{shape}]; playback not supported");
+                    }
                     if n.is_power_of_two() {
                         log::info!("session: received {n} combined-animation event(s); event playback is not yet supported");
                     }
@@ -3061,6 +3076,38 @@ async fn flush_remote_events(
                 };
                 if ok { sent += 1; } else { refused += 1; }
             }
+            crate::live_world::ClientRemote::Contacts(contacts) => {
+                let payload = (|| {
+                    if !handover.pinned_session_code() { return Err("session not authorized"); }
+                    let pose = handover.character_pose().ok_or("owned character pose unavailable")?;
+                    let view = session.core.world_view().ok_or("world unavailable")?;
+                    let uid = session.account_user_id.ok_or("account unavailable")?;
+                    let mut players = session.player_ids.iter().filter(|id| {
+                        view.class_name(id) == Some("Player")
+                            && view.get_property(id, "UserId").and_then(|v| v.as_f64())
+                                .is_some_and(|v| v as u64 == uid)
+                    });
+                    let player = players.next().ok_or("local player unavailable")?;
+                    if players.next().is_some() { return Err("ambiguous local player"); }
+                    let root = format!("{}:{}", pose.root >> 32, pose.root as u32);
+                    encode_character_contacts(&view, player, &root, &contacts)
+                })();
+                match payload {
+                    Ok((payload, count)) => {
+                        if send_bounded(session, sender, 4, 7, &payload).await.is_ok() {
+                            static WRITTEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                            let before = WRITTEN.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+                            let total = before.saturating_add(count);
+                            if before == 0 || total.checked_next_power_of_two() != before.checked_next_power_of_two() {
+                                log::info!("session: {total} observed character contact transition(s) written; server acceptance unconfirmed");
+                            }
+                        } else { log::warn!("session: character contact batch write failed"); }
+                    }
+                    Err(reason) => {
+                        log::debug!("session: contact batch refused: {reason}");
+                    }
+                }
+            }
             crate::live_world::ClientRemote::ResetCharacter(character) => {
                 // Only the explicitly confirmed, still-current local character
                 // may produce a request. This wire item is experimental: a
@@ -3446,6 +3493,52 @@ pub fn login_packets(issued: &IssuedJoinAllocation) -> Result<Vec<Vec<u8>>, &'st
 /// An explicit reset can target only the current character of the selected
 /// local player. Never turn a stale confirmation into a request for a newer
 /// character, and never infer a player or a character from a name.
+/// Validate queued physical observations against the current received world.
+/// A fresh owned root pose must still belong to the account's current character.
+/// No contacts are generated here: absent, stale or invalid observations are
+/// simply dropped. The write is not proof that the game accepted a touch.
+fn encode_character_contacts(
+    view: &rove_client_core::world::WorldView,
+    player: &str,
+    root: &str,
+    contacts: &[crate::live_world::ContactTransition],
+) -> Result<(Vec<u8>, usize), &'static str> {
+    if view.class_name(player) != Some("Player") { return Err("local player unavailable"); }
+    let character_value = view.get_property(player, "Character").ok_or("character unavailable")?;
+    let character = character_value.get("$ref").and_then(|v| v.as_str()).ok_or("character unavailable")?;
+    if view.class_name(character) != Some("Model") || !received_descendant(view, root, character) {
+        return Err("character changed before contact send");
+    }
+    let is_part = |id: &str| view.class_name(id).is_some_and(|class| rustudio_core::doc::is_a(class, "BasePart"));
+    let valid_part = |id: &str| is_part(id)
+        && view.get_property(id, "CanTouch").and_then(|v| v.as_bool()) != Some(false);
+    if !is_part(root) { return Err("character root unavailable"); }
+    let mut valid = Vec::with_capacity(contacts.len().min(64));
+    for c in contacts.iter().take(64) {
+        if c.part == c.other || !valid_part(&c.part) || !valid_part(&c.other)
+            || !received_descendant(view, &c.part, character)
+            || view.class_name(&c.listener) != Some("TouchTransmitter")
+            || view.parent(&c.listener) != Some(c.other.as_str()) { continue; }
+        let (Ok(a), Ok(b)) = (parse_instance_guid(&c.part), parse_instance_guid(&c.other)) else { continue };
+        valid.push((a, b, c.began));
+    }
+    if valid.is_empty() { return Err("no valid contacts"); }
+    let payload = rove_client_core::replication_out::contact_step_batch(&valid)
+        .map_err(|_| "contact encoding failed")?;
+    Ok((payload, valid.len()))
+}
+
+fn received_descendant(view: &rove_client_core::world::WorldView, id: &str, ancestor: &str) -> bool {
+    let mut current = id;
+    // A corrupt/cyclic tree must not make the transport loop hang.
+    for _ in 0..128 {
+        let Some(parent) = view.parent(current) else { return false };
+        if parent == ancestor { return true; }
+        current = parent;
+    }
+    false
+}
+
 fn encode_menu_reset(view: &rove_client_core::world::WorldView, player: &str, character: &str) -> Result<Vec<u8>, &'static str> {
     if view.class_name(player) != Some("Player") || view.class_name(character) != Some("Model") {
         return Err("player or character unavailable");
@@ -3514,6 +3607,36 @@ fn empty_world_view() -> rove_client_core::world::WorldView {
 mod worker_timing_tests {
     use super::WorkerTiming;
     use std::time::Duration;
+
+    #[test]
+    fn observed_character_contacts_validate_current_player_and_listener() {
+        use super::encode_character_contacts;
+        use crate::live_world::ContactTransition;
+        let store = rove_client_core::world::WorldStore::from_snapshot(&serde_json::json!({
+            "version": 1, "sequence": 0, "nodes": [
+                {"id":"1:1", "class_name":"Player", "name":"Me", "parent":null, "properties":{"Character":{"$ref":"1:2"}}},
+                {"id":"1:2", "class_name":"Model", "name":"Current", "parent":null, "properties":{}},
+                {"id":"1:3", "class_name":"Part", "name":"Root", "parent":"1:2", "properties":{}},
+                {"id":"1:4", "class_name":"Part", "name":"Coin", "parent":null, "properties":{}},
+                {"id":"1:5", "class_name":"TouchTransmitter", "name":"TouchInterest", "parent":"1:4", "properties":{}},
+                {"id":"1:6", "class_name":"Part", "name":"Other", "parent":null, "properties":{"CanTouch":false}},
+                {"id":"1:7", "class_name":"TouchTransmitter", "name":"TouchInterest", "parent":"1:6", "properties":{}}
+            ]
+        })).unwrap();
+        let view = store.view();
+        let contact = |part: &str, other: &str, listener: &str, began| ContactTransition {
+            part: part.into(), other: other.into(), listener: listener.into(), began,
+        };
+        let begin = contact("1:3", "1:4", "1:5", true);
+        let end = contact("1:3", "1:4", "1:5", false);
+        let (payload, count) = encode_character_contacts(&view, "1:1", "1:3", &[begin.clone(), end]).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(payload, rove_client_core::replication_out::contact_step_batch(&[((1,3), (1,4), true), ((1,3), (1,4), false)]).unwrap());
+        assert!(encode_character_contacts(&view, "1:1", "1:4", &[begin]).is_err(), "stale root");
+        assert!(encode_character_contacts(&view, "1:1", "1:3", &[contact("1:4", "1:3", "1:5", true)]).is_err(), "not local character");
+        assert!(encode_character_contacts(&view, "1:1", "1:3", &[contact("1:3", "1:4", "1:7", true)]).is_err(), "wrong listener parent");
+        assert!(encode_character_contacts(&view, "1:1", "1:3", &[contact("1:3", "1:6", "1:7", true)]).is_err(), "CanTouch false");
+    }
 
     #[test]
     fn menu_reset_only_encodes_the_current_character() {

@@ -54,6 +54,16 @@ fn live_root_is_owned(doc: &Document, part: Ref, root: Ref) -> bool {
         && doc.owner().is_none_or(|owner| owner.owns(doc, part, root))
 }
 
+/// Keep only actual contacts whose two parts and listener were received from
+/// the server. The caller also requires ownership of the local character.
+fn observed_received_contacts(doc: &Document, contacts: &[(Ref, Ref, bool)]) -> Vec<(Ref, Ref, Ref, bool)> {
+    contacts.iter().filter_map(|&(part, other, began)| {
+        if !doc.replicated_peer.contains_key(&part) || !doc.replicated_peer.contains_key(&other) { return None; }
+        let listener = doc.find_child(other, "TouchTransmitter")?;
+        doc.replicated_peer.contains_key(&listener).then_some((part, other, listener, began))
+    }).collect()
+}
+
 /// A joined client uses the replicated document's own refs, unlike Play Solo
 /// where these refs must be translated into the separate client document.
 fn client_phase_ref(live: bool, map: &rustudio_core::RefMap, r: Ref) -> Option<Ref> {
@@ -6237,24 +6247,17 @@ impl Game {
                 ch.touch_pairs = now;
             }
         }
-        if mode == RunMode::Client {
-            // A server listener is normally represented by a received
-            // TouchTransmitter. Count observed transitions without logging
-            // instance names or claiming that anything reached the server.
-            // This only diagnoses the character snapshot; other contact paths
-            // and brief crossings may require separate investigation.
-            static OBSERVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let listeners = part_touches[character_touch_start..].iter().filter(|&&(a, b, _)| {
-                self.doc.replicated_peer.contains_key(&a)
-                    && self.doc.replicated_peer.contains_key(&b)
-                    && self.doc.find_child(b, "TouchTransmitter").is_some_and(|t| self.doc.replicated_peer.contains_key(&t))
-            }).count();
-            if listeners != 0 {
-                let old = OBSERVED.fetch_add(listeners, std::sync::atomic::Ordering::Relaxed);
-                let total = old.saturating_add(listeners);
-                if old == 0 || total.checked_next_power_of_two() != old.checked_next_power_of_two() {
-                    log::info!("Live: {total} character touch transition(s) observed against received touch listeners; server delivery not implemented");
+        if mode == RunMode::Client && self.play_owned_root().is_some() {
+            // Only real solver transitions against received listeners. Do not
+            // invent a contact for proximity, client-only parts, or an
+            // unowned/stale character. Preserve the order of transient pairs.
+            let contacts = observed_received_contacts(&self.doc, &part_touches[character_touch_start..]);
+            if let Some(state) = self.play.as_mut().map(|s| &mut s.game) {
+                let available = 256usize.saturating_sub(state.live_contacts.len());
+                if contacts.len() > available {
+                    log::warn!("Live: contact transition buffer full; {} transition(s) dropped", contacts.len() - available);
                 }
+                state.live_contacts.extend(contacts.into_iter().take(available));
             }
         }
         let velocities = self
@@ -8865,6 +8868,21 @@ mod character_set_tests {
         PLR.CharacterAdded:Connect(function(c) table.insert(_G.added, c) end)
         PLR.CharacterRemoving:Connect(function(c) table.insert(_G.removing, c) end)
     "#;
+
+    #[test]
+    fn live_observed_contacts_require_received_listener_and_parts() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let character = doc.dom.insert(ws, InstanceBuilder::new("Part"));
+        let other = doc.dom.insert(ws, InstanceBuilder::new("Part"));
+        let local = doc.dom.insert(ws, InstanceBuilder::new("Part"));
+        let listener = doc.dom.insert(other, InstanceBuilder::new("TouchTransmitter").with_name("TouchInterest"));
+        for r in [character, other, listener] { doc.replicated_peer.insert(r, 1); }
+        let observed = [(character, other, true), (character, other, false), (character, local, true)];
+        assert_eq!(observed_received_contacts(&doc, &observed), vec![(character, other, listener, true), (character, other, listener, false)]);
+        doc.replicated_peer.remove(&listener);
+        assert!(observed_received_contacts(&doc, &observed).is_empty());
+    }
 
     #[test]
     fn live_touch_delivery_uses_the_replicated_document_refs() {

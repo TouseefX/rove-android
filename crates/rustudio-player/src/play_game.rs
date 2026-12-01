@@ -183,6 +183,10 @@ pub struct GameState {
     /// A confirmed live menu reset, for the join bridge. It is not a local
     /// death or an ownership grant; the server decides whether to respawn.
     pub live_reset_character: Option<Ref>,
+    /// Observed local-character contact transitions involving a received
+    /// TouchTransmitter: (character part, other part, listener, began).
+    /// The join worker revalidates the received world before writing anything.
+    pub live_contacts: Vec<(Ref, Ref, Ref, bool)>,
     pub leave_request: bool,
     /// Keys pressed since the last tick (a same-frame tap included), and
     /// whether a focused TextBox had the keys then (gameProcessedEvent).

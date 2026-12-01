@@ -740,6 +740,30 @@ impl Editor {
         // received. Drain the reliable startup buffer before any newer packet.
         self.join_win.live_remote_pending.flush(&mut self.game);
         let rpc_unavailable = !self.join_win.running() || live.dropped() != 0;
+        let contacts = self.game.play.as_mut().map(|s| std::mem::take(&mut s.game.live_contacts)).unwrap_or_default();
+        if !contacts.is_empty() && !rpc_unavailable {
+            if let Some(local) = self.join_win.live_local.as_ref() {
+                let mut batch = Vec::new();
+                for (part, other, listener, began) in contacts {
+                    let ids = local.id_of(part).zip(local.id_of(other)).zip(local.id_of(listener));
+                    if let Some(((part, other), listener)) = ids {
+                        batch.push(rustudio_join::live_world::ContactTransition {
+                            part: part.to_owned(), other: other.to_owned(), listener: listener.to_owned(), began,
+                        });
+                        if batch.len() == 64 {
+                            if let Err(e) = live.queue_contacts(std::mem::take(&mut batch)) {
+                                log::warn!("Live: contact batch not queued: {e}");
+                            }
+                        }
+                    }
+                }
+                if !batch.is_empty() {
+                    if let Err(e) = live.queue_contacts(batch) {
+                        log::warn!("Live: contact batch not queued: {e}");
+                    }
+                }
+            }
+        }
         let reset = self.game.play.as_mut().and_then(|s| s.game.live_reset_character.take());
         if let Some(character) = reset {
             let queued = if rpc_unavailable {

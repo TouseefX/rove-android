@@ -45,6 +45,15 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value as J;
 pub use rove_client_core::rpc::{ServerCall, ServerEvent};
 
+/// A solver-observed transition; IDs are received instance IDs, not names.
+#[derive(Debug, Clone)]
+pub struct ContactTransition {
+    pub part: String,
+    pub other: String,
+    pub listener: String,
+    pub began: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum ClientRemote {
     Event(ServerEvent),
@@ -52,6 +61,8 @@ pub(crate) enum ClientRemote {
     /// Explicit menu confirmation; checked against the current local Player's
     /// Character on the session thread immediately before encoding.
     ResetCharacter(String),
+    /// Ordered physics contacts, rechecked against the canonical session world.
+    Contacts(Vec<ContactTransition>),
 }
 
 /// One batch of rove's journal actions, with the counters of the moment.
@@ -471,6 +482,12 @@ impl LiveWorld {
                 if character.len() > 32 { return Err("invalid character reference"); }
                 character.len()
             }
+            ClientRemote::Contacts(contacts) => {
+                if contacts.is_empty() || contacts.len() > 64 || contacts.iter().any(|c| {
+                    c.part.len() > 32 || c.other.len() > 32 || c.listener.len() > 32
+                }) { return Err("invalid contact batch"); }
+                contacts.iter().map(|c| c.part.len() + c.other.len() + c.listener.len() + 1).sum()
+            }
         };
         if bytes > 65_536 { return Err("remote arguments too large"); }
         let mut queue = self.inner.remote_outgoing.lock().map_err(|_| "remote queue unavailable")?;
@@ -494,6 +511,12 @@ impl LiveWorld {
     /// that the server will reset the character.
     pub fn queue_character_reset(&self, character: String) -> Result<(), &'static str> {
         self.queue_remote(ClientRemote::ResetCharacter(character))
+    }
+
+    /// Queue only observed physical transitions; the receiver validates them
+    /// against the current session's player, character, and listener.
+    pub fn queue_contacts(&self, contacts: Vec<ContactTransition>) -> Result<(), &'static str> {
+        self.queue_remote(ClientRemote::Contacts(contacts))
     }
 
     pub fn set_active_invokes(&self, active: std::collections::HashSet<u64>) {
@@ -762,6 +785,20 @@ mod tests {
         assert!(matches!(&batch[63], ClientRemote::Event(e) if e.arguments == vec![serde_json::json!(63)]));
         first.request_stop();
         assert!(first.queue_remote_event(event(999)).is_err());
+    }
+
+    #[test]
+    fn observed_contacts_are_bounded_and_session_scoped() {
+        let live = LiveWorld::new();
+        let other = LiveWorld::new();
+        let c = ContactTransition { part: "1:2".into(), other: "1:3".into(), listener: "1:4".into(), began: true };
+        assert!(live.queue_contacts(vec![]).is_err());
+        assert!(live.queue_contacts(vec![c.clone(); 65]).is_err());
+        live.queue_contacts(vec![c]).unwrap();
+        assert!(other.take_client_remotes().is_empty());
+        assert!(matches!(&live.take_client_remotes()[0], ClientRemote::Contacts(c) if c.len() == 1 && c[0].began));
+        live.request_stop();
+        assert!(live.queue_contacts(vec![ContactTransition { part: "1:2".into(), other: "1:3".into(), listener: "1:4".into(), began: false }]).is_err());
     }
 
     #[test]

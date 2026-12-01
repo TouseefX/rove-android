@@ -291,7 +291,12 @@ pub fn run(app: AndroidApp) {
             options,
             Box::new(move |cc| {
                 lifecycle::note_context(&cc.egui_ctx);
-                let mut app = crate::app::RustudioApp::new(cc, open, crate::app::Harness::interactive(), false);
+                // Android is used as a Player client: do not load Studio's
+                // editor plugins or sync the user's plugin store in the background.
+                // The editor shell is still linked until the client is split out.
+                let mut harness = crate::app::Harness::interactive();
+                harness.no_plugins = true;
+                let mut app = crate::app::RustudioApp::new(cc, open, harness, false);
                 touch::setup(&mut app, &cc.egui_ctx);
                 Ok(Box::new(app))
             }),
