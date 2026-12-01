@@ -590,9 +590,11 @@ impl Drop for Waiting {
     }
 }
 
-pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sender<(String, Decoded)>, id: String) {
+/// CPU decode work shared with other assets. The pool keeps the existing
+/// texture worker count and lets the OS choose cores within the app's cpuset.
+pub(crate) fn spawn_decode(job: impl FnOnce() + Send + 'static) {
     use std::sync::{mpsc, Mutex, OnceLock};
-    type Job = (std::sync::Arc<Vec<u8>>, mpsc::Sender<(String, Decoded)>, String);
+    type Job = Box<dyn FnOnce() + Send>;
     static POOL: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
     let pool = POOL.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Job>();
@@ -602,27 +604,33 @@ pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sende
             let rx = rx.clone();
             let _ = std::thread::Builder::new().name(format!("tex-decode-{i}")).spawn(move || loop {
                 let job = rx.lock().ok().and_then(|r| r.recv().ok());
-                let Some((bytes, done, id)) = job else { return };
-                // (at most 15 s: images nothing asks for again, their parts
-                // gone, must not stop the loading for good)
-                let t0 = std::time::Instant::now();
-                while WAITING_BYTES.load(std::sync::atomic::Ordering::Relaxed) > WAITING_LIMIT && t0.elapsed().as_secs() < 15 {
-                    std::thread::sleep(std::time::Duration::from_millis(4));
-                }
-                let _p = crate::profiler::scope("tex_decode", crate::profiler::Cat::Assets);
-                let r = decode(&bytes).map(|img| {
-                    let mips = mip_chain_for(&img);
-                    let waiting = Waiting::new(img.pixels.len() + mips.as_ref().map_or(0, |m| m.len()));
-                    (img, mips, Some(waiting))
-                });
-                let _ = done.send((id, r));
+                let Some(job) = job else { return };
+                job();
             });
         }
         Mutex::new(tx)
     });
     if let Ok(tx) = pool.lock() {
-        let _ = tx.send((bytes, done, id));
+        let _ = tx.send(Box::new(job));
     }
+}
+
+pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sender<(String, Decoded)>, id: String) {
+    spawn_decode(move || {
+        // (at most 15 s: images nothing asks for again, their parts
+        // gone, must not stop the loading for good)
+        let t0 = std::time::Instant::now();
+        while WAITING_BYTES.load(std::sync::atomic::Ordering::Relaxed) > WAITING_LIMIT && t0.elapsed().as_secs() < 15 {
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        let _p = crate::profiler::scope("tex_decode", crate::profiler::Cat::Assets);
+        let r = decode(&bytes).map(|img| {
+            let mips = mip_chain_for(&img);
+            let waiting = Waiting::new(img.pixels.len() + mips.as_ref().map_or(0, |m| m.len()));
+            (img, mips, Some(waiting))
+        });
+        let _ = done.send((id, r));
+    });
 }
 
 thread_local! {

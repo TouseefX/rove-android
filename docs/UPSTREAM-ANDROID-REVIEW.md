@@ -72,8 +72,8 @@ its own implementations and GPU crash mitigations, so their behavioral parity
 and any safe incremental ports still need individual review.
 
 The Animator's downloaded model **decode** now uses the existing bounded asset
-worker pool for nondeterministic Play; document transfer, clip extraction and
-VM state remain on the gameplay thread. This is a narrower adaptation of the
+texture decode worker pool for nondeterministic Play; document transfer, clip
+extraction and VM state remain on the gameplay thread. This is a narrower adaptation of the
 worker approach in upstream `3eaf363f`, not that commit's full native track
 parser. Registered clips and the yielding `AnimationClipProvider` path are
 unchanged, deterministic runs decode synchronously, and pending jobs are scoped
