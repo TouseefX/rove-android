@@ -641,6 +641,23 @@ fn arrive(
     seq: u64,
     created: &mut Vec<Ref>,
 ) -> bool {
+    // The client made its own PlayerGui as it joined (Roblox: the join's
+    // Preloaded::loadFromBuffer runs Player::createPlayerGui on the local
+    // player before ReplicatedFirst starts). The server's, when it arrives,
+    // becomes that one: its children come in under it [estimate: how a
+    // Roblox client reconciles the two was not found].
+    let own = server.dom.get_by_ref(r).filter(|i| i.class == "PlayerGui").and_then(|_| {
+        let w = client.world_mut()?;
+        let d = w.d();
+        d.dom.get_by_ref(cp)?.children().iter().copied().find(|k| {
+            !map.c2s.contains_key(k) && d.dom.get_by_ref(*k).is_some_and(|i| i.class == "PlayerGui")
+        })
+    });
+    if let Some(c) = own {
+        map.link(r, c);
+        map.queue.push_front(Pending { seq, at: Instant::now(), kind: PendingKind::Attach { s: r, next: 0 } });
+        return true;
+    }
     let atomic = map.streaming.as_ref().is_some_and(|state| state.atomic(r));
     let parked = map.streaming.as_ref().is_some_and(|state| state.parked.contains_key(&r));
     let big = !whole && !atomic && !parked && server.dom.descendants_of(r).nth(PIECE).is_some();
@@ -1483,6 +1500,35 @@ mod tests {
         assert_eq!(kids(clist), names);
         let first = c.dom.get_by_ref(clist).unwrap().children()[0];
         assert_eq!(kids(first), ["Desert1", "Desert2"]);
+    }
+
+    /// A PlayerGui the client made itself on joining stays the one: the
+    /// server's, arriving later, brings its children into it, no second
+    /// PlayerGui appears and scripts holding the client's keep a working one.
+    #[test]
+    fn server_player_gui_arrives_as_the_clients_own() {
+        let (s, c, mut map) = pair();
+        s.lua.load("local f = Instance.new('Folder') f.Name = 'Me' f.Parent = workspace").exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        let (sme, cme) = {
+            let w = s.world_mut().unwrap();
+            let sme = w.d().find_named(w.d().workspace().unwrap(), "Me").unwrap();
+            (sme, map.s2c[&sme])
+        };
+        let own = c.world_mut().unwrap().dm().dom.insert(cme, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        {
+            let mut w = s.world_mut().unwrap();
+            let g = w.dm().dom.insert(sme, InstanceBuilder::new("PlayerGui").with_name("PlayerGui")
+                .with_child(InstanceBuilder::new("ScreenGui").with_name("Hud")));
+            w.record(RepOp::Parent(g));
+        }
+        sync(&s, &c, &mut map, false);
+        let w = c.world_mut().unwrap();
+        let d = w.d();
+        let guis: Vec<Ref> = d.dom.get_by_ref(cme).unwrap().children().iter().copied()
+            .filter(|k| d.dom.get_by_ref(*k).is_some_and(|i| i.class == "PlayerGui")).collect();
+        assert_eq!(guis, vec![own], "one PlayerGui, the client's");
+        assert!(d.find_child(own, "ScreenGui").is_some(), "the server's children came into it");
     }
 
     /// Attributes replicate one name at a time: client-local attributes
