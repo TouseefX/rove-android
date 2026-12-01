@@ -803,6 +803,23 @@ mod tests {
     }
 
     #[test]
+    fn character_animation_batch_is_bounded_and_session_scoped() {
+        let live = LiveWorld::new();
+        let other = LiveWorld::new();
+        let make = |id: &str| CharacterAnimation { animator: "1:5".into(), id: id.into(), playing: true,
+            fade: 0.1, weight: 1.0, speed: 1.0, time: 0.0, priority: 2, looped: true, mask: 81 };
+        assert!(live.queue_character_animations(vec![make("rbxassetid://123"), make("rbxassetid://456")]).is_ok());
+        assert!(other.take_client_remotes().is_empty());
+        let queued = live.take_client_remotes();
+        assert!(matches!(&queued[0], ClientRemote::CharacterAnimation(v) if v.len() == 2 && v[0].id == "rbxassetid://123"));
+        assert!(live.queue_character_animations(vec![make("")]).is_err());
+        assert!(live.queue_character_animations(vec![make("x"); 65]).is_err());
+        let mut invalid = make("x"); invalid.speed = f32::NAN;
+        assert!(live.queue_character_animations(vec![invalid]).is_err());
+        assert!(live.take_client_remotes().is_empty(), "invalid batches are never partially queued");
+    }
+
+    #[test]
     fn remote_event_queue_is_session_scoped_bounded_and_fifo() {
         let first = LiveWorld::new();
         let second = LiveWorld::new();

@@ -1990,7 +1990,11 @@ impl Session {
                                 serde_json::Value::Object(_) => "object",
                             }).collect::<Vec<_>>().join(",")
                         }).unwrap_or_else(|| "missing".into());
-                        log::info!("session: {name} argument types [{shape}]; forwarding to live runtime");
+                        let wire_types = event.get("event").and_then(|v| v.as_u64())
+                            .and_then(|id| self.core.schema().and_then(|schema| schema.events.get(id as usize)))
+                            .map(|desc| desc.arguments.iter().map(|a| a.type_id.to_string()).collect::<Vec<_>>().join(","))
+                            .unwrap_or_else(|| "unavailable".into());
+                        log::info!("session: {name} argument types [{shape}] wire types [{wire_types}]; forwarding to live runtime");
                     }
                     if n.is_power_of_two() {
                         log::info!("session: received {n} combined-animation event(s); playback depends on runtime and asset readiness");
@@ -3594,13 +3598,13 @@ fn encode_character_animation(
     let types: Vec<u8> = descriptor.arguments.iter().map(|a| a.type_id).collect();
     // Validate the semantic shape, not just the count: an incompatible schema
     // must never turn an ordinary track into an unrelated internal signal.
-    if types.len() != 9 || !matches!(types[0], 2 | 8 | 33) || types[1] != 9
+    if types.len() != 9 || !matches!(types[0], 2 | 8 | 33 | 61) || types[1] != 9
         || !types[2..6].iter().all(|t| matches!(t, 11 | 12))
         || !matches!(types[6], 7 | 10 | 34) || types[7] != 9
         || !matches!(types[8], 10 | 34 | 44) {
         return Err("animation signature incompatible");
     }
-    if matches!(types[0], 8 | 33) && !schema.strings.iter().take(128).any(|p| update.id.starts_with(p)) {
+    if matches!(types[0], 8 | 33 | 61) && !schema.strings.iter().take(128).any(|p| update.id.starts_with(p)) {
         return Err("animation content prefix unavailable");
     }
     let args = vec![serde_json::json!(update.id), serde_json::json!(update.playing),
@@ -3741,6 +3745,10 @@ mod worker_timing_tests {
         assert_eq!(args[1], true);
         assert_eq!(args[6], 2);
         assert_eq!(args[8], 81);
+        schema.events[0].arguments[0].type_id = 61;
+        let content_packet = super::encode_character_animation(&schema, &view, "1:1", "1:3", &update).unwrap();
+        let decoded = rove_client_core::replication::ReplicationDecoder::new(schema.clone()).packet(&content_packet).unwrap();
+        assert_eq!(decoded.events[0]["arguments"][0], "rbxassetid://123");
         update.animator = "1:5".into();
         assert!(super::encode_character_animation(&schema, &view, "1:1", "1:3", &update).is_err());
         update.animator = "1:4".into();
