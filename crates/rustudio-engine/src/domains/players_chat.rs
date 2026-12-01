@@ -281,7 +281,16 @@ fn none() -> mlua::Result<MultiValue> {
 }
 
 fn enum_val(lua: &Lua, e: &str, item: &str) -> mlua::Result<Value> {
-    lua.load(format!("return Enum.{e}.{item}")).eval()
+    let _s = rustudio_core::bench::scope("pc_default_enum");
+    // EnumItems are interned per VM. Recompiling and executing a Luau chunk
+    // for a default on every property read is unnecessary, particularly for
+    // the client's repeated TextChatService.ChatVersion checks.
+    match LEnumItem::from_name(e, item) {
+        Some(value) => crate::ltypes::enum_value(lua, value),
+        // Preserve the original lookup/error behavior for an enum missing from
+        // the bundled reflection data rather than inventing a value.
+        None => lua.load(format!("return Enum.{e}.{item}")).eval(),
+    }
 }
 
 fn color(lua: &Lua, r: f32, g: f32, b: f32) -> mlua::Result<Value> {
@@ -1343,6 +1352,12 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             f.call::<()>(dt)
         })?,
     )?;
+    for (name, section) in [("profile_ensure_ui", "pc_ensure_ui"), ("profile_tcs_enabled", "pc_tcs_enabled")] {
+        r.set(name, lua.create_function(move |_, f: Function| {
+            let _s = rustudio_core::bench::scope(section);
+            f.call::<Value>(())
+        })?)?;
+    }
     r.set(
         "core_gui_enabled",
         lua.create_function(|lua, name: String| {
@@ -1605,6 +1620,30 @@ pub fn chat_input(lua: &Lua, text: &str) -> bool {
 mod tests {
     use super::*;
     use rustudio_core::doc::Document;
+
+    #[test]
+    fn default_enum_values_match_lua_and_are_interned_per_vm() {
+        let mut doc = Document::new_place();
+        doc.ensure_services();
+        let rt = Runtime::new().expect("runtime");
+        rt.enter(World::new(doc, RunMode::Play));
+        rt.bind_globals().expect("globals");
+        for (kind, name) in [
+            ("ChatVersion", "LegacyChatService"),
+            ("ChatMode", "TextAndMenu"),
+            ("ChatRestrictionStatus", "NotRestricted"),
+            ("Font", "BuilderSansMedium"),
+            ("HorizontalAlignment", "Left"),
+            ("KeyCode", "Slash"),
+            ("RolloutState", "Disabled"),
+        ] {
+            let from_rust = enum_val(&rt.lua, kind, name).unwrap();
+            let from_lua: Value = rt.lua.load(format!("return Enum.{kind}.{name}")).eval().unwrap();
+            rt.lua.globals().set("enum_rust", from_rust).unwrap();
+            rt.lua.globals().set("enum_lua", from_lua).unwrap();
+            assert!(rt.lua.load("return rawequal(enum_rust, enum_lua)").eval::<bool>().unwrap(), "{kind}.{name}");
+        }
+    }
 
     /// A kick belongs to the VM that made it: a stopping Play's kick (its
     /// PlayerRemoving → session end → Kick) must not reach the next Play.

@@ -1286,9 +1286,9 @@ local expchat_target_synced = false
 local last_tabs_enabled = false
 local last_local_team = nil
 local function client_setup(dt)
-	local ui = ensure_ui()
+	local ui = R.profile_ensure_ui(ensure_ui)
 	if ui then R.profile_ui_step(ui.step, dt) end
-	if not tcs_enabled() then return end
+	if not R.profile_tcs_enabled(tcs_enabled) then return end
 
 	local bar = svc.TextChatService:FindFirstChildOfClass("ChatInputBarConfiguration")
 	local tc = svc.TextChatService:FindFirstChild("TextChannels")
