@@ -5026,6 +5026,22 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
                 None => Value::Nil,
             }))
         }
+        (_, "MeshSize") if doc::is_a(class, "TriangleMeshPart") => {
+            // Neither saved nor replicated (API dump: NotReplicated, CanLoad
+            // false): it reads InitialSize, the size the mesh or union was
+            // made at [verified: Studio 0.747 TriangleMeshPartProp.cpp
+            // registers MeshSize with TriangleMeshPartProp::getInitialSize;
+            // a map's resized unions read MeshSize 19.375 long at Size 9.86
+            // to 25]. rustudio's own mesh parts keep a MeshSize; with neither,
+            // Size (an estimate). Scripts read 0, 0, 0 for every union.
+            let w = world(lua)?;
+            let d = w.d();
+            let v = |k: &str| rustudio_render::scene::vec3_of(d.prop(r, k)).filter(|v| v.max_element() > 0.0);
+            let s = v("MeshSize").or_else(|| v("InitialSize")).or_else(|| v("Size")).unwrap_or(Vec3::ZERO);
+            drop(d);
+            drop(w);
+            Ok(Some(vec3_value(lua, s)?))
+        }
         (_, "Mass" | "AssemblyMass") if doc::is_a(class, "BasePart") => {
             // Plastic density × volume; a character's assembly is its whole
             // model (less Massless parts), other parts count alone.

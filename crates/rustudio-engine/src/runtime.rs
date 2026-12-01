@@ -10131,6 +10131,24 @@ mod tests {
         rt.leave().output
     }
 
+    /// MeshSize reads the size a union was made at (InitialSize), not its
+    /// Size, and isn't 0 when the property itself never arrived (it is
+    /// neither saved nor replicated) [Studio: TriangleMeshPartProp's MeshSize
+    /// is getInitialSize].
+    #[test]
+    fn mesh_size_reads_the_initial_size() {
+        use rbx_dom_weak::types::Vector3;
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        d.dom.insert(ws, InstanceBuilder::new("UnionOperation").with_name("U")
+            .with_property("Size", Vector3::new(3.0, 4.0, 25.0))
+            .with_property("InitialSize", Vector3::new(3.0, 4.0, 19.375)));
+        let out = run_in_place(d, r#"
+            print("MESH", tostring(workspace.U.MeshSize))
+        "#);
+        assert!(out.iter().any(|(_, s)| s.starts_with("MESH 3, 4, 19.375")), "{out:?}");
+    }
+
     /// A class neither the reflection database nor the API dump lists (a
     /// place saved by a newer Studio, an internal class) is still an
     /// Instance [Roblox docs: Instance]: it has Instance's members.
