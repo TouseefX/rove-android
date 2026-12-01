@@ -1721,23 +1721,50 @@ impl PacketParser<'_> {
                 .get(property_index)
                 .ok_or_else(|| WireError::new("Invalid property change index"))?;
             let value_pos = r.position();
-            let (value, compact_key) = self.direct_property_value(
+            let parsed = self.direct_property_value(
                 r,
                 property.type_id,
                 true,
                 !matches!(property.name.as_str(), "Name" | "Parent"),
-            ).map_err(|error| {
-                // Schema names, not packet values or instance identifiers.
-                // Escape and bound untrusted names in the diagnostic log.
-                let class = self.schema.classes.get(property.class)
-                    .map(|c| c.name.chars().take(80).collect::<String>())
-                    .unwrap_or_default();
-                let name = property.name.chars().take(80).collect::<String>();
-                WireError::new(format!(
-                    "{error}; set property {property_index}, type {}, value offset {value_pos}, schema {class:?}.{name:?}",
-                    property.type_id
-                ))
-            })?;
+            );
+            let (value, compact_key) = match parsed {
+                Ok(value) => value,
+                Err(error) => {
+                    // This hidden field is a BinaryString, not a content URL.
+                    // A live server has sent it with schema type 8 but a first
+                    // byte that cannot be a content-prefix index. Try the
+                    // length-prefixed form only for this exact field. The rest
+                    // of the packet must still parse to its terminator and pass
+                    // the normal atomic world validation before anything commits.
+                    // This fallback remains provisional until a live capture
+                    // confirms the encoding; no bytes or contents are logged.
+                    let binary_mapping = property.type_id == 8
+                        && property.name == "InputBindingMappingsRaw"
+                        && self.schema.classes.get(property.class).is_some_and(|c| c.name == "PlayerGui")
+                        && error.to_string() == "Invalid content prefix index";
+                    if binary_mapping {
+                        r.set_position(value_pos);
+                    }
+                    let raw = binary_mapping.then(|| read_content_id_value(r, self.schema, false)).transpose();
+                    match raw {
+                        Ok(Some(value)) => {
+                            self.metadata.push(json!({"kind":"input_mapping_raw_fallback"}));
+                            (value, None)
+                        }
+                        _ => {
+                            // Schema names, not packet values or instance IDs.
+                            let class = self.schema.classes.get(property.class)
+                                .map(|c| c.name.chars().take(80).collect::<String>())
+                                .unwrap_or_default();
+                            let name = property.name.chars().take(80).collect::<String>();
+                            return Err(WireError::new(format!(
+                                "{error}; set property {property_index}, type {}, value offset {value_pos}, schema {class:?}.{name:?}",
+                                property.type_id
+                            )));
+                        }
+                    }
+                }
+            };
             if let Some((key, force_bytes)) = compact_key {
                 compact_property = Some((property.name.clone(), key, force_bytes));
             }
@@ -3378,6 +3405,44 @@ mod tests {
     fn append_instance_key(id: u32, out: &mut Vec<u8>) {
         append_varuint(1, out);
         out.extend_from_slice(&id.to_le_bytes());
+    }
+
+    #[test]
+    fn player_gui_binary_mapping_fallback_keeps_following_items_atomic() {
+        let mut s = schema(true);
+        s.classes[0].name = "PlayerGui".into();
+        s.properties[0].name = "InputBindingMappingsRaw".into();
+        s.properties[0].type_id = 8;
+        s.strings = vec![String::new()];
+        let decoder = ReplicationDecoder::new(s.clone());
+        let mut packet = vec![131, 3];
+        append_instance_key(7, &mut packet);
+        packet.extend_from_slice(&0u16.to_le_bytes());
+        packet.push(0); // reset
+        append_varuint(20, &mut packet); // impossible content prefix; raw byte length
+        packet.extend_from_slice(&[0x80; 20]);
+        packet.push(19); // a following parent change must remain aligned
+        append_instance_key(8, &mut packet);
+        append_instance_key(9, &mut packet);
+        packet.push(0);
+        let eager = decoder.packet(&packet).unwrap();
+        assert_eq!(eager.world_delta["actions"].as_array().unwrap().len(), 2);
+        assert_eq!(eager.world_delta["actions"][1]["fields"]["Parent"], json!({"$ref":"1:9"}));
+        assert!(eager.metadata.iter().any(|v| v["kind"] == "input_mapping_raw_fallback"));
+        assert_eq!(decoder.packet_compact(&packet).unwrap().into_eager().unwrap().world_delta, eager.world_delta);
+        let mut truncated = packet.clone();
+        truncated.pop();
+        assert!(decoder.packet(&truncated).is_err());
+        assert_eq!(decoder.sequence(), 0);
+        let mut compressed = vec![131, 3];
+        append_instance_key(7, &mut compressed);
+        compressed.extend_from_slice(&0u16.to_le_bytes());
+        compressed.extend_from_slice(&[0, 0, 3, b'a', b'b', b'c', 0]); // reset, prefix, length, value, terminator
+        let normal = decoder.packet(&compressed).unwrap();
+        assert_eq!(normal.world_delta["actions"][0]["fields"]["InputBindingMappingsRaw"], json!("abc"));
+        assert!(normal.metadata.is_empty());
+        s.classes[0].name = "Part".into();
+        assert!(ReplicationDecoder::new(s).packet(&packet).is_err());
     }
 
     fn append_shared_entry(raw: &[u8], out: &mut Vec<u8>) -> [u8; 16] {
