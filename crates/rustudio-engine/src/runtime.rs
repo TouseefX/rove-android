@@ -5450,7 +5450,15 @@ fn attribute_value(v: &Value) -> mlua::Result<Option<Variant>> {
         Value::Boolean(b) => Some(Variant::Bool(*b)),
         Value::Number(x) => Some(Variant::Float64(*x)),
         Value::Integer(i) => Some(Variant::Float64(*i as f64)),
-        Value::String(s) => Some(Variant::String(lua_text(s))),
+        // An attribute string is bytes, not text: a place file stores it as
+        // raw bytes (attribute type 0x02, read as BinaryString), and games
+        // keep `buffer.tostring` output in one (a game's CFrame codec reads
+        // a 96-byte f64 string back on the client, which Studio runs clean).
+        // Text that isn't UTF-8 stays BinaryString so no byte is dropped.
+        Value::String(s) => Some(match std::str::from_utf8(&s.as_bytes()) {
+            Ok(t) => Variant::String(t.to_owned()),
+            Err(_) => Variant::BinaryString(s.as_bytes().to_vec().into()),
+        }),
         _ => {
             if let Some(e) = opt_ud::<LEnumItem>(v) {
                 Some(Variant::EnumItem(rbx_dom_weak::types::EnumItem {
@@ -10179,7 +10187,9 @@ mod tests {
     }
 
     /// Text cut mid-character by `string.sub` (a display name shortened to
-    /// fit) is taken where Roblox takes any bytes: the whole characters stay.
+    /// fit) is taken where Roblox takes any bytes: in names and string
+    /// properties the whole characters stay; an attribute keeps every byte
+    /// (attribute_value: games keep `buffer.tostring` output in one).
     #[test]
     fn properties_names_and_attributes_take_non_utf8_strings() {
         let out = run(r#"
@@ -10189,9 +10199,12 @@ mod tests {
             v.Value = bad
             v.Name = bad
             f:SetAttribute("a", bad)
-            print("utf8", v.Value, v.Name, f:GetAttribute("a"), f:FindFirstChild(bad) == v)
+            local bytes = buffer.tostring(buffer.fromstring(string.pack("<dd", 1, -2.5)))
+            f:SetAttribute("b", bytes)
+            print("utf8", v.Value, v.Name, f:GetAttribute("a") == bad, f:FindFirstChild(bad) == v,
+                f:GetAttribute("b") == bytes, #f:GetAttribute("b"), typeof(f:GetAttribute("b")))
         "#);
-        assert!(out.iter().any(|(_, t)| t.starts_with("utf8 abcdef... abcdef... abcdef... true")), "{out:?}");
+        assert!(out.iter().any(|(_, t)| t.starts_with("utf8 abcdef... abcdef... true true true 16 string")), "{out:?}");
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
     }
 

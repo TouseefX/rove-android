@@ -1646,6 +1646,31 @@ mod tests {
         assert_eq!(res, "1|two|true");
     }
 
+    /// A string attribute holding raw bytes (`buffer.tostring` output, a
+    /// game's packed CFrame) reaches the client byte for byte, so the
+    /// client's `buffer.fromstring` reads what the server wrote.
+    #[test]
+    fn binary_string_attributes_replicate_byte_exact() {
+        let (s, c, mut map) = pair();
+        s.lua.load(r#"
+            local p = Instance.new("Part")
+            p.Name = "Packed"
+            local b = buffer.create(96)
+            for i = 0, 11 do buffer.writef64(b, i * 8, i - 5.25) end
+            p:SetAttribute("Orientation", buffer.tostring(b))
+            p.Parent = workspace
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        let res: String = c.lua.load(r#"
+            local s = workspace.Packed:GetAttribute("Orientation")
+            local b = buffer.fromstring(s)
+            local out = { tostring(#s) }
+            for i = 0, 11 do table.insert(out, tostring(buffer.readf64(b, i * 8))) end
+            return table.concat(out, ",")
+        "#).eval().unwrap();
+        assert_eq!(res, "96,-5.25,-4.25,-3.25,-2.25,-1.25,-0.25,0.75,1.75,2.75,3.75,4.75,5.75");
+    }
+
     /// CollectionService tags replicate per tag: client-local tags survive
     /// server AddTag / RemoveTag, and signals + GetTagged stay in sync.
     #[test]
