@@ -84,6 +84,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test -p rustudio-player --lib --locked live_character_refreshes_late_root_and_joint_endpoints_without_granting_ownership -- --nocapture 2>&1 | tee /tmp/live-character-rig.log
+          cargo test -p rustudio-player --lib --locked live_camera_binds_streamed_humanoid_without_root_and_respects_game_control -- --nocapture 2>&1 | tee /tmp/live-camera-subject.log
           cargo test -p rustudio-player --lib --locked live_confirmed_menu_reset_is_handed_off_without_local_death -- --nocapture 2>&1 | tee /tmp/live-menu-reset.log
           cargo test -p rustudio-player --lib --locked live_observed_contacts_require_received_listener_and_parts -- --nocapture 2>&1 | tee /tmp/live-contact-filter.log
           cargo test -p rustudio-join --lib --locked observed_contacts -- --nocapture 2>&1 | tee /tmp/live-contact-queue.log
@@ -103,7 +104,7 @@ jobs:
       - name: Report regression failure details
         if: failure()
         run: |
-          for log in /tmp/live-animator-retry.log /tmp/live-internal-weld.log /tmp/live-mapping-probe.log /tmp/live-joint-alias.log /tmp/live-combined-bridge.log /tmp/live-renamed-workspace.log /tmp/live-zero-scale.log /tmp/live-text-constraint.log /tmp/live-combined-upstream.log /tmp/live-physics-presentation.log /tmp/live-remote-presentation.log /tmp/live-move-to.log /tmp/live-contact-validation.log /tmp/live-contact-queue.log /tmp/live-contact-filter.log /tmp/live-menu-reset.log /tmp/live-character-rig.log; do
+          for log in /tmp/live-animator-retry.log /tmp/live-internal-weld.log /tmp/live-mapping-probe.log /tmp/live-joint-alias.log /tmp/live-combined-bridge.log /tmp/live-renamed-workspace.log /tmp/live-zero-scale.log /tmp/live-text-constraint.log /tmp/live-combined-upstream.log /tmp/live-physics-presentation.log /tmp/live-remote-presentation.log /tmp/live-move-to.log /tmp/live-contact-validation.log /tmp/live-contact-queue.log /tmp/live-contact-filter.log /tmp/live-menu-reset.log /tmp/live-camera-subject.log /tmp/live-character-rig.log; do
             if [ -f "$log" ]; then
               python3 tools/ci/linker_diagnostic.py "$log"
               python3 tools/ci/annotate.py "$log"

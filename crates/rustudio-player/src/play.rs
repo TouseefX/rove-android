@@ -178,14 +178,9 @@ fn follow_seeded_live_camera(doc: &mut Document, follow: &mut LiveCameraFollow, 
     true
 }
 
-/// Set up a camera fallback without overwriting a camera controlled by a game.
-fn prepare_live_camera(
-    doc: &mut Document, model: Ref, humanoid: Ref, start: Vec3,
-    provisional: bool, previous_follow: Option<LiveCameraFollow>,
-) -> (Option<Ref>, Option<LiveCameraFollow>) {
-    // (`and_then`, not `map`: the closure already answers "no camera at
-    // all" with `None`, and `map` would nest the two.)
-    let cam = doc.workspace().and_then(|ws| {
+/// Return the current camera or create the client's default when absent.
+fn ensure_live_camera(doc: &mut Document) -> Option<Ref> {
+    doc.workspace().and_then(|ws| {
         let existing = match doc.prop(ws, "CurrentCamera") {
             Some(Variant::Ref(c)) if doc.exists(c) => Some(c),
             _ => None,
@@ -204,7 +199,15 @@ fn prepare_live_camera(
             doc.mark_prop(ws, ustr("CurrentCamera"));
             Some(c)
         })
-    });
+    })
+}
+
+/// Set up a camera fallback without overwriting a camera controlled by a game.
+fn prepare_live_camera(
+    doc: &mut Document, model: Ref, humanoid: Ref, start: Vec3,
+    provisional: bool, previous_follow: Option<LiveCameraFollow>,
+) -> (Option<Ref>, Option<LiveCameraFollow>) {
+    let cam = ensure_live_camera(doc);
     let mut follow = None;
     if let Some(cam) = cam {
         let custom = rustudio_render::scene::enum_u32(doc.prop(cam, "CameraType"))
@@ -1059,6 +1062,9 @@ pub struct PlaySession {
     live_camera_follow: Option<LiveCameraFollow>,
     /// The authoritative character is bound, but its camera awaits a root pose.
     live_camera_pending: Option<Ref>,
+    /// Last bound local Humanoid, kept over the nil gap to distinguish its
+    /// stale camera subject from an intentional spectator subject.
+    live_previous_humanoid: Option<Ref>,
     /// Client-created copies of streamed StarterPlayerScripts.
     live_templates: Option<live_templates::Templates>,
     /// The "our Player is not in the world yet" line was printed once.
@@ -1186,6 +1192,7 @@ impl PlaySession {
             live_notified_character: None,
             live_camera_follow: None,
             live_camera_pending: None,
+            live_previous_humanoid: None,
             live_templates: None,
             live_wait_logged: false,
             live_ownership_at: None,
@@ -2673,6 +2680,41 @@ impl Game {
         self.record(RepOp::Parent(player));
     }
 
+    /// Bind a newly received local Humanoid even when its root CFrame is
+    /// still streaming. This is a one-time lifecycle action, not a per-frame
+    /// override: Scriptable and an unrelated spectator subject keep control.
+    fn bind_live_camera_subject(&mut self, humanoid: Ref) {
+        let Some(camera) = ensure_live_camera(&mut self.doc) else { return };
+        if rustudio_render::scene::enum_u32(self.doc.prop(camera, "CameraType")) != Some(mech::CAMERA_TYPE_CUSTOM) {
+            return;
+        }
+        let previous = self.play.as_ref().and_then(|s| s.live_previous_humanoid);
+        let subject = self.doc.prop(camera, "CameraSubject");
+        let replace = match &subject {
+            None => true,
+            Some(Variant::Ref(r)) => r.is_none() || Some(*r) == previous,
+            _ => false,
+        };
+        if !replace || subject == Some(Variant::Ref(humanoid)) { return; }
+        // Retain our seeded fallback only when both the old frame and subject
+        // still match it. A game camera that took over must never be retargeted.
+        let keep_fallback = self.play.as_ref().and_then(|s| s.live_camera_follow.as_ref())
+            .is_some_and(|f| f.camera == camera
+                && subject == Some(Variant::Ref(f.humanoid))
+                && self.doc.prop(camera, "CFrame") == Some(Variant::CFrame(f.camera_frame.clone())));
+        if self.with_live_client(|rt| {
+            rt.set(camera, "CameraSubject", rt.inst(humanoid));
+            rt.dispatch();
+        }).is_some() {
+            if keep_fallback {
+                if let Some(follow) = self.play.as_mut().and_then(|s| s.live_camera_follow.as_mut()) {
+                    follow.humanoid = humanoid;
+                }
+            }
+            log::info!("Live: character camera subject assigned (root pose not required)");
+        }
+    }
+
     /// Client side of joining: LocalPlayer, PlayerScripts (client-only,
     /// filled from StarterPlayerScripts), then LocalScripts start.
     /// Pick up the server's character once it has been replicated, and rebind
@@ -2726,6 +2768,7 @@ impl Game {
             // a nil transition is a new lifecycle, not an already-bound rig.
             if let Some(s) = self.play.as_mut() {
                 if let Some(old) = s.character.take() {
+                    s.live_previous_humanoid = Some(old.humanoid);
                     s.physics.remove_humanoid(old.model);
                     let released: Vec<Ref> = old.carried.into_iter().filter(|r| s.physics.skip.remove(r)).collect();
                     s.physics.refresh(released);
@@ -2828,6 +2871,13 @@ impl Game {
             // next frame; nothing is broken.
             return;
         };
+        // CameraModule can follow the Humanoid as soon as it arrives; unlike
+        // fallback frame seeding this does not require a received root pose.
+        self.bind_live_camera_subject(humanoid);
+        // CameraSubject listeners can replace the character synchronously.
+        if !self.doc.exists(humanoid) || self.doc.prop(local, "Character") != Some(Variant::Ref(character)) {
+            return;
+        }
         // **The rig the server made**, not the one the setting asks for.
         let rig_type = if self.doc.find_named(character, "UpperTorso").is_some()
             || self.doc.find_named(character, "LowerTorso").is_some()
@@ -9080,6 +9130,50 @@ mod character_set_tests {
             rt.lua.load("assert(#results == 2 and results[2] == true)").exec().unwrap();
         }).unwrap();
         assert!(game.doc.exists(root));
+    }
+
+    #[test]
+    fn live_camera_binds_streamed_humanoid_without_root_and_respects_game_control() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let players = game.doc.find_child(game.doc.dom.root_ref(), "Players").unwrap();
+        let ws = game.doc.workspace().unwrap();
+        let player = game.doc.dom.insert(players, InstanceBuilder::new("Player"));
+        let camera = game.doc.dom.insert(ws, InstanceBuilder::new("Camera")
+            .with_property("CameraType", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(rustudio_core::mech::CAMERA_TYPE_CUSTOM)))
+            .with_property("CFrame", CFrame::new(Vector3::new(1.0, 2.0, 3.0), Matrix3::identity())));
+        game.doc.set_prop_live(ws, ustr("CurrentCamera"), Variant::Ref(camera));
+        game.doc.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        if let Some(session) = game.play.as_mut() { session.player = player; session.live_bound = true; }
+        game.with_live_client(|rt| {
+            rt.lua.globals().set("CAM", rt.inst(camera)).unwrap();
+            rt.lua.load("_G.subjectChanges = 0; CAM:GetPropertyChangedSignal('CameraSubject'):Connect(function() _G.subjectChanges += 1 end)").exec().unwrap();
+        }).unwrap();
+        let spawn = |game: &mut Game| {
+            let model = game.doc.dom.insert(ws, InstanceBuilder::new("Model"));
+            let humanoid = game.doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
+            game.doc.mark_tree(model);
+            game.doc.set_prop_live(player, ustr("Character"), Variant::Ref(model));
+            game.bind_live_character();
+            (model, humanoid)
+        };
+        let (first, h1) = spawn(&mut game);
+        assert!(super::live_character_root_pose(&game.doc, first).is_none());
+        assert_eq!(game.doc.prop(camera, "CameraSubject"), Some(Variant::Ref(h1)));
+        game.with_live_client(|rt| rt.lua.load("assert(_G.subjectChanges == 1)").exec().unwrap()).unwrap();
+        game.doc.set_prop_live(player, ustr("Character"), Variant::Ref(Ref::none()));
+        game.bind_live_character();
+        let (_, h2) = spawn(&mut game);
+        assert_eq!(game.doc.prop(camera, "CameraSubject"), Some(Variant::Ref(h2)), "stale previous subject is retargeted");
+        game.with_live_client(|rt| rt.lua.load("assert(_G.subjectChanges == 2)").exec().unwrap()).unwrap();
+        let spectator = game.doc.dom.insert(ws, InstanceBuilder::new("Part"));
+        game.doc.set_prop_live(camera, ustr("CameraSubject"), Variant::Ref(spectator));
+        let _ = spawn(&mut game);
+        assert_eq!(game.doc.prop(camera, "CameraSubject"), Some(Variant::Ref(spectator)), "spectator keeps control");
+        game.doc.set_prop_live(camera, ustr("CameraSubject"), Variant::Ref(Ref::none()));
+        game.doc.set_prop_live(camera, ustr("CameraType"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(6)));
+        let _ = spawn(&mut game);
+        assert_eq!(game.doc.prop(camera, "CameraSubject"), Some(Variant::Ref(Ref::none())), "Scriptable keeps control");
     }
 
     #[test]
