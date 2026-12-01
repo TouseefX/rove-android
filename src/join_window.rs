@@ -618,7 +618,7 @@ impl Editor {
             // Wall durations include waits and overlap when nested; they are
             // not GPU timings or additive CPU costs.
             const SECTIONS: &[&str] = &[
-                "frame", "live_apply_ordered", "live_replay", "play_tick",
+                "frame", "live_apply_ordered", "live_replay", "live_buffer_record", "live_buffer_draw", "play_tick",
                 "p1_streamed_scan", "p1_streamed_claim", "p1_physics_sync", "ps_marks", "ps_build",
                 "p2_character", "p3_physics_step", "physics_solve", "p6_client_lua", "p6a_prep", "p6b_lua",
                 "p6b_rt_step", "rt_domains_step", "rt_dispatch1", "rt_timers", "rt_dispatch2",
@@ -835,10 +835,28 @@ impl Editor {
                 self.join_win.live_frame_timing.observe_batch(published, Instant::now());
             }
             had_actions |= !batch.actions.is_empty();
+            // Observe received part transforms at batch boundaries before they
+            // are overwritten. Do not delay the DataModel, signals or physics;
+            // only the renderer uses this bounded history. One batch has one
+            // worker-publication timestamp, not a server simulation timestamp.
+            let before = if self.game.play.is_some() && batch.published_at.is_some() {
+                let mut seen = std::collections::HashSet::new();
+                let parts: Vec<_> = batch.actions.iter().filter_map(|action| {
+                    if action.get("kind").and_then(|v| v.as_str()) != Some("set")
+                        || action.get("fields").and_then(|v| v.get("CFrame")).is_none() { return None; }
+                    let id = action.get("id")?.as_str()?;
+                    let part = live_local.referent(id)?;
+                    seen.insert(part).then_some(part)
+                }).collect();
+                self.game.live_physics_before(&parts)
+            } else { Vec::new() };
             written += crate::live_remote::apply_ordered(
                 &mut self.game, &mut live_local, &mut converter,
                 &mut self.join_win.live_remote_pending, &mut changes, &batch.actions,
             );
+            if let Some(at) = batch.published_at {
+                self.game.live_physics_after(&before, at);
+            }
             if batch.initial_world_tag {
                 self.join_win.live_initial_tag = true;
                 initial_marker = true;

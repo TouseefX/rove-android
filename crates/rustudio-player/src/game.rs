@@ -20,6 +20,7 @@ pub struct Game {
     pub scene: Scene,
     /// Render-only offsets for other replicated characters in joined games.
     pub(crate) remote_presentation: crate::live_remote_presentation::RemotePresentation,
+    pub(crate) physics_presentation: crate::live_physics_presentation::PhysicsPresentation,
     /// Cloud asset downloads + disk cache.
     pub assets: rustudio_core::assets::AssetStore,
     pub log: Vec<LogLine>,
@@ -178,6 +179,7 @@ impl Game {
             cam: Camera::default(),
             scene: Scene::default(),
             remote_presentation: Default::default(),
+            physics_presentation: Default::default(),
             assets: Default::default(),
             log: Vec::new(),
             account: crate::account::Account::new(),

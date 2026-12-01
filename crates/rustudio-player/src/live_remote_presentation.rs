@@ -214,15 +214,45 @@ impl crate::game::Game {
 
     /// Apply joined-client render-only character offsets after draw synchronization.
     pub fn apply_remote_presentation(&mut self, dt: f32) {
+        let _scope = rustudio_core::bench::scope("live_buffer_draw");
         let Some(session) = self.play.as_ref().filter(|s| s.mode == rustudio_engine::runtime::RunMode::Client) else {
             self.remote_presentation.clear();
+            self.physics_presentation.clear();
             return;
         };
         if self.renderer.is_none() { return; }
         let local = session.character.as_ref().map(|c| c.model);
         let offsets = self.remote_presentation.offsets(&mut self.doc, local, dt);
+        let physics = self.physics_presentation.transforms(&self.doc, local, std::time::Instant::now());
         let renderer = self.renderer.as_mut().expect("renderer checked above");
+        let mut buffered_rig_parts = HashSet::new();
+        for (r, model, desired) in physics {
+            if let Some(model) = model {
+                let Some(root) = self.scene.get(r) else { continue };
+                let delta = desired.pos - root.xf.pos;
+                for part in self.doc.dom.descendants_of(model) {
+                    let part_ref = part.referent();
+                    if !rustudio_core::doc::is_a(part.class.as_str(), "BasePart")
+                        || matches!(self.doc.prop(part_ref, "Anchored"), Some(Variant::Bool(true))) { continue; }
+                    buffered_rig_parts.insert(part_ref);
+                    if delta.length_squared() < 1e-8 { continue; }
+                    let (Some(sp), Some(old)) = (self.scene.get(part_ref), self.draw_cache.xf.get(&part_ref).copied()) else { continue };
+                    let pose = rustudio_core::math::Xform { pos: sp.xf.pos + delta, rot: sp.xf.rot };
+                    if renderer.move_item(part_ref, old, pose) {
+                        self.draw_cache.xf.insert(part_ref, pose);
+                        self.remote_presentation.offset_parts.push(part_ref);
+                    }
+                }
+            } else {
+                let (Some(_sp), Some(old)) = (self.scene.get(r), self.draw_cache.xf.get(&r).copied()) else { continue };
+                if renderer.move_item(r, old, desired) {
+                    self.draw_cache.xf.insert(r, desired);
+                    self.remote_presentation.offset_parts.push(r);
+                }
+            }
+        }
         for (r, delta) in offsets {
+            if buffered_rig_parts.contains(&r) { continue; }
             let (Some(sp), Some(old)) = (self.scene.get(r), self.draw_cache.xf.get(&r).copied()) else { continue };
             let desired = rustudio_core::math::Xform { pos: sp.xf.pos + delta, rot: sp.xf.rot };
             if renderer.move_item(r, old, desired) {
