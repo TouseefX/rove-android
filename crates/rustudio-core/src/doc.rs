@@ -136,9 +136,11 @@ pub enum Reader {
     LiveCharacterRig = 26,
     /// Humanoid index for joined-client render-only remote smoothing.
     LiveRemotePresentation = 27,
+    /// Replicated external rigid constraints presented with characters.
+    LiveExternalAttachments = 28,
 }
 
-const JOURNAL_READERS: usize = Reader::LiveRemotePresentation as usize + 1;
+const JOURNAL_READERS: usize = Reader::LiveExternalAttachments as usize + 1;
 
 /// What a reader gets back: everything changed (rebuild), or the new marks.
 pub enum Marks {

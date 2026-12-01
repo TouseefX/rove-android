@@ -68,6 +68,7 @@ pub(crate) struct RemotePresentation {
     index: Option<ClassIndex>,
     doc_id: u64,
     motions: HashMap<Ref, Motion>,
+    external_attachments: crate::live_external_attachments::ExternalAttachments,
     /// Draws offset last frame; restore their authoritative scene transforms
     /// before the incremental renderer sync (also handles removal/ownership).
     pub(crate) offset_parts: Vec<Ref>,
@@ -307,6 +308,16 @@ impl crate::game::Game {
             let (Some(sp), Some(old)) = (self.scene.get(r), self.draw_cache.xf.get(&r).copied()) else { continue };
             let desired = rustudio_core::math::Xform { pos: sp.xf.pos + delta, rot: sp.xf.rot };
             if renderer.move_item(r, old, desired) {
+                self.draw_cache.xf.insert(r, desired);
+                self.remote_presentation.offset_parts.push(r);
+            }
+        }
+        // Use the character's displayed limb, after smoothing, not its raw
+        // network pose. These corrections are restored before the next sync.
+        let attached = self.remote_presentation.external_attachments.poses(&mut self.doc, |r| self.draw_cache.xf.get(&r).copied());
+        for (r, desired) in attached {
+            let (Some(_sp), Some(old)) = (self.scene.get(r), self.draw_cache.xf.get(&r).copied()) else { continue };
+            if desired != old && renderer.move_item(r, old, desired) {
                 self.draw_cache.xf.insert(r, desired);
                 self.remote_presentation.offset_parts.push(r);
             }
