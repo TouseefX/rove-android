@@ -99,6 +99,7 @@ fn eligible(doc: &Document, part: Ref, local: Option<Ref>, ws: Ref, owner: doc::
         if ancestor == ws || ancestor.is_none() { return Some(None); }
         if doc.class_of(ancestor).is_some_and(|c| c == "Model")
             && doc.find_child(ancestor, "Humanoid").is_some() {
+            if inst.name != "HumanoidRootPart" && inst.name != "Torso" { return None; }
             let humanoid_root = doc.find_named(ancestor, "HumanoidRootPart")
                 .or_else(|| doc.find_named(ancestor, "Torso"));
             return (humanoid_root == Some(part)).then_some(Some(ancestor));
