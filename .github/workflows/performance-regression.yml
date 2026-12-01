@@ -9,6 +9,7 @@ on:
       - "crates/rustudio-engine/src/domains/anim.rs"
       - "crates/rustudio-engine/src/domains/players_chat*"
       - "crates/rustudio-engine/src/library.luau"
+      - "src/app.rs"
       - "tools/probes/*live*"
       - ".github/workflows/performance-regression.yml"
   workflow_dispatch:
@@ -46,6 +47,10 @@ jobs:
           timeout 120s cargo test -p rustudio-engine --lib --locked legacy_fallback_stays_until_another_core_chat_gui_appears -- --nocapture 2>&1 | tee /tmp/perf-legacy.log
           timeout 120s cargo test -p rustudio-engine --lib --locked live_core_scripts_suppress_preexisting_fallback_chat_and_restore_it -- --nocapture 2>&1 | tee /tmp/perf-handover.log
           timeout 120s cargo test -p rustudio-engine --lib --locked default_enum_values_match_lua_and_are_interned_per_vm -- --nocapture 2>&1 | tee /tmp/perf-enum.log
+      - name: Stale selection regression
+        run: |
+          set -o pipefail
+          timeout 900s cargo test -p rustudio --lib --locked deleted_selected_parts_do_not_crash_or_remain_selected_in_scene -- --nocapture 2>&1 | tee /tmp/perf-selection.log
       - name: Animation decode and pending state
         run: |
           set -o pipefail

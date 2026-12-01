@@ -1588,7 +1588,12 @@ impl Editor {
         let scene = (doc.id, self.game.scene.doc_id, self.game.scene.parts.len());
         let journal = doc.journal_end();
         let mut info = self.selection_info.borrow_mut();
-        let same_parts = info.scene == Some(scene) && info.selection == doc.selection;
+        let same_parts = info.scene == Some(scene)
+            && info.selection == doc.selection
+            // A live update or direct DOM removal can invalidate the selection
+            // without updating its cached scene membership first.
+            && doc.selection.iter().all(|r| doc.dom.get_by_ref(*r).is_some())
+            && info.parts.iter().all(|r| doc.dom.get_by_ref(*r).is_some());
         if !same_parts || (info.journal != journal && !self.only_camera_motion_since(info.journal)) {
             *info = SelectionInfo {
                 scene: Some(scene),
@@ -1664,6 +1669,11 @@ impl Editor {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for &r in &self.game.doc.selection {
+            // The document may have removed an instance before selection or
+            // scene caches were pruned. descendants_of panics on a stale ref.
+            if self.game.doc.dom.get_by_ref(r).is_none() {
+                continue;
+            }
             if self.game.scene.get(r).is_some() && seen.insert(r) {
                 out.push(r);
             }
@@ -3887,6 +3897,30 @@ pub(crate) fn apply_insert_gui_defaults(class: &str, mut b: InstanceBuilder) -> 
     }
 
     b
+}
+
+#[cfg(test)]
+mod stale_selection_tests {
+    use super::{Harness, RustudioApp};
+    use rbx_dom_weak::InstanceBuilder;
+
+    #[test]
+    fn deleted_selected_parts_do_not_crash_or_remain_selected_in_scene() {
+        let ctx = egui::Context::default();
+        let mut app = RustudioApp::new_in(&ctx, None, None, None, Harness::interactive(), false);
+        let ed = &mut app.ed;
+        let workspace = ed.game.doc.workspace().unwrap();
+        let part = ed.game.doc.insert(workspace, InstanceBuilder::new("Part"));
+        ed.game.scene.sync(&mut ed.game.doc);
+        ed.select(vec![part]);
+        assert!(ed.has_selected_parts());
+
+        // Reproduce the race: selection and scene still refer to a part that
+        // disappeared from the DOM, without normal selection pruning.
+        ed.game.doc.dom.destroy(part);
+        assert!(!ed.has_selected_parts());
+        assert!(ed.selected_parts().is_empty());
+    }
 }
 
 #[cfg(test)]
