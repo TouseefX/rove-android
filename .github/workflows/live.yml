@@ -39,7 +39,11 @@ on:
   workflow_dispatch:
     inputs:
       audit_player_content:
-        description: "Inspect the pinned UniversalApp package (no binary artifacts)"
+        description: "Inspect the pinned Player package (no binary artifacts)"
+        type: boolean
+        default: false
+      audit_metadata_only:
+        description: "Inspect package entries without running the app boot probe"
         type: boolean
         default: false
 
@@ -168,24 +172,29 @@ jobs:
       - uses: actions/checkout@v5
       - run: python3 tools/ci/audit_universal_app.py
       - uses: dtolnay/rust-toolchain@stable
+        if: ${{ !inputs.audit_metadata_only }}
       # Keep the probe's compiled workspace and dependencies even when the
       # app boot test fails. The default workspace target is ./target.
       - uses: Swatinem/rust-cache@v2
+        if: ${{ !inputs.audit_metadata_only }}
         with:
           prefix-key: v1-rust-all-crates
           cache-on-failure: true
           cache-all-crates: true
           cache-workspace-crates: true
       - name: Install Linux build dependencies
+        if: ${{ !inputs.audit_metadata_only }}
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev pkg-config
       - name: Verify system theme fallback and security
+        if: ${{ !inputs.audit_metadata_only }}
         shell: bash
         run: |
           set -o pipefail
           cargo test -p rustudio-engine --lib --locked system_theme_fallback_is_available_only_to_core_scripts -- --nocapture 2>&1 | tee /tmp/system-theme-test.log
       - name: Probe verified app in a signed-out isolated world
+        if: ${{ !inputs.audit_metadata_only }}
         shell: bash
         run: |
           set -o pipefail
