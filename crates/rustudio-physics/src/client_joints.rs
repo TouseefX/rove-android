@@ -152,7 +152,7 @@ impl ClientJoints {
         let marks = cd.marks_for(doc::Reader::ClientJoints);
         self.note_rig_trees(cd, &marks);
         self.rig_marks(cd, &marks);
-        self.pose_rigs_with(cd, |root, _model| c2s.contains_key(&root), false);
+        self.pose_rigs_with(cd, |_doc, root, _model| c2s.contains_key(&root), false);
         self.solve_rest(cd, |_, r| c2s.contains_key(&r), marks);
         // What this solve wrote is its own output, not news to it: only the
         // CFrames of the parts it placed (no tree changes), all already in
@@ -187,7 +187,7 @@ impl ClientJoints {
         } else {
             self.note_rig_trees(doc, &marks);
             self.rig_marks(doc, &marks);
-            self.pose_rigs_with(doc, |_root, model| models.contains(&model), true);
+            self.pose_rigs_with(doc, |_doc, _root, model| models.contains(&model), true);
         }
         self.solve_rest(doc, |d, r| d.replicated_peer.contains_key(&r), marks);
         doc.discard_marks_for(doc::Reader::ClientJoints);
@@ -201,11 +201,18 @@ impl ClientJoints {
         &mut self,
         doc: &mut Document,
         skip_models: &rustc_hash::FxHashSet<Ref>,
+        live_client: bool,
     ) {
         let marks = doc.marks_for(doc::Reader::ServerJoints);
         self.note_rig_trees(doc, &marks);
         self.rig_marks(doc, &marks);
-        self.pose_rigs_with(doc, |_root, model| !skip_models.contains(&model), false);
+        // In live play this is the actual replicated document, not Solo's
+        // server world. Never apply the unrestricted server solver to a
+        // remote rig: it writes network poses and disrupts presentation
+        // buffers. The restricted live animation solver handles its visuals.
+        // Local-only animation rigs still need their ordinary posing.
+        self.pose_rigs_with(doc, |d, root, model| !skip_models.contains(&model)
+            && (!live_client || (!d.replicated_peer.contains_key(&root) && !d.replicated_peer.contains_key(&model))), false);
         self.doc_id = doc.id;
         doc.discard_marks_for(doc::Reader::ServerJoints);
     }
@@ -470,7 +477,7 @@ impl ClientJoints {
     /// Animator wrote, replicated), outward from the root part the server
     /// moves. Studio animates NPCs on every peer; without this a server
     /// NPC's limbs stayed in the rest pose on the client.
-    fn pose_rigs_with(&mut self, cd: &mut Document, include_rig: impl Fn(Ref, Ref) -> bool, live_internal_only: bool) {
+    fn pose_rigs_with(&mut self, cd: &mut Document, include_rig: impl Fn(&Document, Ref, Ref) -> bool, live_internal_only: bool) {
         if self.controllers_dirty || self.frame % 60 == 0 || cd.id != self.doc_id {
             // The controllers in document order move only by a tree change
             // that has one in it (`note_rig_trees`); otherwise only the roots
@@ -501,7 +508,7 @@ impl ClientJoints {
             let Some(model) = cd.dom.get_by_ref(root).map(|i| i.parent()) else {
                 continue;
             };
-            if !include_rig(root, model) {
+            if !include_rig(cd, root, model) {
                 continue;
             }
             // (A root left unparented when its character was destroyed:
@@ -837,6 +844,37 @@ mod tests {
         d.mark_prop(limb, ustr("CFrame"));
         cj.solve(&mut d, &replicated);
         assert!((pos(&d, aura) - Vec3::new(25.0, 5.0, -4.0)).length() < 1e-4, "{:?}", pos(&d, aura));
+    }
+
+    #[test]
+    fn live_server_solver_skips_replicated_rigs_but_keeps_local_and_solo_rigs() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let make_rig = |d: &mut Document, name: &str| {
+            let model = d.dom.insert(ws, InstanceBuilder::new("Model").with_name(name));
+            d.dom.insert(model, InstanceBuilder::new("Humanoid"));
+            let root = d.dom.insert(model, InstanceBuilder::new("Part").with_name("HumanoidRootPart")
+                .with_property("CFrame", at(10.0, 0.0, 0.0)));
+            let limb = d.dom.insert(model, InstanceBuilder::new("Part").with_property("CFrame", at(0.0, 0.0, 0.0)));
+            d.dom.insert(model, InstanceBuilder::new("Motor6D").with_property("Part0", root)
+                .with_property("Part1", limb).with_property("Transform", at(0.0, 2.0, 0.0)));
+            (model, root, limb)
+        };
+        let (remote, remote_root, remote_limb) = make_rig(&mut d, "Remote");
+        let (_local, _local_root, local_limb) = make_rig(&mut d, "Local");
+        d.replicated_peer.insert(remote, 1);
+        d.replicated_peer.insert(remote_root, 1);
+        d.replicated_peer.insert(remote_limb, 1);
+        d.mark_all();
+        let mut live = ClientJoints::default();
+        live.solve_server_rigs(&mut d, &Default::default(), true);
+        let pos = |d: &Document, p| cframe(d, p, ukey!("CFrame")).unwrap().pos;
+        assert_eq!(pos(&d, remote_limb), Vec3::ZERO, "live remote network poses stay authoritative");
+        assert_eq!(pos(&d, local_limb), Vec3::new(10.0, 2.0, 0.0));
+        d.mark_all();
+        let mut solo = ClientJoints::default();
+        solo.solve_server_rigs(&mut d, &Default::default(), false);
+        assert_eq!(pos(&d, remote_limb), Vec3::new(10.0, 2.0, 0.0), "Solo retains server rig posing");
     }
 
     #[test]

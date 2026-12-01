@@ -103,11 +103,12 @@ jobs:
           cargo test -p rustudio-engine --lib --locked game_workspace_survives_a_renamed_workspace -- --nocapture 2>&1 | tee /tmp/live-renamed-workspace.log
           cargo test -p rustudio --features live --lib --locked live_combined_update_waits_for_rig_then_plays_and_stops -- --nocapture 2>&1 | tee /tmp/live-combined-bridge.log
           cargo test -p rustudio-physics --lib --locked live_animated_rig_carries_internal_replicated_welds_only -- --nocapture 2>&1 | tee /tmp/live-internal-weld.log
+          cargo test -p rustudio-physics --lib --locked live_server_solver_skips_replicated_rigs_but_keeps_local_and_solo_rigs -- --nocapture 2>&1 | tee /tmp/live-server-pose.log
           cargo test -p rustudio-engine --lib --locked live_animator_retries_after_rig_streams_in -- --nocapture 2>&1 | tee /tmp/live-animator-retry.log
       - name: Report regression failure details
         if: failure()
         run: |
-          for log in /tmp/live-animator-retry.log /tmp/live-internal-weld.log /tmp/live-sound-bridge.log /tmp/live-sound-pending.log /tmp/live-sound-replication.log /tmp/live-mapping-probe.log /tmp/live-joint-alias.log /tmp/live-combined-bridge.log /tmp/live-renamed-workspace.log /tmp/live-zero-scale.log /tmp/live-text-constraint.log /tmp/live-combined-upstream.log /tmp/live-physics-presentation.log /tmp/live-remote-presentation.log /tmp/live-move-to.log /tmp/live-contact-validation.log /tmp/live-contact-queue.log /tmp/live-contact-filter.log /tmp/live-menu-reset.log /tmp/live-camera-subject.log /tmp/live-character-rig.log; do
+          for log in /tmp/live-server-pose.log /tmp/live-animator-retry.log /tmp/live-internal-weld.log /tmp/live-sound-bridge.log /tmp/live-sound-pending.log /tmp/live-sound-replication.log /tmp/live-mapping-probe.log /tmp/live-joint-alias.log /tmp/live-combined-bridge.log /tmp/live-renamed-workspace.log /tmp/live-zero-scale.log /tmp/live-text-constraint.log /tmp/live-combined-upstream.log /tmp/live-physics-presentation.log /tmp/live-remote-presentation.log /tmp/live-move-to.log /tmp/live-contact-validation.log /tmp/live-contact-queue.log /tmp/live-contact-filter.log /tmp/live-menu-reset.log /tmp/live-camera-subject.log /tmp/live-character-rig.log; do
             if [ -f "$log" ]; then
               python3 tools/ci/linker_diagnostic.py "$log"
               python3 tools/ci/annotate.py "$log"

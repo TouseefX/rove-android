@@ -725,7 +725,7 @@ impl Game {
         if let Some(c) = &s.character {
             skip.insert(c.model);
         }
-        s.server_joints.solve_server_rigs(&mut self.doc, &skip);
+        s.server_joints.solve_server_rigs(&mut self.doc, &skip, s.mode == RunMode::Client);
     }
 
     /// After the Animator: the colliders follow each character's animated
