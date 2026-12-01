@@ -125,7 +125,7 @@ mod tests {
         assert!(!installed.modules.is_empty());
         let root = doc.dom.root_ref();
         let core = doc.find_child(root, "CoreGui").unwrap();
-        assert!(doc.find_child(core, "RobloxGui").is_some());
+        assert!(rustudio_core::default_scripts::child_named(&doc, core, "RobloxGui").is_some());
         println!("InExperience probe: {} scripts, {} modules installed", installed.scripts.len(), installed.modules.len());
         let players = doc.find_child(root, "Players").unwrap();
         let player = doc.dom.insert(players, rbx_dom_weak::InstanceBuilder::new("Player").with_name("OfflineProbe"));
