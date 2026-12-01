@@ -99,7 +99,7 @@ impl RemotePresentation {
             let Some(instance) = doc.dom.get_by_ref(h) else { continue };
             let model = instance.parent();
             if alive.contains(&model) || Some(model) == local || !doc.is_ancestor(ws, model) || !doc.class_of(model).is_some_and(|c| c == "Model") { continue; }
-            let Some(root) = doc.find_named(model, "HumanoidRootPart") else { continue };
+            let Some(root) = doc.find_named(model, "HumanoidRootPart").or_else(|| doc.find_named(model, "Torso")) else { continue };
             if !doc.replicated_peer.contains_key(&root) || owner.owns(doc, root, root)
                 || matches!(doc.prop(root, "Anchored"), Some(Variant::Bool(true))) { continue; }
             // Do not start at an implied/default origin while a root is still streaming.
@@ -181,6 +181,26 @@ mod tests {
         let reversed = Vec3::new(5.0, 0.0, 0.0);
         let after = m.step(reversed, 1.0 / 60.0);
         assert!(after.x < first.x && after.x > reversed.x);
+    }
+
+    #[test]
+    fn fallback_tween_handles_a_legacy_torso_root() {
+        use rbx_dom_weak::{ustr, InstanceBuilder};
+        use rustudio_core::math::Xform;
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let root = d.dom.insert(model, InstanceBuilder::new("Part").with_name("Torso"));
+        d.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        d.replicated_peer.insert(root, 1);
+        d.self_peer = Some(42);
+        d.set_prop_live(root, ustr("NetworkOwnerV3"), Variant::Int64(1));
+        let pose = |x| Variant::CFrame(Xform { pos: Vec3::new(x, 0.0, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe());
+        d.set_prop_live(root, ustr("CFrame"), pose(0.0));
+        let mut p = RemotePresentation::default();
+        assert!(p.offsets(&mut d, None, 1.0 / 60.0).is_empty());
+        d.set_prop_live(root, ustr("CFrame"), pose(2.0));
+        assert!(p.offsets(&mut d, None, 1.0 / 60.0).iter().any(|(r, delta)| *r == root && delta.x < 0.0));
     }
 
     #[test]
