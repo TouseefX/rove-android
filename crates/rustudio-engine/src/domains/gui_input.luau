@@ -3296,6 +3296,10 @@ local function prompt_service_enabled(pps)
 end
 local function publish_prompts(want)
     local pps = G.profile_step(30, prompt_publication_service)
+    -- Keep GetService's lazy creation/replacement semantics, but when there is
+    -- nothing to show or hide, Enabled cannot affect any publication. Its
+    -- Luau property lookup can be expensive in a large streamed world.
+    if next(want) == nil and next(shown_prompts) == nil then return end
     if pps and not G.profile_step(31, prompt_service_enabled, pps) then want = empty_prompt_want end
     for p in shown_prompts do
         if not want[p] then

@@ -2325,7 +2325,13 @@ impl Game {
                 s.game
                     .tracks
                     .iter()
-                    .filter(|(_, t)| t.pending.is_some())
+                    .filter(|(_, t)| {
+                        let paused = s.client.as_ref().and_then(|c| c.world.as_ref())
+                            .is_some_and(|w| t.client.is_some_and(|r| w.input.sound_paused.contains(&r)))
+                            || s.server.as_ref().and_then(|server| server.world.as_ref())
+                                .is_some_and(|w| t.server.is_some_and(|r| w.input.sound_paused.contains(&r)));
+                        t.pending.is_some() && !paused
+                    })
                     .map(|(k, _)| *k)
                     .collect()
             })
@@ -3051,6 +3057,26 @@ mod live_sound_tests {
         game.doc.dom.destroy(sound);
         game.game_tick_end();
         assert!(!game.play.as_ref().unwrap().game.tracks.contains_key(&key), "removed sound was retained");
+    }
+
+    #[test]
+    fn paused_pending_live_sound_does_not_start_until_resumed() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let ws = game.doc.workspace().unwrap();
+        let sound = game.doc.dom.insert(ws, InstanceBuilder::new("Sound")
+            .with_property("SoundId", "rbxassetid://12345".to_string()));
+        let key = sound_key(sound);
+        game.play.as_mut().unwrap().game.tracks.insert(key, Track {
+            server: None, client: Some(sound), pending: Some("rbxassetid://12345".into()), id: None, detached: false,
+        });
+        game.with_live_client(|rt| {
+            rustudio_engine::runtime::world(&rt.lua).unwrap().input.sound_paused.insert(sound);
+        }).unwrap();
+        game.game_tick_end();
+        let state = &game.play.as_ref().unwrap().game;
+        assert!(state.tracks.get(&key).is_some_and(|t| t.pending.is_some()));
+        assert!(state.sound_fetches.is_empty(), "paused downloads must not begin playback");
     }
 
     #[test]

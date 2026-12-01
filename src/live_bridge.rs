@@ -115,6 +115,7 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                     // report, and `notify_parent` would name a ref the document
                     // no longer has.
                     if rt.has(child) && !departing.contains(&child) {
+                        rt.notify_live_sound(child, false);
                         rt.notify_parent(child, Ref::none(), parent, vec![child]);
                         // Every create has its own record, even if its parent
                         // arrived in this batch. Queue just this instance; a
@@ -142,6 +143,9 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                     // binding, but the replicated property change must not
                     // wait for a Humanoid (or disappear for non-local players).
                     if rt.has(instance) {
+                        if name.as_str() == "Playing" || name.as_str() == "SoundId" {
+                            rt.notify_live_sound(instance, name.as_str() == "SoundId");
+                        }
                         let hidden_anim_slot = rustudio_engine::anim_replicate::is_slot_prop(name.as_str())
                             .is_some_and(|slot| animation_slots.contains(&(instance, slot)));
                         if !hidden_anim_slot { rt.notify_prop(instance, name.as_str()); }

@@ -9279,6 +9279,39 @@ impl Runtime {
         notify_prop_in(&self.lua, r, name)
     }
 
+    /// Reconcile a replicated Sound state already written by the live bridge.
+    /// Do not emit Played/Paused or rewrite the document: the ordinary bridge
+    /// reports property signals and the player processes the queued command.
+    pub fn notify_live_sound(&self, r: Ref, sound_id_changed: bool) {
+        let Ok(mut w) = world(&self.lua) else { return };
+        if w.mode != RunMode::Client || !w.d().replicated_peer.contains_key(&r)
+            || w.d().class_of(r).as_deref() != Some("Sound") { return; }
+        let on = matches!(w.d().prop(r, "Playing"), Some(Variant::Bool(true)));
+        let playing = w.input.sound_playing.contains(&r);
+        let paused = w.input.sound_paused.contains(&r);
+        let cmd = match (on, playing, paused, sound_id_changed) {
+            (true, false, true, _) => Some(ext::SoundCmd::Resume),
+            (true, false, false, _) => Some(ext::SoundCmd::Play),
+            (false, true, _, _) => Some(ext::SoundCmd::Pause),
+            (true, true, _, true) => Some(ext::SoundCmd::Play),
+            _ => None,
+        };
+        if let Some(cmd) = cmd {
+            if on {
+                w.input.sound_playing.insert(r);
+                w.input.sound_paused.remove(&r);
+            } else {
+                w.input.sound_playing.remove(&r);
+                w.input.sound_paused.insert(r);
+            }
+            // A Playing and SoundId write can arrive together. One Play at
+            // the end of that ordered interval uses the final current ID.
+            let already_pending = sound_id_changed && cmd == ext::SoundCmd::Play
+                && w.requests.sounds.iter().rev().find(|(s, _)| *s == r).is_some_and(|(_, c)| *c == cmd);
+            if !already_pending { w.requests.sounds.push((r, cmd)); }
+        }
+    }
+
     /// Report an attribute already written by the live replication bridge.
     pub fn notify_attribute(&self, r: Ref, name: &str) {
         if let (Ok(name_value), Ok(mut w)) = (self.lua.create_string(name), world(&self.lua)) {
@@ -11611,6 +11644,37 @@ mod legacy_tests {
     }
 
     #[test]
+    fn live_sound_replication_queues_ordered_play_pause_and_resume() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let sound = d.dom.insert(ws, InstanceBuilder::new("Sound").with_property("Playing", true));
+        d.replicated_peer.insert(sound, 1);
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Client);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.notify_live_sound(sound, false);
+        rt.notify_live_sound(sound, true); // same pending play, late asset id
+        {
+            let w = rt.world_mut().unwrap();
+            assert!(w.input.sound_playing.contains(&sound));
+            assert_eq!(w.requests.sounds, vec![(sound, ext::SoundCmd::Play)]);
+        }
+        rt.world_mut().unwrap().dm().set_prop_live(sound, ustr("Playing"), Variant::Bool(false));
+        rt.notify_live_sound(sound, false);
+        rt.world_mut().unwrap().dm().set_prop_live(sound, ustr("Playing"), Variant::Bool(true));
+        rt.notify_live_sound(sound, false);
+        {
+            let w = rt.world_mut().unwrap();
+            assert_eq!(w.requests.sounds, vec![(sound, ext::SoundCmd::Play), (sound, ext::SoundCmd::Pause), (sound, ext::SoundCmd::Resume)]);
+            assert!(w.input.sound_playing.contains(&sound));
+            assert!(!w.input.sound_paused.contains(&sound));
+        }
+        rt.leave();
+    }
+
+    #[test]
     fn gui_prompt_idle_retains_lazy_players_service_creation() {
         let mut d = Document::new_place();
         let root = d.dom.root_ref();
@@ -11661,7 +11725,8 @@ mod legacy_tests {
         step.call::<()>(()).unwrap();
         step.call::<()>(()).unwrap();
         assert_eq!(rustudio_core::bench::section_total("input_prompt_service").1 - services_before, 2);
-        assert_eq!(rustudio_core::bench::section_total("input_prompt_enabled").1 - enabled_before, 2);
+        assert_eq!(rustudio_core::bench::section_total("input_prompt_enabled").1 - enabled_before, 0,
+            "an idle empty publication does not need to read Enabled");
         {
             let mut w = rt.world_mut().unwrap();
             w.dm().dom.transfer_within(old, Ref::none());

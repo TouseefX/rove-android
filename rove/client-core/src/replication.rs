@@ -540,12 +540,17 @@ impl ReplicationDecoder {
             Err(error) if error.to_string().contains("previous property")
                 && error.to_string().contains("PlayerGui")
                 && error.to_string().contains("InputBindingMappingsRaw") => {
-                // Diagnostic only: raw BinaryString can also begin with a valid
-                // content-prefix marker. Probe the *whole* packet with the raw
-                // interpretation after the normal parse failed. Do not commit or
-                // substitute the result; a structural parse is not wire proof.
-                let alternative = self.packet_inner_mode(payload, compact_direct_properties, true).is_ok();
-                Err(WireError::new(format!("{error}; raw input mapping alternate structurally parses={alternative} (not committed)")))
+                // A live respawn packet failed just after this hidden field,
+                // while the raw BinaryString interpretation parsed the entire
+                // packet. Retry only this schema field, only after failure.
+                // Parsing still creates an uncommitted transaction: Session
+                // must validate and atomically apply the entire world delta.
+                // This is a provisional wire interpretation, not proof of
+                // server acceptance or a general rule for other type-8 fields.
+                match self.packet_inner_mode(payload, compact_direct_properties, true) {
+                    Ok(transaction) => Ok(transaction),
+                    Err(_) => Err(WireError::new(format!("{error}; raw input mapping alternate did not parse"))),
+                }
             }
             result => result,
         }
@@ -1770,6 +1775,7 @@ impl PacketParser<'_> {
                 && property.name == "InputBindingMappingsRaw"
                 && self.schema.classes.get(property.class).is_some_and(|c| c.name == "PlayerGui");
             let parsed = if self.probe_raw_input_mapping && binary_mapping {
+                self.metadata.push(json!({"kind":"input_mapping_raw_fallback"}));
                 read_content_id_value(r, self.schema, false).map(|value| (value, None))
             } else {
                 self.direct_property_value(
@@ -3497,7 +3503,7 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_player_gui_mapping_probe_never_commits_alternative() {
+    fn ambiguous_player_gui_mapping_retry_preserves_full_packet_and_atomicity() {
         let mut s = schema(true);
         s.classes[0].name = "PlayerGui".into();
         s.properties[0].name = "InputBindingMappingsRaw".into();
@@ -3515,9 +3521,14 @@ mod tests {
         append_instance_key(8, &mut packet);
         append_instance_key(9, &mut packet);
         packet.push(0);
-        let error = decoder.packet(&packet).err().unwrap().to_string();
-        assert!(error.contains("raw input mapping alternate structurally parses=true (not committed)"), "{error}");
-        assert!(decoder.packet_compact(&packet).is_err());
+        let recovered = decoder.packet(&packet).unwrap();
+        assert_eq!(recovered.world_delta["actions"].as_array().unwrap().len(), 2);
+        assert_eq!(recovered.world_delta["actions"][1]["fields"]["Parent"], json!({"$ref":"1:9"}));
+        assert!(recovered.metadata.iter().any(|m| m["kind"] == "input_mapping_raw_fallback"));
+        assert_eq!(decoder.packet_compact(&packet).unwrap().into_eager().unwrap().world_delta, recovered.world_delta);
+        assert_eq!(decoder.sequence(), 0, "parsing never commits");
+        packet.pop();
+        assert!(decoder.packet(&packet).is_err(), "a truncated alternative is never accepted");
         assert_eq!(decoder.sequence(), 0);
     }
 

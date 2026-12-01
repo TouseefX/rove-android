@@ -176,8 +176,12 @@ pub(crate) fn apply_ordered(
         // later writes can overwrite the value observed by its signal handler.
         let attribute = game.play.is_some() && (kind == Some("attribute")
             || (kind == Some("set") && action.get("attribute_snapshot").is_some()));
-        if !event && !animation && !invoke_result && !attribute { continue; }
-        if attribute {
+        // Sound state transitions must reach the runtime in wire order, even
+        // if a later write in this batch changes Playing or the asset again.
+        let sound_state = game.play.is_some() && kind == Some("set")
+            && action.get("fields").is_some_and(|fields| fields.get("Playing").is_some() || fields.get("SoundId").is_some());
+        if !event && !animation && !invoke_result && !attribute && !sound_state { continue; }
+        if attribute || sound_state {
             if start < index {
                 let stats = live.apply(&mut game.doc, &actions[start..index], converter);
                 written += stats.created + stats.properties + stats.removed;
@@ -651,6 +655,30 @@ mod tests {
             rustudio_engine::anim_replicate::sync_live(&rt.lua, std::iter::empty());
             let tracks = rustudio_engine::runtime::domains::anim::anim_tracks::replicated_state(&rt.lua);
             assert!(!tracks.iter().any(|t| t.owner == animator && t.mirrored && t.playing), "late local character must not keep a server mirror");
+        }).unwrap();
+    }
+
+    #[test]
+    fn live_sound_create_and_playing_changes_reach_runtime_in_order() {
+        use rustudio_engine::runtime::{ext::SoundCmd, RunMode};
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        let mut pending = Pending::default();
+        let mut changes = Vec::new();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"create", "id":"3:1", "node":{"id":"3:1", "class_name":"Workspace", "properties":{}}}),
+            json!({"kind":"create", "id":"3:2", "node":{"id":"3:2", "class_name":"Sound", "parent":"3:1", "properties":{"Playing":true}}}),
+            json!({"kind":"set", "id":"3:2", "fields":{"Playing":false}}),
+            json!({"kind":"set", "id":"3:2", "fields":{"Playing":true}}),
+        ]);
+        crate::live_bridge::replay(&mut game, &changes);
+        let sound = live.referent("3:2").unwrap();
+        game.with_live_client(|rt| {
+            let w = rustudio_engine::runtime::world(&rt.lua).unwrap();
+            assert_eq!(w.requests.sounds, vec![(sound, SoundCmd::Play), (sound, SoundCmd::Pause), (sound, SoundCmd::Resume)]);
+            assert!(w.input.sound_playing.contains(&sound));
         }).unwrap();
     }
 
