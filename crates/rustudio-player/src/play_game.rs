@@ -2583,7 +2583,7 @@ impl Game {
         });
         let core_menu = rustudio_engine::gui::share().core_menu_open;
         let over_gui = gui_took || self.gui.pointer_over_sink() || core_menu;
-        let pointer = if threaded {
+        let mut pointer = if threaded {
             pointer
         } else {
             pointer.map(|p| if over_gui { p } else { self.resolve_play_pointer(p) })
@@ -2617,14 +2617,31 @@ impl Game {
         // Mouse's Button1Down / Up, a Tool's Activated, as on Roblox's
         // phones), and the latest finger is where the game's mouse is
         // (Mouse.Hit / Target, UserInputService:GetMouseLocation()).
-        let touch_taps: Vec<(f32, f32)> = match self.play.as_mut() {
+        let inset = self.gui.input_inset.unwrap_or(mech::GUI_TOP_INSET);
+        // Match the default DynamicThumbstick's input region rather than the
+        // smaller fallback editor stick zone. Custom controls are not inferred.
+        let stick = if rect.is_positive() {
+            Some(if rect.width() >= rect.height() {
+                Rect::from_min_max(Pos2::new(rect.left(), rect.top() + rect.height() / 3.0), Pos2::new(rect.left() + rect.width() * 0.4, rect.bottom()))
+            } else {
+                Rect::from_min_max(Pos2::new(rect.left(), rect.top() + rect.height() * 0.6), rect.max)
+            })
+        } else { None };
+        let (touch_taps, concurrent_tool_taps): (Vec<(f32, f32)>, Vec<(f32, f32)>) = match self.play.as_mut() {
             Some(s) if s.game.touches.len() > s.game.touches_fed || s.game.gestures.count() > 0 => {
                 let now = std::time::Instant::now();
                 let mut taps = Vec::new();
+                let mut tool_taps = Vec::new();
                 let touches = std::mem::take(&mut s.game.touches);
                 // (only the fingers since the last frame: the tick drains
                 // them, play.rs / play_worker.rs, and resets `touches_fed`)
                 for t in &touches[s.game.touches_fed.min(touches.len())..] {
+                    if (s.game.equipped.is_some() || s.game.client_tool.is_some())
+                        && s.game.gestures.concurrent_tool_tap(t, now, |(x, y)| {
+                            stick.is_some_and(|r| r.contains(Pos2::new(rect.min.x + x, rect.min.y + y + inset)))
+                        }) {
+                        tool_taps.push((t.x, t.y));
+                    }
                     for g in s.game.gestures.feed(t, now) {
                         if let crate::touch_gestures::Gesture::TapInWorld { pos, processed_by_ui: false } = &g {
                             taps.push(*pos);
@@ -2639,11 +2656,25 @@ impl Game {
                 }
                 s.game.touches_fed = touches.len();
                 s.game.touches = touches;
-                taps
+                (taps, tool_taps)
             }
-            _ => Vec::new(),
+            _ => (Vec::new(), Vec::new()),
         };
-        let inset = self.gui.input_inset.unwrap_or(mech::GUI_TOP_INSET);
+        // A second finger tapping while the stick moves is an independent Tool
+        // activation. It isn't a grouped UIS tap or a ClickDetector click.
+        for (x, y) in concurrent_tool_taps {
+            let p = Pos2::new(rect.min.x + x, rect.min.y + y + inset);
+            if rect.contains(p) && !core_menu {
+                let ray = self.cam.ray(rect, p);
+                let aim = Pointer {
+                    origin: ray.origin, dir: ray.dir, hit: None, click: None,
+                    xy: [p.x - rect.min.x, p.y - rect.min.y], view: [rect.width(), rect.height()], side,
+                };
+                pointer = Some(if threaded { aim } else { self.resolve_play_pointer(aim) });
+                buttons.push((1, true));
+                buttons.push((1, false));
+            }
+        }
         for (x, y) in touch_taps {
             let p = Pos2::new(rect.min.x + x, rect.min.y + y + inset);
             if !rect.contains(p) {

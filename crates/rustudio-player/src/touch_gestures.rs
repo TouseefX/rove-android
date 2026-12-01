@@ -191,6 +191,20 @@ impl Gestures {
         self.pan.base = self.centre();
     }
 
+    /// A separate world tap while an older, moving thumbstick finger is held.
+    /// This is for Tool input only; it must not change the grouped UIS gesture
+    /// recognizer or turn a two-finger camera gesture into a general TouchTap.
+    /// Call before `feed`, which removes the ending finger.
+    pub fn concurrent_tool_tap(&self, ev: &TouchOut, now: Instant, in_stick: impl Fn((f32, f32)) -> bool) -> bool {
+        if ev.state != TouchState::End { return false; }
+        let Some(finger) = self.fingers.iter().find(|f| f.id == ev.id) else { return false };
+        if finger.sunk || finger.moved || in_stick(finger.start)
+            || now.saturating_duration_since(finger.since) > Duration::from_millis(mech::TOUCH_TAP_MS)
+            || dist((ev.x, ev.y), finger.start) > mech::TOUCH_TAP_SLOP_PX { return false; }
+        self.fingers.iter().any(|other| other.id != finger.id && other.since <= finger.since
+            && other.moved && in_stick(other.start))
+    }
+
     /// One finger event, in order. `now` is when it happened.
     pub fn feed(&mut self, ev: &TouchOut, now: Instant) -> Vec<Gesture> {
         let mut out = Vec::new();
@@ -414,6 +428,28 @@ mod tests {
 
     fn ev(id: u64, state: TouchState, x: f32, y: f32, sunk: bool) -> TouchOut {
         TouchOut { id, state, x, y, dx: 0.0, dy: 0.0, sunk, began_on: Vec::new() }
+    }
+
+    #[test]
+    fn concurrent_tool_tap_requires_a_moving_stick_and_unprocessed_stationary_tap() {
+        let mut g = Gestures::default();
+        let t0 = Instant::now();
+        let stick = |(x, y): (f32, f32)| x < 100.0 && y > 100.0;
+        g.feed(&ev(1, TouchState::Begin, 40.0, 200.0, false), t0);
+        g.feed(&ev(1, TouchState::Change, 80.0, 200.0, false), t0 + Duration::from_millis(10));
+        g.feed(&ev(2, TouchState::Begin, 300.0, 150.0, false), t0 + Duration::from_millis(20));
+        let end = ev(2, TouchState::End, 302.0, 150.0, false);
+        assert!(g.concurrent_tool_tap(&end, t0 + Duration::from_millis(70), stick));
+        let events = g.feed(&end, t0 + Duration::from_millis(70));
+        assert!(!events.iter().any(|e| matches!(e, Gesture::TapInWorld { .. })), "grouped UIS gestures are unchanged");
+        assert!(!g.concurrent_tool_tap(&end, t0 + Duration::from_millis(70), stick), "a lift is never delivered twice");
+        g.feed(&ev(3, TouchState::Begin, 300.0, 150.0, true), t0 + Duration::from_millis(80));
+        assert!(!g.concurrent_tool_tap(&ev(3, TouchState::End, 300.0, 150.0, true), t0 + Duration::from_millis(90), stick), "GUI touches cannot activate tools");
+        g.feed(&ev(3, TouchState::Cancel, 300.0, 150.0, true), t0 + Duration::from_millis(90));
+        g.feed(&ev(4, TouchState::Begin, 300.0, 150.0, false), t0 + Duration::from_millis(100));
+        g.feed(&ev(4, TouchState::Change, 340.0, 150.0, false), t0 + Duration::from_millis(110));
+        assert!(!g.concurrent_tool_tap(&ev(4, TouchState::End, 340.0, 150.0, false), t0 + Duration::from_millis(120), stick), "camera drags do not tap");
+        assert!(!g.concurrent_tool_tap(&ev(4, TouchState::Cancel, 300.0, 150.0, false), t0 + Duration::from_millis(120), stick));
     }
 
     #[test]
