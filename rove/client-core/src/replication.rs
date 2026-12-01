@@ -776,9 +776,31 @@ impl ReplicationDecoder {
             Ok(())
             })();
             if let Err(error) = item_result {
+                // The preceding property may have ended at the wrong byte,
+                // making an apparent ping just data. Report schema identity,
+                // not the instance key, property value, or packet contents.
+                let previous_property = if previous_item.is_some_and(|(op, _)| op == 3) {
+                    decoder.property_changes.last()
+                        .and_then(|change| change.get("property_index"))
+                        .and_then(Value::as_u64)
+                        .and_then(|index| usize::try_from(index).ok())
+                        .and_then(|index| {
+                            if index == self.schema.parent_property_id {
+                                Some(format!("{index} Parent"))
+                            } else {
+                                self.schema.properties.get(index).map(|property| {
+                                    let class = self.schema.classes.get(property.class)
+                                        .map(|c| c.name.chars().take(80).collect::<String>())
+                                        .unwrap_or_default();
+                                    let name = property.name.chars().take(80).collect::<String>();
+                                    format!("{index} type {} {class:?}.{name:?}", property.type_id)
+                                })
+                            }
+                        })
+                } else { None };
                 return Err(WireError::new(format!(
-                    "{error}; item {items}, opcode {opcode}, start {op_pos}, cursor {}, packet bytes {}, previous {:?}",
-                    r.position(), payload.len(), previous_item
+                    "{error}; item {items}, opcode {opcode}, start {op_pos}, cursor {}, packet bytes {}, previous {:?}, previous property {:?}",
+                    r.position(), payload.len(), previous_item, previous_property
                 )));
             }
             previous_item = Some((opcode, op_pos));
@@ -1909,7 +1931,7 @@ impl PacketParser<'_> {
         let trailer_words = [r.u32()?, r.u32()?];
         let unreliable = r.u8()?;
         if unreliable > 1 {
-            return Err(WireError::new("Invalid ping channel flag"));
+            return Err(WireError::new(format!("Invalid ping channel flag (flags 0x{flags:02x})")));
         }
         let extra_word = if flags & 4 != 0 { Some(r.u32()?) } else { None };
         let extra_float = if flags & 0x10 != 0 {
@@ -3514,6 +3536,36 @@ mod tests {
         assert_eq!(actions.len(), 2);
         assert_eq!(actions[0]["fields"]["RayValue"], json!({"$ray":[{"$vector3":[1.0,2.0,3.0]},{"$vector3":[0.0,-1.0,0.5]}]}));
         assert_eq!(actions[1]["kind"], "remove");
+    }
+
+    #[test]
+    fn failed_ping_reports_preceding_property_schema_without_values() {
+        let decoder = ReplicationDecoder::new(schema(true));
+        let mut bytes = vec![131, 3, 1];
+        bytes.extend(7u32.to_le_bytes());
+        bytes.extend(0u16.to_le_bytes());
+        bytes.push(0);
+        bytes.extend(0.25f32.to_le_bytes());
+        bytes.extend([5, 0]); // apparent ping, no optional fields
+        bytes.extend([0u8; 20]); // timestamp, first word, two trailer words
+        bytes.push(9); // invalid channel byte
+        bytes.push(0);
+        let error = decoder.packet(&bytes).unwrap_err().to_string();
+        assert!(error.contains("Invalid ping channel flag (flags 0x00)"), "{error}");
+        assert!(error.contains("previous property Some(\"0 type"), "{error}");
+        assert!(error.contains("Transparency"), "{error}");
+        assert!(!error.contains("0.25"), "do not disclose property values: {error}");
+
+        let mut parent = vec![131, 3, 1];
+        parent.extend(7u32.to_le_bytes());
+        parent.extend(1u16.to_le_bytes()); // special parent property index
+        parent.extend([0, 1]); // reset flag, non-null parent scope
+        parent.extend(8u32.to_le_bytes());
+        parent.extend([5, 0]);
+        parent.extend([0u8; 20]);
+        parent.extend([9, 0]);
+        let error = decoder.packet(&parent).unwrap_err().to_string();
+        assert!(error.contains("previous property Some(\"1 Parent\")"), "{error}");
     }
 
     #[test]

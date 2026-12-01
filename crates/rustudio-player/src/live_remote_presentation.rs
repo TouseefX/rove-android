@@ -129,6 +129,26 @@ mod tests {
     }
 
     #[test]
+    fn remote_motion_continues_toward_repeatedly_retargeted_positions() {
+        let mut m = Motion::new(Ref::none(), Vec3::ZERO);
+        // A NavPort-style stream moves its target every frame, rather than
+        // waiting for each interpolation to finish before issuing the next.
+        for i in 1..=120 {
+            let before = m.pos.x;
+            let target = Vec3::new(i as f32 * 0.05, 0.0, 0.0);
+            let now = m.step(target, 1.0 / 60.0);
+            assert!(now.x > before && now.x <= target.x, "frame {i}: {now:?}");
+        }
+        let final_target = Vec3::new(6.0, 0.0, 0.0);
+        for _ in 0..120 { m.step(final_target, 1.0 / 60.0); }
+        assert!(m.pos.abs_diff_eq(final_target, 0.001));
+        // A later target change must not be lost after convergence.
+        let next = Vec3::new(7.0, 0.0, 0.0);
+        let first = m.step(next, 1.0 / 60.0);
+        assert!(first.x > final_target.x && first.x < next.x);
+    }
+
+    #[test]
     fn remote_offsets_preserve_document_facing_and_never_move_owned_characters() {
         use rbx_dom_weak::{ustr, InstanceBuilder};
         use glam::Mat3;
