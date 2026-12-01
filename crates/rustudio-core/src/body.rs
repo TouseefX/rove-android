@@ -112,8 +112,10 @@ pub fn joint_frames(doc: &Document, r: Ref) -> Option<(Ref, Ref, Xform, Xform)> 
 
 /// Resolve joint frames when the joint instance is already available.
 pub fn joint_frames_for(doc: &Document, i: &rbx_dom_weak::Instance) -> Option<(Ref, Ref, Xform, Xform)> {
-    let refp = |k: rbx_dom_weak::Ustr| match i.properties.get(&k) {
-        Some(Variant::Ref(x)) if x.is_some() && doc.dom.get_by_ref(*x).is_some() => Some(*x),
+    // Endpoint aliases (notably WeldConstraint.Part0Internal/Part1Internal)
+    // must resolve the same way here as they do in `joint_parts`.
+    let refp = |k: rbx_dom_weak::Ustr| match doc.prop_key(i.referent(), k) {
+        Some(Variant::Ref(x)) if x.is_some() && doc.dom.get_by_ref(x).is_some() => Some(x),
         _ => None,
     };
     let cf_of = |x: &rbx_dom_weak::Instance, k: rbx_dom_weak::Ustr| match x.properties.get(&k) {
@@ -190,5 +192,26 @@ impl State {
             State::Ragdoll => "Ragdoll",
             State::Physics => "Physics",
         }
+    }
+}
+
+#[cfg(test)]
+mod joint_endpoint_tests {
+    use super::*;
+    use rbx_dom_weak::{ustr, InstanceBuilder};
+
+    #[test]
+    fn joint_frames_resolve_weld_constraint_internal_endpoints() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let a = doc.dom.insert(ws, InstanceBuilder::new("Part"));
+        let b = doc.dom.insert(ws, InstanceBuilder::new("Part"));
+        let weld = doc.dom.insert(ws, InstanceBuilder::new("WeldConstraint"));
+        let joint = doc.dom.get_by_ref_mut(weld).unwrap();
+        joint.properties.insert(ustr("Part0Internal"), Variant::Ref(a));
+        joint.properties.insert(ustr("Part1Internal"), Variant::Ref(b));
+        assert_eq!(joint_parts(&doc, weld), Some((a, b)));
+        let frames = joint_frames(&doc, weld).expect("aliased endpoints resolve");
+        assert_eq!((frames.0, frames.1), (a, b));
     }
 }

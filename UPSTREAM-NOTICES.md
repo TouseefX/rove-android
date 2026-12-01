@@ -25,9 +25,8 @@ rustudio commit [`9bd8b85b`](https://github.com/rustudio-org/rustudio/commit/9bd
 
 ## GUI input lookup
 
-The native `Players.LocalPlayer` fast path in `domains/gui_input.rs` and
-`gui_input.luau` is adapted from rustudio commit
+The `Players.LocalPlayer` fast path from rustudio commit
 [`4f83b1f4`](https://github.com/rustudio-org/rustudio/commit/4f83b1f4)
-(rustudio contributors; GPL-3.0-only). This branch preserves its existing
-same-named-child fallback; the upstream native pruning change has not been
-ported because this branch also tracks prompt counts.
+was evaluated and reverted here: it skipped lazy service creation. The upstream
+native pruning change has not been ported because this branch also tracks
+prompt counts.

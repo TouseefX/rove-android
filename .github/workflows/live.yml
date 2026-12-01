@@ -91,6 +91,8 @@ jobs:
           cargo test -p rustudio-player --lib --locked live_repeated_move_to_replaces_target_and_fires_on_client -- --nocapture 2>&1 | tee /tmp/live-move-to.log
           cargo test -p rustudio-player --lib --locked live_remote_presentation::tests -- --nocapture 2>&1 | tee /tmp/live-remote-presentation.log
           cargo test -p rustudio-player --lib --locked live_physics_presentation::tests -- --nocapture 2>&1 | tee /tmp/live-physics-presentation.log
+          cargo test -p rustudio-core --lib --locked joint_frames_resolve_weld_constraint_internal_endpoints -- --nocapture 2>&1 | tee /tmp/live-joint-alias.log
+          cargo test -p rove-client-core --lib --locked ambiguous_player_gui_mapping_probe_never_commits_alternative -- --nocapture 2>&1 | tee /tmp/live-mapping-probe.log
           cargo test -p rustudio-engine --lib --locked upstream_combined_update_tests -- --nocapture 2>&1 | tee /tmp/live-combined-upstream.log
           cargo test -p rustudio-engine --lib --locked text_size_constraint_min_over_max_reads -- --nocapture 2>&1 | tee /tmp/live-text-constraint.log
           cargo test -p rustudio-engine --lib --locked absolute_size_under_zero_uiscale -- --nocapture 2>&1 | tee /tmp/live-zero-scale.log
@@ -101,7 +103,7 @@ jobs:
       - name: Report regression failure details
         if: failure()
         run: |
-          for log in /tmp/live-animator-retry.log /tmp/live-internal-weld.log /tmp/live-combined-bridge.log /tmp/live-renamed-workspace.log /tmp/live-zero-scale.log /tmp/live-text-constraint.log /tmp/live-combined-upstream.log /tmp/live-physics-presentation.log /tmp/live-remote-presentation.log /tmp/live-move-to.log /tmp/live-contact-validation.log /tmp/live-contact-queue.log /tmp/live-contact-filter.log /tmp/live-menu-reset.log /tmp/live-character-rig.log; do
+          for log in /tmp/live-animator-retry.log /tmp/live-internal-weld.log /tmp/live-mapping-probe.log /tmp/live-joint-alias.log /tmp/live-combined-bridge.log /tmp/live-renamed-workspace.log /tmp/live-zero-scale.log /tmp/live-text-constraint.log /tmp/live-combined-upstream.log /tmp/live-physics-presentation.log /tmp/live-remote-presentation.log /tmp/live-move-to.log /tmp/live-contact-validation.log /tmp/live-contact-queue.log /tmp/live-contact-filter.log /tmp/live-menu-reset.log /tmp/live-character-rig.log; do
             if [ -f "$log" ]; then
               python3 tools/ci/linker_diagnostic.py "$log"
               python3 tools/ci/annotate.py "$log"

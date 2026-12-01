@@ -1,6 +1,7 @@
-//! Render-only smoothing for replicated character positions. This does not
-//! drive Humanoids, run NPC navigation, write the DataModel or send physics.
-//! Facing and the pose of each part remain the received/animated ones.
+//! Render-only smoothing for replicated characters. This does not drive
+//! Humanoids, run NPC navigation, write the DataModel or send physics.
+//! Buffered root rotation is applied to the entire rig as one rigid transform;
+//! the fallback tween remains position-only.
 use std::collections::{HashMap, HashSet};
 use glam::Vec3;
 use rbx_dom_weak::types::{Ref, Variant};
@@ -129,6 +130,22 @@ impl RemotePresentation {
 mod tests {
     use super::*;
     #[test]
+    fn buffered_turn_moves_the_whole_rig_without_changing_its_relative_pose() {
+        use glam::Mat3;
+        use rustudio_core::math::Xform;
+        let root = Xform { pos: Vec3::new(2.0, 0.0, 0.0), rot: Mat3::IDENTITY };
+        let part = Xform { pos: Vec3::new(3.0, 0.0, 0.0), rot: Mat3::from_rotation_x(0.3) };
+        let desired = Xform { pos: Vec3::new(4.0, 0.0, 1.0), rot: Mat3::from_rotation_y(std::f32::consts::FRAC_PI_2) };
+        let shown_root = rigid_presentation(root, root, desired);
+        let shown_part = rigid_presentation(part, root, desired);
+        assert!(shown_root.pos.abs_diff_eq(desired.pos, 1e-5));
+        assert!(shown_root.rot.abs_diff_eq(desired.rot, 1e-5));
+        assert!((shown_part.pos - desired.pos).abs_diff_eq(desired.rot * (part.pos - root.pos), 1e-5));
+        assert!((desired.rot.transpose() * shown_part.rot).abs_diff_eq(part.rot, 1e-5));
+        assert_eq!(rigid_presentation(part, root, root), part);
+    }
+
+    #[test]
     fn remote_response_is_bounded_converges_and_snaps_teleports() {
         let mut m = Motion::new(Ref::none(), Vec3::ZERO);
         let target = Vec3::new(2.0, 0.0, 0.0);
@@ -199,6 +216,20 @@ mod tests {
     }
 }
 
+/// Move a part from the current root pose to the displayed buffered root pose,
+/// retaining its animated pose relative to that root. Render transforms only.
+fn rigid_presentation(
+    part: rustudio_core::math::Xform,
+    root: rustudio_core::math::Xform,
+    desired: rustudio_core::math::Xform,
+) -> rustudio_core::math::Xform {
+    let turn = desired.rot * root.rot.transpose();
+    rustudio_core::math::Xform {
+        pos: desired.pos + turn * (part.pos - root.pos),
+        rot: turn * part.rot,
+    }
+}
+
 impl crate::game::Game {
     /// Undo last frame's render-only offsets before synchronizing scene draws.
     pub fn restore_remote_presentation(&mut self) {
@@ -229,15 +260,15 @@ impl crate::game::Game {
         for (r, model, desired) in physics {
             if let Some(model) = model {
                 let Some(root) = self.scene.get(r) else { continue };
-                let delta = desired.pos - root.xf.pos;
+                let root_xf = root.xf;
                 for part in self.doc.dom.descendants_of(model) {
                     let part_ref = part.referent();
                     if !rustudio_core::doc::is_a(part.class.as_str(), "BasePart")
                         || matches!(self.doc.prop(part_ref, "Anchored"), Some(Variant::Bool(true))) { continue; }
                     buffered_rig_parts.insert(part_ref);
-                    if delta.length_squared() < 1e-8 { continue; }
                     let (Some(sp), Some(old)) = (self.scene.get(part_ref), self.draw_cache.xf.get(&part_ref).copied()) else { continue };
-                    let pose = rustudio_core::math::Xform { pos: sp.xf.pos + delta, rot: sp.xf.rot };
+                    let pose = rigid_presentation(sp.xf, root_xf, desired);
+                    if pose == sp.xf { continue; }
                     if renderer.move_item(part_ref, old, pose) {
                         self.draw_cache.xf.insert(part_ref, pose);
                         self.remote_presentation.offset_parts.push(part_ref);

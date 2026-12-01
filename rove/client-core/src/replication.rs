@@ -536,6 +536,27 @@ impl ReplicationDecoder {
         payload: &[u8],
         compact_direct_properties: bool,
     ) -> Result<CompactPacketTransaction, WireError> {
+        match self.packet_inner_mode(payload, compact_direct_properties, false) {
+            Err(error) if error.to_string().contains("previous property")
+                && error.to_string().contains("PlayerGui")
+                && error.to_string().contains("InputBindingMappingsRaw") => {
+                // Diagnostic only: raw BinaryString can also begin with a valid
+                // content-prefix marker. Probe the *whole* packet with the raw
+                // interpretation after the normal parse failed. Do not commit or
+                // substitute the result; a structural parse is not wire proof.
+                let alternative = self.packet_inner_mode(payload, compact_direct_properties, true).is_ok();
+                Err(WireError::new(format!("{error}; raw input mapping alternate structurally parses={alternative} (not committed)")))
+            }
+            result => result,
+        }
+    }
+
+    fn packet_inner_mode(
+        &self,
+        payload: &[u8],
+        compact_direct_properties: bool,
+        probe_raw_input_mapping: bool,
+    ) -> Result<CompactPacketTransaction, WireError> {
         if payload.len() > MAX_PACKET {
             return Err(WireError::new("Replication packet exceeds limit"));
         }
@@ -562,6 +583,7 @@ impl ReplicationDecoder {
             adaptive_pv: self.adaptive_pv,
             shared_bytes: 0,
             compact_direct_properties,
+            probe_raw_input_mapping,
             compact_property_keys: Vec::new(),
             created_properties: Vec::new(),
             has_deferred_shared_markers: false,
@@ -935,6 +957,7 @@ struct PacketParser<'a> {
     adaptive_pv: bool,
     shared_bytes: usize,
     compact_direct_properties: bool,
+    probe_raw_input_mapping: bool,
     compact_property_keys: Vec<CompactPropertyKey>,
     created_properties: Vec<CompactCreatedProperties>,
     has_deferred_shared_markers: bool,
@@ -1743,12 +1766,19 @@ impl PacketParser<'_> {
                 .get(property_index)
                 .ok_or_else(|| WireError::new("Invalid property change index"))?;
             let value_pos = r.position();
-            let parsed = self.direct_property_value(
-                r,
-                property.type_id,
-                true,
-                !matches!(property.name.as_str(), "Name" | "Parent"),
-            );
+            let binary_mapping = property.type_id == 8
+                && property.name == "InputBindingMappingsRaw"
+                && self.schema.classes.get(property.class).is_some_and(|c| c.name == "PlayerGui");
+            let parsed = if self.probe_raw_input_mapping && binary_mapping {
+                read_content_id_value(r, self.schema, false).map(|value| (value, None))
+            } else {
+                self.direct_property_value(
+                    r,
+                    property.type_id,
+                    true,
+                    !matches!(property.name.as_str(), "Name" | "Parent"),
+                )
+            };
             let (value, compact_key) = match parsed {
                 Ok(value) => value,
                 Err(error) => {
@@ -1760,14 +1790,12 @@ impl PacketParser<'_> {
                     // the normal atomic world validation before anything commits.
                     // This fallback remains provisional until a live capture
                     // confirms the encoding; no bytes or contents are logged.
-                    let binary_mapping = property.type_id == 8
-                        && property.name == "InputBindingMappingsRaw"
-                        && self.schema.classes.get(property.class).is_some_and(|c| c.name == "PlayerGui")
+                    let raw_fallback = !self.probe_raw_input_mapping && binary_mapping
                         && error.to_string() == "Invalid content prefix index";
-                    if binary_mapping {
+                    if raw_fallback {
                         r.set_position(value_pos);
                     }
-                    let raw = binary_mapping.then(|| read_content_id_value(r, self.schema, false)).transpose();
+                    let raw = raw_fallback.then(|| read_content_id_value(r, self.schema, false)).transpose();
                     match raw {
                         Ok(Some(value)) => {
                             self.metadata.push(json!({"kind":"input_mapping_raw_fallback"}));
@@ -3307,6 +3335,7 @@ mod tests {
             adaptive_pv: false,
             shared_bytes: 0,
             compact_direct_properties: false,
+            probe_raw_input_mapping: false,
             compact_property_keys: Vec::new(),
             created_properties: Vec::new(),
             has_deferred_shared_markers: false,
@@ -3465,6 +3494,31 @@ mod tests {
         assert!(normal.metadata.is_empty());
         s.classes[0].name = "Part".into();
         assert!(ReplicationDecoder::new(s).packet(&packet).is_err());
+    }
+
+    #[test]
+    fn ambiguous_player_gui_mapping_probe_never_commits_alternative() {
+        let mut s = schema(true);
+        s.classes[0].name = "PlayerGui".into();
+        s.properties[0].name = "InputBindingMappingsRaw".into();
+        s.properties[0].type_id = 8;
+        s.strings = vec![String::new(), String::new(), String::new()];
+        let decoder = ReplicationDecoder::new(s);
+        let mut packet = vec![131, 3];
+        append_instance_key(7, &mut packet);
+        packet.extend_from_slice(&0u16.to_le_bytes());
+        packet.push(0);
+        // Raw length 4 is also a legal content-prefix marker (index 2).
+        // The compressed interpretation consumes only part of the raw bytes.
+        packet.extend_from_slice(&[4, 1, b'a', b'b', b'c']);
+        packet.push(19);
+        append_instance_key(8, &mut packet);
+        append_instance_key(9, &mut packet);
+        packet.push(0);
+        let error = decoder.packet(&packet).err().unwrap().to_string();
+        assert!(error.contains("raw input mapping alternate structurally parses=true (not committed)"), "{error}");
+        assert!(decoder.packet_compact(&packet).is_err());
+        assert_eq!(decoder.sequence(), 0);
     }
 
     fn append_shared_entry(raw: &[u8], out: &mut Vec<u8>) -> [u8; 16] {

@@ -846,20 +846,6 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "class_signals",
         lua.create_function(|lua, classes: Vec<String>| crate::runtime::class_signals(lua, classes))?,
     )?;
-    // The Players service is selected by class, not its mutable name. Return
-    // only a player that is still in the active DataModel.
-    g.set("local_player", lua.create_function(|lua, ()| {
-        let player = {
-            let w = world(lua)?;
-            let d = w.d();
-            d.find_child(d.dom.root_ref(), "Players").and_then(|players| match d.prop(players, "LocalPlayer") {
-                Some(Variant::Ref(r)) if d.exists(r) => Some(r),
-                // Preserve the runtime's nil-property child lookup semantics.
-                _ => ToolWatch::named_child(d, Some(players), "LocalPlayer"),
-            })
-        };
-        match player { Some(r) => inst_value(lua, r), None => Ok(Value::Nil) }
-    })?)?;
     g.set(
         "is_client",
         // (the edit DataModel's plugins see the edit viewport as a client

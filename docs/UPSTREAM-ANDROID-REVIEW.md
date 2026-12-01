@@ -14,9 +14,10 @@ See `UPSTREAM-NOTICES.md` for attribution and licensing.
   validation. Owner-side update extraction exists but is **not connected to
   an outbound Rove event writer**; it does not replicate locally played tracks.
 - GUI constraint panic fixes (`6c17a819`, `bede743c`), renamed Workspace
-  service access (`9bd8b85b`), and part of the GUI-step optimization
-  (`4f83b1f4`, native LocalPlayer lookup). The rest of that optimization was
-  not copied because this branch maintains additional prompt bookkeeping.
+  service access (`9bd8b85b`). The native LocalPlayer lookup from GUI-step
+  optimization `4f83b1f4` was reverted after a test found that it skipped lazy
+  service creation; the pruning change was not copied because this branch
+  maintains additional prompt bookkeeping.
 - Published client flag support exists in `rustudio-core/src/client_flags.rs`;
   it is not an entirely missing API. The branch also has animation slots,
   ColorSequence and joint/ownership support, with different implementations.

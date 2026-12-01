@@ -42,8 +42,10 @@ end
 local function argerr(n, fn, want, got)
     error(string.format("invalid argument #%d to '%s' (%s expected, got %s)", n, fn, want, typeof(got)), 0)
 end
--- The native lookup avoids a service lookup and protected Lua call each frame.
-local local_player = G.local_player
+local function local_player()
+    local ok, p = pcall(function() return svc("Players").LocalPlayer end)
+    return ok and p or nil
+end
 local KEY_NONE
 for _, k in Enum.KeyCode:GetEnumItems() do
     if k.Value == 0 then KEY_NONE = k break end
