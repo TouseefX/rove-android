@@ -1,6 +1,16 @@
 name: Performance regression checks
 
 on:
+  push:
+    branches: ["**"]
+    paths:
+      - "crates/rustudio-core/src/asset_work.rs"
+      - "crates/rustudio-core/src/texture.rs"
+      - "crates/rustudio-engine/src/domains/anim.rs"
+      - "crates/rustudio-engine/src/domains/players_chat*"
+      - "crates/rustudio-engine/src/library.luau"
+      - "tools/probes/*live*"
+      - ".github/workflows/performance-regression.yml"
   workflow_dispatch:
 
 permissions:
