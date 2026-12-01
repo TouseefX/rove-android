@@ -740,6 +740,21 @@ impl Editor {
         // received. Drain the reliable startup buffer before any newer packet.
         self.join_win.live_remote_pending.flush(&mut self.game);
         let rpc_unavailable = !self.join_win.running() || live.dropped() != 0;
+        let reset = self.game.play.as_mut().and_then(|s| s.game.live_reset_character.take());
+        if let Some(character) = reset {
+            let queued = if rpc_unavailable {
+                Err("live session unavailable")
+            } else {
+                self.join_win.live_local.as_ref()
+                    .and_then(|local| local.id_of(character))
+                    .ok_or("character is not replicated")
+                    .and_then(|id| live.queue_character_reset(id.to_owned()))
+            };
+            match queued {
+                Ok(()) => log::info!("Live: confirmed menu reset queued for server"),
+                Err(reason) => log::warn!("Live: confirmed menu reset not queued: {reason}"),
+            }
+        }
         if !rpc_unavailable {
             if let Some(local) = self.join_win.live_local.as_ref() {
                 crate::live_remote::flush_outgoing_events(&mut self.game, local, &live);
@@ -1107,7 +1122,9 @@ impl Editor {
                     if i.class == "Humanoid" { humanoids += 1; }
                     if rustudio_core::body::is_rigid_joint(&i.class) || i.class == "AnimationConstraint" {
                         joints += 1;
-                        if rustudio_core::body::joint_parts(doc, i.referent()).is_some() { endpoints += 1; }
+                        // AnimationConstraints use attachments rather than
+                        // Part0/Part1; count their resolved endpoints too.
+                        if rustudio_core::body::joint_frames(doc, i.referent()).is_some() { endpoints += 1; }
                     }
                 }
                 let in_workspace = doc.workspace().is_some_and(|ws| doc.is_ancestor(ws, model));
@@ -1346,6 +1363,10 @@ impl Editor {
             rustudio_engine::anim_replicate::live_animation_counts(&rt.lua)
         }) {
             self.info(format!("join animation: pending_slots={pending} mirrored_slots={slots} active_tracks={active} decoded_tracks={ready}"));
+        }
+        if let Some(s) = self.game.play.as_ref() {
+            let (tracks, pending, unavailable, fetch_attempts, starts) = s.game.sound_diagnostics();
+            self.info(format!("join sound: tracks={tracks} pending={pending} unavailable_ids={unavailable} fetch_attempts={fetch_attempts} playback_starts={starts}"));
         }
     }
 

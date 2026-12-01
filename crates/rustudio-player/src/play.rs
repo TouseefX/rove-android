@@ -5839,14 +5839,23 @@ impl Game {
             }
         }
         self.server_front();
-        if let Some(h) = self.play.as_mut().and_then(|s| {
+        if let Some((h, model)) = self.play.as_mut().and_then(|s| {
             std::mem::take(&mut s.game.reset_request)
-                .then(|| s.character.as_ref().map(|c| c.humanoid))
+                .then(|| s.character.as_ref().map(|c| (c.humanoid, c.model)))
                 .flatten()
         }) {
-            self.with_side(Side::Server, |rt, _, _| {
-                rt.set(h, "Health", Value::Number(0.0));
-            });
+            if mode == RunMode::Client {
+                // There is no local server VM in a live join. Hand the exact
+                // confirmed character to the session bridge; never fabricate a
+                // death or spawn, and refuse a stale character at send time.
+                if let Some(s) = self.play.as_mut() {
+                    s.game.live_reset_character = Some(model);
+                }
+            } else {
+                self.with_side(Side::Server, |rt, _, _| {
+                    rt.set(h, "Health", Value::Number(0.0));
+                });
+            }
         }
         // The menu's Settings: UserGameSettings changes on the client.
         let menu_lua = self
@@ -8993,6 +9002,32 @@ mod character_set_tests {
         assert!(game.play.as_ref().unwrap().character.as_ref().unwrap().rig.root.is_none());
         assert!(!game.play.as_ref().unwrap().physics.has_humanoid(model));
         assert_eq!(game.play.as_ref().unwrap().character.as_ref().unwrap().humanoid, hum);
+    }
+
+    #[test]
+    fn live_confirmed_menu_reset_is_handed_off_without_local_death() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let ws = game.doc.workspace().unwrap();
+        let players = game.doc.find_child(game.doc.dom.root_ref(), "Players").unwrap();
+        let player = game.doc.dom.insert(players, InstanceBuilder::new("Player"));
+        let model = game.doc.dom.insert(ws, InstanceBuilder::new("Model"));
+        let hum = game.doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        game.doc.dom.insert(model, InstanceBuilder::new("Part").with_name("HumanoidRootPart")
+            .with_property("CFrame", Xform { pos: Vec3::new(0.0, 5.0, 0.0), rot: Mat3::IDENTITY }.to_cframe()));
+        game.doc.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        game.doc.set_prop_live(player, ustr("Character"), Variant::Ref(model));
+        game.play.as_mut().unwrap().player = player;
+        game.bind_live_character();
+        game.play.as_mut().unwrap().game.reset_request = true;
+        tick(&mut game, 1);
+        let play = game.play.as_mut().unwrap();
+        assert_eq!(play.game.live_reset_character.take(), Some(model));
+        assert!(!play.character.as_ref().unwrap().dead);
+        assert!(!play.game.reset_request);
+        tick(&mut game, 1);
+        assert!(game.play.as_ref().unwrap().game.live_reset_character.is_none(), "no automatic repeat");
+        assert_ne!(game.doc.prop(hum, "Health"), Some(Variant::Float32(0.0)));
     }
 
     #[test]

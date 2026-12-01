@@ -361,6 +361,8 @@ pub struct Session {
     pub rows_applied: u64,
     /// Remote replication events seen; the live RPC runtime bridge is not yet wired.
     pub remote_events_seen: u64,
+    /// Only the count of a known animation event, never its arguments or ID.
+    animation_events_seen: u64,
     /// Correlation is bound to this allocation, received Player and schema.
     rpc: Option<rove_client_core::rpc::RpcSession>,
     announced_players: Option<rove_client_core::rpc::AnnouncedPlayers>,
@@ -615,6 +617,7 @@ impl Session {
             logged_in_at: None,
             rows_applied: 0,
             remote_events_seen: 0,
+            animation_events_seen: 0,
             rpc: None,
             announced_players: None,
             streamer_seen: false,
@@ -1971,6 +1974,13 @@ impl Session {
             // server-to-client RemoteFunction callbacks are still unsupported.
             for event in &row.value.events {
                 let name = event.get("name").and_then(serde_json::Value::as_str).unwrap_or("unknown");
+                if matches!(name, "OnCombinedUpdate" | "OnCombinedUpdate2") {
+                    self.animation_events_seen = self.animation_events_seen.saturating_add(1);
+                    let n = self.animation_events_seen;
+                    if n.is_power_of_two() {
+                        log::info!("session: received {n} combined-animation event(s); event playback is not yet supported");
+                    }
+                }
                 if matches!(name, "RemoteOnInvokeClient" | "OnClientEvent" | "RemoteOnInvokeSuccess" | "RemoteOnInvokeError") {
                     self.remote_events_seen = self.remote_events_seen.saturating_add(1);
                     if self.remote_events_seen <= 3 && name == "RemoteOnInvokeClient" {
@@ -3051,6 +3061,34 @@ async fn flush_remote_events(
                 };
                 if ok { sent += 1; } else { refused += 1; }
             }
+            crate::live_world::ClientRemote::ResetCharacter(character) => {
+                // Only the explicitly confirmed, still-current local character
+                // may produce a request. This wire item is experimental: a
+                // successful write is not proof the server accepted a reset.
+                let payload = (|| {
+                    if !handover.pinned_session_code() { return Err("session not authorized"); }
+                    let view = session.core.world_view().ok_or("world unavailable")?;
+                    let uid = session.account_user_id.ok_or("account unavailable")?;
+                    let mut players = session.player_ids.iter().filter(|id| {
+                        view.class_name(id) == Some("Player")
+                            && view.get_property(id, "UserId").and_then(|v| v.as_f64())
+                                .is_some_and(|v| v as u64 == uid)
+                    });
+                    let player = players.next().ok_or("local player unavailable")?;
+                    if players.next().is_some() { return Err("ambiguous local player"); }
+                    encode_menu_reset(&view, player, &character)
+                })();
+                match payload {
+                    Ok(payload) => {
+                        if send_bounded(session, sender, 4, 1, &payload).await.is_ok() {
+                            log::info!("session: menu character request written; server acceptance unconfirmed");
+                        } else {
+                            log::warn!("session: menu character request write failed");
+                        }
+                    }
+                    Err(reason) => log::warn!("session: menu character request refused: {reason}"),
+                }
+            }
             crate::live_world::ClientRemote::Call(call) => {
                 // A cancelled script must never cause a network call later.
                 if !handover.active_invokes().contains(&call.request_id) { continue; }
@@ -3405,6 +3443,21 @@ pub fn login_packets(issued: &IssuedJoinAllocation) -> Result<Vec<Vec<u8>>, &'st
     ])
 }
 
+/// An explicit reset can target only the current character of the selected
+/// local player. Never turn a stale confirmation into a request for a newer
+/// character, and never infer a player or a character from a name.
+fn encode_menu_reset(view: &rove_client_core::world::WorldView, player: &str, character: &str) -> Result<Vec<u8>, &'static str> {
+    if view.class_name(player) != Some("Player") || view.class_name(character) != Some("Model") {
+        return Err("player or character unavailable");
+    }
+    let current = view.get_property(player, "Character");
+    if current.as_ref().and_then(|v| v.get("$ref")).and_then(|v| v.as_str()) != Some(character) {
+        return Err("character changed before reset");
+    }
+    let guid = parse_instance_guid(player).map_err(|_| "invalid local player reference")?;
+    rove_client_core::replication_out::request_character(guid).map_err(|_| "character request encoding failed")
+}
+
 /// `"scope:index"` as the wire's two-number instance key.
 ///
 /// The stream names instances this way and `replication_out` wants the pair;
@@ -3461,6 +3514,25 @@ fn empty_world_view() -> rove_client_core::world::WorldView {
 mod worker_timing_tests {
     use super::WorkerTiming;
     use std::time::Duration;
+
+    #[test]
+    fn menu_reset_only_encodes_the_current_character() {
+        use super::encode_menu_reset;
+        let store = rove_client_core::world::WorldStore::from_snapshot(&serde_json::json!({
+            "version": 1, "sequence": 0, "nodes": [
+                {"id":"1:1", "class_name":"Player", "name":"Me", "parent":null,
+                    "properties":{"Character":{"$ref":"1:2"}}},
+                {"id":"1:2", "class_name":"Model", "name":"Current", "parent":null, "properties":{}},
+                {"id":"1:3", "class_name":"Model", "name":"Old", "parent":null, "properties":{}}
+            ]
+        })).unwrap();
+        let view = store.view();
+        assert_eq!(encode_menu_reset(&view, "1:1", "1:2").unwrap(),
+            rove_client_core::replication_out::request_character((1, 1)).unwrap());
+        assert!(encode_menu_reset(&view, "1:1", "1:3").is_err());
+        assert!(encode_menu_reset(&view, "1:2", "1:2").is_err());
+        assert!(encode_menu_reset(&view, "1:1", "1:99").is_err());
+    }
 
     #[test]
     fn unsampled_ingests_keep_wall_totals_without_claiming_cpu() {

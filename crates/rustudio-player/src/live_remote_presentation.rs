@@ -6,44 +6,57 @@ use glam::Vec3;
 use rbx_dom_weak::types::{Ref, Variant};
 use rustudio_core::doc::{ClassIndex, Document, Reader};
 
-// A short critically damped correction, inspired by the controllable steering
-// in LBG's MathUtils/NavPort rather than using Humanoid:MoveTo. These are
-// presentation parameters, not Roblox movement or a claim about native code.
-const RESPONSE: f32 = 22.0;
+// Render-only retargeted tween: each received position becomes a new goal,
+// starting from the position currently displayed, not the previous packet.
+// Duration follows the observed update spacing within bounded limits. These
+// are presentation parameters, not a claim about Roblox's native NavPort.
+const MIN_TWEEN: f32 = 0.05;
+const MAX_TWEEN: f32 = 0.20;
+const INITIAL_TWEEN: f32 = 0.10;
 const TELEPORT_DISTANCE: f32 = 12.0;
 const MAX_VISUAL_LAG: f32 = 3.0;
 
 #[derive(Clone, Copy)]
-struct Motion { root: Ref, pos: Vec3, velocity: Vec3 }
+struct Motion {
+    root: Ref,
+    pos: Vec3,
+    from: Vec3,
+    target: Vec3,
+    elapsed: f32,
+    duration: f32,
+    since_update: f32,
+}
 
 impl Motion {
-    fn new(root: Ref, pos: Vec3) -> Self { Self { root, pos, velocity: Vec3::ZERO } }
+    fn new(root: Ref, pos: Vec3) -> Self {
+        Self { root, pos, from: pos, target: pos, elapsed: 0.0, duration: INITIAL_TWEEN, since_update: 0.0 }
+    }
 
     fn step(&mut self, target: Vec3, dt: f32) -> Vec3 {
-        if !target.is_finite() || !self.pos.is_finite() || !self.velocity.is_finite() {
-            self.pos = if target.is_finite() { target } else { Vec3::ZERO };
-            self.velocity = Vec3::ZERO;
-            return self.pos;
-        }
-        if !dt.is_finite() || dt > 0.25 || (target - self.pos).length() > TELEPORT_DISTANCE {
-            self.pos = target;
-            self.velocity = Vec3::ZERO;
+        if !target.is_finite() { return self.pos; }
+        if !self.pos.is_finite() || !dt.is_finite() || dt > 0.25
+            || (target - self.pos).length() > TELEPORT_DISTANCE {
+            *self = Self::new(self.root, target);
             return target;
         }
         let dt = dt.clamp(0.0, 0.1);
-        let error = self.pos - target;
-        let t = (self.velocity + error * RESPONSE) * dt;
-        let decay = (-RESPONSE * dt).exp();
-        self.pos = target + (error + t) * decay;
-        self.velocity = (self.velocity - t * RESPONSE) * decay;
+        self.since_update += dt;
+        if target != self.target {
+            self.from = self.pos;
+            self.target = target;
+            self.duration = self.since_update.clamp(MIN_TWEEN, MAX_TWEEN);
+            self.since_update = 0.0;
+            self.elapsed = 0.0;
+        }
+        self.elapsed += dt;
+        self.pos = self.from.lerp(self.target, (self.elapsed / self.duration).clamp(0.0, 1.0));
         let lag = self.pos - target;
         if lag.length_squared() > MAX_VISUAL_LAG * MAX_VISUAL_LAG {
             self.pos = target + lag.normalize() * MAX_VISUAL_LAG;
-            self.velocity = Vec3::ZERO;
-        }
-        if (self.pos - target).length_squared() < 1e-6 && self.velocity.length_squared() < 1e-4 {
-            self.pos = target;
-            self.velocity = Vec3::ZERO;
+            // Continue from the bounded position, without jumping backwards
+            // on the next frame if no newer packet has arrived.
+            self.from = self.pos;
+            self.elapsed = 0.0;
         }
         self.pos
     }
@@ -146,6 +159,11 @@ mod tests {
         let next = Vec3::new(7.0, 0.0, 0.0);
         let first = m.step(next, 1.0 / 60.0);
         assert!(first.x > final_target.x && first.x < next.x);
+        // A reversal retargets from the displayed point, not the last server
+        // pose: there is no snap back to either endpoint.
+        let reversed = Vec3::new(5.0, 0.0, 0.0);
+        let after = m.step(reversed, 1.0 / 60.0);
+        assert!(after.x < first.x && after.x > reversed.x);
     }
 
     #[test]

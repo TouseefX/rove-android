@@ -49,6 +49,9 @@ pub use rove_client_core::rpc::{ServerCall, ServerEvent};
 pub(crate) enum ClientRemote {
     Event(ServerEvent),
     Call(ServerCall),
+    /// Explicit menu confirmation; checked against the current local Player's
+    /// Character on the session thread immediately before encoding.
+    ResetCharacter(String),
 }
 
 /// One batch of rove's journal actions, with the counters of the moment.
@@ -461,8 +464,14 @@ impl LiveWorld {
     /// target and arguments against the received world and schema before send.
     fn queue_remote(&self, message: ClientRemote) -> Result<(), &'static str> {
         if self.stop_requested() { return Err("session stopped"); }
-        let arguments = match &message { ClientRemote::Event(event) => &event.arguments, ClientRemote::Call(call) => &call.arguments };
-        let bytes = serde_json::to_vec(arguments).map_err(|_| "invalid remote arguments")?.len();
+        let bytes = match &message {
+            ClientRemote::Event(event) => serde_json::to_vec(&event.arguments).map_err(|_| "invalid remote arguments")?.len(),
+            ClientRemote::Call(call) => serde_json::to_vec(&call.arguments).map_err(|_| "invalid remote arguments")?.len(),
+            ClientRemote::ResetCharacter(character) => {
+                if character.len() > 32 { return Err("invalid character reference"); }
+                character.len()
+            }
+        };
         if bytes > 65_536 { return Err("remote arguments too large"); }
         let mut queue = self.inner.remote_outgoing.lock().map_err(|_| "remote queue unavailable")?;
         if queue.len() >= 256 || queue.iter().map(|(_, size)| *size).sum::<usize>() + bytes > 1_048_576 {
@@ -478,6 +487,13 @@ impl LiveWorld {
 
     pub fn queue_server_call(&self, call: ServerCall) -> Result<(), &'static str> {
         self.queue_remote(ClientRemote::Call(call))
+    }
+
+    /// Queue only on an explicit menu confirmation, not on ordinary deaths or
+    /// character streaming. This is an experimental server request, not proof
+    /// that the server will reset the character.
+    pub fn queue_character_reset(&self, character: String) -> Result<(), &'static str> {
+        self.queue_remote(ClientRemote::ResetCharacter(character))
     }
 
     pub fn set_active_invokes(&self, active: std::collections::HashSet<u64>) {
@@ -746,6 +762,22 @@ mod tests {
         assert!(matches!(&batch[63], ClientRemote::Event(e) if e.arguments == vec![serde_json::json!(63)]));
         first.request_stop();
         assert!(first.queue_remote_event(event(999)).is_err());
+    }
+
+    #[test]
+    fn confirmed_reset_is_bounded_session_local_and_ordered() {
+        let first = LiveWorld::new();
+        let other = LiveWorld::new();
+        first.queue_remote_event(ServerEvent { node: "1:4".into(), arguments: vec![], unreliable: false }).unwrap();
+        first.queue_character_reset("1:12".into()).unwrap();
+        assert!(first.queue_character_reset("x".repeat(33)).is_err());
+        assert!(other.take_client_remotes().is_empty());
+        let batch = first.take_client_remotes();
+        assert!(matches!(&batch[0], ClientRemote::Event(_)));
+        assert!(matches!(&batch[1], ClientRemote::ResetCharacter(id) if id == "1:12"));
+        assert!(first.take_client_remotes().is_empty());
+        first.request_stop();
+        assert!(first.queue_character_reset("1:12".into()).is_err());
     }
 
     #[test]

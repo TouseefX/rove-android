@@ -180,6 +180,9 @@ pub struct GameState {
     pub menu: game_menu::MenuState,
     /// The menu's Reset Character / Leave were chosen.
     pub reset_request: bool,
+    /// A confirmed live menu reset, for the join bridge. It is not a local
+    /// death or an ownership grant; the server decides whether to respawn.
+    pub live_reset_character: Option<Ref>,
     pub leave_request: bool,
     /// Keys pressed since the last tick (a same-frame tap included), and
     /// whether a focused TextBox had the keys then (gameProcessedEvent).
@@ -681,6 +684,19 @@ function ChatService:UnregisterFilterMessageFunction() end
 function ChatService:InternalApplyRobloxFilter(_, msg) return msg end
 return ChatService
 "#;
+
+impl GameState {
+    /// Counts only; no asset IDs or authorization details leave the client.
+    pub fn sound_diagnostics(&self) -> (usize, usize, usize, u64, u64) {
+        (
+            self.tracks.len(),
+            self.tracks.values().filter(|t| t.pending.is_some()).count(),
+            self.sound_unavailable.len(),
+            self.sound_fetches.values().map(|&n| u64::from(n)).sum(),
+            self.audio_starts_by_id.values().map(|&n| u64::from(n)).sum(),
+        )
+    }
+}
 
 impl Game {
     /// Adds ServerScriptService.ChatServiceRunner (with a ChatService module)
