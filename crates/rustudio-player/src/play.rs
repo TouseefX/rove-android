@@ -8871,6 +8871,8 @@ mod character_set_tests {
 
     #[test]
     fn live_observed_contacts_require_received_listener_and_parts() {
+        use super::observed_received_contacts;
+        use rustudio_core::doc::Document;
         let mut doc = Document::new_place();
         let ws = doc.workspace().unwrap();
         let character = doc.dom.insert(ws, InstanceBuilder::new("Part"));
