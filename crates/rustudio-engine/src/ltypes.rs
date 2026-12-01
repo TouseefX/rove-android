@@ -170,6 +170,8 @@ pub fn install_vector3(lua: &Lua) -> LResult<()> {
     method!("Dot", LVector3, |a, o| Ok(Value::Number(a.dot(o.0) as f64)));
     method!("Cross", LVector3, |a, o| Ok(LVector3(a.cross(o.0)).into_value()));
     method!("Lerp", (LVector3, f32), |a, (o, t)| Ok(LVector3(a.lerp(o.0, t)).into_value()));
+    // (lowercase too: Studio answers Vector3.new(1, 2, 3):lerp(Vector3.new(3, 4, 5), 0.5) with 2, 3, 4)
+    method!("lerp", (LVector3, f32), |a, (o, t)| Ok(LVector3(a.lerp(o.0, t)).into_value()));
     method!("Abs", (), |a, ()| Ok(LVector3(a.abs()).into_value()));
     method!("Floor", (), |a, ()| Ok(LVector3(a.floor()).into_value()));
     method!("Ceil", (), |a, ()| Ok(LVector3(a.ceil()).into_value()));
@@ -244,9 +246,11 @@ impl UserData for LVector2 {
 
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_method("Dot", |_, this, o: LVector2| Ok(this.0.dot(o.0) as f64));
-        m.add_method("Lerp", |_, this, (o, a): (LVector2, f32)| {
-            Ok(LVector2(this.0.lerp(o.0, a)))
-        });
+        // (lowercase too: Studio answers Vector2.new(1, 2):lerp(Vector2.new(3, 4), 0.5)
+        // with 2, 3; a game's lens flare calls it every frame)
+        for name in ["Lerp", "lerp"] {
+            m.add_method(name, |_, this, (o, a): (LVector2, f32)| Ok(LVector2(this.0.lerp(o.0, a))));
+        }
         // Roblox's Vector2 component-wise helpers (Min / Max take any
         // number of vectors).
         m.add_method("Min", |_, this, o: mlua::Variadic<LVector2>| {

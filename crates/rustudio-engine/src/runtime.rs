@@ -10149,6 +10149,18 @@ mod tests {
         assert!(out.iter().any(|(_, s)| s.starts_with("MESH 3, 4, 19.375")), "{out:?}");
     }
 
+    /// Vector2 and Vector3 take `lerp` as well as `Lerp` (Studio: 2, 3 and
+    /// 2, 3, 4 halfway from (1, 2) to (3, 4) and (1, 2, 3) to (3, 4, 5)).
+    #[test]
+    fn vectors_lerp_in_lowercase_too() {
+        let out = run(r#"
+            print("V2", tostring(Vector2.new(1, 2):lerp(Vector2.new(3, 4), 0.5)))
+            print("V3", tostring(Vector3.new(1, 2, 3):lerp(Vector3.new(3, 4, 5), 0.5)))
+        "#);
+        assert!(out.iter().any(|(_, s)| s.starts_with("V2 2, 3")), "{out:?}");
+        assert!(out.iter().any(|(_, s)| s.starts_with("V3 2, 3, 4")), "{out:?}");
+    }
+
     /// A class neither the reflection database nor the API dump lists (a
     /// place saved by a newer Studio, an internal class) is still an
     /// Instance [Roblox docs: Instance]: it has Instance's members.
