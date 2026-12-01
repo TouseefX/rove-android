@@ -8,8 +8,23 @@ local M, R = ...
 --   web(kind, a, b) -> 0, value | 1, error | 2 (pending), guid(),
 --   load_character(player), kick(player, message), pages(inst, rows, size)
 
--- Services are looked up when used (this loads before `game` exists).
-local svc = setmetatable({}, { __index = function(_, k) return game:GetService(k) end })
+-- The library loads before `game` exists. Cache ordinary services only after
+-- first use, but validate that the cached instance is still the service in
+-- this DataModel. CoreGui remains an uncached lookup because its visibility
+-- depends on the caller's security identity.
+local service_cache = {}
+local service_cache_game = nil
+local svc = setmetatable({}, { __index = function(_, k)
+	if game ~= service_cache_game then
+		table.clear(service_cache)
+		service_cache_game = game
+	end
+	local cached = service_cache[k]
+	if cached and R.chat_service_cache_valid(k, cached) then return cached end
+	local s = game:GetService(k)
+	if k ~= "CoreGui" and s ~= nil then service_cache[k] = s else service_cache[k] = nil end
+	return s
+end })
 local add_bubble -- (part, message instance or nil, text), set further down
 
 local function side() return R.side() end

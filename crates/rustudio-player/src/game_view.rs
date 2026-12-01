@@ -740,6 +740,7 @@ impl Game {
         todo.extend(drawers);
         let mut seen = std::collections::HashSet::new();
         todo.retain(|r| seen.insert(*r));
+        rustudio_core::bench::add("sd_resolve_parts", todo.len() as f64, 1);
         // These are used only while resolving draws, not by moves, removals
         // or in-place restyles. Keep the rest of the sync (stats, messages,
         // lighting and removals) intact even when there is no work in todo.

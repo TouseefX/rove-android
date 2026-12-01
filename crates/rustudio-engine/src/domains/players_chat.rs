@@ -1308,6 +1308,21 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             })
         })?,
     )?;
+    // The Luau service cache is scoped to this VM and validates each hit so
+    // a destroyed, reparented, or replaced service is never kept alive as the
+    // active one. Restricted CoreGui is intentionally not cached.
+    r.set(
+        "chat_service_cache_valid",
+        lua.create_function(|lua, (class, value): (String, Value)| {
+            if !matches!(class.as_str(), "Chat" | "HttpService" | "Players" | "Teams" | "TextChatService") {
+                return Ok(false);
+            }
+            let Some(r) = opt_inst(&value) else { return Ok(false) };
+            let w = world(lua)?;
+            let d = w.d();
+            Ok(d.find_child(d.dom.root_ref(), &class) == Some(r))
+        })?,
+    )?;
     r.set(
         "core_gui",
         lua.create_function(|lua, ()| {
@@ -1731,6 +1746,40 @@ mod tests {
         assert_eq!(w.d().find_named(core, "ExperienceChat"), Some(chat));
         assert_eq!(w.d().prop(chat, "Enabled"), Some(Variant::Bool(true)));
         assert_eq!(w.d().prop(topbar, "Enabled"), Some(Variant::Bool(true)));
+    }
+
+    #[test]
+    fn cached_chat_service_tracks_replacement() {
+        let mut doc = Document::new_place();
+        doc.ensure_services();
+        let tcs = doc.find_child(doc.dom.root_ref(), "TextChatService").unwrap();
+        let legacy = LEnumItem::from_name("ChatVersion", "LegacyChatService").unwrap().value;
+        let modern = LEnumItem::from_name("ChatVersion", "TextChatService").unwrap().value;
+        doc.set_prop_live(tcs, rbx_dom_weak::ustr("ChatVersion"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(legacy)));
+        let rt = Runtime::new().expect("runtime");
+        let mut w = World::new(doc, RunMode::Client);
+        w.side = Side::Client;
+        w.core_scripts.scripts.insert("StarterScript".into(), std::sync::Arc::from([0u8].as_slice()));
+        rt.enter(w);
+        rt.bind_globals().expect("globals");
+        step(&rt.lua, 1.0 / 60.0).unwrap();
+        let fallback = {
+            let w = world(&rt.lua).unwrap();
+            let core = w.d().find_child(w.d().dom.root_ref(), "CoreGui").unwrap();
+            let fallback = w.d().find_named(core, "LegacyChat").unwrap();
+            assert_eq!(w.d().prop(fallback, "Enabled"), Some(Variant::Bool(true)));
+            fallback
+        };
+        {
+            let mut w = world(&rt.lua).unwrap();
+            let d = w.dm();
+            let root = d.dom.root_ref();
+            d.dom.destroy(tcs);
+            d.dom.insert(root, rbx_dom_weak::InstanceBuilder::new("TextChatService")
+                .with_property("ChatVersion", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(modern))));
+        }
+        step(&rt.lua, 1.0 / 60.0).unwrap();
+        assert_eq!(world(&rt.lua).unwrap().d().prop(fallback, "Enabled"), Some(Variant::Bool(false)));
     }
 
     #[test]

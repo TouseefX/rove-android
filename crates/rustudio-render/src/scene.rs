@@ -672,11 +672,33 @@ impl Scene {
         self.changes.changed.clear();
     }
 
+    fn remove_deps(owners: &mut HashMap<Ref, Vec<Ref>>, part: Ref, deps: &[Ref]) {
+        for d in deps {
+            if let Some(list) = owners.get_mut(d) {
+                list.retain(|r| *r != part);
+                if list.is_empty() {
+                    owners.remove(d);
+                }
+            }
+        }
+    }
+
     fn insert(&mut self, p: ScenePart) {
-        for d in &p.deps {
-            let o = self.owners.entry(*d).or_default();
-            if !o.contains(&p.r) {
-                o.push(p.r);
+        // Owner links are a reverse index, not a historical list. Stale links
+        // can otherwise rebuild unrelated parts every time an old dependency
+        // moves, including after a rig, mesh or garment was replaced.
+        let old = self.index.get(&p.r).copied();
+        if let Some(i) = old {
+            if self.parts[i].deps != p.deps {
+                Self::remove_deps(&mut self.owners, p.r, &self.parts[i].deps);
+            }
+        }
+        if old.is_none_or(|i| self.parts[i].deps != p.deps) {
+            for d in &p.deps {
+                let o = self.owners.entry(*d).or_default();
+                if !o.contains(&p.r) {
+                    o.push(p.r);
+                }
             }
         }
         let b = bound_of(&p);
@@ -700,6 +722,7 @@ impl Scene {
         let Some(i) = self.index.remove(&r) else {
             return false;
         };
+        Self::remove_deps(&mut self.owners, r, &self.parts[i].deps);
         // A swap changes the indices held by the effects glass list.
         self.glass_generation = self.glass_generation.wrapping_add(1);
         self.parts.swap_remove(i);
@@ -821,6 +844,10 @@ impl Scene {
         let mut material_ctx = MaterialSyncCtx::default();
         let _draws_scope = rustudio_core::bench::scope("ss_part_draw");
         rustudio_core::bench::add("ss_full_count", 0.0, full.len() as u64);
+        // Candidate sets can overlap; a full rebuild takes precedence below.
+        rustudio_core::bench::add("ss_full_parts", full.len() as f64, 1);
+        rustudio_core::bench::add("ss_moved_parts", moved.len() as f64, 1);
+        rustudio_core::bench::add("ss_restyled_parts", restyled.len() as f64, 1);
         for r in full.iter().copied() {
             let layer = doc
                 .dom
@@ -1848,6 +1875,37 @@ mod tests {
         }
         assert_ne!(material_variant_ref(&doc, &mut next, default, 256), Some(first));
         assert!(next.use_2022(&doc));
+    }
+
+    #[test]
+    fn reverse_dependencies_follow_replacement_and_removal() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let first = doc.find_named(ws, "Baseplate").unwrap();
+        let second = doc.find_named(ws, "SpawnLocation").unwrap();
+        let dependency_a = doc.insert(ws, InstanceBuilder::new("Folder").with_name("A"));
+        let dependency_b = doc.insert(ws, InstanceBuilder::new("Folder").with_name("B"));
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        let mut a = scene.get(first).unwrap().clone();
+        let mut b = scene.get(second).unwrap().clone();
+        a.deps = vec![dependency_a];
+        b.deps = vec![dependency_a];
+        scene.insert(a.clone());
+        scene.insert(b);
+        assert_eq!(scene.owners[&dependency_a].len(), 2);
+        // A rebuild that keeps its dependencies must not add duplicates.
+        scene.insert(a.clone());
+        assert_eq!(scene.owners[&dependency_a].len(), 2);
+        a.deps = vec![dependency_b];
+        scene.insert(a);
+        assert_eq!(scene.owners[&dependency_a], vec![second]);
+        assert_eq!(scene.owners[&dependency_b], vec![first]);
+        assert!(scene.remove(first));
+        assert!(!scene.owners.contains_key(&dependency_b));
+        assert_eq!(scene.owners[&dependency_a], vec![second]);
+        assert!(scene.remove(second));
+        assert!(!scene.owners.contains_key(&dependency_a));
     }
 
     #[test]
