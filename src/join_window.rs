@@ -626,16 +626,26 @@ impl Editor {
                 "p1_streamed_scan", "p1_streamed_incremental", "p1_streamed_claim", "p1_physics_sync", "ps_marks", "ps_build",
                 "p2_character", "p3_physics_step", "p3_physics_publish", "physics_solve", "physics_join_wall", "physics_solve_worker",
                 "ph_joints", "ph_movers", "ph_ropes_springs", "ph_humanoid_forces", "ph_world_step",
+                // ph_joints' three parts: applying the joints, pruning ropes and the
+                // solver's connector sync (physics_joints.rs). Without them a
+                // streaming map's 14 ms ph_joints says nothing about which.
+                "pj_apply_joints", "pj_prune_ropes", "pj_studio_constraints",
                 "sv_collide", "sv_gather", "sv_islands", "sv_solve", "sv_integrate", "sv_body_gather", "sv_sleep_pre", "sv_contact_gather", "sv_sleep_post",
                 "physics_frame_ticks", "p6_client_lua", "p6a_prep", "p6b_lua", "p6b_mirror", "p6b_layout_changes",
                 "p6b_input_events", "p6b_touch_humanoid", "p6b_gamepad_keys", "p6b_heartbeat_fire", "p6b_render_fire", "p6b_render_dispatch",
                 "p6b_rt_step", "rt_domains_step", "rt_dispatch1", "rt_timers", "rt_dispatch2",
+                // rt_dispatch1's and rt_dispatch2's rounds: starting threads,
+                // running deferred ones, firing signals (runtime.rs `dispatch`).
+                "dis_start", "dis_immediate", "dis_deferred", "dis_events",
                 "dstep_pages", "dstep_web_social", "dstep_avatar", "dstep_data", "dstep_anim", "dstep_world",
-                "dstep_geometry", "dstep_gui_input", "dstep_media", "dstep_services", "dstep_players_chat", "pc_ensure_ui", "pc_core_active", "pc_tcs_enabled", "pc_service_validate", "pc_service_rescan", "pc_version_validate", "pc_other_chat", "pc_suppress", "pc_default_enum", "pc_ui_step", "pc_chat_scan", "dstep_assets_cloud", "dstep_testing",
                 // These are sums of KiB and decline indicators, not durations.
                 "pc_heap_before_kib", "pc_heap_after_kib", "pc_heap_decrease",
                 // Sums of per-sync candidate counts, not milliseconds.
                 "ss_full_parts", "ss_moved_parts", "ss_restyled_parts", "sd_resolve_parts", "ss_dep_physics_skipped",
+                // What the journal marks were, and so why those counts are what
+                // they are: typed marks by result, tree marks, and how many parts
+                // each kind re-read (scene.rs `apply`).
+                "ss_marks_typed", "ss_marks_trees", "ss_marks_moved", "ss_marks_styled", "ss_marks_full", "ss_marks_other",
                 "input_step_client", "input_prune", "input_styles", "input_styles_rules",
                 "input_styles_index", "input_styles_match", "input_styles_apply", "input_style_watch_reset",
                 "input_prompts", "input_prompt_start", "input_prompt_holds", "input_prompt_context",
@@ -735,7 +745,9 @@ impl Editor {
                                 heap.push(entry);
                             } else if name == "physics_frame_ticks" {
                                 counts.push(entry);
-                            } else if matches!(name, "ss_full_parts" | "ss_moved_parts" | "ss_restyled_parts" | "sd_resolve_parts" | "ss_dep_physics_skipped") {
+                            } else if matches!(name, "ss_full_parts" | "ss_moved_parts" | "ss_restyled_parts" | "sd_resolve_parts" | "ss_dep_physics_skipped")
+                                || name.starts_with("ss_marks_")
+                            {
                                 parts.push(entry);
                             } else {
                                 report.push(entry);

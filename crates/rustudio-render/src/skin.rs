@@ -336,7 +336,11 @@ fn assembly_rest_poses(doc: &Document, part: Ref) -> HashMap<Ref, Xform> {
         let cur_xf = rest[&cur];
         if let Some(neighbors) = adj.get(&cur) {
             for (next, step) in neighbors {
-                if !rest.contains_key(next) {
+                // A joint still naming a part the document no longer has (a
+                // rig the stream replaced, a body part swapped mid-play) is
+                // no neighbour: its rest pose is not read and it hosts no
+                // Bones. `lookup` skips such hosts as well.
+                if !rest.contains_key(next) && doc.exists(*next) {
                     rest.insert(*next, mul(&cur_xf, step));
                     queue.push_back(*next);
                 }
@@ -506,6 +510,17 @@ pub fn lookup(doc: &Document, part: Ref, base: &Base) -> Arc<Lookup> {
     let _s = rustudio_core::bench::scope("skin_lookup");
     let mut by_name: HashMap<&str, Ref> = HashMap::new();
     fn own<'d>(doc: &'d Document, h: Ref, by_name: &mut HashMap<&'d str, Ref>) {
+        // The hosts this walks come from the cached mesh and from the
+        // assembly's joints, and `descendants_of` panics on a ref the DOM
+        // does not hold. A streaming place rebuilds its rigs while it
+        // streams: a host destroyed since the mesh was parsed (a replaced
+        // body part, a rig swapped mid-stream) is one this document no
+        // longer has, and it meets its own Bones under no host at all.
+        // (Three Android crashes on 2026-12-02, from a streamed R15
+        // character's skin lookup reaching here with a stale host.)
+        if !doc.exists(h) {
+            return;
+        }
         for i in doc.dom.descendants_of(h) {
             if i.class == "Bone" {
                 by_name.entry(i.name.as_str()).or_insert(i.referent());
@@ -634,6 +649,8 @@ fn facs_offsets(doc: &Document, part: Ref, base: &Base, scale: Vec3) -> HashMap<
 pub fn bones_of(doc: &Document, part: Ref) -> Vec<Ref> {
     bone_hosts(doc, part)
         .into_iter()
+        // A jointed part the rig has outlived (see `lookup`'s `own`).
+        .filter(|h| doc.exists(*h))
         .flat_map(|h| doc.dom.descendants_of(h).filter(|i| i.class == "Bone").map(|i| i.referent()).collect::<Vec<_>>())
         .collect()
 }
@@ -1268,6 +1285,68 @@ mod tests {
             l_world.abs_diff_eq(u_world, 1e-5),
             "seam gap! lower={l_world:?} upper={u_world:?}"
         );
+    }
+
+    /// A streaming place replaces a rig's parts while a mesh's cached
+    /// description still names them: the bone walk must find no Bones under
+    /// a host this document no longer has, not panic
+    /// (`descendants_of`'s foreign referent; three Android crashes on
+    /// 2026-12-02, a streamed R15 character's skin lookup).
+    #[test]
+    fn a_rig_host_the_document_lost_costs_no_bones_and_no_panic() {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut doc = rustudio_core::doc::Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Avatar"));
+        let torso = doc.dom.insert(
+            model,
+            InstanceBuilder::new("MeshPart")
+                .with_name("UpperTorso")
+                .with_property("CFrame", Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe()),
+        );
+        let bone = |doc: &mut Document, name: &str| {
+            doc.dom.insert(torso, InstanceBuilder::new("Bone").with_name(name))
+        };
+        bone(&mut doc, "UpperTorso");
+        let doomed = bone(&mut doc, "Doomed");
+        rig_changed();
+        // The mesh names a Bone under the part that the stream replaces.
+        let mut b = base();
+        b.skin.bones[0].name = "UpperTorso".into();
+        b.skin.bones[1].name = "Doomed".into();
+        let found = lookup(&doc, torso, &b);
+        assert!(found.deps.contains(&doomed), "the part's own Bone is a dependency: {:?}", found.deps);
+
+        doc.dom.destroy(doomed);
+        rig_changed();
+        // The cache is stale by construction (a new rig generation): the
+        // walk starts over and meets the destroyed host on its way.
+        let after = lookup(&doc, torso, &b);
+        assert!(after.any, "the part still has its own Bone");
+        assert!(!after.deps.contains(&doomed), "a destroyed Bone is no dependency: {:?}", after.deps);
+        // The public walk over an assembly's hosts, same rule.
+        assert!(!bones_of(&doc, torso).contains(&doomed));
+
+        // The shapes a stream leaves behind: a joint still naming a part
+        // that is gone is not a way into the assembly either.
+        let ghost = doc.dom.insert(model, InstanceBuilder::new("Part").with_name("Ghost"));
+        let held = doc.dom.insert(torso, InstanceBuilder::new("Bone").with_name("Held"));
+        doc.dom.insert(
+            held,
+            InstanceBuilder::new("Motor6D")
+                .with_name("Stale")
+                .with_property("Part0", Variant::Ref(torso))
+                .with_property("Part1", Variant::Ref(ghost)),
+        );
+        doc.dom.destroy(ghost);
+        rig_changed();
+        let hosts = bone_hosts(&doc, torso);
+        assert!(!hosts.contains(&ghost), "a destroyed part hosts no Bones: {hosts:?}");
+        assert!(!bones_of(&doc, torso).contains(&ghost));
+        let mut b = base();
+        b.skin.bones[0].name = "Held".into();
+        b.skin.bones[1].name = "UpperTorso".into();
+        assert!(lookup(&doc, torso, &b).deps.contains(&held));
     }
 }
 

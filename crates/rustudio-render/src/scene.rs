@@ -749,6 +749,12 @@ impl Scene {
         // skinned parts look their Bones up again and are redrawn.
         let mut rig = false;
         let mut skipped_dependencies = 0usize;
+        // What the marks were, which says why the frame re-read what it did:
+        // a live map streams mostly geometry and physics metadata, and a
+        // full re-read of one part is ~13x the cost of a move. Reported as
+        // sums per frame beside ss_full_parts / ss_moved_parts.
+        let (mut marks_moved, mut marks_styled, mut marks_full, mut marks_other) = (0u64, 0u64, 0u64, 0u64);
+        let (mut marks_typed, mut marks_trees) = (0u64, 0u64);
         let marks_scope = rustudio_core::bench::scope("ss_marks");
         for m in marks {
             match *m {
@@ -771,18 +777,27 @@ impl Scene {
                     {
                         rig = true;
                     }
+                    marks_typed += 1;
                     if self.index.contains_key(&r) {
                         if name == cframe {
+                            marks_moved += 1;
                             moved.insert(r);
                         } else if style_prop(name.as_str()) {
+                            marks_styled += 1;
                             restyled.insert(r);
                         } else if !non_visual_prop(name.as_str()) {
+                            marks_full += 1;
                             full.insert(r);
+                        } else {
+                            marks_other += 1;
                         }
                     } else if !non_visual_prop(name.as_str())
                         && doc.class_of(r).is_some_and(|c| self.is_part_class(c))
                     {
+                        marks_full += 1;
                         full.insert(r);
+                    } else {
+                        marks_other += 1;
                     }
                     if let Some(o) = self.owners.get(&r) {
                         // Body parts can be dependencies of clothing, skinning
@@ -805,6 +820,7 @@ impl Scene {
                     }
                 }
                 doc::Mark::Tree(r) => {
+                    marks_trees += 1;
                     for d in doc.subtree(r) {
                         if !rig && doc.class_any(d).is_some_and(|c| crate::skin::rig_class(&c)) {
                             rig = true;
@@ -812,6 +828,7 @@ impl Scene {
                         if self.index.contains_key(&d)
                             || doc.class_of(d).is_some_and(|c| self.is_part_class(c))
                         {
+                            marks_full += 1;
                             full.insert(d);
                         }
                         if let Some(o) = self.owners.get(&d) {
@@ -860,6 +877,13 @@ impl Scene {
         rustudio_core::bench::add("ss_full_parts", full.len() as f64, 1);
         rustudio_core::bench::add("ss_moved_parts", moved.len() as f64, 1);
         rustudio_core::bench::add("ss_restyled_parts", restyled.len() as f64, 1);
+        // The marks behind those counts (see the counters' declaration).
+        rustudio_core::bench::add("ss_marks_moved", marks_moved as f64, 1);
+        rustudio_core::bench::add("ss_marks_styled", marks_styled as f64, 1);
+        rustudio_core::bench::add("ss_marks_full", marks_full as f64, 1);
+        rustudio_core::bench::add("ss_marks_other", marks_other as f64, 1);
+        rustudio_core::bench::add("ss_marks_typed", marks_typed as f64, 1);
+        rustudio_core::bench::add("ss_marks_trees", marks_trees as f64, 1);
         for r in full.iter().copied() {
             let layer = doc
                 .dom
