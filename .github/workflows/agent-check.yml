@@ -45,6 +45,11 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Inputs are empty on a push (they exist only for workflow_dispatch).
+  PACKAGES: ${{ inputs.packages || 'rustudio-render rustudio-engine rustudio' }}
+  TEST_PACKAGE: ${{ inputs.test_package || 'rustudio-render' }}
+  TEST_FILTER: ${{ inputs.test_filter || 'skin::' }}
+  FEATURES: ${{ inputs.features || 'live' }}
 
 jobs:
   check:
@@ -67,13 +72,13 @@ jobs:
         run: |
           set -o pipefail
           args=()
-          for p in ${{ inputs.packages }}; do args+=(-p "$p"); done
+          for p in $PACKAGES; do args+=(-p "$p"); done
           cargo check --locked "${args[@]}" 2>&1 | tail -60
-          if echo " ${{ inputs.packages }} " | grep -q " rustudio "; then
-            cargo check --locked -p rustudio --features "${{ inputs.features }}" 2>&1 | tail -60
+          if echo " $PACKAGES " | grep -q " rustudio "; then
+            cargo check --locked -p rustudio --features "$FEATURES" 2>&1 | tail -60
           fi
       - name: Unit tests
-        if: ${{ inputs.test_package != '' }}
+        if: ${{ env.TEST_PACKAGE != '' }}
         run: |
           set -o pipefail
-          cargo test --locked -p "${{ inputs.test_package }}" --lib "${{ inputs.test_filter }}" 2>&1 | tail -80
+          cargo test --locked -p "$TEST_PACKAGE" --lib "$TEST_FILTER" 2>&1 | tail -80
