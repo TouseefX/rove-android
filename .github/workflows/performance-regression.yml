@@ -10,6 +10,8 @@ on:
       - "crates/rustudio-engine/src/domains/players_chat*"
       - "crates/rustudio-engine/src/library.luau"
       - "crates/rustudio-render/src/scene.rs"
+      - "crates/rustudio-render/src/quality.rs"
+      - "src/android/perf_hint.rs"
       - "crates/rustudio-player/src/game_view.rs"
       - "crates/rustudio-player/src/play.rs"
       - "crates/rustudio-physics/src/physics.rs"
@@ -60,12 +62,14 @@ jobs:
           timeout 120s cargo test -p rustudio-engine --lib --locked default_enum_values_match_lua_and_are_interned_per_vm -- --nocapture 2>&1 | tee /tmp/perf-enum.log
           timeout 120s cargo test -p rustudio-engine --lib --locked cached_chat_service_tracks_replacement -- --nocapture 2>&1 | tee /tmp/perf-service-cache.log
           timeout 120s cargo test -p rustudio-engine --lib --locked chat_service_watch_ -- --nocapture 2>&1 | tee /tmp/perf-service-watch.log
+          timeout 120s cargo test -p rustudio-engine --lib --locked chat_version_ -- --nocapture 2>&1 | tee /tmp/perf-chat-version.log
       - name: Scene dependency regression
         run: |
           set -o pipefail
           timeout 900s cargo test -p rustudio-render --lib --locked reverse_dependencies_follow_replacement_and_removal -- --nocapture 2>&1 | tee /tmp/perf-scene.log
           timeout 120s cargo test -p rustudio-render --lib --locked scene_reuses_change_sets_without_replaying_previous_marks -- --nocapture 2>&1 | tee /tmp/perf-scene-moves.log
           timeout 120s cargo test -p rustudio-render --lib --locked physics_metadata_on_dependent_parts_does_not_rebuild_draws -- --nocapture 2>&1 | tee /tmp/perf-scene-physics-deps.log
+          timeout 120s cargo test -p rustudio-render --lib --locked quality::tests -- --nocapture 2>&1 | tee /tmp/perf-quality.log
       - name: Streamed ownership regression
         run: |
           set -o pipefail

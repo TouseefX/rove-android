@@ -382,6 +382,39 @@ impl ChatServiceWatch {
     }
 }
 
+/// Per-VM cache stamp for the successful ChatVersion read. It never caches a
+/// missing service or a failed read, and a lost journal forces a fresh read.
+#[derive(Default)]
+struct ChatVersionWatch {
+    stamp: Option<(u64, Ref, Ref, u64, u64)>,
+}
+
+impl ChatVersionWatch {
+    fn remember(&mut self, d: &doc::Document, service: Ref) {
+        self.stamp = Some((d.id, d.dom.root_ref(), service, d.revision, d.journal_end()));
+    }
+
+    fn valid(&mut self, d: &doc::Document, service: Ref) -> bool {
+        let root = d.dom.root_ref();
+        let Some((id, old_root, old_service, revision, pos)) = self.stamp else { return false };
+        let live = id == d.id && root == old_root && service == old_service
+            && d.dom.get_by_ref(service).is_some_and(|i| i.parent() == root && i.class.as_str() == "TextChatService");
+        let clean = live && (revision == d.revision || d.marks_since(pos).is_some_and(|marks| {
+            marks.iter().all(|mark| match *mark {
+                doc::Mark::Prop(r, name) => r != service || name.as_str() != "ChatVersion",
+                doc::Mark::Tree(r) => r != root && r != service
+                    && !d.dom.get_by_ref(r).is_some_and(|i| i.parent() == root && i.class.as_str() == "TextChatService"),
+            })
+        }));
+        if clean {
+            self.remember(d, service);
+        } else {
+            self.stamp = None;
+        }
+        clean
+    }
+}
+
 fn side_name(lua: &Lua) -> mlua::Result<&'static str> {
     let w = world(lua)?;
     Ok(if w.mode == RunMode::Run {
@@ -1367,6 +1400,28 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(watch.valid(w.d(), &class, r))
         })?,
     )?;
+    let chat_version_watch = std::sync::Arc::new(Mutex::new(ChatVersionWatch::default()));
+    let version_reader = chat_version_watch.clone();
+    r.set(
+        "chat_version_cache_valid",
+        lua.create_function(move |lua, value: Value| {
+            let _scope = rustudio_core::bench::scope("pc_version_validate");
+            let Some(service) = opt_inst(&value) else { return Ok(false) };
+            let w = world(lua)?;
+            let mut watch = version_reader.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(watch.valid(w.d(), service))
+        })?,
+    )?;
+    r.set(
+        "chat_version_cache_remember",
+        lua.create_function(move |lua, value: Value| {
+            if let Some(service) = opt_inst(&value) {
+                let w = world(lua)?;
+                chat_version_watch.lock().unwrap_or_else(|e| e.into_inner()).remember(w.d(), service);
+            }
+            Ok(())
+        })?,
+    )?;
     r.set(
         "core_gui",
         lua.create_function(|lua, ()| {
@@ -1857,6 +1912,60 @@ mod tests {
         let cached = started.elapsed();
         assert_eq!(rustudio_core::bench::section_total("pc_service_rescan").1, scans);
         eprintln!("chat service synthetic: 100 root scans={baseline:?}, watched hits={cached:?}; 10000 other root children");
+    }
+
+    #[test]
+    fn chat_version_watch_invalidates_on_property_tree_and_journal_changes() {
+        let mut d = Document::new_place();
+        d.ensure_services();
+        let root = d.dom.root_ref();
+        let service = d.find_child(root, "TextChatService").unwrap();
+        let mut watch = ChatVersionWatch::default();
+        assert!(!watch.valid(&d, service));
+        watch.remember(&d, service);
+        assert!(watch.valid(&d, service));
+        d.mark_prop(service, rbx_dom_weak::ustr("CreateDefaultCommands"));
+        assert!(watch.valid(&d, service));
+        d.mark_prop(service, rbx_dom_weak::ustr("ChatVersion"));
+        assert!(!watch.valid(&d, service));
+        watch.remember(&d, service);
+        d.mark_all();
+        assert!(!watch.valid(&d, service));
+        watch.remember(&d, service);
+        d.mark_tree(root);
+        assert!(!watch.valid(&d, service));
+        watch.remember(&d, service);
+        d.dom.destroy(service);
+        assert!(!watch.valid(&d, service));
+    }
+
+    #[test]
+    fn chat_version_changes_update_fallback_on_next_step() {
+        let mut doc = Document::new_place();
+        doc.ensure_services();
+        let service = doc.find_child(doc.dom.root_ref(), "TextChatService").unwrap();
+        let legacy = LEnumItem::from_name("ChatVersion", "LegacyChatService").unwrap().value;
+        let modern = LEnumItem::from_name("ChatVersion", "TextChatService").unwrap().value;
+        doc.set_prop_live(service, rbx_dom_weak::ustr("ChatVersion"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(legacy)));
+        let rt = Runtime::new().expect("runtime");
+        let mut w = World::new(doc, RunMode::Client);
+        w.side = Side::Client;
+        w.core_scripts.scripts.insert("StarterScript".into(), std::sync::Arc::from([0u8].as_slice()));
+        rt.enter(w);
+        rt.bind_globals().expect("globals");
+        step(&rt.lua, 1.0 / 60.0).unwrap();
+        let fallback = {
+            let w = world(&rt.lua).unwrap();
+            let core = w.d().find_child(w.d().dom.root_ref(), "CoreGui").unwrap();
+            w.d().find_named(core, "LegacyChat").unwrap()
+        };
+        assert_eq!(world(&rt.lua).unwrap().d().prop(fallback, "Enabled"), Some(Variant::Bool(true)));
+        for (version, expected) in [(modern, false), (legacy, true)] {
+            world(&rt.lua).unwrap().dm().set_prop_live(service, rbx_dom_weak::ustr("ChatVersion"),
+                Variant::Enum(rbx_dom_weak::types::Enum::from_u32(version)));
+            step(&rt.lua, 1.0 / 60.0).unwrap();
+            assert_eq!(world(&rt.lua).unwrap().d().prop(fallback, "Enabled"), Some(Variant::Bool(expected)));
+        }
     }
 
     #[test]

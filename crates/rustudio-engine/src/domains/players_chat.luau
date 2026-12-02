@@ -344,10 +344,29 @@ end
 
 -- Reuse the protected lookup closure rather than allocating one each step.
 -- Keep the protected call: a service may not exist yet during a live join.
-local function chat_version() return svc.TextChatService.ChatVersion end
-local function tcs_enabled()
+local function chat_version()
+	local service = svc.TextChatService
+	return service.ChatVersion, service
+end
+local function tcs_enabled_now()
 	local ok, v = pcall(chat_version)
 	return ok and v == Enum.ChatVersion.TextChatService
+end
+-- Reuse the successful result, but invalidate on ChatVersion or relevant
+-- service-tree changes rather than leaving chat in the wrong mode for a
+-- timed interval. A failed lookup is never cached.
+local tcs_cached, tcs_service, tcs_game = false, nil, nil
+local function tcs_enabled()
+	if game == tcs_game and tcs_service and R.chat_version_cache_valid(tcs_service) then return tcs_cached end
+	local ok, v, service = pcall(chat_version)
+	if not ok or not service then
+		tcs_service = nil
+		return false
+	end
+	tcs_cached = v == Enum.ChatVersion.TextChatService
+	tcs_service, tcs_game = service, game
+	R.chat_version_cache_remember(service)
+	return tcs_cached
 end
 
 -- Legacy CoreScripts don't necessarily create a chat window: our fallback
@@ -1453,7 +1472,7 @@ end
 function __rs_pc_chat_input(text)
 	local raw = tostring(text or "")
 	if raw:match("^%s*$") then return true end
-	if not tcs_enabled() then
+	if not tcs_enabled_now() then
 		table.insert(__rs_pc_outbox, {
 			kind = "legacy",
 			channel = nil,

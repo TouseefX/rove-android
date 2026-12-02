@@ -67,6 +67,58 @@ fn raise_priority() -> Result<(), String> {
     })
 }
 
+/// `RUSTUDIO_PIN_BIG=1`: this thread runs only on the cores that are not the
+/// slowest class (a Snapdragon 865's gold and prime cores, not its four
+/// little ones). The log of a Note20 Ultra showed the device handing out no
+/// hint session, making the frame thread a candidate for this experiment.
+/// Gameplay and physics may run on separate workers.
+/// Off by default: threads this one starts afterwards inherit the mask, and
+/// the big cores run hotter, so measure it (`frame pacing` in the log)
+/// before leaving it on.
+fn fast_cores(cores: &[(usize, u64)]) -> Option<Vec<usize>> {
+    let slowest = cores.iter().map(|&(_, khz)| khz).min()?;
+    let fast: Vec<_> = cores.iter().filter(|&&(_, khz)| khz > slowest).map(|&(cpu, _)| cpu).collect();
+    (fast.len() >= 2 && fast.len() < cores.len()).then_some(fast)
+}
+
+fn pin_to_fast_cores() -> Result<String, String> {
+    if !std::env::var_os("RUSTUDIO_PIN_BIG").is_some_and(|v| v != "0") {
+        return Err("RUSTUDIO_PIN_BIG not set".into());
+    }
+    // Do not widen the mask the OS or an enclosing cpuset gave this thread.
+    // SAFETY: the initialized cpu_set_t is writable and pid 0 is this thread.
+    let mut allowed: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut allowed) };
+    if rc != 0 {
+        return Err(format!("sched_getaffinity: {}", std::io::Error::last_os_error()));
+    }
+    let mut cores: Vec<(usize, u64)> = Vec::new();
+    for cpu in 0..64usize {
+        // SAFETY: cpu < 64 < CPU_SETSIZE and allowed was initialized above.
+        if !unsafe { libc::CPU_ISSET(cpu, &allowed) } { continue; }
+        let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
+        if let Some(khz) = std::fs::read_to_string(path).ok().and_then(|s| s.trim().parse::<u64>().ok()) {
+            cores.push((cpu, khz));
+        }
+    }
+    let fast = fast_cores(&cores).ok_or_else(|| format!(
+        "no usable fast-core subset among {} allowed CPUs with readable frequencies", cores.len()
+    ))?;
+    // SAFETY: cpu_set_t is plain bytes, zero is the empty set; CPU_SET writes
+    // inside it for cpu < 64 < CPU_SETSIZE; pid 0 is the calling thread.
+    let rc = unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        for &cpu in &fast {
+            libc::CPU_SET(cpu, &mut set);
+        }
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set)
+    };
+    if rc != 0 {
+        return Err(format!("sched_setaffinity: {}", std::io::Error::last_os_error()));
+    }
+    Ok(format!("cores {fast:?}"))
+}
+
 fn open(target: Duration) -> Result<Session, String> {
     if sdk_int() < 31 {
         return Err(format!("API {} has no PerformanceHintManager (31+)", sdk_int()));
@@ -112,6 +164,10 @@ pub fn frame(actual: Duration, target: Duration) {
         match raise_priority() {
             Ok(()) => log::info!("frame thread {}: display priority", tid()),
             Err(e) => log::info!("frame thread {}: priority unchanged ({e})", tid()),
+        }
+        match pin_to_fast_cores() {
+            Ok(cores) => log::info!("frame thread {}: pinned to {cores}", tid()),
+            Err(e) => log::info!("frame thread {}: not pinned ({e})", tid()),
         }
         *state = match open(target) {
             Ok(s) => {
@@ -163,4 +219,17 @@ pub fn stop() {
         let _ = with_env(|env| env.call_method(s.session.as_obj(), jni_str!("close"), jni_sig!("()V"), &[]).map(|_| ()));
     }
     *state = State::Off;
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::fast_cores;
+
+    #[test]
+    fn fast_core_selection_requires_a_heterogeneous_allowed_subset() {
+        assert_eq!(fast_cores(&[]), None);
+        assert_eq!(fast_cores(&[(0, 1000), (1, 1000)]), None);
+        assert_eq!(fast_cores(&[(0, 1000), (1, 2000)]), None);
+        assert_eq!(fast_cores(&[(2, 1000), (4, 2000), (7, 2400)]), Some(vec![4, 7]));
+    }
 }

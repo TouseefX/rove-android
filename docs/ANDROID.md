@@ -1087,6 +1087,16 @@ immersive mode), `RUSTUDIO_PHYSICS_THREADS` (the physics pool; 2 on a
 phone by default, "Frame time on a phone" above), `RUSTUDIO_PHYSICS_HURRY`,
 `RUSTUDIO_PHYSICS_CATCHUP`.
 
+`RUSTUDIO_PIN_BIG=1` is an **opt-in experiment**, not a default: on the
+first frame it selects the faster CPU frequency classes from this thread's
+existing allowed affinity mask, provided at least two fast CPUs and a slower
+class have readable frequencies. Permission/sysfs failures leave the mask
+unchanged and are logged. Threads created afterwards may inherit the mask,
+so this can increase contention, heat and battery use; it does not ensure that
+existing gameplay or physics workers run on fast cores. `RUSTUDIO_NO_PERF_HINT`
+also disables this experiment. Compare matched captures with and without it,
+including thermal effects; clear the property and restart the app to stop it.
+
 ### The frame's pacing on Android
 
 - **Three swapchain images** (`offscreen::frame_latency`,

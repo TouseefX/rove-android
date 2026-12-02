@@ -152,7 +152,12 @@ pub struct Automatic {
     backoff: u16,
     last_up: bool,
     step_hill: [f32; 21],
+    emergency: u8,
 }
+
+/// Emergency threshold for the measured render workload (the caller can pass
+/// the maximum of GPU scene and render CPU wall times, not GPU time alone).
+const EMERGENCY_RENDER_MS: f32 = 250.0;
 
 /// Weak-GPU mode's first level: the lowest, with HBAO, sun and light
 /// shadows, clouds, depth of field, bloom and the scene probe off, and
@@ -173,6 +178,7 @@ impl Default for Automatic {
             backoff: 1,
             last_up: false,
             step_hill: [1.0; 21],
+            emergency: 0,
         }
     }
 }
@@ -199,12 +205,23 @@ impl Automatic {
             self.averages = History::default();
             self.render_times = History::default();
             self.over_budget = 0;
+            self.emergency = 0;
             return;
         }
         self.times.push(ms);
         self.render_times.push(render_ms.unwrap_or(ms));
         self.up_delay = self.up_delay.saturating_sub(1);
         self.down_delay = self.down_delay.saturating_sub(1);
+
+        if self.level > WEAK_START_LEVEL && render_ms.is_some_and(|r| r.is_finite() && r > EMERGENCY_RENDER_MS) {
+            self.emergency += 1;
+            if self.emergency >= 2 {
+                self.drop_to_floor();
+                return;
+            }
+        } else {
+            self.emergency = 0;
+        }
 
         let average = self.times.mean();
         self.averages.push(average);
@@ -220,24 +237,49 @@ impl Automatic {
         } else {
             self.over_budget = 0;
         }
-        if self.times.count < HISTORY
-            || (self.down_delay != 0 && self.up_delay != 0)
-            || self.averages.variance() > 5.0
-        {
+        if self.times.count < HISTORY || (self.down_delay != 0 && self.up_delay != 0) {
             return;
         }
+        // Phone frame times jitter, so the rolling mean rarely settles. Going
+        // up still waits for that; going down must not, or a level that is
+        // clearly over budget (but under the 60 ms fast path) is never left.
+        let steady = self.averages.variance() <= 5.0;
         if self.down_delay == 0
             && self.level > 1
             && average > TARGET_MS[row] + 2.0
             && render_bound
+            && (steady || average > TARGET_MS[row] * 1.3)
         {
             self.step(false, false);
         } else if self.up_delay == 0
+            && steady
             && self.level < MAX_LEVEL
             && render_average < (TARGET_MS[row + 1] * 0.8 - self.step_hill[row + 1]).max(17.5)
         {
             self.step(true, false);
         }
+    }
+
+    fn drop_to_floor(&mut self) {
+        if std::env::var_os("RUSTUDIO_QUALITY_TRACE").is_some() {
+            eprintln!(
+                "render quality {} -> {WEAK_START_LEVEL} (emergency: render {:.2} ms)",
+                self.level,
+                self.render_times.mean(),
+            );
+        }
+        let hill = &mut self.step_hill[usize::from(self.level - 1)];
+        *hill = 8.0;
+        self.level = WEAK_START_LEVEL;
+        self.times = History::default();
+        self.averages = History::default();
+        self.render_times = History::default();
+        self.over_budget = 0;
+        self.emergency = 0;
+        self.down_delay = 100;
+        self.backoff = 10;
+        self.up_delay = 150 * self.backoff;
+        self.last_up = false;
     }
 
     fn step(&mut self, up: bool, fast: bool) {
@@ -355,5 +397,68 @@ mod tests {
         assert!(Profile::at(16).depth_of_field());
         assert!(!Profile::at(15).sun_rays());
         assert!(Profile::at(16).sun_rays());
+    }
+
+    #[test]
+    fn runaway_render_samples_drop_to_the_floor() {
+        let mut automatic = Automatic::default();
+        automatic.level = 9;
+        automatic.observe(500.0, Some(800.0));
+        assert_eq!(automatic.level, 9);
+        automatic.observe(500.0, Some(800.0));
+        assert_eq!(automatic.level, WEAK_START_LEVEL);
+        // and it does not bounce straight back up
+        for _ in 0..1000 {
+            automatic.observe(10.0, Some(8.0));
+        }
+        assert_eq!(automatic.level, WEAK_START_LEVEL);
+    }
+
+    #[test]
+    fn one_slow_render_sample_is_not_an_emergency() {
+        let mut automatic = Automatic::default();
+        automatic.level = 9;
+        automatic.observe(500.0, Some(800.0));
+        automatic.observe(16.0, Some(8.0));
+        automatic.observe(500.0, Some(800.0));
+        assert_eq!(automatic.level, 9);
+    }
+
+    #[test]
+    fn missing_or_invalid_samples_break_the_emergency_streak() {
+        let mut automatic = Automatic::default();
+        automatic.level = 9;
+        automatic.observe(200.0, Some(300.0));
+        automatic.observe(1000.0, None); // an idle gap resets the window
+        automatic.observe(200.0, Some(300.0));
+        assert_eq!(automatic.level, 9);
+        automatic.observe(200.0, None); // no fresh GPU/render sample
+        automatic.observe(200.0, Some(300.0));
+        assert_eq!(automatic.level, 9);
+    }
+
+    #[test]
+    fn noisy_cpu_bound_frames_do_not_lower_quality() {
+        let mut automatic = Automatic::default();
+        automatic.level = 9;
+        automatic.up_delay = u16::MAX;
+        for i in 0..400 {
+            let ms = if i % 2 == 0 { 55.0 } else { 40.0 };
+            automatic.observe(ms, Some(10.0));
+        }
+        assert_eq!(automatic.level, 9);
+    }
+
+    #[test]
+    fn over_budget_frames_below_the_fast_path_still_step_down() {
+        let mut automatic = Automatic::default();
+        automatic.level = 9; // target 34 ms
+        // 45-55 ms alternating with spikes: mean ~50 (< 60 fast path), noisy
+        for i in 0..400 {
+            let ms = match i % 8 { 0 => 80.0, 1 => 30.0, 2 => 70.0, 3 => 35.0, _ => 50.0 };
+            automatic.observe(ms, Some(ms * 0.9));
+            if automatic.level < 9 { return; }
+        }
+        panic!("never stepped down from level 9");
     }
 }
