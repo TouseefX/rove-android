@@ -395,10 +395,6 @@ impl ChatServiceWatch {
 #[derive(Default)]
 struct ChatVersionWatch {
     stamp: Option<(u64, Ref, Ref, u64)>,
-    /// The ChatVersion the last successful read answered, as the property
-    /// reads today: the cheap half of the check, and the half that notices
-    /// replication.
-    version: Option<u32>,
     /// What that read answered, so the cached result alone settles a step.
     cached: bool,
 }
@@ -406,10 +402,6 @@ struct ChatVersionWatch {
 impl ChatVersionWatch {
     fn remember_with(&mut self, d: &doc::Document, service: Ref, cached: bool) {
         self.stamp = Some((d.id, d.dom.root_ref(), service, d.journal_end()));
-        self.version = d.prop(service, "ChatVersion").map(|v| match v {
-            Variant::Enum(e) => e.to_u32(),
-            _ => u32::MAX,
-        });
         self.cached = cached;
     }
 
@@ -434,23 +426,14 @@ impl ChatVersionWatch {
             Some(m) => m,
             None => {
                 self.stamp = None;
-                self.version = None;
                 return false;
             }
         };
         let relevant = marks.iter().any(|mark| match *mark {
-            // A write of a different value (a write of the same one -- what
-            // re-setting it through the property does -- is not evidence; the
-            // value itself is).
-            doc::Mark::Prop(r, name) => {
-                r == service
-                    && name.as_str() == "ChatVersion"
-                    && self.version
-                        != d.prop(service, "ChatVersion").map(|v| match v {
-                            Variant::Enum(e) => e.to_u32(),
-                            _ => u32::MAX,
-                        })
-            }
+            // A write of ChatVersion (a place switching chat systems; a script
+            // re-setting it to the same value is rare and not worth a
+            // property read to tell apart here).
+            doc::Mark::Prop(r, name) => r == service && name.as_str() == "ChatVersion",
             // A tree edit that could reorder the services under the root.
             doc::Mark::Tree(r) => {
                 r == root
@@ -463,7 +446,6 @@ impl ChatVersionWatch {
             self.remember(d, service);
         } else {
             self.stamp = None;
-            self.version = None;
         }
         clean
     }
@@ -1997,17 +1979,10 @@ mod tests {
         assert!(watch.valid(&d, service));
         d.mark_prop(service, rbx_dom_weak::ustr("CreateDefaultCommands"));
         assert!(watch.valid(&d, service));
-        // A mark without a new value is not a change: deciding the chat mode
-        // on journal marks alone is what re-walked the DataModel every frame
-        // in a live session (every message marks the journal). A real write
-        // (a different value) is caught by the value below.
-        d.mark_prop(service, rbx_dom_weak::ustr("ChatVersion"));
-        assert!(watch.valid(&d, service));
-        let modern = LEnumItem::from_name("ChatVersion", "TextChatService").unwrap().value;
-        if let Some(inst) = d.dom.get_by_ref_mut(service) {
-            inst.properties
-                .insert(rbx_dom_weak::ustr("ChatVersion"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(modern)));
-        }
+        // The place switching chat systems: this is what invalidates, and it
+        // is why the check reads the journal at all rather than only the value
+        // (a mark says a write happened; the value alone can miss a change
+        // made and undone between two steps).
         d.mark_prop(service, rbx_dom_weak::ustr("ChatVersion"));
         assert!(!watch.valid(&d, service));
         // (A fresh read re-stamps: the base moved with the journal reset, so
