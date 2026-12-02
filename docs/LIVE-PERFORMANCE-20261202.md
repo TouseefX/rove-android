@@ -66,6 +66,56 @@ comparisons. The present log predates the new subdivisions, so it cannot identif
 which callback, solver stage, or dependency invalidation dominates yet. The
 probes do not change the fixed simulation rate or game behavior.
 
+## Second capture, same day (`rustudio-logs-20261202-131722.txt`)
+
+A later export from the same phone (SM-G988U, Adreno 650, Android API 31),
+covering sessions at 12:38, 13:09 and 13:13. Its last session ran MM2 for four
+minutes; 32 timing windows, medians of window means, so again not percentiles.
+
+| Reported scope | Median ms/frame | Max window mean |
+| --- | ---: | ---: |
+| frame | 90.4 | 861.8 |
+| play_tick | 61.2 | 114.2 |
+| p6_client_lua | 37.6 | 77.6 |
+| p6b_lua | 36.9 | 76.6 |
+| p6b_rt_step | 19.8 | 56.3 |
+| rt_dispatch1 | 17.1 | 34.6 |
+| viewport | 15.6 | 732.6 |
+| physics_solve | 15.4 | 20.9 |
+| ph_joints | 14.1 | 18.9 |
+| ph_world_step | 1.3 | 2.3 |
+| p6b_input_events | 8.2 | 22.2 |
+| scene_sync / ss_part_draw | 8.1 / 7.8 | 38.8 / 38.1 |
+
+Three things this capture changes:
+
+* **The solver is not the physics cost.** `ph_joints` (14.1 ms) is nearly all of
+  `physics_solve` (15.4 ms) while `ph_world_step` is 1.3 ms and every `sv_*`
+  stage is at or below 1.1 ms. The time is in what the frame applies and syncs
+  before the world steps — `apply_joints`, `prune_ropes` and the solver's
+  connector sync — not in stepping. Those three have scopes (`pj_*`) but the
+  window report was not listing them; it is now, with rt_dispatch's rounds
+  (`dis_*`) and the mark categories behind the scene's re-reads.
+* **Frames get slower the longer the session runs**, 16.2 frames/s in the first
+  windows to 10.5 in the last, with 105–163 gaps over 50 ms per 10 s in every
+  window. Resident memory rose 1117 → 2934 MB over the same four minutes and the
+  GPU's account 443 → 1335 MB. The growth is one texture per streamed part
+  (`part texture`: 118 → 145 allocations, 216 → 256 MB, none released) plus the
+  GUI's prewarmed textures (`prewarmed 192 MB ×3`) and the material arrays
+  (`material albedo`, `material surface`, `material emission and tint`:
+  173 + 173 + 87 MB). A phone's GPU memory is system memory: this is a budget
+  to lower, and the decay is the reason to.
+* **The device is on the vendor Adreno driver**, not Turnip: the log's turnip
+  line says it is off because an earlier start with it did not reach its first
+  frames. `RUSTUDIO_LOWEND=0` is not set, so weak-GPU mode starts automatic
+  quality at level 1 and raises it as frames allow; with 90 ms frames the
+  emergency path (`render > 250 ms` twice) is reachable — `r_submit`'s 309.9 ms
+  and `vp_render`'s 318.1 ms window maxima are large enough to trigger it.
+
+The same session crashed three times, all one panic: `descendants_of` given a
+referent the DOM no longer holds, from `skin::lookup` while a streamed rig was
+being replaced. Fixed separately; it is not a frame-time item.
+
 ## Scene metadata invalidation
 
 A subsequent scoped scene change ignores velocity and network-owner metadata
