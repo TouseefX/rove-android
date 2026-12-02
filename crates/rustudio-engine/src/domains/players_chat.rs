@@ -395,7 +395,7 @@ impl ChatServiceWatch {
 /// the next frame's `tcs_enabled` walk the whole DataModel again.
 #[derive(Default)]
 struct ChatVersionWatch {
-    stamp: Option<(u64, Ref, Ref, u64)>,
+    stamp: Option<(u64, Ref, Ref, u64, u64)>,
     /// The ChatVersion the last successful read answered, as the property
     /// reads today: the cheap half of the check, and the half that notices
     /// replication.
@@ -406,7 +406,7 @@ struct ChatVersionWatch {
 
 impl ChatVersionWatch {
     fn remember_with(&mut self, d: &doc::Document, service: Ref, cached: bool) {
-        self.stamp = Some((d.id, d.dom.root_ref(), service, d.journal_end()));
+        self.stamp = Some((d.id, d.dom.root_ref(), service, d.journal_end(), d.revision));
         self.version = d.prop(service, "ChatVersion").map(|v| match v {
             Variant::Enum(e) => e.to_u32(),
             _ => u32::MAX,
@@ -420,29 +420,42 @@ impl ChatVersionWatch {
     }
 
     fn valid(&mut self, d: &doc::Document, service: Ref) -> bool {
-        let Some((id, old_root, old_service, pos)) = self.stamp else { return false };
+        let Some((id, old_root, old_service, pos, rev)) = self.stamp else { return false };
         let root = d.dom.root_ref();
         let live = id == d.id && root == old_root && service == old_service
             && d.dom.get_by_ref(service).is_some_and(|i| i.parent() == root && i.class.as_str() == "TextChatService");
-        // Same instance, same property: no journal needed at all.
-        let unchanged = live && self.version == d.prop(service, "ChatVersion").map(|v| match v {
+        // A lost journal (marks dropped, or a whole-document rebuild that moves
+        // the revision) forces a fresh read: the one case where the property
+        // alone is not evidence enough. Chat traffic and the client's own tree
+        // edits move neither.
+        let lost = d.marks_since(pos).is_none() || rev != d.revision;
+        let marks = d.marks_since(pos).unwrap_or(&[]);
+        // A tree mark on the root, on the service, or on any sibling of the same
+        // class can change which service is the first one: that always counts,
+        // whatever the property says. Everything else in the journal (a chat
+        // message, a remote part moving) cannot.
+        let tree_clean = !marks.iter().any(|mark| match *mark {
+            doc::Mark::Tree(r) => {
+                r == root
+                    || r == service
+                    || d.dom.get_by_ref(r).is_some_and(|i| i.parent() == root && i.class.as_str() == "TextChatService")
+            }
+            doc::Mark::Prop(..) => false,
+        });
+        // The property itself is the cheap half, and the half that notices
+        // replication (a place sets ChatVersion without a mark this reader saw).
+        let unchanged = self.version == d.prop(service, "ChatVersion").map(|v| match v {
             Variant::Enum(e) => e.to_u32(),
             _ => u32::MAX,
         });
-        // A lost journal (marks dropped, or a whole-document rebuild) still
-        // forces a fresh read: that is the one case where the property alone
-        // is not evidence enough.
-        let lost = d.marks_since(pos).is_none();
-        let clean = live
-            && !lost
-            && (unchanged
-                || d.marks_since(pos).is_some_and(|marks| {
-                    marks.iter().all(|mark| match *mark {
-                        doc::Mark::Prop(r, name) => r != service || name.as_str() != "ChatVersion",
-                        doc::Mark::Tree(r) => r != root && r != service
-                            && !d.dom.get_by_ref(r).is_some_and(|i| i.parent() == root && i.class.as_str() == "TextChatService"),
-                    })
-                }));
+        let prop_clean = unchanged
+            || !marks.iter().any(|mark| match *mark {
+                // A journaled ChatVersion write (the same value it already had).
+                doc::Mark::Prop(r, name) => r == service && name.as_str() == "ChatVersion",
+                // A whole-document invalidation: what `mark_all` is for.
+                doc::Mark::Tree(r) => r == root,
+            });
+        let clean = live && !lost && tree_clean && prop_clean;
         if clean {
             self.remember(d, service);
         } else {
@@ -1983,9 +1996,17 @@ mod tests {
         assert!(watch.valid(&d, service));
         // A mark without a new value is not a change: deciding the chat mode
         // on journal marks alone is what re-walked the DataModel every frame
-        // in a live session (every message marks the journal).
+        // in a live session (every message marks the journal). A real write
+        // (a different value) is caught by the value below.
         d.mark_prop(service, rbx_dom_weak::ustr("ChatVersion"));
         assert!(watch.valid(&d, service));
+        let modern = LEnumItem::from_name("ChatVersion", "TextChatService").unwrap().value;
+        if let Some(inst) = d.dom.get_by_ref_mut(service) {
+            inst.properties
+                .insert(rbx_dom_weak::ustr("ChatVersion"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(modern)));
+        }
+        d.mark_prop(service, rbx_dom_weak::ustr("ChatVersion"));
+        assert!(!watch.valid(&d, service));
         watch.remember(&d, service);
         d.mark_all();
         assert!(!watch.valid(&d, service));
