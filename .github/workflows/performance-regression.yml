@@ -48,6 +48,7 @@ jobs:
           set -o pipefail
           timeout 120s cargo test -p rustudio-engine --lib --locked lowercase_reads_prefer_exact_children_without_case_folding_child_names -- --nocapture 2>&1 | tee /tmp/perf-lowercase.log
           timeout 120s cargo test -p rustudio-engine --lib --locked datetime_uses_roblox_whole_second_iso_and_timestamp_truncation -- --nocapture 2>&1 | tee /tmp/perf-datetime.log
+          timeout 120s cargo test -p rustudio-engine --lib --locked vector3_extrema_angle_and_fuzzy_eq_match_roblox_cases -- --nocapture 2>&1 | tee /tmp/perf-vector3.log
           timeout 120s cargo test -p rustudio-engine --lib --locked ltypes_datetime -- --nocapture 2>&1 | tee /tmp/perf-datetime-existing.log
       - name: Chat handover and legacy GUI lifecycle
         run: |

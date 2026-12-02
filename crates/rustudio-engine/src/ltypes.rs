@@ -176,12 +176,40 @@ pub fn install_vector3(lua: &Lua) -> LResult<()> {
     method!("Sign", (), |a, ()| {
         Ok(LVector3(a.map(|c| if c == 0.0 { 0.0 } else { c.signum() })).into_value())
     });
-    method!("Min", LVector3, |a, o| Ok(LVector3(a.min(o.0)).into_value()));
-    method!("Max", LVector3, |a, o| Ok(LVector3(a.max(o.0)).into_value()));
-    method!("Angle", LVector3, |a, o| Ok(Value::Number(a.angle_between(o.0) as f64)));
-    method!("FuzzyEq", (LVector3, Option<f32>), |a, (o, eps)| {
-        Ok(Value::Boolean((a - o.0).abs().max_element() <= eps.unwrap_or(1e-5)))
-    });
+    // Roblox accepts any number of vectors for the component-wise extrema.
+    // It replaces a component unless the previous value is strictly better,
+    // including when either operand is NaN (Rove's Roblox-checked behavior).
+    for (name, maximum) in [("Min", false), ("Max", true)] {
+        methods.raw_set(name, lua.create_function(move |_, (this, values): (LVector3, mlua::Variadic<LVector3>)| {
+            let mut result = this.0;
+            for other in values {
+                for i in 0..3 {
+                    let keep = if maximum { other.0[i] < result[i] } else { other.0[i] > result[i] };
+                    if !keep { result[i] = other.0[i]; }
+                }
+            }
+            Ok(LVector3(result).into_value())
+        })?)?;
+    }
+    methods.raw_set("Angle", lua.create_function(|lua, (this, values): (LVector3, mlua::Variadic<Value>)| {
+        let other = values.first().cloned().ok_or_else(|| rt_err("Vector3.Angle expects another vector"))?;
+        let other = LVector3::from_lua(other, lua)?.0;
+        // A missing axis is allowed, but explicitly passing nil is an error.
+        let axis = values.get(1).cloned().map(|v| LVector3::from_lua(v, lua)).transpose()?;
+        let cross = this.0.cross(other);
+        let mut angle = (cross.length() as f64).atan2(this.0.dot(other) as f64) as f32;
+        if axis.is_some_and(|axis| cross.dot(axis.0) < 0.0) { angle = -angle; }
+        Ok(Value::Number(angle as f64))
+    })?)?;
+    methods.raw_set("FuzzyEq", lua.create_function(|lua, (this, other, eps): (LVector3, LVector3, Value)| {
+        // Roblox uses a relative tolerance, treats negative epsilon as
+        // positive, and falls back to the default for non-numeric values.
+        let eps = lua.coerce_number(eps)?.unwrap_or(1e-5).abs() as f32;
+        Ok(Value::Boolean((0..3).all(|i| {
+            let (a, b) = (this.0[i], other.0[i]);
+            a == b || (a - b).abs() <= eps * (1.0 + a.abs())
+        })))
+    })?)?;
     crate::dtmeta::install_vector(lua, getters, methods)
 }
 
@@ -4402,6 +4430,22 @@ mod tests {
             assert(m(253402300799999):ToIsoDate() == "9999-12-31T23:59:59Z")
             assert(not pcall(m, 1e30) and not pcall(m, 0/0))
             assert(not pcall(DateTime.fromUnixTimestamp, 1e30))
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn vector3_extrema_angle_and_fuzzy_eq_match_roblox_cases() {
+        let lua = lua();
+        lua.load(r#"
+            local v = Vector3.new(-1.2, 0, 3.7)
+            assert(v:Min(Vector3.new(0, -5, 4), Vector3.new(-3, 2, 1)) == Vector3.new(-3, -5, 1))
+            assert(v:Max(Vector3.new(0, -5, 4), Vector3.new(-3, 2, 1)) == Vector3.new(0, 2, 4))
+            assert(v:Min() == v and v:Max() == v)
+            assert(math.abs(Vector3.xAxis:Angle(Vector3.yAxis, Vector3.zAxis) - math.pi/2) < 1e-6)
+            assert(math.abs(Vector3.yAxis:Angle(Vector3.xAxis, Vector3.zAxis) + math.pi/2) < 1e-6)
+            assert(not pcall(function() Vector3.xAxis:Angle(Vector3.yAxis, nil) end))
+            assert(Vector3.new(1, 2, 3):FuzzyEq(Vector3.new(1.5, 2, 3), -0.3))
+            assert(not Vector3.new(1, 2, 3):FuzzyEq(Vector3.new(1.01, 2, 3), "x"))
         "#).exec().unwrap();
     }
 
