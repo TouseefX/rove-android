@@ -641,6 +641,14 @@ impl Editor {
                 // only inside dispatch): a live frame's Changed/attribute fires.
                 "sig_flush",
                 "dstep_pages", "dstep_web_social", "dstep_avatar", "dstep_data", "dstep_anim", "dstep_world",
+                // (every domain `domains::step` runs, and what the chat step spends
+                // its time on: a second capture's fastest frames lost 18-19 ms of
+                // rt_domains_step to dstep_gui_input's StyleRules/prompts and 11-17 ms
+                // to dstep_players_chat, which without these names is invisible.)
+                "dstep_geometry", "dstep_gui_input", "dstep_media", "dstep_services", "dstep_players_chat",
+                "pc_ensure_ui", "pc_core_active", "pc_tcs_enabled", "pc_service_validate", "pc_service_rescan",
+                "pc_version_validate", "pc_other_chat", "pc_suppress", "pc_default_enum", "pc_ui_step", "pc_chat_scan",
+                "dstep_assets_cloud", "dstep_testing",
                 // These are sums of KiB and decline indicators, not durations.
                 "pc_heap_before_kib", "pc_heap_after_kib", "pc_heap_decrease",
                 // Sums of per-sync candidate counts, not milliseconds.
@@ -750,6 +758,9 @@ impl Editor {
                                 counts.push(entry);
                             } else if matches!(name, "ss_full_parts" | "ss_moved_parts" | "ss_restyled_parts" | "sd_resolve_parts" | "ss_dep_physics_skipped")
                                 || name.starts_with("ss_marks_")
+                                // dstep_players_chat's parts: the chat step's own ms and
+                                // its heap samples read as parts otherwise.
+                                || name.starts_with("pc_") && name != "physics_frame_ticks"
                             {
                                 parts.push(entry);
                             } else {

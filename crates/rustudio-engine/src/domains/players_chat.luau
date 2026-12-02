@@ -357,7 +357,13 @@ end
 -- timed interval. A failed lookup is never cached.
 local tcs_cached, tcs_service, tcs_game = false, nil, nil
 local function tcs_enabled()
-	if game == tcs_game and tcs_service and R.chat_version_cache_valid(tcs_service) then return tcs_cached end
+	if game == tcs_game and tcs_service then
+		-- One call answers and re-stamps: the answer alone settles a step, so
+		-- the per-frame check no longer re-enters Lua (and the DataModel) to
+		-- re-derive what it already has.
+		local hit = R.chat_version_cache_read(tcs_service, tcs_cached)
+		if hit ~= nil then return hit end
+	end
 	local ok, v, service = pcall(chat_version)
 	if not ok or not service then
 		tcs_service = nil
@@ -365,7 +371,7 @@ local function tcs_enabled()
 	end
 	tcs_cached = v == Enum.ChatVersion.TextChatService
 	tcs_service, tcs_game = service, game
-	R.chat_version_cache_remember(service)
+	R.chat_version_cache_remember(service, tcs_cached)
 	return tcs_cached
 end
 
