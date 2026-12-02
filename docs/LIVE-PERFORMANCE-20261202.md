@@ -460,3 +460,48 @@ worker-to-editor drain: peak 32 batches/frame, 10135 actions/frame, 19.7 ms
 A 60 ms frame cannot drain 32 batches and 10k actions in 19.7 ms *and* be the
 whole story, but the queue wait (mean 35 ms) is a latency cost the person
 feels as input lag even when the frame is fine. Worth watching, not chasing.
+
+## The capture that found the sound bug's door
+
+`audio: replicated create reached the autoplay pass` fired **9,685 times**:
+
+```
+258  Sound   SoundId=131323304  Playing=Some(false)  in world=true   ← all of them
+      Playing=Some(true) at create: 0
+```
+
+Three distinct SoundIds in the whole world (`131323304` ×254, plus
+`142247768` and `10209803`). **Every one arrives with `Playing = false`**, and
+my "arrived already playing" check therefore declines on all of them —
+correctly. So the Sounds exist, they are in Workspace, and creation is not the
+problem.
+
+What that leaves: the server starts them later with a `Playing` property
+change, and either that write never arrives, or it arrives and is dismissed.
+`join sound:` says `tracks=13, fetch_attempts=61` — and every start in the
+whole capture is `action_jump.mp3` or `action_footsteps_plastic.mp3`. Not one
+of the world's three SoundIds is ever fetched. `notify_live_sound` is the only
+place a replicated `Playing` becomes a play, so it is now logged on **every**
+call (including the "nothing to do" case) and the bridge logs every
+`Playing`/`SoundId` write before any filter. The next capture names which of
+the two it is in one line.
+
+## Optimisation, from the same capture's own numbers
+
+- **`fire` formatted a string per call, before knowing there was anyone to
+  tell.** The `listening` check is now first, and `name.to_string()` happens
+  once, only for a fire that is actually queued. `signal_mode.defers` was also
+  called twice per fire; once now.
+- **The claim log was once per streaming step**: 5,000+ `streamed part(s)
+  claimed` lines in one session, each an INFO format plus a logcat write on the
+  frame thread. Once a second now, with the count since the last line.
+- **New counts, before touching the hot path**: `fire_unlistened` and
+  `fire_listened_instance` split `World::fire`'s calls into "no listener on
+  this instance" and "a listener on some *other* event" — the second is the
+  one a per-event listener set would fix, and at ~29 queued fires a frame out
+  of 12 physics ticks it could be most of `sig_flush`. Measuring it before
+  changing it, because a per-event set that misses is slower than the status
+  quo for a real listener.
+- **`p1_streamed_roots`**: how many subtree roots one streaming step claims
+  from. One root per part means every part walks its own subtree, which is
+  what the claim path's walk cost is.

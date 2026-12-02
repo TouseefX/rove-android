@@ -777,6 +777,12 @@ impl Editor {
                                 || name == "sig_fires"
                                 || name == "dis_calls"
                                 || name == "physics_clip_streak"
+                                // Fire-path counts: whether a world's per-frame
+                                // fires are landing on instances nobody listens
+                                // to, or on events nobody listens to.
+                                || name == "fire_unlistened"
+                                || name == "fire_listened_instance"
+                                || name == "p1_streamed_roots"
                             {
                                 counts.push(entry);
                             } else if matches!(name, "ss_full_parts" | "ss_moved_parts" | "ss_restyled_parts" | "sd_resolve_parts" | "ss_dep_physics_skipped")

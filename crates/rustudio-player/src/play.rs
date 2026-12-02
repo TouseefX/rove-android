@@ -1103,6 +1103,10 @@ pub struct PlaySession {
     live_claimed_journal: u64,
     /// Parts handed over since Play started (the report's number).
     live_claimed_parts: u64,
+    /// Parts claimed since the last "claimed for physics" line, and when that
+    /// line last went out (the claim log is once a second, not once a step).
+    live_claim_said_at: u64,
+    live_claim_log_at: Option<f64>,
     /// Which DataModel the editor shows (Explorer, Properties, viewport).
     pub showing: Side,
     pub map: RepMap,
@@ -1214,6 +1218,8 @@ impl PlaySession {
             live_claimed_ancestors: HashSet::new(),
             live_claimed_journal: 0,
             live_claimed_parts: 0,
+            live_claim_said_at: 0,
+            live_claim_log_at: None,
             // **A live client is the client side, always.** `showing` is which
             // of the two documents `self.doc` is; `RunMode::Client` has one
             // document and it is the replicated place, so it is the client's.
@@ -3171,7 +3177,47 @@ impl Game {
                 at = i.parent();
             }
         }
+        // **How far a streaming step's roots are spread.** A step that claims
+        // parts from a handful of trees is cheap whatever its count; one that
+        // claims them from hundreds of separate subtrees walks a subtree per
+        // part, and the step's cost is in the walk, not the parts. This is the
+        // number that says which kind of step is arriving while a person moves
+        // through the map, so the claim path can be fixed where it is hot
+        // instead of guessed at.
+        rustudio_core::bench::add("p1_streamed_roots", 0.0, roots.len() as f64);
         let scan = rustudio_core::bench::scope("p1_streamed_incremental");
+        // **One walk per tree, and only the outermost.** The marks are per
+        // instance, so a burst that names a model and its parts gives a root
+        // per instance, and `descendants_of` on each then walks the same
+        // subtree once per part: a 7-part model cost 7 walks of 7 instances.
+        // Sorted by depth first, keeping a root only when it is not already
+        // inside a kept one, leaves exactly the trees this step has to look at.
+        // (`seen` below made the *result* correct; this makes the walk cheap.)
+        if roots.len() > 1 {
+            let depth = |r: Ref| {
+                let mut n = 0u32;
+                let mut at = r;
+                while let Some(i) = self.doc.dom.get_by_ref(at) {
+                    if at == ws { break; }
+                    n += 1;
+                    at = i.parent();
+                }
+                n
+            };
+            let mut by_depth: Vec<(u32, Ref)> = roots.iter().map(|r| (depth(*r), *r)).collect();
+            by_depth.sort_unstable_by_key(|(d, _)| *d);
+            let mut kept: Vec<Ref> = Vec::with_capacity(by_depth.len());
+            'keep: for (_, r) in by_depth {
+                let mut at = r;
+                while let Some(i) = self.doc.dom.get_by_ref(at) {
+                    if at == ws { break; }
+                    if kept.contains(&at) { continue 'keep; }
+                    at = i.parent();
+                }
+                kept.push(r);
+            }
+            roots = kept;
+        }
         let mut seen = HashSet::new();
         let mut fresh = Vec::new();
         let mut ancestors = HashSet::new();
@@ -3201,8 +3247,23 @@ impl Game {
         }
         s.live_claimed_tree = Some(tree);
         s.live_claimed_journal = journal_end;
+        // Said once a second, not once a streaming step: a client moving
+        // through a map claims five parts every few hundred ms, and each line
+        // was an INFO format plus a logcat write on the frame thread (5,000+
+        // of them in one capture) for a number nobody reads at that rate. The
+        // total is what matters and it only ever grows.
         if count > 0 {
-            log::info!("Live: {count} streamed part(s) claimed for physics ({} total so far; incremental)", s.live_claimed_parts);
+            s.live_claim_said_at += count as u64;
+            let due = s.live_claim_log_at.is_none_or(|at| s.time - at >= 1.0);
+            if due {
+                s.live_claim_log_at = Some(s.time);
+                log::info!(
+                    "Live: {} part(s) claimed for physics since the last line ({} total so far; incremental)",
+                    s.live_claim_said_at,
+                    s.live_claimed_parts
+                );
+                s.live_claim_said_at = 0;
+            }
         }
         true
     }

@@ -145,6 +145,19 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                     }
                 }
                 LiveChange::Property { instance, name } => {
+                    // A replicated `Playing` on a Sound is the one write that
+                    // makes the world's music and effects start; if it never
+                    // arrives, nothing downstream can. Counted before every
+                    // filter, because "it did not arrive" and "it arrived and
+                    // was dropped" are different bugs.
+                    if name.as_str() == "Playing" || name.as_str() == "SoundId" {
+                        log::info!(
+                            "audio: replicated {} write arrived for {:?} (in the runtime: {})",
+                            name.as_str(),
+                            game.doc.class_of(instance),
+                            rt.has(instance),
+                        );
+                    }
                     // Character lifecycle is delivered separately by player
                     // binding, but the replicated property change must not
                     // wait for a Humanoid (or disappear for non-local players).

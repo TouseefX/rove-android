@@ -946,18 +946,36 @@ impl World {
     }
 
     pub fn fire(&mut self, r: Ref, name: &str, args: Vec<Value>) {
+        // Nobody connected to anything on this instance: nothing to queue.
+        // First, before the name is formatted: this is the common case for the
+        // engine's own per-frame fires over a whole world (roughly a fifth of
+        // every `fire` call in the last capture queued nothing).
+        if !self.listening.contains(&r) {
+            rustudio_core::bench::add("fire_unlistened", 1.0, 1);
+            return;
+        }
+        // Connected to *something* is not connected to *this*: a place that
+        // listens to `Changed` on a part is in `listening`, and every Touched,
+        // ChildAdded and AttributeChanged fired on it past this point queued a
+        // fire no handler would ever run. Counted first here so the next
+        // capture says whether that is worth a per-event listener set; guessed
+        // at with no number, it risks being slower for a real listener.
+        rustudio_core::bench::add("fire_listened_instance", 1.0, 1);
         rustudio_core::telemetry::fired(name);
         if name == "Changed" || name.starts_with("Tag") {
             domains::services::on_fire(self, r, name, &args);
         }
-        // Nobody connected to anything on this instance: nothing to queue.
-        if !self.listening.contains(&r) {
-            return;
-        }
-        if self.signal_mode.defers(name, &args) {
-            self.events.push((r, name.to_string(), args, self.conn_seq, self.defer_depth));
+        // One `defers` call, not two: it reads the mode and inspects the args.
+        let deferred = self.signal_mode.defers(name, &args);
+        let (conn_seq, depth) = (self.conn_seq, self.defer_depth);
+        // The name is copied once, here, as it must be (the queue outlives the
+        // caller's borrow) — but only for a fire that is actually queued. It
+        // used to be formatted for every fire that reached this point.
+        let name = name.to_string();
+        if deferred {
+            self.events.push((r, name, args, conn_seq, depth));
         } else {
-            self.now.push((r, name.to_string(), args, self.conn_seq));
+            self.now.push((r, name, args, conn_seq));
         }
     }
 
@@ -9320,6 +9338,14 @@ impl Runtime {
             (true, true, _, true) => Some(ext::SoundCmd::Play),
             _ => None,
         };
+        // Every decision is reported, including "nothing to do": the last two
+        // captures could show that no world Sound ever started, but not whether
+        // `Playing = true` ever arrived, nor whether it arrived and was
+        // dismissed here. Those are different bugs in different places.
+        log::info!(
+            "audio: replicated Sound changed (id_changed={sound_id_changed}): Playing={on}, we think playing={playing} paused={paused} -> {cmd:?} for {:?}",
+            w.d().prop(r, "SoundId"),
+        );
         if let Some(cmd) = cmd {
             if on {
                 w.input.sound_playing.insert(r);
