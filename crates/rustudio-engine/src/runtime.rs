@@ -957,9 +957,11 @@ impl World {
         // Connected to *something* is not connected to *this*: a place that
         // listens to `Changed` on a part is in `listening`, and every Touched,
         // ChildAdded and AttributeChanged fired on it past this point queued a
-        // fire no handler would ever run. Counted first here so the next
-        // capture says whether that is worth a per-event listener set; guessed
-        // at with no number, it risks being slower for a real listener.
+        // fire no handler would ever run (a `Value` vector, an event name, a
+        // flush entry). Counted, not yet skipped: answering "is this *event*
+        // heard on this *instance*" needs the signal table, which lives behind
+        // the Lua in `Runtime::fire`, not here — so the number comes first and
+        // the fix lands where the table is already in hand.
         rustudio_core::bench::add("fire_listened_instance", 1.0, 1);
         rustudio_core::telemetry::fired(name);
         if name == "Changed" || name.starts_with("Tag") {
