@@ -10270,6 +10270,30 @@ mod tests {
         assert!(out.iter().any(|(_, t)| t.starts_with("data true 2 0 true")), "{out:?}");
     }
 
+    /// Bytecode whose loader raises an error (a constant table keyed by a
+    /// constant not loaded yet: "table index is nil") fails to load, with
+    /// native code on. The loader used to report success with the message
+    /// where the closure goes, and the native compile of that "closure"
+    /// segfaulted (a game's LocalScript whose bytecode had been mangled into
+    /// UTF-8 text).
+    #[test]
+    fn a_loader_error_fails_the_load_with_native_code_on() {
+        let mut bytes = crate::bytecode_cache::compiler().compile("--!native\nlocal t = {zz = {}} return t").unwrap();
+        // The table constant {zz}: LBC_CONSTANT_TABLE (5) or
+        // LBC_CONSTANT_TABLE_WITH_CONSTANTS (8), one key, constant 0 ("zz"),
+        // right after the "zz" string constant (3, string 1). Point its key
+        // at the table's own slot (1), still nil while it is built.
+        let at = bytes.windows(5).position(|w| w[..2] == [3, 1] && (w[2] == 5 || w[2] == 8) && w[3..] == [1, 0]).expect("the {zz} constant");
+        bytes[at + 4] = 1;
+        let lua = Lua::new();
+        lua.enable_jit(true);
+        let err = lua.load(&bytes[..]).set_mode(mlua::chunk::ChunkMode::Binary).set_name("=T").into_function().unwrap_err();
+        assert!(err.to_string().contains("T: table index is nil"), "{err}");
+        // The stack is as it was: a good chunk loads and runs after.
+        let good = crate::bytecode_cache::compiler().compile("--!native\nreturn 1 + 2").unwrap();
+        assert_eq!(lua.load(&good[..]).set_mode(mlua::chunk::ChunkMode::Binary).eval::<i32>().unwrap(), 3);
+    }
+
     #[test]
     fn camera_zoom_limits_clamp_the_property_being_set() {
         let mut doc = Document::new_place();
