@@ -1,0 +1,76 @@
+[package]
+name = "rustudio-join"
+description = "A Roblox player join: the join-game allocation, the login packets, and the WebTransport session that feeds rove's decoder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+base64 = "0.23"
+# The signature over a `155` challenge is a blake3 digest, and the message
+# digest of the unverified body is the one thing that cannot be faked.
+blake3 = "1"
+# The pinned public trust table is checked by the SHA-256 of its own bytes (and
+# its provenance names the SHA-256 of the binary it was dumped from), which is
+# what `sha2` is for: the table's digest is not a blake3 one.
+sha2 = "0.10"
+# The challenge program is Luau bytecode: the *vendored* Luau this workspace
+# already builds its VM from (`[patch]`ed to `vendor/mlua`, features `luau`),
+# loaded as a binary chunk. The same VM a place's CoreScripts run in, so a
+# verified challenge needs no C++ host of its own.
+mlua = { version = "0.12", features = ["luau"] }
+# The decoder this session feeds, and (behind `transport`) rove's own
+# WebTransport client: the same connect, pins and RUPP envelope a live session
+# uses, so this does not grow a second, subtly different one.
+rove-client-core = { path = "../../rove/client-core" }
+rustudio-core = { path = "../rustudio-core" }
+# The bridge the offline replay already proves: a join feeds the same `Live`.
+rustudio-live = { path = "../rustudio-live" }
+
+[dependencies.tokio]
+version = "1"
+# A current-thread executor (`rt`) driving one connection, as rove's own live
+# session does; `time` for the session's deadline, `net` for the QUIC socket
+# that `enable_all` turns on. The join runs on its own OS thread (join.rs) so a
+# render loop polls it without ever waiting on it. `sync` is the channel a
+# stream reader hands packets to the feed loop through.
+features = ["rt", "time", "macros", "net", "sync"]
+optional = true
+
+[features]
+default = []
+# Bounded Player bytecode parsing/signature verification. Production callers
+# must authenticate the pinned complete Player model before using this API;
+# never use its larger limits for replicated/place bytecode.
+player-app-probe = []
+# The real session: rove's QUIC/WebTransport client (wtransport, quinn, rustls).
+transport = ["rove-client-core/transport", "dep:tokio"]
+# Signing in with a .ROBLOSECURITY cookie over HTTPS, and the join-game calls —
+# ureq's default TLS, the same trust rustudio-account already ships.
+# Kept behind a flag so the offline halves (parsing, packets, replay) build and
+# test without a TLS stack or a socket.
+live = ["transport", "dep:ureq"]
+
+[dependencies.ureq]
+# The same client rustudio-account uses, with default TLS.
+version = "3.5"
+features = ["json"]
+optional = true
+
+[dev-dependencies]
+# The world the replay builds is inspected through rustudio's own document,
+# whose nodes are rbx_dom_weak instances.
+rbx_dom_weak = "4"
+
+# rove's own login encoder is the reference the ported one is checked against.
+# It is not a dev-dependency: `rove/rust-client` is a whole client target, and
+# pulling it into this crate's test graph changes the cargo feature resolution
+# of the workspace (ureq's `tungstenite` pulls native-tls, which is not in the
+# lock). `examples/crosscheck.rs` includes both encoders instead — see the
+# comment at the top of it.
+[[example]]
+name = "crosscheck"
+path = "examples/crosscheck.rs"

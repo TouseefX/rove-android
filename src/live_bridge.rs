@@ -1,0 +1,189 @@
+//! **Telling a live client's runtime what its own document just did.**
+//!
+//! Play Solo replicates through `replicate::apply`, which is a `Runtime` call:
+//! every instance copied in is parented by `apply_parent_replicated`, so
+//! `ChildAdded`, `DescendantAdded` and `AncestryChanged` fire, scripts that
+//! arrive where they run are collected, and the world a `LocalScript` walks is
+//! the world it was handed.
+//!
+//! A live join does not have that. `rustudio_live::Live::apply` writes the
+//! document *directly* — that is what makes applying a 4096-row patch a memcpy
+//! rather than a geometry rebuild — and the client's `Runtime` therefore never
+//! heard about any of it. The consequences were exactly the reports:
+//!
+//! * the player's `Character` arrives after `start_play`, with `Animate` and
+//!   `Health` inside it, and no `PlayerModule` was ever told the character
+//!   exists, so the character slid around unanimated;
+//! * a tool replicated into the `Backpack` never appeared in it;
+//! * a `PlayerGui` screen replicated in was drawn (the editor reads the
+//!   document for that) but its scripts never started;
+//! * every `ChildAdded` in the place — which is how most Roblox code is
+//!   written — was never fired.
+//!
+//! This module replays `Live`'s own record of what it did
+//! ([`LiveChange`]) through the client runtime, which is where the signals
+//! come from. It is deliberately *not* a second replication path: the document
+//! is already right, and nothing here writes a property or a parent a second
+//! time. It fires the signals and starts the scripts.
+
+use rbx_dom_weak::types::Ref;
+use rustudio_live::live::LiveChange;
+
+use crate::game::Game;
+
+/// Replay one batch's worth of document changes through the live client's
+/// runtime.
+///
+/// A no-op unless a `RunMode::Client` session is playing: before `start_play`
+/// there is no client runtime to tell, and in any other mode the join's window
+/// is not the thing owning the document.
+pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
+    let _scope = rustudio_core::bench::scope("live_replay");
+    if changes.is_empty() {
+        return;
+    }
+    let live = game
+        .play
+        .as_ref()
+        .is_some_and(|s| s.mode == rustudio_engine::runtime::RunMode::Client);
+    if !live {
+        return;
+    }
+    // A create followed by removal in this batch is no longer in the tree.
+    // Do not copy it or synthesize an arrival against its final detached state.
+    let mut departing = std::collections::HashSet::new();
+    for change in changes {
+        if let LiveChange::Removed { child, .. } = *change {
+            if game.doc.exists(child) {
+                departing.extend(game.doc.dom.descendants_of(child).map(|i| i.referent()));
+            }
+        }
+    }
+    let departing_animators: std::collections::HashSet<Ref> = departing.iter().copied()
+        .filter(|r| game.doc.class_of(*r).is_some_and(|c| c == "Animator")).collect();
+    // StarterPlayerScripts may continue streaming after their initial copy.
+    // Only touch tracked, unchanged copies; leave same-named overrides alone.
+    let mut copied_children = Vec::with_capacity(changes.len());
+    let mut copied_code = Vec::new();
+    let mut animation_slots = Vec::new();
+    for change in changes {
+        match *change {
+            LiveChange::Created { child, .. } if !departing.contains(&child) => {
+                if let Some(i) = game.doc.dom.get_by_ref(child).filter(|i| i.class == "Animator") {
+                    animation_slots.extend(i.properties.keys().filter_map(|name| {
+                        rustudio_engine::anim_replicate::is_slot_prop(name.as_str()).map(|slot| (child, slot))
+                    }));
+                }
+            }
+            LiveChange::Property { instance, name } if !departing.contains(&instance)
+                && game.doc.class_of(instance).is_some_and(|c| c == "Animator") => {
+                if let Some(slot) = rustudio_engine::anim_replicate::is_slot_prop(name.as_str()) {
+                    animation_slots.push((instance, slot));
+                }
+            }
+            _ => {}
+        }
+    }
+    for change in changes {
+        copied_children.push(match change {
+            LiveChange::Created { child, .. } | LiveChange::Reparented { child, .. } if !departing.contains(child) => {
+                game.sync_live_template_child(*child)
+            }
+            LiveChange::ScriptCode { script } if !departing.contains(script) => {
+                if let Some(copy) = game.sync_live_template_code(*script) {
+                    copied_code.push(copy);
+                }
+                None
+            }
+            _ => None,
+        });
+    }
+    game.with_live_client(|rt| {
+        rustudio_engine::anim_replicate::forget_live(&rt.lua, &departing_animators);
+        for (change, copied) in changes.iter().zip(copied_children) {
+            match *change {
+                // **A create is a parent edge, not a new instance.** The
+                // instance is already in the document (with all of its
+                // properties, which `Live` converted in one pass). What the
+                // runtime has to do is what a `Parent` write does: fire
+                // `ChildAdded`/`DescendantAdded` on the ancestors, and queue any
+                // script in the subtree that now runs here. `notify_parent` is
+                // that path for an instance it has never seen — it does not
+                // write the parent, it *reports* the one the document has.
+                LiveChange::Created { child, parent } => {
+                    // Destroyed again later in the same batch: nothing to
+                    // report, and `notify_parent` would name a ref the document
+                    // no longer has.
+                    if rt.has(child) && !departing.contains(&child) {
+                        rt.notify_live_sound(child, false);
+                        rt.notify_parent(child, Ref::none(), parent, vec![child]);
+                        // Every create has its own record, even if its parent
+                        // arrived in this batch. Queue just this instance; a
+                        // reparent of an existing subtree below still walks it.
+                        rt.start_created_script(child);
+                    }
+                }
+                LiveChange::Reparented { child, old, new } => {
+                    if rt.has(child) && !departing.contains(&child) {
+                        rt.notify_parent(child, old, new, vec![child]);
+                        rt.start_scripts_in(child);
+                    }
+                }
+                // A live removal detaches the subtree rather than freeing it
+                // before callbacks can inspect their ChildRemoved argument.
+                // The runtime fires the hierarchy signals, stops departing
+                // scripts, and tracks the subtree for normal Lua-aware GC.
+                LiveChange::Removed { child, old } => {
+                    if rt.has(child) {
+                        rt.notify_streamed_out(child, old);
+                    }
+                }
+                LiveChange::Property { instance, name } => {
+                    // Character lifecycle is delivered separately by player
+                    // binding, but the replicated property change must not
+                    // wait for a Humanoid (or disappear for non-local players).
+                    if rt.has(instance) {
+                        if name.as_str() == "Playing" || name.as_str() == "SoundId" {
+                            rt.notify_live_sound(instance, name.as_str() == "SoundId");
+                        }
+                        let hidden_anim_slot = rustudio_engine::anim_replicate::is_slot_prop(name.as_str())
+                            .is_some_and(|slot| animation_slots.contains(&(instance, slot)));
+                        if !hidden_anim_slot { rt.notify_prop(instance, name.as_str()); }
+                    }
+                }
+                LiveChange::Attribute { instance, name } => {
+                    if rt.has(instance) { rt.notify_attribute(instance, name.as_str()); }
+                }
+                LiveChange::Health { instance, old_bits, new_bits } => {
+                    if rt.has(instance) {
+                        rt.notify_health(instance, f32::from_bits(old_bits), f32::from_bits(new_bits));
+                    }
+                }
+                LiveChange::TeamMembership { player, old, new } => {
+                    if rt.has(player) {
+                        if old.is_some() && rt.has(old) { rt.fire(old, "PlayerRemoved", vec![rt.inst(player)]); }
+                        if new.is_some() && rt.has(new) { rt.fire(new, "PlayerAdded", vec![rt.inst(player)]); }
+                    }
+                }
+                LiveChange::ScriptCode { script } => {
+                    if rt.has(script) {
+                        rt.start_scripts_in(script);
+                    }
+                }
+            }
+            if let Some((child, parent, subtree)) = copied {
+                if rt.has(child) && rt.has(parent) {
+                    rt.notify_parent(child, Ref::none(), parent, subtree);
+                    rt.start_scripts_in(child);
+                }
+            }
+        }
+        for script in copied_code {
+            if rt.has(script) {
+                rt.start_scripts_in(script);
+            }
+        }
+        rustudio_engine::anim_replicate::sync_live(&rt.lua, animation_slots);
+        rt.dispatch();
+    });
+}

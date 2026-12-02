@@ -1,0 +1,462 @@
+name: Live world
+
+# M1's acceptance run: rove's captured world snapshot (rove/tests/fixtures/
+# world_snapshot.json — Workspace, Players/LocalPlayer, a Player with a
+# Character, its Humanoid and an anchored Part) built into a clean rustudio
+# Document by crates/rustudio-live and rendered by the player, with no network
+# anywhere in the run.
+#
+# The numbers matter more than the picture: an artifact cannot be read back
+# from here, so every measurement is printed into the log — the bridge's own
+# report (nodes, instances, refs bound, refusals), frame statistics from
+# `--bench`, and the size of each PNG written. tools/ci/m1_acceptance.py is
+# the assertion step.
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - "crates/rustudio-live/**"
+      - "crates/rustudio-core/**"
+      - "crates/rustudio-engine/**"
+      - "crates/rustudio-player/**"
+      - "crates/rustudio-render/**"
+      - "crates/rustudio-physics/**"
+      - "src/**"
+      - "Cargo.toml"
+      - "build.rs"
+      - "rove/client-core/**"
+      - "rove/tests/fixtures/**"
+      - "tools/ci/**"
+      - ".github/workflows/live.yml"
+  pull_request:
+    paths:
+      - "crates/rustudio-live/**"
+      - "rove/client-core/**"
+      - "rove/tests/fixtures/**"
+      - "tools/ci/**"
+      - ".github/workflows/live.yml"
+  workflow_dispatch:
+    inputs:
+      audit_player_content:
+        description: "Inspect the pinned Player package (no binary artifacts)"
+        type: boolean
+        default: false
+      audit_metadata_only:
+        description: "Inspect package entries without running the app boot probe"
+        type: boolean
+        default: false
+      audit_in_experience_only:
+        description: "Only test the Player in-experience model, not UniversalApp"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-world-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.audit_player_content && 'player-audit' || 'acceptance' }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Software Vulkan (lavapipe): the runner has no GPU.
+  WGPU_BACKEND: vulkan
+
+jobs:
+  live-character-rig:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.audit_player_content }}
+    name: Live character rig regression
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust-all-crates
+          cache-all-crates: true
+          cache-workspace-crates: true
+      - name: Install build libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev pkg-config
+      - name: Test streamed character rig and ownership
+        run: |
+          set -o pipefail
+          python3 -m unittest discover -s tools/probes -p test_live_log_summary.py -v
+          cargo test -p rustudio-engine --lib --locked legacy_fallback_stays_until_another_core_chat_gui_appears -- --nocapture 2>&1 | tee /tmp/live-legacy-chat.log
+          cargo test -p rustudio-engine --lib --locked live_core_scripts_suppress_preexisting_fallback_chat_and_restore_it -- --nocapture 2>&1 | tee /tmp/live-chat-handover.log
+          cargo test -p rustudio-player --lib --locked live_character_refreshes_late_root_and_joint_endpoints_without_granting_ownership -- --nocapture 2>&1 | tee /tmp/live-character-rig.log
+          cargo test -p rustudio-player --lib --locked live_camera_binds_streamed_humanoid_without_root_and_respects_game_control -- --nocapture 2>&1 | tee /tmp/live-camera-subject.log
+          cargo test -p rustudio-player --lib --locked live_confirmed_menu_reset_is_handed_off_without_local_death -- --nocapture 2>&1 | tee /tmp/live-menu-reset.log
+          cargo test -p rustudio-player --lib --locked live_observed_contacts_require_received_listener_and_parts -- --nocapture 2>&1 | tee /tmp/live-contact-filter.log
+          cargo test -p rustudio-join --lib --locked observed_contacts -- --nocapture 2>&1 | tee /tmp/live-contact-queue.log
+          cargo test -p rustudio-join --lib --locked observed_character_contacts_validate_current_player_and_listener -- --nocapture 2>&1 | tee /tmp/live-contact-validation.log
+          cargo test -p rustudio-join --lib --locked character_animation_uses_received_signature_and_rejects_stale_targets -- --nocapture 2>&1 | tee /tmp/live-animation-send.log
+          cargo test -p rustudio-engine --lib --locked owner_updates_play_and_stop_on_another_animator -- --nocapture 2>&1 | tee /tmp/live-animation-owner.log
+          cargo test -p rustudio-engine --lib --locked animation_clip_decode_jobs_are_per_vm_and_report_failure -- --nocapture 2>&1 | tee /tmp/live-animation-decode.log
+          cargo test -p rustudio-engine --lib --locked animation_sequence_waits_for_decode_without_caching_pending_as_failure -- --nocapture 2>&1 | tee /tmp/live-animation-pending.log
+          cargo test -p rustudio-player --lib --locked terrain_water_survives_full_scene_rebuild_on_same_doc -- --nocapture 2>&1 | tee /tmp/live-terrain-water.log
+          cargo test -p rustudio-engine --lib --locked m4a_aac_decodes_and_plays_headlessly -- --nocapture 2>&1 | tee /tmp/live-aac.log
+          cargo test -p rustudio-physics --lib --locked live_animated_weld_constraint_uses_only_received_saved_offset -- --nocapture 2>&1 | tee /tmp/live-weld-offset.log
+          cargo test -p rustudio-player --lib --locked live_repeated_move_to_replaces_target_and_fires_on_client -- --nocapture 2>&1 | tee /tmp/live-move-to.log
+          cargo test -p rustudio-player --lib --locked live_remote_presentation::tests -- --nocapture 2>&1 | tee /tmp/live-remote-presentation.log
+          cargo test -p rustudio-player --lib --locked live_external_attachments::tests -- --nocapture 2>&1 | tee /tmp/live-external-attachments.log
+          cargo test -p rustudio-player --lib --locked touch_gestures::tests -- --nocapture 2>&1 | tee /tmp/live-touch-gestures.log
+          cargo test -p rustudio-player --lib --locked live_physics_presentation::tests -- --nocapture 2>&1 | tee /tmp/live-physics-presentation.log
+          cargo test -p rustudio-core --lib --locked joint_frames_resolve_weld_constraint_internal_endpoints -- --nocapture 2>&1 | tee /tmp/live-joint-alias.log
+          cargo test -p rustudio-engine --lib --locked live_sound_replication_queues_ordered_play_pause_and_resume -- --nocapture 2>&1 | tee /tmp/live-sound-replication.log
+          cargo test -p rustudio-player --lib --locked paused_pending_live_sound_does_not_start_until_resumed -- --nocapture 2>&1 | tee /tmp/live-sound-pending.log
+          cargo test -p rustudio --features live --lib --locked live_sound_create_and_playing_changes_reach_runtime_in_order -- --nocapture 2>&1 | tee /tmp/live-sound-bridge.log
+          cargo test -p rove-client-core --lib --locked ambiguous_player_gui_mapping_retry_preserves_full_packet_and_atomicity -- --nocapture 2>&1 | tee /tmp/live-mapping-probe.log
+          cargo test -p rustudio-engine --lib --locked upstream_combined_update_tests -- --nocapture 2>&1 | tee /tmp/live-combined-upstream.log
+          cargo test -p rustudio-engine --lib --locked text_size_constraint_min_over_max_reads -- --nocapture 2>&1 | tee /tmp/live-text-constraint.log
+          cargo test -p rustudio-engine --lib --locked absolute_size_under_zero_uiscale -- --nocapture 2>&1 | tee /tmp/live-zero-scale.log
+          cargo test -p rustudio-engine --lib --locked game_workspace_survives_a_renamed_workspace -- --nocapture 2>&1 | tee /tmp/live-renamed-workspace.log
+          cargo test -p rustudio --features live --lib --locked live_combined_update_waits_for_rig_then_plays_and_stops -- --nocapture 2>&1 | tee /tmp/live-combined-bridge.log
+          cargo test -p rustudio-physics --lib --locked live_animated_rig_carries_internal_replicated_welds_only -- --nocapture 2>&1 | tee /tmp/live-internal-weld.log
+          cargo test -p rustudio-physics --lib --locked live_server_solver_skips_replicated_rigs_but_keeps_local_and_solo_rigs -- --nocapture 2>&1 | tee /tmp/live-server-pose.log
+          cargo test -p rustudio-engine --lib --locked live_animator_retries_after_rig_streams_in -- --nocapture 2>&1 | tee /tmp/live-animator-retry.log
+      - name: Report regression failure details
+        if: failure()
+        run: |
+          for log in /tmp/live-*.log; do
+            if [ -f "$log" ] && grep -Eq '(^error(\[|:)|FAILED|test result: FAILED)' "$log"; then
+              python3 tools/ci/linker_diagnostic.py "$log"
+              python3 tools/ci/annotate.py "$log"
+            fi
+          done
+
+  world-removal-regressions:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.audit_player_content }}
+    name: Replicated world removal regressions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust-all-crates
+          cache-all-crates: true
+          cache-workspace-crates: true
+      - name: Test ordered create, reparent and removal bursts
+        run: cargo test -p rove-client-core --lib --locked indexed_removals -- --nocapture
+      - name: Test runtime normalization and snapshot parity
+        run: |
+          set -o pipefail
+          check() {
+            echo "=== $1 ==="
+            if cargo test -p rove-client-core --lib --locked "$1" -- --nocapture 2>&1 | tee /tmp/rove-core-test.log; then
+              return 0
+            else
+              python3 tools/ci/annotate.py /tmp/rove-core-test.log || true
+              return 1
+            fi
+          }
+          check runtime_delta::tests
+          check runtime_snapshot::tests
+          check indexed_action_bindings_match_eager_for_small_and_large_packets
+          check property_acknowledgments::tests
+          check received_attributes::tests
+          check received_tags::tests
+          check property_storage::empty_tests
+          check property_storage::paged::tests
+          check received_store::tests
+          check timing::tests
+          check packed_properties::tests
+          check world::tests
+          check instance_state
+          check replication::tests
+          check replication_out::tests
+          check rpc::tests
+          check session::tests
+          check wire::tests
+      - name: Test Android insertion-ordered JSON compatibility
+        run: |
+          set -o pipefail
+          for test in insertion_ordered_shapes_and_metadata_support_reads_and_updates packed_create_properties_preserve_wire_journal_projection_and_rollback compact_direct_shared session::tests; do
+            if cargo test -p rove-client-core --lib --locked --features ordered-json-test "$test" -- --nocapture 2>&1 | tee /tmp/rove-ordered-json-test.log; then
+              continue
+            else
+              python3 tools/ci/annotate.py /tmp/rove-ordered-json-test.log || true
+              exit 1
+            fi
+          done
+      - name: Test streaming focus wire and gating
+        run: |
+          set -o pipefail
+          if cargo test -p rustudio-join --locked --test focus_only_when_streaming -- --nocapture 2>&1 | tee /tmp/rove-focus-test.log; then
+            exit 0
+          else
+            python3 tools/ci/annotate.py /tmp/rove-focus-test.log || true
+            exit 1
+          fi
+
+  audit-player-content:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.audit_player_content }}
+    name: Audit Player app content
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      RUSTUDIO_UNIVERSAL_APP_TEST_MODEL: /tmp/rustudio-universal-app-audit.rbxm
+      RUSTUDIO_IN_EXPERIENCE_TEST_MODEL: /tmp/rustudio-in-experience-audit.rbxm
+    steps:
+      - uses: actions/checkout@v5
+      - run: python3 tools/ci/audit_universal_app.py
+      - uses: dtolnay/rust-toolchain@stable
+        if: ${{ !inputs.audit_metadata_only }}
+      # Keep the probe's compiled workspace and dependencies even when the
+      # app boot test fails. The default workspace target is ./target.
+      - uses: Swatinem/rust-cache@v2
+        if: ${{ !inputs.audit_metadata_only }}
+        with:
+          prefix-key: v1-rust-all-crates
+          cache-on-failure: true
+          cache-all-crates: true
+          cache-workspace-crates: true
+      - name: Install Linux build dependencies
+        if: ${{ !inputs.audit_metadata_only }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev pkg-config
+      - name: Verify system theme fallback and security
+        if: ${{ !inputs.audit_metadata_only }}
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p rustudio-engine --lib --locked system_theme_fallback_is_available_only_to_core_scripts -- --nocapture 2>&1 | tee /tmp/system-theme-test.log
+      - name: Verify and install Player in-experience CoreGui
+        if: ${{ !inputs.audit_metadata_only }}
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p rustudio-engine --lib --locked optional_pinned_in_experience_prepares_and_installs -- --nocapture 2>&1 | tee /tmp/in-experience-probe.log
+      - name: Probe verified app in a signed-out isolated world
+        if: ${{ !inputs.audit_metadata_only && !inputs.audit_in_experience_only }}
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p rustudio-engine --lib --locked optional_verified_player_app_boot_probe -- --nocapture 2>&1 | tee /tmp/universal-probe.log
+      - name: Report probe output
+        if: always()
+        run: |
+          if [ -f /tmp/in-experience-probe.log ]; then
+            { grep -E -A 4 'error\[|^error:|panicked at|^thread .*panicked|^test result:|^InExperience (probe|startup):' /tmp/in-experience-probe.log | head -n 20 || true; } | while IFS= read -r line; do
+              printf '::notice::%s\n' "${line//%/%25}"
+            done
+          fi
+          if [ -f /tmp/system-theme-test.log ]; then
+            { grep -E -A 4 'error\[|^error:|panicked at|^thread .*panicked|^test result:' /tmp/system-theme-test.log | tail -n 10 || true; } | while IFS= read -r line; do
+              printf '::notice::%s\n' "${line//%/%25}"
+            done
+          fi
+          if [ -f /tmp/universal-probe.log ]; then
+            # Actions retains only a few annotations. Put the failure first;
+            # progress messages used to consume the entire allowance.
+            { grep -E -A 4 'error\[|^error:|panicked at|^thread .*panicked|^test result:' /tmp/universal-probe.log | tail -n 7 || true;
+              grep '^UniversalApp probe:' /tmp/universal-probe.log | tail -n 2 || true;
+              sed -n '/UniversalApp startup output (offline fixture):/,+1p' /tmp/universal-probe.log; } | head -10 | while IFS= read -r line; do
+              printf '::notice::%s\n' "${line//%/%25}"
+            done
+          fi
+
+  fixture-world:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.audit_player_content }}
+    name: Fixture world (M1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust-all-crates
+          cache-on-failure: true
+          cache-all-crates: true
+          cache-workspace-crates: true
+
+      # Mesa's software Vulkan driver is the GPU the runner does not have; the
+      # rest is what eframe needs to build and link on Linux.
+      - name: Install Mesa (software Vulkan) and the build libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mesa-vulkan-drivers vulkan-tools libgl1-mesa-dri libvulkan1 \
+            libasound2-dev libudev-dev pkg-config
+          echo "--- vulkan devices:"
+          vulkaninfo --summary 2>/dev/null | sed -n '1,40p' || true
+
+      # The bridge's own tests first: a broken conversion fails here in a
+      # minute, not after a long build.
+      - name: Bridge tests (a rove snapshot in, a DataModel out)
+        run: |
+          set +e
+          cargo test -p rustudio-live --locked --message-format=short -- --nocapture 2>&1 | tee /tmp/live-tests.log
+          status=${PIPESTATUS[0]}
+          set -e
+          # The acceptance numbers, printed before the verdict so a red run says
+          # what it saw: the per-test names, then whatever a failure explained.
+          echo "--- tests:"
+          grep -E "^(running|test result|test .* (ok|FAILED))" /tmp/live-tests.log | head -40
+          if [ "$status" -ne 0 ]; then
+            echo "--- what failed:"
+            sed -n '/panicked at/,$p' /tmp/live-tests.log | head -30
+            echo "--- every assertion message:"
+            grep -E "^(thread|assertion|left|right|note:|called .* on an)" /tmp/live-tests.log | head -30
+          fi
+          # Copy the log where the annotation step can always reach it, then
+          # fail: the step that emits annotations must not be the step that ran
+          # out of output first.
+          mkdir -p out
+          cp /tmp/live-tests.log out/live-tests.log 2>/dev/null || echo "could not copy the test log"
+          exit "$status"
+
+      - name: Runtime startup and live local weld regressions
+        run: |
+          set -o pipefail
+          cargo test -p rustudio-engine --lib --locked gui_input_module_compiles_and_initializes_runtime -- --nocapture 2>&1 | tee out/runtime-startup.log
+          cargo test -p rustudio-engine --lib --locked play_core_screen_guis_draw_and_hit_above_game_display_orders -- --nocapture 2>&1 | tee out/core-gui-layer.log
+          cargo test -p rustudio-engine --lib --locked hide_core_gui_hides_core_ui_while_keeping_player_gui -- --nocapture 2>&1 | tee out/core-gui-visibility.log
+          cargo test -p rustudio-core --test live_animation --locked -- --nocapture 2>&1 | tee out/live-animation-wire.log
+          cargo test -p rustudio-physics --lib --locked live_animated_rigs_pose_only_selected_internal_motors -- --nocapture 2>&1 | tee out/live-animation-rig.log
+          cargo test -p rustudio-physics --lib --locked live_local_welds_follow_replicated_parts_without_moving_server_parts -- --nocapture 2>&1 | tee out/live-local-weld-physics.log
+          cargo test -p rustudio-player --lib --locked live_client_tick_places_local_weld_without_moving_replicated_anchor -- --nocapture 2>&1 | tee out/live-local-weld-tick.log
+          cargo test -p rustudio-player --lib --locked live_shift_lock_presents_owned_turn_immediately_but_not_server_owned_turn -- --nocapture 2>&1 | tee out/live-shift-lock.log
+
+      - name: Scene scratch-set regression
+        run: |
+          set -o pipefail
+          cargo test -p rustudio-render --lib --locked scene_reuses_change_sets_without_replaying_previous_marks -- --nocapture 2>&1 | tee out/scene-scratch.log
+          cargo test -p rustudio-render --lib --locked scene_network_metadata_does_not_rebuild_part_but_visual_marks_do -- --nocapture 2>&1 | tee out/scene-network-metadata.log
+          cargo test -p rustudio-render --lib --locked material_variant_surface_lookup_preserves_textured_and_plain_parts -- --nocapture 2>&1 | tee out/scene-variant.log
+          cargo test -p rustudio-render --lib --locked material_sync_cache_matches_uncached_lookup_and_expires_between_passes -- --nocapture 2>&1 | tee out/scene-material-cache.log
+          cargo test -p rustudio-render --lib --locked material_ref_identity_matches_the_previous_display_based_seed -- --nocapture 2>&1 | tee out/material-identity.log
+
+      - name: Replicated constructor names through Luau
+        run: |
+          set -o pipefail
+          cargo test -p rove-client-core --lib --locked indexed_removals -- --nocapture 2>&1 | tee out/indexed-removals.log
+          cargo test -p rove-client-core --lib --locked create_name_absence_and_explicit_values_survive_both_normalizers -- --nocapture 2>&1 | tee out/name-normalizer.log
+          cargo test -p rustudio-engine --lib --locked live_mesh_create_and_rename_are_visible_to_luau_after_normalization -- --nocapture 2>&1 | tee out/name-luau.log
+
+      - name: Live manual character replacement
+        run: |
+          set -o pipefail
+          cargo test -p rustudio-player --lib --locked live_manual_character_replacement_delivers_lifecycle_before_humanoid -- --nocapture 2>&1 | tee out/character-replacement.log
+          cargo test -p rustudio-player --lib --locked solo_death_still_schedules_and_creates_a_replacement -- --nocapture 2>&1 | tee out/solo-respawn.log
+          cargo test -p rustudio-player --lib --locked live_streamed_claim_watch_handles_structure_changes_and_late_owner -- --nocapture 2>&1 | tee out/live-stream-watch.log
+          cargo test -p rustudio-player --lib --locked streamed_claim_scan_synthetic_benchmark -- --nocapture 2>&1 | tee out/live-stream-bench.log
+          cargo test -p rustudio-engine --lib --locked gui_tool_tracking_observes_reparent_and_character_replacement -- --nocapture 2>&1 | tee out/gui-tool-tracking.log
+          cargo test -p rustudio-engine --lib --locked tool_watch_invalidates_only_for_relevant_inputs -- --nocapture 2>&1 | tee out/gui-tool-watch.log
+          cargo test -p rustudio-engine --lib --locked gui_tool_tracking_cache_benchmark -- --nocapture 2>&1 | tee out/gui-tool-bench.log
+          cargo test -p rustudio-engine --lib --locked gui_prompt_ -- --nocapture 2>&1 | tee out/gui-prompts.log
+
+      - name: Ordered live remote and drain diagnostics
+        run: |
+          set -o pipefail
+          cargo test -p rustudio --features live --lib --locked live_remote::tests -- --nocapture 2>&1 | tee out/live-remote.log
+          cargo test -p rustudio --features live --lib --locked live_handover_tests -- --nocapture 2>&1 | tee out/live-drain.log
+
+      - name: Character weld property changes and live sounds
+        run: |
+          set -o pipefail
+          cargo test -p rustudio-player --lib --locked character_attachment_refreshes_when_existing_weld_changes -- --nocapture 2>&1 | tee out/character-weld.log
+          cargo test -p rustudio-player --lib --locked live_sound_tests -- --nocapture 2>&1 | tee out/live-sound.log
+
+      - name: Live client touch delivery
+        run: |
+          set -o pipefail
+          cargo test -p rustudio-player --lib --locked live_touch_delivery_uses_the_replicated_document_refs -- --nocapture 2>&1 | tee out/live-touch.log
+
+      # Runs whatever happened above, and reads the logs back as annotations:
+      # the job's own log cannot be fetched, and a step that both compiles and
+      # annotates loses the annotations to output truncation.
+      - name: Re-emit the build's diagnostics
+        if: always()
+        run: |
+          ls -l out/ || true
+          found=0
+          for log in out/core-gui-layer.log out/core-gui-visibility.log out/live-tests.log out/scene-scratch.log out/scene-network-metadata.log out/scene-material-cache.log out/name-normalizer.log out/name-luau.log out/character-replacement.log out/gui-prompts.log out/live-remote.log out/live-drain.log out/character-weld.log out/runtime-startup.log out/live-local-weld-physics.log out/live-local-weld-tick.log out/live-sound.log out/live-touch.log out/build.log; do
+            [ -f "$log" ] || continue
+            found=$((found+1))
+            echo "=== $log"
+            # One call: a step keeps ten error annotations, whatever it emits,
+            # so paging from several calls drops everything after the first.
+            python3 tools/ci/annotate.py "$log" || true
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "::error::no build log was copied into out/; the compile step failed before it could"
+          fi
+
+      - name: Build the player
+        run: |
+          set +e
+          cargo build --release --locked -p rustudio --message-format=short 2>&1 | tee /tmp/build.log
+          status=${PIPESTATUS[0]}
+          set -e
+          mkdir -p out
+          cp /tmp/build.log out/build.log 2>/dev/null || echo "could not copy the build log"
+          exit "$status"
+          tail -5 /tmp/build.log
+
+      # --headless: no window and no compositor (frames are drawn to an
+      # offscreen target and read back — the offscreen path in the player), so
+      # this needs no gamescope and no Xvfb. --live-snapshot opens the snapshot
+      # as the document (src/app.rs open_world_snapshot); --no-ui leaves the
+      # scene alone; --fixed-dt makes the frame clock the process's own; --log
+      # writes the Output lines the report is read from.
+      - name: Render the fixture world (headless)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          SNAPSHOT=rove/tests/fixtures/world_snapshot.json
+          ls -l "$SNAPSHOT"
+          ./target/release/rustudio \
+              --live-snapshot "$SNAPSHOT" \
+              --no-ui \
+              --headless \
+              --screenshot out/fixture-world.png \
+              --shot-after 3 \
+              --seconds 5 \
+              --fixed-dt 0.0166667 \
+              --result out/live-world.json \
+              --log out/live-world.log \
+            > out/run.log 2>&1 || { echo "--- the run failed; log:"; tail -150 out/run.log; exit 1; }
+          echo "--- run log (tail):"
+          tail -40 out/run.log || true
+
+      # The same scene timed. --bench prints its report to stdout and writes it
+      # beside the shots; this runner draws with lavapipe, a CPU rasteriser, so
+      # the number is a floor, not the phone's.
+      - name: Frame statistics (--bench)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          ./target/release/rustudio \
+              --live-snapshot rove/tests/fixtures/world_snapshot.json \
+              --no-ui --headless \
+              --bench out/bench.json \
+              --seconds 5 \
+              --fixed-dt 0.0166667 \
+            > out/bench.stdout.log 2>&1 || { echo "--- bench failed; log:"; tail -80 out/bench.stdout.log; exit 1; }
+          echo "=== bench report (stdout) ==="
+          cat out/bench.stdout.log
+          echo
+          echo "=== frame statistics, one line ==="
+          python3 tools/ci/bench_line.py out/bench.json
+
+      # Everything a person or a later run needs, as text, then the verdict.
+      - name: Numbers and acceptance
+        run: |
+          set -euo pipefail
+          python3 tools/ci/m1_acceptance.py out
+
+      - name: Upload the picture and the numbers
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-world-${{ github.sha }}
+          path: out/
+          if-no-files-found: warn
+          retention-days: 14
