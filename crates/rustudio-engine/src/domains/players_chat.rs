@@ -2010,10 +2010,14 @@ mod tests {
         }
         d.mark_prop(service, rbx_dom_weak::ustr("ChatVersion"));
         assert!(!watch.valid(&d, service));
+        // (A fresh read re-stamps: the base moved with the journal reset, so
+        // the next step is a hit rather than another walk.)
         watch.remember(&d, service);
+        assert!(watch.valid(&d, service));
         d.mark_all();
         assert!(!watch.valid(&d, service));
         watch.remember(&d, service);
+        assert!(watch.valid(&d, service));
         d.mark_tree(root);
         assert!(!watch.valid(&d, service));
         watch.remember(&d, service);
