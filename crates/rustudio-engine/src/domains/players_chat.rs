@@ -1977,8 +1977,11 @@ mod tests {
         assert!(watch.valid(&d, service));
         d.mark_prop(service, rbx_dom_weak::ustr("CreateDefaultCommands"));
         assert!(watch.valid(&d, service));
+        // A mark without a new value is not a change: deciding the chat mode
+        // on journal marks alone is what re-walked the DataModel every frame
+        // in a live session (every message marks the journal).
         d.mark_prop(service, rbx_dom_weak::ustr("ChatVersion"));
-        assert!(!watch.valid(&d, service));
+        assert!(watch.valid(&d, service));
         watch.remember(&d, service);
         d.mark_all();
         assert!(!watch.valid(&d, service));
@@ -2004,13 +2007,19 @@ mod tests {
             service,
             rbx_dom_weak::InstanceBuilder::new("TextChannel").with_name("RBXGeneral"),
         );
+        // Start from LegacyChatService, so the switch below is a real change.
+        let legacy = LEnumItem::from_name("ChatVersion", "LegacyChatService").unwrap().value;
+        if let Some(inst) = d.dom.get_by_ref_mut(service) {
+            inst.properties
+                .insert(rbx_dom_weak::ustr("ChatVersion"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(legacy)));
+        }
         let mut watch = ChatVersionWatch::default();
         assert_eq!(watch.cached_if_valid(&d, service), None);
-        watch.remember_with(&d, service, false);
-        assert_eq!(watch.cached_if_valid(&d, service), Some(false));
+        watch.remember_with(&d, service, true);
+        assert_eq!(watch.cached_if_valid(&d, service), Some(true));
         // A message: a mark on the channel, not on the service.
         d.mark_prop(general, rbx_dom_weak::ustr("DisplaySystemMessage"));
-        assert_eq!(watch.cached_if_valid(&d, service), Some(false));
+        assert_eq!(watch.cached_if_valid(&d, service), Some(true));
         // The place switching chat systems is what must invalidate.
         let modern = LEnumItem::from_name("ChatVersion", "TextChatService").unwrap().value;
         d.set_prop_live(service, rbx_dom_weak::ustr("ChatVersion"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(modern)));
