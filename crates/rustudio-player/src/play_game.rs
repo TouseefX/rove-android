@@ -2001,14 +2001,16 @@ impl Game {
         {
             return;
         }
-        if let Some(s) = self.play.as_mut() {
-            *s.game.sound_fetches.entry(id.clone()).or_insert(0) += 1;
-        }
         // A server change of `Playing` or `SoundId` starts the sound through
         // the same one-shot Play a script's set does, and a sound that keeps
         // playing gets an Id on every re-send: each one made the mixer decode
         // the whole file again (twice: once to learn the length) to play the
         // same bytes that were already playing. Nothing changed, so do nothing.
+        //
+        // Before the fetch counter below, not after: the counter is what says
+        // this went back to the fetch path, so a skip that still counted would
+        // report a decode that did not happen (and did, in the first cut of
+        // this: a_sound_already_playing_the_same_asset_is_not_restarted).
         if let Some(s) = self.play.as_ref() {
             let t = s.game.tracks.get(&key);
             let same = t.is_some_and(|t| t.id.as_deref() == Some(id.as_str()))
@@ -2021,6 +2023,9 @@ impl Game {
                 }
                 return;
             }
+        }
+        if let Some(s) = self.play.as_mut() {
+            *s.game.sound_fetches.entry(id.clone()).or_insert(0) += 1;
         }
         match self.sound_bytes(&id) {
             rustudio_core::assets::Fetch::Ready(bytes) => {
@@ -3186,7 +3191,7 @@ mod live_sound_tests {
         game.game_tick_end();
         let state = &game.play.as_ref().unwrap().game;
         assert_eq!(state.sound_fetches.get("rbxassetid://777"), None,
-            "a re-sent id decoded the file again instead of leaving the playing sound alone");
+            "a re-sent id went back to the fetch path (and decoded the file) instead of leaving the playing sound alone");
         assert!(state.tracks.get(&key).is_some_and(|t| t.pending.is_none()),
             "the pending id stayed queued");
     }
