@@ -327,7 +327,11 @@ jobs:
           python3 tools/ci/annotate.py out/diagnostics.log 0 || true
 
   macos:
-    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    # A branch push builds the Linux legs only: the Apple toolchain is not
+    # touched by this work (an Android client), and two macOS legs made every
+    # push take an hour to report. Pull requests and tags still cover it, and
+    # `workflow_dispatch` runs it on demand.
+    if: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'push' }}
     needs: lockfile
     strategy:
       fail-fast: false
@@ -400,6 +404,7 @@ jobs:
   # notarized), as a build artifact; attached to the release for a v* tag.
   macos-app:
     needs: lockfile
+    if: ${{ github.event_name != 'push' || startsWith(github.ref, 'refs/tags/') }}
     runs-on: macos-latest
     permissions:
       contents: write
