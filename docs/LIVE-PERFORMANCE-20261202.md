@@ -370,3 +370,31 @@ the single largest engine cost**, and `rt_dispatch1` is where it runs.
 
 Both are fixed; `dis_all` / `dis_calls` give the frame-wide total and the call
 count so the next capture can say "N ms over M dispatches".
+
+### The clip counter was also unreadable
+
+`physics_elapsed_clipped` reported `5837.4 ms over 63 occurrences` in one 10 s
+window — values far above the 66.7 ms cap per frame, which cannot come from
+the 1/15 s clamp as written. It is read as *several* problems in one number:
+a join's catch-up burst (a few frames, then normal) and a phone running at
+10 fps (where the cap is below the real frame time, so `time()` and physics
+run slow on **every** frame) produce the same line.
+
+`animation delta clipped` was tried next and was the wrong instrument: it is
+`dt - elapsed` on the **session** clock, not `Humanoid.AnimationTimeDelta`,
+so it is the same wall-time number under a different name.
+
+What was actually established, and all that the capture supports:
+
+- the 10 s windows are exactly 10.054-10.129 s apart, so the counter delta
+  arithmetic and the `frame` timings are consistent;
+- measured pacing is 6.4-16.2 fps and `frame` is 58-93 ms, i.e. the frame
+  scope does explain the pacing (nothing large is hiding outside it);
+- `physics_frame_ticks` is 11.4-12.0 per frame: at 60-93 ms frames, physics
+  is averaging **11-12 ticks per frame**, not the 4 a 60 Hz game would run.
+  Whether a live client should be ticking the server's world that often is
+  the next question, and it is the same question as the worker difference.
+
+Added: `physics_clip_streak` (consecutive clipped frames, a count) and a
+one-time Warning at 120 in a row, so the next capture says which of the two
+it is without guessing; `dis_calls` is now reported as a count.

@@ -775,6 +775,8 @@ impl Editor {
                             } else if name == "physics_frame_ticks"
                                 || name.starts_with("sj_")
                                 || name == "sig_fires"
+                                || name == "dis_calls"
+                                || name == "physics_clip_streak"
                             {
                                 counts.push(entry);
                             } else if matches!(name, "ss_full_parts" | "ss_moved_parts" | "ss_restyled_parts" | "sd_resolve_parts" | "ss_dep_physics_skipped")

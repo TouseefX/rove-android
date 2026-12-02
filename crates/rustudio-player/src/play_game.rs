@@ -184,6 +184,10 @@ pub struct GameState {
     pub menu: game_menu::MenuState,
     /// The menu's Reset Character / Leave were chosen.
     pub reset_request: bool,
+    /// Consecutive frames that lost simulated time to the 1/15 s cap (a
+    /// session below 15 fps loses it every frame; a join's catch-up burst
+    /// loses a few and stops). Read by `play_tick`'s clip report.
+    pub clip_streak: u32,
     /// A confirmed live menu reset, for the join bridge. It is not a local
     /// death or an ownership grant; the server decides whether to respawn.
     pub live_reset_character: Option<Ref>,

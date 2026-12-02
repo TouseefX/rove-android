@@ -5929,6 +5929,25 @@ impl Game {
         let elapsed = dt.clamp(0.0, rustudio_core::mech::MAX_FRAME_DT);
         if realtime && dt > elapsed {
             rustudio_core::bench::add("physics_elapsed_clipped", f64::from(dt - elapsed) * 1000.0, 1);
+            // How many frames are losing game time *in a row*. One number says
+            // whether this is a join's catch-up burst (a few frames, then
+            // normal) or every frame of a session (a phone at 10 fps, where the
+            // 1/15 s cap is below the real frame time and time() quietly runs
+            // slow). `physics_elapsed_clipped` alone cannot tell them apart,
+            // and this was read as the former when it was the latter.
+            rustudio_core::bench::add("physics_clip_streak", 1.0, 1);
+            if self.play.as_mut().is_some_and(|s| {
+                let n = s.clip_streak + 1;
+                s.clip_streak = n;
+                // A streak long enough to be a steady state says so, once.
+                n == 120
+            }) {
+                self.warn(
+                    "Frame rate: the game is running under 15 fps, so time(), physics and animations run slow (the 1/15 s frame cap). This is the frame loop, not the network."
+                );
+            }
+        } else if let Some(s) = self.play.as_mut() {
+            s.clip_streak = 0;
         }
         let dt = elapsed;
         // The in-game menu's Leave stops the session; Reset Character kills
