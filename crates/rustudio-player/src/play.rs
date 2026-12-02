@@ -3191,7 +3191,10 @@ impl Game {
         // number that says which kind of step is arriving while a person moves
         // through the map, so the claim path can be fixed where it is hot
         // instead of guessed at.
-        rustudio_core::bench::add("p1_streamed_roots", 0.0, roots.len() as f64);
+        // Count in the amount slot, the convention the report reads
+        // (`section_total(name).0`); `calls` is the third argument and is a
+        // `u64`, which is what the compiler caught here.
+        rustudio_core::bench::add("p1_streamed_roots", roots.len() as f64, roots.len() as u64);
         let scan = rustudio_core::bench::scope("p1_streamed_incremental");
         // **One walk per tree, and only the outermost.** The marks are per
         // instance, so a burst that names a model and its parts gives a root
