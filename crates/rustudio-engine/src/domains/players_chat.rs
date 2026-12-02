@@ -386,16 +386,15 @@ impl ChatServiceWatch {
 /// missing service or a failed read, and a lost journal forces a fresh read.
 ///
 /// What invalidates it, and only that: the service instance is gone or moved,
-/// `ChatVersion` or the same class elsewhere under the root changed, or a
-/// server-owned chat property that decides the mode was replaced (a place
-/// sets `ChatVersion` through replication, not a journal mark). Chat traffic
-/// is *not* one of them. A live MM2 session's fastest frames spent 10-17 ms of
-/// `rt_domains_step` here, because every chat message's journal marks (and the
-/// client's own tree edits, which bump `revision`) answered "unclean" and made
-/// the next frame's `tcs_enabled` walk the whole DataModel again.
+/// its class or `ChatVersion` changed, or a tree edit could reorder the
+/// services under the root. Chat traffic is *not* one of them. A live session's
+/// fastest frames spent 10-17 ms of `rt_domains_step` here, because every
+/// message's journal marks (and the client's own tree edits, which bumped
+/// `revision`) answered "unclean" and made the next frame's `tcs_enabled` walk
+/// the whole DataModel again.
 #[derive(Default)]
 struct ChatVersionWatch {
-    stamp: Option<(u64, Ref, Ref, u64, u64)>,
+    stamp: Option<(u64, Ref, Ref, u64)>,
     /// The ChatVersion the last successful read answered, as the property
     /// reads today: the cheap half of the check, and the half that notices
     /// replication.
@@ -406,7 +405,7 @@ struct ChatVersionWatch {
 
 impl ChatVersionWatch {
     fn remember_with(&mut self, d: &doc::Document, service: Ref, cached: bool) {
-        self.stamp = Some((d.id, d.dom.root_ref(), service, d.journal_end(), d.revision));
+        self.stamp = Some((d.id, d.dom.root_ref(), service, d.journal_end()));
         self.version = d.prop(service, "ChatVersion").map(|v| match v {
             Variant::Enum(e) => e.to_u32(),
             _ => u32::MAX,
@@ -420,42 +419,42 @@ impl ChatVersionWatch {
     }
 
     fn valid(&mut self, d: &doc::Document, service: Ref) -> bool {
-        let Some((id, old_root, old_service, pos, rev)) = self.stamp else { return false };
+        let Some((id, old_root, old_service, pos)) = self.stamp else { return false };
         let root = d.dom.root_ref();
         let live = id == d.id && root == old_root && service == old_service
             && d.dom.get_by_ref(service).is_some_and(|i| i.parent() == root && i.class.as_str() == "TextChatService");
-        // A lost journal (marks dropped, or a whole-document rebuild that moves
-        // the revision) forces a fresh read: the one case where the property
-        // alone is not evidence enough. Chat traffic and the client's own tree
-        // edits move neither.
-        let lost = d.marks_since(pos).is_none() || rev != d.revision;
-        let marks = d.marks_since(pos).unwrap_or(&[]);
-        // A tree mark on the root, on the service, or on any sibling of the same
-        // class can change which service is the first one: that always counts,
-        // whatever the property says. Everything else in the journal (a chat
-        // message, a remote part moving) cannot.
-        let tree_clean = !marks.iter().any(|mark| match *mark {
-            doc::Mark::Tree(r) => {
-                r == root
-                    || r == service
-                    || d.dom.get_by_ref(r).is_some_and(|i| i.parent() == root && i.class.as_str() == "TextChatService")
+        // Only marks that can change which chat system the place runs count.
+        // The journal in a live session carries a message or a moving part
+        // every frame; treating those as evidence re-walked the DataModel
+        // (`tcs_enabled`'s `pc_ensure_ui`) 10-17 ms of every frame, twice.
+        // A lost journal (mark_all, or falling off it) is a reset of the very
+        // history this stamp was measured against: one fresh read, and the
+        // re-stamp below carries the new base, so the next frame is a hit.
+        let marks = match d.marks_since(pos) {
+            Some(m) => m,
+            None => {
+                self.stamp = None;
+                self.version = None;
+                return false;
             }
-            doc::Mark::Prop(..) => false,
-        });
-        // The property itself is the cheap half, and the half that notices
-        // replication (a place sets ChatVersion without a mark this reader saw).
-        let unchanged = self.version == d.prop(service, "ChatVersion").map(|v| match v {
-            Variant::Enum(e) => e.to_u32(),
-            _ => u32::MAX,
-        });
-        let prop_clean = unchanged
-            || !marks.iter().any(|mark| match *mark {
-                // A journaled ChatVersion write (the same value it already had).
-                doc::Mark::Prop(r, name) => r == service && name.as_str() == "ChatVersion",
-                // A whole-document invalidation: what `mark_all` is for.
-                doc::Mark::Tree(r) => r == root,
-            });
-        let clean = live && !lost && tree_clean && prop_clean;
+        };
+        let relevant = marks.iter().any(|mark| match *mark {
+                // A write of a different value (a write of the same one, a
+                // message's property, is not evidence; the value below is).
+                doc::Mark::Prop(r, name) => r == service
+                    && name.as_str() == "ChatVersion"
+                    && self.version != d.prop(service, "ChatVersion").map(|v| match v {
+                        Variant::Enum(e) => e.to_u32(),
+                        _ => u32::MAX,
+                    }),
+                doc::Mark::Tree(r) => {
+                    r == root
+                        || r == service
+                        || d.dom.get_by_ref(r).is_some_and(|i| i.parent() == root && i.class.as_str() == "TextChatService")
+                }
+            })
+        };
+        let clean = live && !relevant;
         if clean {
             self.remember(d, service);
         } else {
