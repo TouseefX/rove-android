@@ -7947,7 +7947,17 @@ impl Runtime {
         // count beside it. `dis_immediate` and `sig_flush` accumulate under all of
         // them, so neither is a child of any one caller; this is the denominator
         // that makes "19.9 ms of flush work" readable as "over N dispatches".
-        let _all = rustudio_core::bench::scope("dis_all");
+        // Counted on entry, timed only at the outermost call: `dispatch` is
+        // re-entered from inside the handlers it runs (a fire that dispatches
+        // again), so a scope on every entry counted the same wall time several
+        // times over — 49.7 calls a frame but only 22.2 ms "total". The count
+        // still adds up across entries, which is what it is for.
+        let outermost = DISPATCH_DEPTH.with(|d| {
+            d.set(d.get() + 1);
+            d.get() == 1
+        });
+        let _outer = OutermostDispatch(outermost);
+        let _all = outermost.then(|| rustudio_core::bench::scope("dis_all"));
         rustudio_core::bench::add("dis_calls", 1.0, 1);
         let lua = &self.lua;
         for _ in 0..mech::MAX_DISPATCH_ROUNDS {
@@ -13345,5 +13355,25 @@ mod weld_offset_tests {
         let out = rt.leave().output;
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(line(&out, "OK"), "", "{out:?}");
+    }
+}
+
+/// Open `Runtime::dispatch` frames on this thread.
+///
+/// `dispatch` is re-entered from inside the handlers it runs (a fire that
+/// dispatches again), so timing every entry counted the same wall time several
+/// times: the capture showed 49.7 dispatches a frame with `dis_all` at 22.2 ms
+/// while `rt_dispatch1` alone — one of its three callers — was 17.5 ms. Only
+/// the outermost entry is timed; the count still adds up across all of them.
+thread_local! {
+    static DISPATCH_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Releases the dispatch depth however `dispatch` returns.
+struct OutermostDispatch(bool);
+
+impl Drop for OutermostDispatch {
+    fn drop(&mut self) {
+        DISPATCH_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
     }
 }

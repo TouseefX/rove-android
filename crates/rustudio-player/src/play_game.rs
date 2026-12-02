@@ -2511,7 +2511,21 @@ impl Game {
     /// playing when it replicates fires no `Playing` change, so this is the
     /// only chance to notice it (`autoplay_asked` keeps it to once a Sound).
     pub fn note_live_sound(&mut self, r: Ref) {
-        if self.doc.class_of(r).as_deref() != Some("Sound") {
+        // Counted before the class filter: whether a replicated create ever
+        // reaches this at all is exactly what the last capture could not say
+        // (it fired zero times while the world's own sounds stayed silent, and
+        // was that a filter or a plumbing bug? One number answers it).
+        let class = self.doc.class_of(r);
+        log::info!(
+            "audio: replicated create reached the autoplay pass: {class:?}, SoundId={:?}, Playing={:?}, in world={}, in SoundService={}",
+            self.doc.prop(r, "SoundId"),
+            self.doc.prop(r, "Playing"),
+            self.doc.workspace().is_some_and(|ws| self.doc.is_ancestor(ws, r)),
+            self.doc
+                .find_child(self.doc.dom.root_ref(), "SoundService")
+                .is_some_and(|s| self.doc.is_ancestor(s, r)),
+        );
+        if class.as_deref() != Some("Sound") {
             return;
         }
         let asked = self.play.as_ref().is_some_and(|s| s.game.autoplay_asked.contains(&r));

@@ -398,3 +398,65 @@ What was actually established, and all that the capture supports:
 Added: `physics_clip_streak` (consecutive clipped frames, a count) and a
 one-time Warning at 120 in a row, so the next capture says which of the two
 it is without guessing; `dis_calls` is now reported as a count.
+
+## The capture that answered half the questions
+
+Two fresh sessions (`01:17` and `01:19`). Neither ended in a kick: both say
+`session: ended (stopped)`, `0 stalled write(s), 0 refused` — a user Leave.
+
+### Sound: the fix is only half-working
+
+`audio: start <id> (start #n, k playing, frame f)` now shows what the file-only
+log could not:
+
+```
+28  rbxasset://sounds/action_footsteps_plastic.mp3   (a CoreScript's footsteps)
+ 0  anything else
+ 0  "a replicated Sound arrived already playing"
+```
+
+So sounds *do* start, the "already playing, so not a restart" guard fired zero
+times (it is not over-skipping), and the world's own sounds never appear at
+all. The footsteps are a CoreScript calling `Play()`; the place's Sound
+instances are not reaching `start_sound` by any path.
+
+`note_live_sound` is therefore the wrong hypothesis, or it is never called, or
+the Sounds are not arriving with `Playing = true`. The next capture counts it
+before the class filter and prints the class, SoundId, Playing and container of
+every replicated create, which separates those three cases with one number.
+
+### `dis_all` was timed on every entry, `dis_calls` counted every one
+
+```
+dis_calls=49.7 per frame   dis_all=22.2 ms   rt_dispatch1=17.5 ms
+```
+
+That is impossible for a parent: one of its three callers alone is 78% of it.
+`dispatch` is re-entered from inside the handlers it runs, so a scope on every
+entry counted the same wall time repeatedly. Now counted on entry, timed only
+at the outermost call — the same fault as `sig_flush`, in the same function
+family, and the reason `sig_flush` (23.1) still sits inside a `dis_all` (22.2)
+it cannot exceed.
+
+### Physics is not where the 5 fps is
+
+`physics_frame_ticks=12.0` at 61.6 ms frames is exactly 60 Hz. No catch-up, no
+spiral. `pj_studio_constraints=9.2` of a 61.6 ms frame is 15%, and the worker
+question (Play Solo runs physics off-thread) is worth that 15%, not the frame.
+
+The frame is: `play_tick 41.9` (physics 10.9 + client Lua 23.9 + character
+4.8), `viewport 11.4`, `scene_sync 6.9`. Of the Lua, `rt_dispatch1 17.5` is
+nearly all of `p6b_rt_step 19.4`, and `sig_flush 23.1` is inside it.
+**Guest Luau's own engine time — the signal flush — is the largest engine cost
+in a live frame, and it is now the only one that matters.**
+
+### New: the worker queue is measurable idle time
+
+```
+worker-to-editor queue: 668 batches, mean 35.3 ms, max 111.9 ms
+worker-to-editor drain: peak 32 batches/frame, 10135 actions/frame, 19.7 ms
+```
+
+A 60 ms frame cannot drain 32 batches and 10k actions in 19.7 ms *and* be the
+whole story, but the queue wait (mean 35 ms) is a latency cost the person
+feels as input lag even when the frame is fine. Worth watching, not chasing.
