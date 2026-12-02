@@ -5937,8 +5937,8 @@ impl Game {
             // and this was read as the former when it was the latter.
             rustudio_core::bench::add("physics_clip_streak", 1.0, 1);
             if self.play.as_mut().is_some_and(|s| {
-                let n = s.clip_streak + 1;
-                s.clip_streak = n;
+                let n = s.game.clip_streak + 1;
+                s.game.clip_streak = n;
                 // A streak long enough to be a steady state says so, once.
                 n == 120
             }) {
@@ -5947,7 +5947,7 @@ impl Game {
                 );
             }
         } else if let Some(s) = self.play.as_mut() {
-            s.clip_streak = 0;
+            s.game.clip_streak = 0;
         }
         let dt = elapsed;
         // The in-game menu's Leave stops the session; Reset Character kills
