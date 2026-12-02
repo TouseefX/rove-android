@@ -167,8 +167,16 @@ const WEAK_START_LEVEL: u8 = 1;
 
 impl Default for Automatic {
     fn default() -> Self {
+        // A capture says which level automatic quality started at, so a slow
+        // session can be read without guessing what it chose (`step` and
+        // `drop_to_floor` log every later change).
+        let level = if rustudio_core::rustudio_settings::weak_gpu() { WEAK_START_LEVEL } else { START_LEVEL };
+        log::info!(
+            "render quality: automatic from level {level} ({})",
+            if rustudio_core::rustudio_settings::weak_gpu() { "weak-GPU mode" } else { "capable GPU" },
+        );
         Self {
-            level: if rustudio_core::rustudio_settings::weak_gpu() { WEAK_START_LEVEL } else { START_LEVEL },
+            level,
             times: History::default(),
             averages: History::default(),
             render_times: History::default(),
