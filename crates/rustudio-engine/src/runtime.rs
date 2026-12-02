@@ -2658,8 +2658,13 @@ fn index_routed(
     if let Some(c) = find_named_child(lua, r, key)? {
         return inst_value(lua, c);
     }
-    // Old scripts use lowercase names (script.parent, game.workspace).
-    if let Some(cap) = capitalized(key) {
+    // Lowercase member reads also fall back after an exact child lookup
+    // (e.g. TextBox.text). Do not case-fold child names: Roblox's lookup of
+    // `folder.thing` must not find a child named `Thing`.
+    if let Some(cap) = capitalized(key).filter(|cap| {
+        real_member(class, cap)
+            || rustudio_core::api::get().is_some_and(|api| api.lookup(class, cap).is_some())
+    }) {
         if let Ok(v) = index(lua, r, &cap) {
             return Ok(v);
         }
@@ -9979,6 +9984,24 @@ mod tests {
     /// still during an emote gets 0, not a walk backwards at 92 studs/s;
     /// a tween of WalkSpeed passes the same setter. MaxHealth lowered
     /// under Health takes Health with it.
+    #[test]
+    fn lowercase_reads_prefer_exact_children_without_case_folding_child_names() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        // Based on Rove's Roblox-checked world_tests.rs at 2cc9b06.
+        rt.lua.load(r#"
+            local tb = Instance.new("TextBox")
+            tb.Text = "hi"
+            assert(tb.text == "hi" and tb.textSize == tb.TextSize)
+            local child = Instance.new("Folder", tb)
+            child.Name = "Thing"
+            assert(not pcall(function() return tb.thing end))
+            child.Name = "text"
+            assert(tb.text == child)
+        "#).exec().unwrap();
+    }
+
     #[test]
     fn humanoid_speed_and_jump_setters_clamp_at_zero() {
         let rt = Runtime::new().unwrap();

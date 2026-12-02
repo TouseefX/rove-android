@@ -2694,19 +2694,14 @@ impl LDateTime {
         }
     }
 
-    /// ISO 8601, e.g. `2020-01-02T10:30:45Z` (milliseconds appended only when
-    /// non-zero — estimated).
+    /// Roblox's ToIsoDate formats whole UTC seconds, even when the stored
+    /// instant has a fractional second (Rove's Roblox-checked temporal tests).
     pub fn iso(&self) -> String {
         let c = self.civil();
-        let mut s = format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
             c.year, c.month, c.day, c.hour, c.minute, c.second
-        );
-        if c.milli != 0 {
-            s.push_str(&format!(".{:03}", c.milli));
-        }
-        s.push('Z');
-        s
+        )
     }
 
     /// Parses `YYYY-MM-DD[THH:MM[:SS[.fff]]][Z|±HH[:MM]]`.
@@ -2891,8 +2886,9 @@ impl LDateTime {
 impl UserData for LDateTime {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "DateTime");
+        // Roblox truncates negative Unix timestamps toward zero.
         f.add_field_method_get("UnixTimestamp", |_, this| {
-            Ok(this.millis.div_euclid(1000) as f64)
+            Ok((this.millis / 1000) as f64)
         });
         f.add_field_method_get("UnixTimestampMillis", |_, this| Ok(this.millis as f64));
     }
@@ -3914,18 +3910,28 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
     dt.set("now", lua.create_function(|_, ()| Ok(LDateTime::now()))?)?;
     dt.set(
         "fromUnixTimestamp",
-        lua.create_function(|_, s: f64| {
-            Ok(LDateTime {
-                millis: (s * 1000.0).floor() as i64,
-            })
+        lua.create_function(|lua, args: mlua::Variadic<Value>| {
+            let seconds = match args.first() {
+                None => 0.0,
+                Some(v) => lua.coerce_number(v.clone())?.ok_or_else(|| rt_err("DateTime.fromUnixTimestamp expects a number"))?,
+            }.trunc();
+            if !(-17_987_443_200.0..=253_402_300_799.0).contains(&seconds) {
+                return Err(rt_err("DateTime UnixTimestamp is outside the supported 1400–9999 range"));
+            }
+            Ok(LDateTime { millis: seconds as i64 * 1000 })
         })?,
     )?;
     dt.set(
         "fromUnixTimestampMillis",
-        lua.create_function(|_, ms: f64| {
-            Ok(LDateTime {
-                millis: ms.floor() as i64,
-            })
+        lua.create_function(|lua, args: mlua::Variadic<Value>| {
+            let millis = match args.first() {
+                None => 0.0,
+                Some(v) => lua.coerce_number(v.clone())?.ok_or_else(|| rt_err("DateTime.fromUnixTimestampMillis expects a number"))?,
+            }.trunc();
+            if !(-17_987_443_200_000.0..=253_402_300_799_999.0).contains(&millis) {
+                return Err(rt_err("DateTime UnixTimestampMillis is outside the supported 1400–9999 range"));
+            }
+            Ok(LDateTime { millis: millis as i64 })
         })?,
     )?;
     let from_parts = lua.create_function(|_, a: mlua::Variadic<Value>| {
@@ -4376,6 +4382,27 @@ mod tests {
             let (y, m, d) = civil_from_days(days);
             assert_eq!(days_from_civil(y, m, d), days);
         }
+    }
+
+    #[test]
+    fn datetime_uses_roblox_whole_second_iso_and_timestamp_truncation() {
+        let lua = lua();
+        lua.load(r#"
+            local m = DateTime.fromUnixTimestampMillis
+            assert(m(1583188245123):ToIsoDate() == "2020-03-02T22:30:45Z")
+            assert(m(-500):ToIsoDate() == "1969-12-31T23:59:59Z")
+            assert(m(-999).UnixTimestamp == 0 and m(-1001).UnixTimestamp == -1)
+            assert(m(1.5) == m(1) and m(-1.5) == m(-1))
+            assert(DateTime.fromUnixTimestamp(1.5) == DateTime.fromUnixTimestamp(1))
+            assert(DateTime.fromUnixTimestamp(-1.5) == DateTime.fromUnixTimestamp(-1))
+            assert(m().UnixTimestampMillis == 0 and DateTime.fromUnixTimestamp().UnixTimestamp == 0)
+            assert(m("5").UnixTimestampMillis == 5 and DateTime.fromUnixTimestamp("5").UnixTimestamp == 5)
+            assert(not pcall(m, nil) and not pcall(DateTime.fromUnixTimestamp, nil))
+            assert(m(-17987443200000):ToIsoDate() == "1400-01-01T00:00:00Z")
+            assert(m(253402300799999):ToIsoDate() == "9999-12-31T23:59:59Z")
+            assert(not pcall(m, 1e30) and not pcall(m, 0/0))
+            assert(not pcall(DateTime.fromUnixTimestamp, 1e30))
+        "#).exec().unwrap();
     }
 
     #[test]
