@@ -653,6 +653,18 @@ impl Editor {
                 // sig_fires: how many fires the flush queued (a count; the ms
                 // over it is the per-fire cost of the loop).
                 "sig_flush", "sig_fires",
+                // sig_flush's own guest work: the `\0` frame hooks the runtime
+                // queues (domains::anim::run_hook) run inside the flush, are not
+                // fires, and so are not in sig_fires. A 20-34 ms sig_flush with
+                // sig_fires=0 is one of these, and without the names the report
+                // could only say "the flush" — the largest single item in a live
+                // frame was unattributed.
+                "animate_step", "tween_step",
+                // animate_step's parts, and the track stepper's: how much of the
+                // 20-34 ms flush is the collector's bookkeeping, how much is
+                // posing (and whether any of the posing even reached the worker
+                // pool — anim_keyframes_parallel only opens when it does).
+                "animator", "anim_tracks_advance", "anim_tracks_pose", "anim_keyframes_parallel",
                 "dstep_pages", "dstep_web_social", "dstep_avatar", "dstep_data", "dstep_anim", "dstep_world",
                 // (every domain `domains::step` runs, and what the chat step spends
                 // its time on: a second capture's fastest frames lost 18-19 ms of
