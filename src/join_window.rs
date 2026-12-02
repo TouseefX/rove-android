@@ -308,6 +308,7 @@ struct LiveFrameTiming {
     sections: Option<Vec<(&'static str, f64)>>,
     client_sample: Option<(f64, u64, f64)>,
     clipped_sample: Option<(f64, u64)>,
+    gpu_sample: Option<(f64, u64)>,
     prompt_sample: Option<(f64, u64, u64)>,
     batch_count: u64,
     batch_age: Duration,
@@ -622,7 +623,7 @@ impl Editor {
             // not GPU timings or additive CPU costs.
             const SECTIONS: &[&str] = &[
                 "frame", "live_apply_ordered", "live_replay", "live_buffer_record", "live_buffer_draw", "play_tick",
-                "p1_streamed_scan", "p1_streamed_claim", "p1_physics_sync", "ps_marks", "ps_build",
+                "p1_streamed_scan", "p1_streamed_incremental", "p1_streamed_claim", "p1_physics_sync", "ps_marks", "ps_build",
                 "p2_character", "p3_physics_step", "physics_solve", "p6_client_lua", "p6a_prep", "p6b_lua",
                 "p6b_rt_step", "rt_domains_step", "rt_dispatch1", "rt_timers", "rt_dispatch2",
                 "dstep_pages", "dstep_web_social", "dstep_avatar", "dstep_data", "dstep_anim", "dstep_world",
@@ -658,6 +659,10 @@ impl Editor {
             if timing.clipped_sample.is_none() {
                 timing.clipped_sample = Some(clipped);
             }
+            let gpu = rustudio_core::bench::section_total("live_gpu_scene_sample");
+            if timing.gpu_sample.is_none() {
+                timing.gpu_sample = Some(gpu);
+            }
             let (prompt_sum, prompt_steps) = rustudio_core::bench::section_total("input_prompt_tracked_count");
             let idle_steps = rustudio_core::bench::section_total("input_prompt_idle_steps").1;
             let prompt_count = (prompt_sum, prompt_steps, idle_steps);
@@ -670,6 +675,13 @@ impl Editor {
                     if clipped.0 >= old_ms && clipped.1 >= old_count {
                         log::info!("Live: simulation delta clipped: {:.1} ms over {} occurrences (10 s window; not network latency)",
                             clipped.0 - old_ms, clipped.1 - old_count);
+                    }
+                }
+                if let Some((old_ms, old_count)) = timing.gpu_sample.replace(gpu) {
+                    if gpu.0 >= old_ms && gpu.1 > old_count {
+                        let n = gpu.1 - old_count;
+                        log::info!("Live: GPU scene timestamp: {n} frame observations, mean {:.1} ms (latest async result may repeat; scene encoder only, excludes UI and present)",
+                            (gpu.0 - old_ms) / n as f64);
                     }
                 }
                 if timing.batch_count != 0 {

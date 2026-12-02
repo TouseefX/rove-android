@@ -2255,6 +2255,14 @@ impl Game {
         let quality_start = self.quality_profile().map(|_| std::time::Instant::now());
         if let Some(now) = quality_start {
             let gpu_ms = rustudio_render::gpu_timing::last_scene_ms();
+            if playing {
+                if let Some(ms) = gpu_ms.filter(|ms| ms.is_finite() && *ms >= 0.0) {
+                    // The latest asynchronous query result, not CPU submit
+                    // time. It can repeat across frames until another query
+                    // resolves. Egui and presentation are not included.
+                    rustudio_core::bench::add("live_gpu_scene_sample", f64::from(ms), 1);
+                }
+            }
             if let Some((last, was_playing)) = self.quality_frame_at.replace((now, playing)) {
                 if playing == was_playing {
                     let ms = now.duration_since(last).as_secs_f32() * 1_000.0;

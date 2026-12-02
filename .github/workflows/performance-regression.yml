@@ -55,6 +55,10 @@ jobs:
           set -o pipefail
           timeout 900s cargo test -p rustudio-render --lib --locked reverse_dependencies_follow_replacement_and_removal -- --nocapture 2>&1 | tee /tmp/perf-scene.log
           timeout 120s cargo test -p rustudio-render --lib --locked scene_reuses_change_sets_without_replaying_previous_marks -- --nocapture 2>&1 | tee /tmp/perf-scene-moves.log
+      - name: Streamed ownership regression
+        run: |
+          set -o pipefail
+          timeout 900s cargo test -p rustudio-player --lib --locked live_streamed_claim_watch_handles_structure_changes_and_late_owner -- --nocapture 2>&1 | tee /tmp/perf-streamed.log
       - name: Stale selection regression
         run: |
           set -o pipefail

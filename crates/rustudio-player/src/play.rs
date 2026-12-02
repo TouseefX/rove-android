@@ -267,6 +267,18 @@ mod live_ownership_tests {
         game.claim_streamed_parts();
         let (wall_after, calls_after) = rustudio_core::bench::section_total("p1_streamed_scan");
         assert_eq!((wall_before, calls_before), (wall_after, calls_after), "no tree walk when membership is unchanged");
+        // A fresh subtree only needs its own parts, not another scan of all
+        // of Workspace. Multiple overlapping marks must not claim twice.
+        let arrivals = game.doc.dom.insert(ws, InstanceBuilder::new("Folder"));
+        let arrival = game.doc.dom.insert(arrivals, InstanceBuilder::new("Part").with_property("Anchored", true));
+        let total = game.play.as_ref().unwrap().live_claimed_parts;
+        game.doc.mark_tree(arrivals);
+        game.doc.mark_tree(arrival);
+        game.claim_streamed_parts();
+        assert!(game.play.as_ref().unwrap().live_claimed.contains(&arrival));
+        assert_eq!(game.play.as_ref().unwrap().live_claimed_parts, total + 1);
+        assert_eq!(rustudio_core::bench::section_total("p1_streamed_scan").1, calls_after,
+            "new streamed subtrees should not rescan all of Workspace");
         // PlayerGui/CoreGui churn and name changes must not walk all of
         // Workspace, even when the GUI is already destroyed by the time read.
         let gui = game.doc.dom.insert(root, InstanceBuilder::new("ScreenGui"));
@@ -3047,6 +3059,12 @@ impl Game {
             }
             return;
         }
+        // A newly streamed subtree need not force a traversal of every part
+        // already in Workspace. Fall back to the full scan for a removal or
+        // reparent of any known ancestor, a changed document, or lost marks.
+        if self.claim_streamed_additions(ws, owner, tree, journal_end) {
+            return;
+        }
         // The set is taken rather than cloned; it goes back below on both
         // the new-parts and unchanged-membership paths.
         let mut claimed = match self.play.as_mut() {
@@ -3100,6 +3118,72 @@ impl Game {
             "Live: {count} streamed part(s) claimed for physics ({} total so far)",
             self.play.as_ref().map_or(0, |s| s.live_claimed_parts)
         );
+    }
+
+    /// Process only subtrees newly entering Workspace. An existing part or any
+    /// ancestor of one may have left or moved, so those marks deliberately
+    /// use the full reconciliation path instead.
+    fn claim_streamed_additions(
+        &mut self,
+        ws: Ref,
+        owner: doc::Owner,
+        tree: (u64, Ref, u64),
+        journal_end: u64,
+    ) -> bool {
+        let Some(s) = self.play.as_ref() else { return false };
+        if !s.live_claimed_tree.is_some_and(|(id, old_ws, _)| id == self.doc.id && old_ws == ws) {
+            return false;
+        }
+        let Some(marks) = self.doc.marks_since(s.live_claimed_journal) else { return false };
+        let mut roots = Vec::new();
+        for mark in marks {
+            let doc::Mark::Tree(r) = *mark else { continue };
+            if s.live_claimed_ancestors.contains(&r) {
+                return false;
+            }
+            let mut at = r;
+            while let Some(i) = self.doc.dom.get_by_ref(at) {
+                if at == ws {
+                    roots.push(r);
+                    break;
+                }
+                at = i.parent();
+            }
+        }
+        let scan = rustudio_core::bench::scope("p1_streamed_incremental");
+        let mut seen = HashSet::new();
+        let mut fresh = Vec::new();
+        let mut ancestors = HashSet::new();
+        for root in roots {
+            for i in self.doc.dom.descendants_of(root) {
+                if !doc::is_a(&i.class, "BasePart") || i.class == "Terrain" {
+                    continue;
+                }
+                let r = i.referent();
+                if !seen.insert(r) { continue; }
+                if !s.live_claimed.contains(&r) { fresh.push(r); }
+                let mut at = r;
+                while at.is_some() && ancestors.insert(at) {
+                    at = self.doc.dom.get_by_ref(at).map(|node| node.parent()).unwrap_or(Ref::none());
+                }
+            }
+        }
+        drop(scan);
+        let count = fresh.len();
+        let s = self.play.as_mut().expect("live session checked above");
+        s.live_claimed.extend(seen);
+        s.live_claimed_ancestors.extend(ancestors);
+        if count > 0 {
+            let _scope = rustudio_core::bench::scope("p1_streamed_claim");
+            s.physics.claim_owned(&mut self.doc, owner, &fresh);
+            s.live_claimed_parts += count as u64;
+        }
+        s.live_claimed_tree = Some(tree);
+        s.live_claimed_journal = journal_end;
+        if count > 0 {
+            log::info!("Live: {count} streamed part(s) claimed for physics ({} total so far; incremental)", s.live_claimed_parts);
+        }
+        true
     }
 
     /// How many of the place's parts this client simulates and how many are the

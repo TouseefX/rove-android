@@ -93,3 +93,29 @@ Android linkage, script environments, yields and native code on device before
 replacing the working VM. `vendor/luau0-src/update.sh` alone replaces the
 component trees and does not preserve these patches; do not use it as a blind
 upgrade.
+
+## Rove update review (2026-12)
+
+Reviewed `alexkkork/rove` at `2cc9b06f52eb7f6eefe9472e7c74facfbeeff521`.
+The diff from `d778554` is about 97,000 additions across 1,661 files, but
+includes vendored `mlua` tests, desktop/UI and compatibility features, not
+97,000 lines of Android performance work. Its runtime boundary uses `mlua`
+0.12.2 and a separately pinned official Luau VM. Rove's Linux build prefers
+clang for specific compatibility differences; its build script lists macOS,
+Linux and Windows, not Android. Android builds of this branch already use the
+NDK clang toolchain. Rove's CMake target list does not include Luau CodeGen,
+whereas this engine builds `luau-jit` and selectively compiles `--!native`
+scripts. No equivalent device/workload comparison establishes either VM as
+faster. Our VM and `mlua` contain different host-call, current-thread, native
+code, security and Android unwind patches; the two builds cannot safely be
+interchanged without an ABI/semantic port and tests. The standing instruction
+forbids changes under `vendor/`, so no VM replacement was made.
+
+The update also changes instance-state PV format probing and ISR property-table
+handling, plus Content, enum, replication and world handling. These are
+potentially relevant to a prior capture's rejected ISR packets; another capture
+had none. The local client-core already diverges from upstream, and an unknown
+ISR tail, malformed field or ambiguous PV payload must not be guessed or
+silently accepted. These changes need packet-level tests against both strict
+and live decoding before any selective port; the large desktop/host/executor
+update is not a drop-in replacement for this application's live runtime.
