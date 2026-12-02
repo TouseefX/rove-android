@@ -4017,6 +4017,7 @@ impl Physics {
 
     fn advance_world(&mut self, doc: Option<&Document>, frame: &PhysicsFrame) {
         let PhysicsFrame { doc_id, h, max_steps, due, .. } = *frame;
+        let steps_before = self.steps;
         let studio = self.studio.is_some();
         // A hurried job (`PhysicsJob::hurry`, real-time Play only) runs its remaining
         // ticks as throttled ones: the Humanoid assemblies step against the environment
@@ -4113,6 +4114,7 @@ impl Physics {
                 self.dump_tick(doc);
             }
         }
+        rustudio_core::bench::add("physics_frame_ticks", (self.steps - steps_before) as f64, 1);
         if studio {
             // Studio publishes moved poses after the frame's world steps.
             self.humanoid_solved();

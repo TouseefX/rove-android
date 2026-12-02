@@ -37,6 +37,37 @@ phone FPS improvement. Match scene, camera, build, driver, warm-up, and duration
 when taking an after capture. Do not equate this result with performance of the
 official client without measuring it under the same conditions.
 
+## Other large costs to investigate together
+
+The same capture also points to several concurrent candidates, not just chat:
+
+* `p6b_lua` is 35.4 ms/frame and contains `p6b_rt_step` (21.3 ms/frame).
+  The roughly 14 ms difference between these *median window means* is not an
+  exact self-time measurement; it may include client input, layout, event
+  callbacks, and dispatch. New `p6b_*` sections distinguish these on the next
+  capture, including the already-existing mirror and layout sections.
+* `physics_solve` is 12.4 ms/frame, including preparation and potentially a
+  wait for worker work. Newly exposed `ph_*` and `sv_*` subsections distinguish
+  joint preparation, world stepping, collision, gathering, islands, solving,
+  and integration. `physics_frame_ticks` reports world ticks per display frame,
+  excluding environment catch-up; zero-valued or absent solver-specific scopes
+  do not establish that work took no time (the active solver/path matters).
+* `viewport` is 15.1 ms/frame and `vp_sync_draws` is 7.1 ms/frame, while
+  `scene_sync` is separately 7.3 ms/frame. These are nested or may overlap with
+  other scopes, not independent costs to add. Scene timestamps are asynchronous
+  GPU scene-only measurements, not frame GPU or present time.
+* Input styles have a 2.8 ms median and 8.2 ms maximum window mean; they are
+  worth examining after the larger client and solver costs. Frame-window maxima
+  are not individual hitch maxima.
+
+Worker timings can be delivered in a later window, and count totals are divided
+by display frames, not solver batches. Use the same build and scene for all
+comparisons. The present log predates the new subdivisions, so it cannot identify
+which callback, solver stage, or dependency invalidation dominates yet. The
+probes do not change the fixed simulation rate or game behavior.
+
+## Scene metadata invalidation
+
 A subsequent scoped scene change ignores velocity and network-owner metadata
 when propagating BasePart dependency invalidations. Pose and visual changes,
 non-part dependencies and structural changes still invalidate as before;

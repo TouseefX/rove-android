@@ -624,7 +624,11 @@ impl Editor {
             const SECTIONS: &[&str] = &[
                 "frame", "live_apply_ordered", "live_replay", "live_buffer_record", "live_buffer_draw", "play_tick",
                 "p1_streamed_scan", "p1_streamed_incremental", "p1_streamed_claim", "p1_physics_sync", "ps_marks", "ps_build",
-                "p2_character", "p3_physics_step", "physics_solve", "p6_client_lua", "p6a_prep", "p6b_lua",
+                "p2_character", "p3_physics_step", "p3_physics_publish", "physics_solve", "physics_join_wall", "physics_solve_worker",
+                "ph_joints", "ph_movers", "ph_ropes_springs", "ph_humanoid_forces", "ph_world_step",
+                "sv_collide", "sv_gather", "sv_islands", "sv_solve", "sv_integrate", "sv_body_gather", "sv_sleep_pre", "sv_contact_gather", "sv_sleep_post",
+                "physics_frame_ticks", "p6_client_lua", "p6a_prep", "p6b_lua", "p6b_mirror", "p6b_layout_changes",
+                "p6b_input_events", "p6b_touch_humanoid", "p6b_gamepad_keys", "p6b_heartbeat_fire", "p6b_render_fire", "p6b_render_dispatch",
                 "p6b_rt_step", "rt_domains_step", "rt_dispatch1", "rt_timers", "rt_dispatch2",
                 "dstep_pages", "dstep_web_social", "dstep_avatar", "dstep_data", "dstep_anim", "dstep_world",
                 "dstep_geometry", "dstep_gui_input", "dstep_media", "dstep_services", "dstep_players_chat", "pc_ensure_ui", "pc_core_active", "pc_tcs_enabled", "pc_service_validate", "pc_service_rescan", "pc_other_chat", "pc_suppress", "pc_default_enum", "pc_ui_step", "pc_chat_scan", "dstep_assets_cloud", "dstep_testing",
@@ -720,6 +724,7 @@ impl Editor {
                     let mut report = Vec::new();
                     let mut heap = Vec::new();
                     let mut parts = Vec::new();
+                    let mut counts = Vec::new();
                     for (name, old) in previous {
                         let total = rustudio_core::bench::section_total(name).0;
                         // A benchmark may have drained the shared totals. Heap
@@ -728,6 +733,8 @@ impl Editor {
                             let entry = format!("{name}={:.1}", (total - old) / frames as f64);
                             if name.starts_with("pc_heap_") {
                                 heap.push(entry);
+                            } else if name == "physics_frame_ticks" {
+                                counts.push(entry);
                             } else if matches!(name, "ss_full_parts" | "ss_moved_parts" | "ss_restyled_parts" | "sd_resolve_parts" | "ss_dep_physics_skipped") {
                                 parts.push(entry);
                             } else {
@@ -740,6 +747,7 @@ impl Editor {
                     log::info!("Live: section wall ms/frame (nested, may include worker, not GPU): {}", report.join(" "));
                     log::info!("Live: chat heap samples per frame (KiB before/after, decrease fraction; not proof of GC time): {}", heap.join(" "));
                     log::info!("Live: scene candidate parts/frame (incremental scene sets overlap; includes viewport frames; resolve includes rebuilds): {}", parts.join(" "));
+                    log::info!("Live: physics frame counts (world ticks, excludes environment catch-up; not milliseconds): {}", counts.join(" "));
                 }
             }
         } else {

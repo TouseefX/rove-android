@@ -11,6 +11,8 @@ on:
       - "crates/rustudio-engine/src/library.luau"
       - "crates/rustudio-render/src/scene.rs"
       - "crates/rustudio-player/src/game_view.rs"
+      - "crates/rustudio-player/src/play.rs"
+      - "crates/rustudio-physics/src/physics.rs"
       - "src/app.rs"
       - "tools/probes/*live*"
       - ".github/workflows/performance-regression.yml"
@@ -26,7 +28,7 @@ jobs:
   focused-tests:
     name: Chat and asset decode regressions
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable

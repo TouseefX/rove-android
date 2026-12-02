@@ -6816,6 +6816,7 @@ impl Game {
                     let _s = rustudio_core::bench::scope("p6b_layout_changes");
                     let _ = rustudio_engine::runtime::ext::fire_layout_changes(&rt.lua);
                 }
+                let input_scope = rustudio_core::bench::scope("p6b_input_events");
                 // GuiService.MenuOpened / MenuClosed (the Esc menu).
                 if let Some(gs) = gui_service {
                     for open in &menu_events {
@@ -6969,6 +6970,8 @@ impl Game {
                 }
                 // Button releases after the GUI's events (Up / Click / Activated).
                 mouse_buttons(false);
+                drop(input_scope);
+                let touch_scope = rustudio_core::bench::scope("p6b_touch_humanoid");
                 phase.fire_touches(rt, Some(&map_s2c));
                 for (a, b, started) in &client_touches {
                     let (ev, twin) = if *started { ("Touched", "LocalSimulationTouched") } else { ("TouchEnded", "StoppedTouching") };
@@ -7026,6 +7029,8 @@ impl Game {
                 }
                 phase.fire_humanoid(rt, humanoid_client, cseat, true);
                 phase.fire_npcs(rt, Some(&map_s2c));
+                drop(touch_scope);
+                let gamepad_scope = rustudio_core::bench::scope("p6b_gamepad_keys");
                 if let Some(mut w) = rt.world_mut() {
                     w.input.gamepads = gamepads.connected;
                 }
@@ -7079,6 +7084,7 @@ impl Game {
                         ev(state, "Keyboard", k, (0.0, 0.0, 0.0), (0.0, 0.0), *processed);
                     }
                 }
+                drop(gamepad_scope);
                 if let Some(rs) = crs {
                     // A client frame in Roblox's order: PreRender (RenderStepped),
                     // PreAnimation, PreSimulation (Stepped), PostSimulation (Heartbeat).
@@ -7101,8 +7107,11 @@ impl Game {
                         // frame. (Fired together, the render step missed a
                         // connection made at Heartbeat and a script's first
                         // Move came a frame late: tools/fidelity sprint.)
-                        rt.fire(rs, "PostSimulation", vec![d()]);
-                        rt.fire(rs, "Heartbeat", vec![d()]);
+                        {
+                            let _s = rustudio_core::bench::scope("p6b_heartbeat_fire");
+                            rt.fire(rs, "PostSimulation", vec![d()]);
+                            rt.fire(rs, "Heartbeat", vec![d()]);
+                        }
                         if let Some(mut w) = rt.world_mut() {
                             w.realtime = realtime;
                         }
@@ -7117,9 +7126,15 @@ impl Game {
                                 hum_glue::scriptable_camera_focus(w.dm());
                             }
                         }
-                        rt.fire(rs, "RenderStepped", vec![d()]);
-                        rt.fire(rs, "PreRender", vec![d()]);
-                        rt.dispatch();
+                        {
+                            let _s = rustudio_core::bench::scope("p6b_render_fire");
+                            rt.fire(rs, "RenderStepped", vec![d()]);
+                            rt.fire(rs, "PreRender", vec![d()]);
+                        }
+                        {
+                            let _s = rustudio_core::bench::scope("p6b_render_dispatch");
+                            rt.dispatch();
+                        }
                     }
                 }
                 if let Some(mut w) = rt.world_mut() {
