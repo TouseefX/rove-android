@@ -57,6 +57,7 @@ jobs:
           timeout 120s cargo test -p rustudio-engine --lib --locked live_core_scripts_suppress_preexisting_fallback_chat_and_restore_it -- --nocapture 2>&1 | tee /tmp/perf-handover.log
           timeout 120s cargo test -p rustudio-engine --lib --locked default_enum_values_match_lua_and_are_interned_per_vm -- --nocapture 2>&1 | tee /tmp/perf-enum.log
           timeout 120s cargo test -p rustudio-engine --lib --locked cached_chat_service_tracks_replacement -- --nocapture 2>&1 | tee /tmp/perf-service-cache.log
+          timeout 120s cargo test -p rustudio-engine --lib --locked chat_service_watch_ -- --nocapture 2>&1 | tee /tmp/perf-service-watch.log
       - name: Scene dependency regression
         run: |
           set -o pipefail

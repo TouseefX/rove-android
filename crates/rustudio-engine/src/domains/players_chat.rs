@@ -341,6 +341,47 @@ fn lua_prop(lua: &Lua, r: Ref, key: &str) -> mlua::Result<Option<Value>> {
     Ok(found.then_some(v))
 }
 
+/// Per-VM service lookup watch. A full search is necessary after an
+/// unobserved journal reset or a tree edit that may reorder this class.
+#[derive(Default)]
+struct ChatServiceWatch {
+    entries: std::collections::HashMap<String, (u64, Ref, Ref, u64, u64)>,
+}
+
+impl ChatServiceWatch {
+    fn valid(&mut self, d: &doc::Document, class: &str, r: Ref) -> bool {
+        let _scope = rustudio_core::bench::scope("pc_service_validate");
+        let root = d.dom.root_ref();
+        if !d.dom.get_by_ref(r).is_some_and(|i| i.class.as_str() == class && i.parent() == root) {
+            self.entries.remove(class);
+            return false;
+        }
+        let clean = self.entries.get(class).copied().is_some_and(|(id, old_root, old_r, rev, pos)| {
+            id == d.id && old_root == root && old_r == r && (rev == d.tree_revision
+                || d.marks_since(pos).is_some_and(|marks| marks.iter().all(|mark| match *mark {
+                    doc::Mark::Prop(..) => true,
+                    doc::Mark::Tree(changed) => changed != root && changed != r
+                        && !d.dom.get_by_ref(changed).is_some_and(|i| i.parent() == root && i.class.as_str() == class),
+                })))
+        });
+        let valid = clean || {
+            let _scan = rustudio_core::bench::scope("pc_service_rescan");
+            d.find_child(root, class) == Some(r)
+        };
+        if valid {
+            let stamp = (d.id, root, r, d.tree_revision, d.journal_end());
+            if let Some(entry) = self.entries.get_mut(class) {
+                *entry = stamp;
+            } else {
+                self.entries.insert(class.to_owned(), stamp);
+            }
+        } else {
+            self.entries.remove(class);
+        }
+        valid
+    }
+}
+
 fn side_name(lua: &Lua) -> mlua::Result<&'static str> {
     let w = world(lua)?;
     Ok(if w.mode == RunMode::Run {
@@ -1308,19 +1349,22 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             })
         })?,
     )?;
-    // The Luau service cache is scoped to this VM and validates each hit so
-    // a destroyed, reparented, or replaced service is never kept alive as the
-    // active one. Restricted CoreGui is intentionally not cached.
+    // Validate the Luau cache against the first service of its class, but do
+    // not search all DataModel children on every access. Tree journal entries
+    // tell us when the first-service ordering could have changed. A dropped
+    // journal, changed document, or affected service falls back to the exact
+    // same full search. CoreGui is deliberately never cached by the caller.
+    let chat_service_watch = Mutex::new(ChatServiceWatch::default());
     r.set(
         "chat_service_cache_valid",
-        lua.create_function(|lua, (class, value): (String, Value)| {
+        lua.create_function(move |lua, (class, value): (String, Value)| {
             if !matches!(class.as_str(), "Chat" | "HttpService" | "Players" | "Teams" | "TextChatService") {
                 return Ok(false);
             }
             let Some(r) = opt_inst(&value) else { return Ok(false) };
             let w = world(lua)?;
-            let d = w.d();
-            Ok(d.find_child(d.dom.root_ref(), &class) == Some(r))
+            let mut watch = chat_service_watch.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(watch.valid(w.d(), &class, r))
         })?,
     )?;
     r.set(
@@ -1746,6 +1790,73 @@ mod tests {
         assert_eq!(w.d().find_named(core, "ExperienceChat"), Some(chat));
         assert_eq!(w.d().prop(chat, "Enabled"), Some(Variant::Bool(true)));
         assert_eq!(w.d().prop(topbar, "Enabled"), Some(Variant::Bool(true)));
+    }
+
+    #[test]
+    fn chat_service_watch_tracks_reorders_and_journal_resets() {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        let class = "TextChatService";
+        let first = d.dom.insert(root, InstanceBuilder::new(class));
+        d.mark_tree(first);
+        let mut watch = ChatServiceWatch::default();
+        assert!(watch.valid(&d, class, first));
+        let scans = rustudio_core::bench::section_total("pc_service_rescan").1;
+        let other = d.dom.insert(root, InstanceBuilder::new("Folder"));
+        d.mark_tree(other);
+        assert!(watch.valid(&d, class, first));
+        assert_eq!(rustudio_core::bench::section_total("pc_service_rescan").1, scans,
+            "unrelated tree changes must not rescan the root");
+        let second = d.dom.insert(root, InstanceBuilder::new(class));
+        d.mark_tree(second);
+        assert!(watch.valid(&d, class, first));
+        // Moving the first service away and back before the next check moves
+        // it behind the duplicate, even though its final parent is the root.
+        d.dom.transfer_within(first, other);
+        d.mark_tree(first);
+        d.dom.transfer_within(first, root);
+        d.mark_tree(first);
+        assert!(!watch.valid(&d, class, first));
+        assert!(watch.valid(&d, class, second));
+        let scans = rustudio_core::bench::section_total("pc_service_rescan").1;
+        d.mark_all();
+        assert!(watch.valid(&d, class, second));
+        assert_eq!(rustudio_core::bench::section_total("pc_service_rescan").1, scans + 1,
+            "lost marks must trigger full validation");
+        d.dom.destroy(second);
+        d.mark_tree(second);
+        assert!(!watch.valid(&d, class, second));
+        assert!(watch.valid(&d, class, first));
+        let replacement = Document::new_place();
+        assert!(!watch.valid(&replacement, class, first), "a cache cannot cross documents");
+    }
+
+    #[test]
+    fn chat_service_watch_synthetic_large_root_benchmark() {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        for _ in 0..10_000 {
+            d.dom.insert(root, InstanceBuilder::new("Folder"));
+        }
+        let service = d.dom.insert(root, InstanceBuilder::new("TextChatService"));
+        d.mark_tree(service);
+        let mut watch = ChatServiceWatch::default();
+        assert!(watch.valid(&d, "TextChatService", service));
+        let started = std::time::Instant::now();
+        for _ in 0..100 {
+            assert_eq!(d.find_child(root, "TextChatService"), Some(service));
+        }
+        let baseline = started.elapsed();
+        let scans = rustudio_core::bench::section_total("pc_service_rescan").1;
+        let started = std::time::Instant::now();
+        for _ in 0..100 {
+            assert!(watch.valid(&d, "TextChatService", service));
+        }
+        let cached = started.elapsed();
+        assert_eq!(rustudio_core::bench::section_total("pc_service_rescan").1, scans);
+        eprintln!("chat service synthetic: 100 root scans={baseline:?}, watched hits={cached:?}; 10000 other root children");
     }
 
     #[test]

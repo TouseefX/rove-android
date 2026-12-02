@@ -627,7 +627,7 @@ impl Editor {
                 "p2_character", "p3_physics_step", "physics_solve", "p6_client_lua", "p6a_prep", "p6b_lua",
                 "p6b_rt_step", "rt_domains_step", "rt_dispatch1", "rt_timers", "rt_dispatch2",
                 "dstep_pages", "dstep_web_social", "dstep_avatar", "dstep_data", "dstep_anim", "dstep_world",
-                "dstep_geometry", "dstep_gui_input", "dstep_media", "dstep_services", "dstep_players_chat", "pc_ensure_ui", "pc_core_active", "pc_tcs_enabled", "pc_other_chat", "pc_suppress", "pc_default_enum", "pc_ui_step", "pc_chat_scan", "dstep_assets_cloud", "dstep_testing",
+                "dstep_geometry", "dstep_gui_input", "dstep_media", "dstep_services", "dstep_players_chat", "pc_ensure_ui", "pc_core_active", "pc_tcs_enabled", "pc_service_validate", "pc_service_rescan", "pc_other_chat", "pc_suppress", "pc_default_enum", "pc_ui_step", "pc_chat_scan", "dstep_assets_cloud", "dstep_testing",
                 // These are sums of KiB and decline indicators, not durations.
                 "pc_heap_before_kib", "pc_heap_after_kib", "pc_heap_decrease",
                 // Sums of per-sync candidate counts, not milliseconds.
