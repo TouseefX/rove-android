@@ -2743,6 +2743,27 @@ impl Game {
     ///
     /// Cheap when there is nothing to do (one property read), so it runs every
     /// frame; it acts once per character.
+    /// The local `Player` in a live client's replicated world (`Players.LocalPlayer`).
+    ///
+    /// Read from the document, never from a client-side binding: in a join the
+    /// Player and its Character are the server's, and `s.character` is only the
+    /// camera/controls handle the bound-character path makes.
+    fn local_player_ref(&self) -> Option<Ref> {
+        let players = self.doc.find_child(self.doc.dom.root_ref(), "Players")?;
+        match self.doc.prop(players, "LocalPlayer") {
+            Some(Variant::Ref(p)) if self.doc.exists(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// The local Player's `Character`, if the server has replicated one.
+    fn live_player_character(&self, player: Option<Ref>) -> Option<Ref> {
+        match self.doc.prop(player?, "Character") {
+            Some(Variant::Ref(c)) if self.doc.exists(c) => Some(c),
+            _ => None,
+        }
+    }
+
     fn bind_live_character(&mut self) {
         // Both facts taken in one statement so no borrow of `self.play` lives
         // on into the work below.
@@ -5952,19 +5973,42 @@ impl Game {
             }
         }
         self.server_front();
-        if let Some((h, model)) = self.play.as_mut().and_then(|s| {
-            std::mem::take(&mut s.game.reset_request)
-                .then(|| s.character.as_ref().map(|c| (c.humanoid, c.model)))
-                .flatten()
-        }) {
+        let reset_requested = self
+            .play
+            .as_mut()
+            .is_some_and(|s| std::mem::take(&mut s.game.reset_request));
+        // `RunMode::Client` is a join (`network_client`, start_play): Play Solo
+        // is `RunMode::Play` with two DataModels, and there the server is this
+        // process, so its reset is a local death.
+        if reset_requested {
             if mode == RunMode::Client {
-                // There is no local server VM in a live join. Hand the exact
-                // confirmed character to the session bridge; never fabricate a
-                // death or spawn, and refuse a stale character at send time.
-                if let Some(s) = self.play.as_mut() {
-                    s.game.live_reset_character = Some(model);
+                // There is no local server VM in a live join: the character is
+                // the *server's*, so the only reset that exists is a request to
+                // it. Hand the character and let the bridge send it; never
+                // fabricate a death or a spawn, and refuse a stale character at
+                // send time.
+                //
+                // Read it from the replicated world rather than from
+                // `s.character`: that binding is a client-side convenience the
+                // camera and controls use, and it is absent on a healthy join
+                // when the client did not take the bound-character path. This
+                // used to need it, so on such a join Reset Character did
+                // nothing at all and said nothing.
+                let player = self.local_player_ref();
+                let model = self.live_player_character(player);
+                let no_player = player.is_none();
+                match (player, model) {
+                    (Some(_), Some(model)) => {
+                        if let Some(s) = self.play.as_mut() {
+                            s.game.live_reset_character = Some(model);
+                        }
+                    }
+                    _ => self.warn(format!(
+                        "Reset Character: {} — the server owns this character, so it has to do the reset",
+                        if no_player { "the local Player is not in the world yet" } else { "the local Player has no Character" }
+                    )),
                 }
-            } else {
+            } else if let Some((h, _)) = self.play.as_ref().and_then(|s| s.character.as_ref().map(|c| (c.humanoid, c.model))) {
                 self.with_side(Side::Server, |rt, _, _| {
                     rt.set(h, "Health", Value::Number(0.0));
                 });
@@ -9182,6 +9226,50 @@ mod character_set_tests {
         tick(&mut game, 1);
         assert!(game.play.as_ref().unwrap().game.live_reset_character.is_none(), "no automatic repeat");
         assert_ne!(game.doc.prop(hum, "Health"), Some(Variant::Float32(0.0)));
+    }
+
+    /// The phone's case: the server made the character and the client never
+    /// took the bound-character path, so `s.character` is empty while
+    /// `Players.LocalPlayer.Character` names the model. Reset must still be
+    /// handed to the bridge — it used to need `s.character` and so did
+    /// nothing, silently, on exactly this join.
+    #[test]
+    fn live_menu_reset_reads_the_server_character_without_a_bound_character() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let ws = game.doc.workspace().unwrap();
+        let players = game.doc.find_child(game.doc.dom.root_ref(), "Players").unwrap();
+        let player = game.doc.dom.insert(players, InstanceBuilder::new("Player"));
+        let server_character = game.doc.dom.insert(ws, InstanceBuilder::new("Model"));
+        game.doc.dom.insert(server_character, InstanceBuilder::new("Humanoid"));
+        game.doc.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        game.doc.set_prop_live(player, ustr("Character"), Variant::Ref(server_character));
+        assert!(game.play.as_ref().unwrap().character.is_none(), "no locally bound character");
+        game.play.as_mut().unwrap().game.reset_request = true;
+        tick(&mut game, 1);
+        assert_eq!(
+            game.play.as_mut().unwrap().game.live_reset_character.take(),
+            Some(server_character),
+            "the server's character is what gets named in the request"
+        );
+    }
+
+    /// And when there is no character to name, say so instead of nothing.
+    #[test]
+    fn live_menu_reset_without_a_character_warns_and_sends_nothing() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let players = game.doc.find_child(game.doc.dom.root_ref(), "Players").unwrap();
+        let player = game.doc.dom.insert(players, InstanceBuilder::new("Player"));
+        game.doc.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        game.play.as_mut().unwrap().game.reset_request = true;
+        tick(&mut game, 1);
+        assert!(game.play.as_mut().unwrap().game.live_reset_character.is_none());
+        assert!(
+            game.log.iter().any(|l| l.text.contains("Reset Character")),
+            "a reset that cannot be sent is reported: {:?}",
+            game.log.iter().map(|l| l.text.clone()).collect::<Vec<_>>()
+        );
     }
 
     #[test]

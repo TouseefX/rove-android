@@ -262,3 +262,55 @@ describes every constraint from the document once a frame; `gather_studio`
 then reads those connectors once per physics *tick* (5–12 a frame) and was
 outside every scope — now `sv_joints`. Between the two, the next capture says
 whether the per-frame description sync or the per-tick gather is the 10 ms.
+
+## Sound and Reset Character on a join (device report)
+
+Two behaviours a person reports as one thing — "the game doesn't work" — and
+the log could not answer either.
+
+### Sound: the world's own sounds never started
+
+A Sound that the server replicates with `Playing = true` (the world's music,
+ambience, a looped emitter) reports **no `Playing` change**: it was already
+true when it arrived. Everything that starts a sound keys off that change
+(`notify_live_sound`, `runtime.rs`), so nothing started it. The one pass that
+would have — `start_autoplay_sounds` — ran once, inside `start_play`, on the
+frame the first instances landed (the log's `start_play` at 62 instances,
+`Players` at 546 twenty seconds later): an empty world. Sounds a *script*
+plays were unaffected, which is why some sound worked and the place's own
+did not.
+
+Fixes: the pass now remembers what it has asked (`autoplay_asked`, once per
+Sound), so it can run more than once; a replicated `Created` Sound is handed to
+it from the change stream (`live_bridge::replay` → `note_live_sound`) instead of
+walking 116k instances per frame. And every start now says so in logcat —
+`audio: start <id> (start #n, <k> playing, frame <f>)` — because the start log
+was written to a file only when `RUSTUDIO_AUDIO_LOG` was set, which made "is it
+even playing?" unanswerable from the very capture that reported it.
+
+### Reset Character: nothing was sent
+
+The menu reset does reach the play state (`reset_request`), and for a join it
+already had the right shape — do not kill anything locally, ask the server.
+But it derived the character from `s.character`, the **client-side binding**
+the camera and controls use, and only when that existed. On a join where the
+client did not take the bound-character path, `s.character` is empty while
+`Players.LocalPlayer.Character` names the model just fine, so `Reset Character`
+did nothing at all and printed nothing. It now reads the Player and its
+Character out of the replicated world (`local_player_ref` /
+`live_player_character`) and, when there is genuinely nothing to name, says so
+instead of being silent.
+
+### What the wire has, and what this client uses
+
+The reset request itself exists and is encoded properly — `RequestCharacterItem`
+(`[131, 8, u32 spawn_flags, u32_str avatar_token, Guid player]`,
+`replication_out::request_character`), validated against the session's
+canonical world immediately before the write. So no, it is not a `Died` event:
+the server owns the character, and it respawns on request.
+
+What this client does **not** have is any *property write* uplink. `ClientRemote`
+(`live_world.rs`) is `Event`, `Call`, `ResetCharacter`, `Contacts`,
+`CharacterAnimation` — no `ChangeProperty`. That is the structural gap behind
+the reset (and why "tell the server the Humanoid died" is not available), and
+it is the next thing to build if a reset request alone is not enough.

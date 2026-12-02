@@ -147,6 +147,10 @@ pub struct GameState {
     pub audio_starts: HashMap<u64, u32>,
     /// The same per SoundId, and how often each id was fetched (self-test).
     pub audio_starts_by_id: HashMap<String, u32>,
+    /// Tracks whose re-send was already reported as "not a restart" (one line each).
+    pub audio_skips: HashSet<u64>,
+    /// Sounds the autoplay pass has already asked to play, once each.
+    pub autoplay_asked: HashSet<Ref>,
     pub sound_fetches: HashMap<String, u32>,
     /// Sound ids that came back unavailable: not fetched again this session.
     sound_unavailable: HashSet<String>,
@@ -2016,6 +2020,12 @@ impl Game {
             let same = t.is_some_and(|t| t.id.as_deref() == Some(id.as_str()))
                 && s.game.audio.as_ref().is_some_and(|a| a.is_playing(key));
             if same {
+                // Say it once per track: "not restarting" and "never started"
+                // sound the same to a person, and they are different bugs.
+                let first = self.play.as_mut().is_some_and(|s| s.game.audio_skips.insert(key));
+                if first {
+                    log::info!("audio: {id} is already playing, so the re-send is not a restart");
+                }
                 if let Some(s) = self.play.as_mut() {
                     if let Some(t) = s.game.tracks.get_mut(&key) {
                         t.pending = None;
@@ -2142,6 +2152,14 @@ impl Game {
     fn log_audio_start(&mut self, key: u64, id: &str) {
         let frame = self.frame_no;
         let Some(s) = self.play.as_mut() else { return };
+        // To logcat, not only to RUSTUDIO_AUDIO_LOG's file: a phone capture is
+        // how a sound bug is reported, and a file nobody can read from the
+        // export made "is it playing?" unanswerable from the log that reported
+        // it. Every start, because the count per sound is the thing that says
+        // whether a replicated `Playing` started it twice or not at all.
+        let n = s.game.audio_starts_by_id.get(id).copied().unwrap_or(0) + 1;
+        let live_tracks = s.game.audio.as_ref().map_or(0, |a| a.playing_count());
+        log::info!("audio: start {id} (start #{n}, {live_tracks} playing, frame {frame})");
         *s.game.audio_starts_by_id.entry(id.to_string()).or_insert(0) += 1;
         let n = s.game.audio_starts.entry(key).or_insert(0);
         *n += 1;
@@ -2480,6 +2498,50 @@ impl Game {
     /// Sounds saved with Playing = true start when the game does. Not the ones
     /// a script already started during its first run (their Play() sets
     /// Playing = true too and is queued): that started every such sound twice.
+    /// A live Sound that arrived (or changed) after the session started: see
+    /// whether it is asking to play and hand it to the autoplay pass.
+    ///
+    /// Fed from the replication changes rather than by walking the document
+    /// every frame: a joined world is 116k instances and the walk was the only
+    /// reason the pass could not run per frame. A Sound that is *already*
+    /// playing when it replicates fires no `Playing` change, so this is the
+    /// only chance to notice it (`autoplay_asked` keeps it to once a Sound).
+    pub(super) fn note_live_sound(&mut self, r: Ref) {
+        if self.doc.class_of(r).as_deref() != Some("Sound") {
+            return;
+        }
+        let asked = self.play.as_ref().is_some_and(|s| s.game.autoplay_asked.contains(&r));
+        if asked || !matches!(self.doc.prop(r, "Playing"), Some(Variant::Bool(true))) {
+            return;
+        }
+        // Same containers the session-start pass takes: a Sound in the world or
+        // in SoundService autoplays; one inside a client-only GUI does not.
+        let in_place = self
+            .doc
+            .workspace()
+            .is_some_and(|ws| self.doc.is_ancestor(ws, r))
+            || self
+                .doc
+                .find_child(self.doc.dom.root_ref(), "SoundService")
+                .is_some_and(|s| self.doc.is_ancestor(s, r));
+        if !in_place {
+            return;
+        }
+        log::info!("audio: a replicated Sound arrived already playing: {:?}", self.doc.prop(r, "SoundId"));
+        self.autoplay_play(r);
+    }
+
+    fn autoplay_play(&mut self, r: Ref) {
+        if let Some(s) = self.play.as_mut() {
+            s.game.autoplay_asked.insert(r);
+        }
+        let client = self.client_of(r);
+        self.sound_command(Some(r), client, SoundCmd::Play);
+        self.set_sound_info(Some(r), client, |inp, x| {
+            inp.sound_playing.insert(x);
+        });
+    }
+
     pub(super) fn start_autoplay_sounds(&mut self) {
         let queued: HashSet<Ref> = self
             .play
@@ -2499,6 +2561,17 @@ impl Game {
                     .collect()
             })
             .unwrap_or_default();
+        // Already asked for, and why this list is not just `!queued`: asked is
+        // per Sound, once a session. Play's autoplay pass used to run only at
+        // start_play, when a join's world holds almost nothing. A Sound the
+        // server replicates already playing arrives with `Playing = true` and
+        // nobody to see it — no `Playing` change to report, because it was
+        // true when it arrived — so it never started. Silence.
+        let asked = self
+            .play
+            .as_ref()
+            .map(|s| s.game.autoplay_asked.clone())
+            .unwrap_or_default();
         let sounds: Vec<Ref> = self
             .doc
             .dom
@@ -2511,7 +2584,7 @@ impl Game {
                     )
             })
             .map(|i| i.referent())
-            .filter(|r| !queued.contains(r))
+            .filter(|r| !queued.contains(r) && !asked.contains(r))
             .collect();
         for r in sounds {
             if self
@@ -2523,11 +2596,7 @@ impl Game {
                     .find_child(self.doc.dom.root_ref(), "SoundService")
                     .is_some_and(|s| self.doc.is_ancestor(s, r))
             {
-                let client = self.client_of(r);
-                self.sound_command(Some(r), client, SoundCmd::Play);
-                self.set_sound_info(Some(r), client, |inp, x| {
-                    inp.sound_playing.insert(x);
-                });
+                self.autoplay_play(r);
             }
         }
     }
