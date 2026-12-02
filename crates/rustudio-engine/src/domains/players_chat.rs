@@ -439,21 +439,25 @@ impl ChatVersionWatch {
             }
         };
         let relevant = marks.iter().any(|mark| match *mark {
-                // A write of a different value (a write of the same one, a
-                // message's property, is not evidence; the value below is).
-                doc::Mark::Prop(r, name) => r == service
+            // A write of a different value (a write of the same one -- what
+            // re-setting it through the property does -- is not evidence; the
+            // value itself is).
+            doc::Mark::Prop(r, name) => {
+                r == service
                     && name.as_str() == "ChatVersion"
-                    && self.version != d.prop(service, "ChatVersion").map(|v| match v {
-                        Variant::Enum(e) => e.to_u32(),
-                        _ => u32::MAX,
-                    }),
-                doc::Mark::Tree(r) => {
-                    r == root
-                        || r == service
-                        || d.dom.get_by_ref(r).is_some_and(|i| i.parent() == root && i.class.as_str() == "TextChatService")
-                }
-            })
-        };
+                    && self.version
+                        != d.prop(service, "ChatVersion").map(|v| match v {
+                            Variant::Enum(e) => e.to_u32(),
+                            _ => u32::MAX,
+                        })
+            }
+            // A tree edit that could reorder the services under the root.
+            doc::Mark::Tree(r) => {
+                r == root
+                    || r == service
+                    || d.dom.get_by_ref(r).is_some_and(|i| i.parent() == root && i.class.as_str() == "TextChatService")
+            }
+        });
         let clean = live && !relevant;
         if clean {
             self.remember(d, service);
