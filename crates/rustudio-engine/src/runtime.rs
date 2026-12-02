@@ -6187,16 +6187,46 @@ function __rs_lua_methods.WaitForChild(self, name, timeout)
         src, line = debug.info(lvl, "sl")
         lvl += 1
     until src == nil or (src ~= "[C]" and not string.find(src, "rustudio.", 1, true))
+    -- The waiting thread resumes when the child is added, from that
+    -- ChildAdded, so it runs before the handlers of anything added after
+    -- it, as Roblox's event-driven WaitForChild does. (Polled once a frame,
+    -- it ran after them: a game's tool controller equips the first tool
+    -- whose handler is built; one tool's handler waits on its ToolWeld,
+    -- which arrives in the batch that also brings a second tool, and the
+    -- second tool was equipped instead.) A tick each frame still checks the
+    -- name (a renamed child), the timeout and the warning.
+    local thread, armed, waiting = coroutine.running(), false, true
+    local key = tostring(name)
+    local function wake()
+        if armed and coroutine.status(thread) == "suspended" then
+            armed = false
+            task.spawn(thread)
+        end
+    end
+    local added = self.ChildAdded:Connect(function(child)
+        if child.Name == key then wake() end
+    end)
+    task.spawn(function()
+        while waiting and coroutine.status(thread) ~= "dead" do
+            task.wait()
+            wake()
+        end
+        added:Disconnect()
+    end)
     while true do
-        task.wait()
+        armed = true
+        coroutine.yield()
         c = self:FindFirstChild(name)
-        if c then return c end
-        if timeout and time() - start >= timeout then return nil end
+        if c then break end
+        if timeout and time() - start >= timeout then break end
         if not timeout and not warned and time() - start >= 5 then
             warned = true
             rs_output("warn_stack", "Infinite yield possible on '" .. full .. ":WaitForChild(\"" .. tostring(name) .. "\")'", debug.traceback(nil, 2), line)
         end
     end
+    waiting = false
+    added:Disconnect()
+    return c
 end
 -- Invoke before the callback exists yields until it is set: a
 -- BindableFunction's Invoke "yields until the corresponding callback is
@@ -10640,6 +10670,53 @@ mod tests {
             assert(not child:IsA("a class that doesn't exist"))
         "#);
         assert!(out.iter().all(|(level, _)| *level != Level::Error), "{out:?}");
+    }
+
+    /// WaitForChild resumes from the child's arrival, before the handlers
+    /// of what is added after it in the same step: the gun's handler, waiting
+    /// on its ToolWeld, finishes before the knife's, which comes whole right
+    /// after (a game that equips whichever tool's handler is built first).
+    /// Polled once a frame, the knife's ran first. The timeout and a
+    /// renamed child still end the wait.
+    #[test]
+    fn wait_for_child_resumes_when_the_child_arrives() {
+        let out = run(r#"
+            local bp = Instance.new("Folder")
+            bp.Name = "Backpack"
+            bp.Parent = workspace
+            local order = {}
+            bp.ChildAdded:Connect(function(tool)
+                tool:WaitForChild("ToolWeld")
+                table.insert(order, tool.Name)
+            end)
+            local gun = Instance.new("Folder")
+            gun.Name = "Gun"
+            gun.Parent = bp
+            task.wait()
+            task.wait()
+            local weld = Instance.new("Motor6D")
+            weld.Name = "ToolWeld"
+            weld.Parent = gun
+            local knife = Instance.new("Folder")
+            knife.Name = "Knife"
+            local kweld = Instance.new("Motor6D")
+            kweld.Name = "ToolWeld"
+            kweld.Parent = knife
+            knife.Parent = bp
+            task.wait()
+            task.wait()
+            print("order " .. table.concat(order, ","))
+            print("timeout " .. tostring(workspace:WaitForChild("Nope", 0.1)))
+            local f = Instance.new("Folder")
+            f.Name = "x"
+            f.Parent = workspace
+            task.delay(0.1, function() f.Name = "Renamed" end)
+            print("renamed " .. workspace:WaitForChild("Renamed").Name)
+        "#);
+        let has = |want: &str| out.iter().any(|(_, s)| s.starts_with(want));
+        assert!(has("order Gun,Knife "), "{out:?}");
+        assert!(has("timeout nil "), "{out:?}");
+        assert!(has("renamed Renamed "), "{out:?}");
     }
 
     #[test]
