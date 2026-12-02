@@ -182,7 +182,9 @@ pub fn bone_hosts(doc: &Document, part: Ref) -> Vec<Ref> {
         let h = hosts[at];
         for (a, b) in &edges {
             for (x, y) in [(*a, *b), (*b, *a)] {
-                if x == h && !hosts.contains(&y) {
+                // A joint still naming a part the document no longer has is
+                // no way into the assembly (see `lookup`'s `own`).
+                if x == h && !hosts.contains(&y) && doc.exists(y) {
                     hosts.push(y);
                 }
             }
