@@ -3157,26 +3157,33 @@ impl Game {
         tree: (u64, Ref, u64),
         journal_end: u64,
     ) -> bool {
-        let Some(s) = self.play.as_ref() else { return false };
-        if !s.live_claimed_tree.is_some_and(|(id, old_ws, _)| id == self.doc.id && old_ws == ws) {
-            return false;
-        }
-        let Some(marks) = self.doc.marks_since(s.live_claimed_journal) else { return false };
-        let mut roots = Vec::new();
-        for mark in marks {
-            let doc::Mark::Tree(r) = *mark else { continue };
-            if s.live_claimed_ancestors.contains(&r) {
+        // Scoped so this borrow of `self.play` ends with the root collection:
+        // the dedupe below walks the document and the walk after it needs
+        // `self.play` mutable, and holding both is what made the borrow checker
+        // want a clone of a 4,887-entry set every frame.
+        let mut roots = {
+            let Some(s) = self.play.as_ref() else { return false };
+            if !s.live_claimed_tree.is_some_and(|(id, old_ws, _)| id == self.doc.id && old_ws == ws) {
                 return false;
             }
-            let mut at = r;
-            while let Some(i) = self.doc.dom.get_by_ref(at) {
-                if at == ws {
-                    roots.push(r);
-                    break;
+            let Some(marks) = self.doc.marks_since(s.live_claimed_journal) else { return false };
+            let mut roots = Vec::new();
+            for mark in marks {
+                let doc::Mark::Tree(r) = *mark else { continue };
+                if s.live_claimed_ancestors.contains(&r) {
+                    return false;
                 }
-                at = i.parent();
+                let mut at = r;
+                while let Some(i) = self.doc.dom.get_by_ref(at) {
+                    if at == ws {
+                        roots.push(r);
+                        break;
+                    }
+                    at = i.parent();
+                }
             }
-        }
+            roots
+        };
         // **How far a streaming step's roots are spread.** A step that claims
         // parts from a handful of trees is cheap whatever its count; one that
         // claims them from hundreds of separate subtrees walks a subtree per
@@ -3228,7 +3235,7 @@ impl Game {
                 }
                 let r = i.referent();
                 if !seen.insert(r) { continue; }
-                if !s.live_claimed.contains(&r) { fresh.push(r); }
+                fresh.push(r);
                 let mut at = r;
                 while at.is_some() && ancestors.insert(at) {
                     at = self.doc.dom.get_by_ref(at).map(|node| node.parent()).unwrap_or(Ref::none());
@@ -3236,8 +3243,13 @@ impl Game {
             }
         }
         drop(scan);
-        let count = fresh.len();
         let s = self.play.as_mut().expect("live session checked above");
+        // Filtered here, after the borrow: `seen` is every part under this
+        // step's trees and `live_claimed` is what was already physical, so
+        // this is the same set the walk used to build against the live table —
+        // without holding that table's borrow while walking the document.
+        fresh.retain(|r| !s.live_claimed.contains(r));
+        let count = fresh.len();
         s.live_claimed.extend(seen);
         s.live_claimed_ancestors.extend(ancestors);
         if count > 0 {

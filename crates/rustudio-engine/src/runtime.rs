@@ -946,8 +946,16 @@ impl World {
     }
 
     pub fn fire(&mut self, r: Ref, name: &str, args: Vec<Value>) {
+        // Before the listener check, never after: `on_fire` is engine work for
+        // a property change or a tag (`ItemChanged`, tag signals), not delivery
+        // to a script's handler. Skipping it for an instance nobody connected
+        // to would silently change what every script sees.
+        rustudio_core::telemetry::fired(name);
+        if name == "Changed" || name.starts_with("Tag") {
+            domains::services::on_fire(self, r, name, &args);
+        }
         // Nobody connected to anything on this instance: nothing to queue.
-        // First, before the name is formatted: this is the common case for the
+        // Now, before the name is copied: this is the common case for the
         // engine's own per-frame fires over a whole world (roughly a fifth of
         // every `fire` call in the last capture queued nothing).
         if !self.listening.contains(&r) {
@@ -963,10 +971,6 @@ impl World {
         // the Lua in `Runtime::fire`, not here — so the number comes first and
         // the fix lands where the table is already in hand.
         rustudio_core::bench::add("fire_listened_instance", 1.0, 1);
-        rustudio_core::telemetry::fired(name);
-        if name == "Changed" || name.starts_with("Tag") {
-            domains::services::on_fire(self, r, name, &args);
-        }
         // One `defers` call, not two: it reads the mode and inspects the args.
         let deferred = self.signal_mode.defers(name, &args);
         let (conn_seq, depth) = (self.conn_seq, self.defer_depth);
