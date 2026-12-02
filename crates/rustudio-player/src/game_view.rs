@@ -2257,9 +2257,9 @@ impl Game {
             let gpu_ms = rustudio_render::gpu_timing::last_scene_ms();
             if playing {
                 if let Some(ms) = gpu_ms.filter(|ms| ms.is_finite() && *ms >= 0.0) {
-                    // The latest asynchronous query result, not CPU submit
-                    // time. It can repeat across frames until another query
-                    // resolves. Egui and presentation are not included.
+                    // A newly consumed asynchronous result, not CPU submit
+                    // time. Multiple results resolved before consumption may
+                    // collapse to the latest. UI and present are excluded.
                     rustudio_core::bench::add("live_gpu_scene_sample", f64::from(ms), 1);
                 }
             }

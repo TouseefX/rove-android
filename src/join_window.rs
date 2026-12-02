@@ -680,7 +680,7 @@ impl Editor {
                 if let Some((old_ms, old_count)) = timing.gpu_sample.replace(gpu) {
                     if gpu.0 >= old_ms && gpu.1 > old_count {
                         let n = gpu.1 - old_count;
-                        log::info!("Live: GPU scene timestamp: {n} frame observations, mean {:.1} ms (latest async result may repeat; scene encoder only, excludes UI and present)",
+                        log::info!("Live: GPU scene timestamp: {n} consumed results, mean {:.1} ms (async results may be skipped; scene encoder only, excludes UI and present)",
                             (gpu.0 - old_ms) / n as f64);
                     }
                 }
