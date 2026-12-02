@@ -748,6 +748,7 @@ impl Scene {
         // A Bone / joint / FaceControls added, removed, renamed or re-pointed:
         // skinned parts look their Bones up again and are redrawn.
         let mut rig = false;
+        let mut skipped_dependencies = 0usize;
         let marks_scope = rustudio_core::bench::scope("ss_marks");
         for m in marks {
             match *m {
@@ -784,9 +785,19 @@ impl Scene {
                         full.insert(r);
                     }
                     if let Some(o) = self.owners.get(&r) {
-                        // A SurfaceAppearance's Color is instance data in Studio
-                        // (a per-frame tint re-reads no textures or meshes).
-                        if name.as_str() == "Color" && doc.class_of(r).is_some_and(|c| c == "SurfaceAppearance") {
+                        // Body parts can be dependencies of clothing, skinning
+                        // and garments. Replicated velocity/ownership metadata
+                        // does not affect any of those draws: do not fan it out
+                        // to every dependent limb. Pose and appearance marks
+                        // still invalidate them, as do all non-part dependencies.
+                        let physics_only = matches!(name.as_str(),
+                            "AssemblyLinearVelocity" | "AssemblyAngularVelocity" | "Velocity" | "RotVelocity"
+                                | "NetworkOwnerV3" | "ReceiveAge")
+                            && doc.class_of(r).is_some_and(|c| doc::is_a(c.as_str(), "BasePart"));
+                        if physics_only {
+                            skipped_dependencies += o.len();
+                        } else if name.as_str() == "Color" && doc.class_of(r).is_some_and(|c| c == "SurfaceAppearance") {
+                            // SurfaceAppearance tint is instance data, not a mesh change.
                             retinted.extend(o.iter().copied());
                         } else {
                             full.extend(o.iter().copied());
@@ -833,6 +844,7 @@ impl Scene {
             }
         }
         drop(marks_scope);
+        rustudio_core::bench::add("ss_dep_physics_skipped", skipped_dependencies as f64, 1);
         if rig {
             crate::skin::rig_changed();
             for p in &self.parts {
@@ -1906,6 +1918,48 @@ mod tests {
         assert_eq!(scene.owners[&dependency_a], vec![second]);
         assert!(scene.remove(second));
         assert!(!scene.owners.contains_key(&dependency_a));
+    }
+
+    #[test]
+    fn physics_metadata_on_dependent_parts_does_not_rebuild_draws() {
+        use rbx_dom_weak::ustr;
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let source = doc.find_named(ws, "Baseplate").unwrap();
+        let dependent = doc.find_named(ws, "SpawnLocation").unwrap();
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        scene.take_changes();
+        let mut part = scene.get(dependent).unwrap().clone();
+        part.deps.push(source);
+        scene.insert(part.clone());
+        let marks: Vec<_> = ["Velocity", "RotVelocity", "AssemblyLinearVelocity", "AssemblyAngularVelocity",
+            "NetworkOwnerV3", "ReceiveAge"]
+            .into_iter().map(|name| doc::Mark::Prop(source, ustr(name))).collect();
+        let before = rustudio_core::bench::section_total("ss_dep_physics_skipped").0;
+        scene.apply(&doc, &marks);
+        let changes = scene.take_changes();
+        assert!(changes.changed.is_empty() && changes.moved.is_empty() && changes.restyled.is_empty());
+        assert_eq!(rustudio_core::bench::section_total("ss_dep_physics_skipped").0 - before, marks.len() as f64);
+        // The same dependency still redraws for its pose and colour: joints,
+        // fitted garments and R15 body colours must not become stale.
+        scene.apply(&doc, &[doc::Mark::Prop(source, ustr("CFrame"))]);
+        let changes = scene.take_changes();
+        assert!(changes.changed.contains(&dependent));
+        assert!(changes.moved.contains(&source));
+        scene.insert(part);
+        scene.apply(&doc, &[doc::Mark::Prop(source, ustr("Color"))]);
+        assert!(scene.take_changes().changed.contains(&dependent));
+
+        // A different kind of dependency can have meaningful properties with
+        // the same names; the shortcut applies to BaseParts only.
+        let folder = doc.insert(ws, InstanceBuilder::new("Folder"));
+        let mut part = scene.get(dependent).unwrap().clone();
+        part.deps = vec![folder];
+        scene.insert(part);
+        scene.take_changes();
+        scene.apply(&doc, &[doc::Mark::Prop(folder, ustr("Velocity"))]);
+        assert!(scene.take_changes().changed.contains(&dependent));
     }
 
     #[test]

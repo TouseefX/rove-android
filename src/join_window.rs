@@ -631,7 +631,7 @@ impl Editor {
                 // These are sums of KiB and decline indicators, not durations.
                 "pc_heap_before_kib", "pc_heap_after_kib", "pc_heap_decrease",
                 // Sums of per-sync candidate counts, not milliseconds.
-                "ss_full_parts", "ss_moved_parts", "ss_restyled_parts", "sd_resolve_parts",
+                "ss_full_parts", "ss_moved_parts", "ss_restyled_parts", "sd_resolve_parts", "ss_dep_physics_skipped",
                 "input_step_client", "input_prune", "input_styles", "input_styles_rules",
                 "input_styles_index", "input_styles_match", "input_styles_apply", "input_style_watch_reset",
                 "input_prompts", "input_prompt_start", "input_prompt_holds", "input_prompt_context",
@@ -728,7 +728,7 @@ impl Editor {
                             let entry = format!("{name}={:.1}", (total - old) / frames as f64);
                             if name.starts_with("pc_heap_") {
                                 heap.push(entry);
-                            } else if matches!(name, "ss_full_parts" | "ss_moved_parts" | "ss_restyled_parts" | "sd_resolve_parts") {
+                            } else if matches!(name, "ss_full_parts" | "ss_moved_parts" | "ss_restyled_parts" | "sd_resolve_parts" | "ss_dep_physics_skipped") {
                                 parts.push(entry);
                             } else {
                                 report.push(entry);

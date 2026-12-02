@@ -36,3 +36,13 @@ full scans and validated hits, but neither that nor this pre-change log proves a
 phone FPS improvement. Match scene, camera, build, driver, warm-up, and duration
 when taking an after capture. Do not equate this result with performance of the
 official client without measuring it under the same conditions.
+
+A subsequent scoped scene change ignores velocity and network-owner metadata
+when propagating BasePart dependency invalidations. Pose and visual changes,
+non-part dependencies and structural changes still invalidate as before;
+`ReplicationPV` is deliberately not skipped because it can carry a pose. The
+new `ss_dep_physics_skipped` field counts avoided owner-edge visits per frame,
+not distinct part rebuilds or time saved: multiple marks can target the same
+owner, and other marks can still require its rebuild. Compare this counter with
+`ss_full_parts`, `ss_part_draw`, and frame timing on a matched device capture;
+no after capture or measured FPS gain is available yet.
