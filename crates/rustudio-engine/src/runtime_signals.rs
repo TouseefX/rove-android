@@ -120,6 +120,11 @@ pub fn flush_immediate(lua: &Lua) {
             return;
         }
         let mut it = batch.into_iter();
+        // The handlers this flush runs (the live frame report shows
+        // `sig_flush`): a step's property writes make their fires run here,
+        // so this is where a frame's guest code can go without appearing
+        // under any of the report's other scopes.
+        let _s = rustudio_core::bench::scope("sig_flush");
         while let Some((r, name, args, seq)) = it.next() {
             // A native frame step (domains::anim::hook_after) at its place.
             if name.starts_with('\0') {

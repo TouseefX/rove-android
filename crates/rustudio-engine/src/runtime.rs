@@ -7603,6 +7603,12 @@ impl Runtime {
         }
         native_drain(lua);
         crate::script_profiler::vm_frame(lua);
+        // What the frame's scripts spent their time on, by kind (the frame
+        // report shows only the enclosing p6b_rt_step otherwise): the
+        // services' own steps, handlers another thread made run immediately,
+        // the ready timers, and the handlers a fire or task.defer left to
+        // run now. A live place's guest code is nearly all of a frame's
+        // script time, and these say which part of it.
         {
             let _s = rustudio_core::bench::scope("rt_domains_step");
             let _ = domains::step(lua, dt);

@@ -637,6 +637,9 @@ impl Editor {
                 // rt_dispatch1's and rt_dispatch2's rounds: starting threads,
                 // running deferred ones, firing signals (runtime.rs `dispatch`).
                 "dis_start", "dis_immediate", "dis_deferred", "dis_events",
+                // Handlers other threads made run at once, inside a step (not
+                // only inside dispatch): a live frame's Changed/attribute fires.
+                "sig_flush",
                 "dstep_pages", "dstep_web_social", "dstep_avatar", "dstep_data", "dstep_anim", "dstep_world",
                 // These are sums of KiB and decline indicators, not durations.
                 "pc_heap_before_kib", "pc_heap_after_kib", "pc_heap_decrease",
