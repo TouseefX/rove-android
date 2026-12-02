@@ -68,17 +68,34 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev pkg-config
+      # A run's log is a blob this repository's reviewer cannot always read;
+      # a failure's lines go into annotations, which the checks API serves.
       - name: Check
         run: |
           set -o pipefail
+          fail() {
+            echo "::error title=check failed::$1"
+            grep -E "^(error|warning: unused|thread)" -A 6 "$2" | head -40 | while IFS= read -r line; do
+              echo "::error title=check detail::$line"
+            done
+            exit 1
+          }
           args=()
           for p in $PACKAGES; do args+=(-p "$p"); done
-          cargo check --locked "${args[@]}" 2>&1 | tail -60
+          cargo check --locked "${args[@]}" 2>&1 | tee /tmp/check.log | tail -40 || fail "$PACKAGES did not check" /tmp/check.log
           if echo " $PACKAGES " | grep -q " rustudio "; then
-            cargo check --locked -p rustudio --features "$FEATURES" 2>&1 | tail -60
+            cargo check --locked -p rustudio --features "$FEATURES" 2>&1 | tee /tmp/check-root.log | tail -40 \
+              || fail "rustudio --features $FEATURES did not check" /tmp/check-root.log
           fi
       - name: Unit tests
         if: ${{ env.TEST_PACKAGE != '' }}
         run: |
           set -o pipefail
-          cargo test --locked -p "$TEST_PACKAGE" --lib "$TEST_FILTER" 2>&1 | tail -80
+          cargo test --locked -p "$TEST_PACKAGE" --lib "$TEST_FILTER" 2>&1 | tee /tmp/test.log | tail -40
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            echo "::error title=unit tests failed::$TEST_PACKAGE --lib $TEST_FILTER"
+            grep -E "^(error|test .* FAILED|thread '.*' panicked|---- )" -A 8 /tmp/test.log | head -60 \
+              | while IFS= read -r line; do echo "::error title=test detail::$line"; done
+            exit "$status"
+          fi
