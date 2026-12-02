@@ -49,6 +49,17 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
     if !live {
         return;
     }
+    // Every instance this batch created, for the sound pass below. Taken from
+    // `changes` rather than collected inside the closure: `with_live_client`
+    // borrows `game` for the closure's whole body, so anything that touches
+    // `game` has to happen before or after it.
+    let created: Vec<Ref> = changes
+        .iter()
+        .filter_map(|c| match *c {
+            LiveChange::Created { child, .. } => Some(child),
+            _ => None,
+        })
+        .collect();
     // A create followed by removal in this batch is no longer in the tree.
     // Do not copy it or synthesize an arrival against its final detached state.
     let mut departing = std::collections::HashSet::new();
@@ -98,11 +109,6 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
             _ => None,
         });
     }
-    // A Sound that is already `Playing = true` when it replicates reports no
-    // `Playing` change, so nothing starts it: the world's music and ambience
-    // stayed silent. Collected here and started after the runtime is released
-    // (starting a sound touches the audio, not this runtime).
-    let mut arrived_sounds: Vec<Ref> = Vec::new();
     game.with_live_client(|rt| {
         rustudio_engine::anim_replicate::forget_live(&rt.lua, &departing_animators);
         for (change, copied) in changes.iter().zip(copied_children) {
@@ -116,7 +122,6 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                 // that path for an instance it has never seen — it does not
                 // write the parent, it *reports* the one the document has.
                 LiveChange::Created { child, parent } => {
-                    arrived_sounds.push(child);
                     // Destroyed again later in the same batch: nothing to
                     // report, and `notify_parent` would name a ref the document
                     // no longer has.
@@ -205,7 +210,11 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
         rustudio_engine::anim_replicate::sync_live(&rt.lua, animation_slots);
         rt.dispatch();
     });
-    for child in arrived_sounds {
+    // A Sound that is already `Playing = true` when it replicates reports no
+    // `Playing` change, so nothing starts it: the world's music and ambience
+    // stayed silent. Asked after the runtime is released (starting a sound
+    // touches the audio, not this runtime).
+    for child in created {
         if game.doc.exists(child) && !departing.contains(&child) {
             game.note_live_sound(child);
         }
