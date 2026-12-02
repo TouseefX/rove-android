@@ -635,12 +635,19 @@ impl Editor {
                 // and how many joints and dirty reads it took. Counts, not ms.
                 "sj_full_reads", "sj_full_new", "sj_full_bodies", "sj_full_refs", "sj_joints", "sj_dirty",
                 "sv_collide", "sv_gather", "sv_islands", "sv_solve", "sv_integrate", "sv_body_gather", "sv_sleep_pre", "sv_contact_gather", "sv_sleep_post",
+                // The joint gather inside a tick (per tick, unlike the per-frame
+                // pj_studio_constraints): the part of ph_joints the report could not see.
+                "sv_joints",
                 "physics_frame_ticks", "p6_client_lua", "p6a_prep", "p6b_lua", "p6b_mirror", "p6b_layout_changes",
                 "p6b_input_events", "p6b_touch_humanoid", "p6b_gamepad_keys", "p6b_heartbeat_fire", "p6b_render_fire", "p6b_render_dispatch",
                 "p6b_rt_step", "rt_domains_step", "rt_dispatch1", "rt_timers", "rt_dispatch2",
                 // rt_dispatch1's and rt_dispatch2's rounds: starting threads,
                 // running deferred ones, firing signals (runtime.rs `dispatch`).
                 "dis_start", "dis_immediate", "dis_deferred", "dis_events",
+                // Every `dispatch` call in the frame and their total: a frame makes
+                // three (inside the step, after the render events, and at its end),
+                // so the `dis_*` accumulates are shared and belong to none of them.
+                "dis_all", "dis_calls",
                 // Handlers other threads made run at once, inside a step (not
                 // only inside dispatch): a live frame's Changed/attribute fires.
                 // sig_fires: how many fires the flush queued (a count; the ms
@@ -804,13 +811,26 @@ impl Editor {
                     log::info!(
                         "Live: scope coverage (nested: a part over 115% of its parent is that parent split by instrumentation, not new work): {} | {} | {}",
                         share("p6b_rt_step", &["rt_domains_step", "rt_dispatch1", "rt_timers", "rt_dispatch2"]),
-                        share("rt_dispatch1", &["dis_start", "dis_immediate", "dis_deferred", "dis_events"]),
+                        // (dis_immediate / sig_flush are accumulated under every
+                        // dispatch call in the frame, not only this one, so they are
+                        // not listed here: against one caller they read over 100%.
+                        // dis_all is the frame-wide total they nest inside.)
+                        share("rt_dispatch1", &["dis_start", "dis_deferred", "dis_events"]),
                         share("rt_domains_step", &["dstep_pages", "dstep_web_social", "dstep_avatar", "dstep_data", "dstep_anim", "dstep_world", "dstep_geometry", "dstep_gui_input", "dstep_media", "dstep_services", "dstep_players_chat", "dstep_assets_cloud", "dstep_testing"]),
                     );
                     log::info!(
-                        "Live: scope coverage (guest code runs inside these; above 100% of the parent means it nests in the caller): {} | {}",
+                        "Live: scope coverage (guest code runs inside these; above 100% of the parent means it nests in the caller): {} | {} | {}",
                         share("p6b_lua", &["p6b_rt_step", "p6b_input_events", "p6b_layout_changes"]),
-                        share("play_tick", &["p3_physics_step", "p6_client_lua"]),
+                        share("play_tick", &["p3_physics_step", "p6_client_lua", "p3_physics_publish"]),
+                        // The player's half of play_tick, and its two real children
+                        // (physics is the other half, on the worker).
+                        share("p6_client_lua", &["p6b_lua"]),
+                    );
+                    log::info!(
+                        "Live: dispatch/coverage (dis_* accumulate under every dispatch call; sig_flush nests inside dis_immediate inside dis_all): {} | {} | {}",
+                        format_args!("{:.1} dispatches/frame", window.iter().find(|(s, _)| *s == "dis_calls").map_or(0.0, |(_, ms)| *ms)),
+                        share("dis_all", &["dis_immediate", "sig_flush", "dis_start", "dis_deferred", "dis_events"]),
+                        share("frame", &["play_tick", "viewport", "scene_sync"]),
                     );
                     log::info!("Live: chat heap samples per frame (KiB before/after, decrease fraction; not proof of GC time): {}", heap.join(" "));
                     log::info!("Live: scene candidate parts/frame (incremental scene sets overlap; includes viewport frames; resolve includes rebuilds): {}", parts.join(" "));

@@ -7934,6 +7934,13 @@ impl Runtime {
 
     /// Runs deferred threads and queued signal fires until both are empty.
     pub fn dispatch(&self) {
+        // Frame-wide total over every `dispatch` call (a frame makes three: inside
+        // a step, after the render events, and at the step's end), with the call
+        // count beside it. `dis_immediate` and `sig_flush` accumulate under all of
+        // them, so neither is a child of any one caller; this is the denominator
+        // that makes "19.9 ms of flush work" readable as "over N dispatches".
+        let _all = rustudio_core::bench::scope("dis_all");
+        rustudio_core::bench::add("dis_calls", 1.0, 1);
         let lua = &self.lua;
         for _ in 0..mech::MAX_DISPATCH_ROUNDS {
             let starting: Vec<Ref> = lua

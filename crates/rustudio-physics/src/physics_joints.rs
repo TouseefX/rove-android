@@ -589,16 +589,16 @@ impl Physics {
         // constraint. A streaming frame adds bodies (dyn_version), so this
         // says whether that 11 ms is the stream or the per-frame reads.
         if full {
-            rustudio_core::bench::add("sj_full_reads", 0.0, 1);
+            rustudio_core::bench::add("sj_full_reads", 1.0, 1);
             if new {
-                rustudio_core::bench::add("sj_full_new", 0.0, 1);
+                rustudio_core::bench::add("sj_full_new", 1.0, 1);
             }
             if let Some(c) = &self.sj_cache {
                 if c.sig != sig {
-                    rustudio_core::bench::add("sj_full_bodies", 0.0, 1);
+                    rustudio_core::bench::add("sj_full_bodies", 1.0, 1);
                 }
                 if c.refs != refs {
-                    rustudio_core::bench::add("sj_full_refs", 0.0, 1);
+                    rustudio_core::bench::add("sj_full_refs", 1.0, 1);
                 }
             }
         }
@@ -620,8 +620,8 @@ impl Physics {
             }
             _ => Vec::new(),
         };
-        rustudio_core::bench::add("sj_joints", 0.0, refs.len() as u64);
-        rustudio_core::bench::add("sj_dirty", 0.0, dirty.len() as u64);
+        rustudio_core::bench::add("sj_joints", refs.len() as f64, refs.len() as u64);
+        rustudio_core::bench::add("sj_dirty", dirty.len() as f64, dirty.len() as u64);
         let mut c = match cache.take() {
             Some(mut c) => {
                 for &i in &dirty {

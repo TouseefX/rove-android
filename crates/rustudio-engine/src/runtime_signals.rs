@@ -34,6 +34,20 @@ use super::*;
 /// Deferred and immediate re-entrancy limit (MaxDeferReentrancyDepth's default).
 pub const MAX_REENTRANCY: u32 = 80;
 
+thread_local! {
+    /// Open `flush_immediate` frames on this thread.
+    static FLUSH_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Releases the flush depth however `flush_immediate` returns.
+struct OutermostFlush(bool);
+
+impl Drop for OutermostFlush {
+    fn drop(&mut self) {
+        FLUSH_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignalMode {
     Immediate,
@@ -107,6 +121,17 @@ fn state_free(lua: &Lua) -> bool {
 /// Runs the handlers of every immediate fire queued so far, in fire order.
 /// Fires their handlers make run inside them (depth first), as in Studio.
 pub fn flush_immediate(lua: &Lua) {
+    // A handler that writes a property flushes again from inside this one, so
+    // a frame's nested flushes would each open their own `sig_flush` scope and
+    // count the same wall time several times: it read 22.0 ms inside a
+    // `dis_immediate` of 13.9, more than its own parent. Only the outermost
+    // flush is timed (nested work is already inside it); the counts add up
+    // across every flush, which is what they are for.
+    let outermost = FLUSH_DEPTH.with(|d| {
+        d.set(d.get() + 1);
+        d.get() == 1
+    });
+    let _outer = OutermostFlush(outermost);
     loop {
         let batch = match lua.try_app_data_mut::<World>() {
             Ok(Some(mut w)) if !w.now.is_empty() => std::mem::take(&mut w.now),
@@ -124,7 +149,7 @@ pub fn flush_immediate(lua: &Lua) {
         // `sig_flush`): a step's property writes make their fires run here,
         // so this is where a frame's guest code can go without appearing
         // under any of the report's other scopes.
-        let _s = rustudio_core::bench::scope("sig_flush");
+        let _s = outermost.then(|| rustudio_core::bench::scope("sig_flush"));
         // (`add` scans the section list, so these count once per flush, not
         // once per fire.)
         let mut fires = 0u64;
@@ -148,7 +173,7 @@ pub fn flush_immediate(lua: &Lua) {
         // Counts, not milliseconds: how many fires a frame queued and what
         // ran. A 20 ms `sig_flush` with three handlers a frame is guest code;
         // the same 20 ms over 30 000 fires is this loop.
-        rustudio_core::bench::add("sig_fires", 0.0, fires);
+        rustudio_core::bench::add("sig_fires", fires as f64, fires);
     }
 }
 

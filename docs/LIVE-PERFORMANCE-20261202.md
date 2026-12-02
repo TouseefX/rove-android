@@ -207,3 +207,58 @@ if `sj_dirty` is small, the cost is the per-joint pass itself.
 No after-measurement yet: these counters need one device capture, and the
 `sig_flush` change is a per-fire allocation removal whose size follows
 `sig_fires`, which the same capture reports.
+
+## Second capture (SM-G988U, Adreno 650, **no Turnip**)
+
+The same place on a slower phone, `turnip: not used — off since a start with
+Turnip didn't reach its first frames`, so this runs the stock Adreno vulkan
+driver. Rendering is still not the frame: `vp_render` 2.1, `r_submit` 0.8.
+
+```
+frame = 65.0 (58.2-69.4 over the last three windows)
+  play_tick       42.7   (66% of the frame)
+    p3_physics_step  11.2  (ph_joints 10.2 = pj_apply 0.4 + pj_studio_constraints 9.8)
+    p6_client_lua    26.3  (p6b_lua 25.6)
+      p6b_rt_step  19.3  (rt_dispatch1 17.3, rt_domains_step 1.1, rt_timers 0.9)
+        rt_dispatch1's dis_immediate 19.9, sig_flush 22.0
+      p6b_input_events 4.2
+  viewport        15.3   (vp_sync_draws 7.4, vp_render 2.1)
+  scene_sync       5.5   (ss_part_draw 5.3)
+```
+
+### Three instrumentation faults this capture exposed
+
+All three are the report lying, not the engine, and all three are fixed here.
+
+1. **`sig_flush` 22.0 inside a `dis_immediate` of 13.9 — more than its parent.**
+   `flush_immediate` is re-entered from inside its own handlers (a handler that
+   writes a property flushes again), and every nested entry opened its own
+   `sig_flush` scope, so the same wall time was counted several times. Only the
+   outermost flush is timed now; the counts (`sig_fires`) still add up across
+   every flush.
+
+2. **`dis_immediate` and `sig_flush` are not children of `rt_dispatch1`.**
+   `dispatch()` runs three times a frame — inside the step (`rt_dispatch1`),
+   after the render events (`p6b_render_dispatch`), and at the step's end
+   (`rt_dispatch2`) — and the `dis_*` accumulates cover all three. Against one
+   caller they read 116–145% of it. The coverage line no longer claims that
+   parentage, and `dis_all` / `dis_calls` give the frame-wide total and the call
+   count they actually nest inside.
+
+3. **The counts read 0.0.** `bench::add`'s first argument is the amount the
+   report reads (`section_total(name).0`); every other count-style section
+   passes its count there (`ss_full_parts`, `pc_heap_*`,
+   `input_prompt_tracked_count`). `sj_*` and `sig_fires` passed it in the
+   `calls` slot, so the report printed zeros beside a 9.8 ms
+   `pj_studio_constraints`. Fixed to the convention.
+
+`play_tick`'s parts also account for only 88% of it, and the missing 5 ms was
+`p3_physics_publish` — now in the coverage line.
+
+### Still open
+
+`pj_studio_constraints` (9.0–9.8 ms/frame) against `pj_apply_joints` 0.4. It
+describes every constraint from the document once a frame; `gather_studio`
+then reads those connectors once per physics *tick* (5–12 a frame) and was
+outside every scope — now `sv_joints`. Between the two, the next capture says
+whether the per-frame description sync or the per-tick gather is the 10 ms.
