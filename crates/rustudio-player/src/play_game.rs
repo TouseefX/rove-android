@@ -2506,7 +2506,7 @@ impl Game {
     /// reason the pass could not run per frame. A Sound that is *already*
     /// playing when it replicates fires no `Playing` change, so this is the
     /// only chance to notice it (`autoplay_asked` keeps it to once a Sound).
-    pub(super) fn note_live_sound(&mut self, r: Ref) {
+    pub fn note_live_sound(&mut self, r: Ref) {
         if self.doc.class_of(r).as_deref() != Some("Sound") {
             return;
         }
@@ -2531,7 +2531,7 @@ impl Game {
         self.autoplay_play(r);
     }
 
-    fn autoplay_play(&mut self, r: Ref) {
+    pub(super) fn autoplay_play(&mut self, r: Ref) {
         if let Some(s) = self.play.as_mut() {
             s.game.autoplay_asked.insert(r);
         }

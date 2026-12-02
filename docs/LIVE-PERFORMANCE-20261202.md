@@ -314,3 +314,59 @@ What this client does **not** have is any *property write* uplink. `ClientRemote
 `CharacterAnimation` — no `ChangeProperty`. That is the structural gap behind
 the reset (and why "tell the server the Humanoid died" is not available), and
 it is the next thing to build if a reset request alone is not enough.
+
+## Why the same game is smooth in Play Solo and 5-16 fps joined
+
+The report has been read the wrong way twice, so here is the measured
+comparison first.
+
+| | Play Solo (`RunMode::Play`, two DataModels) | Live join (`RunMode::Client`) |
+|---|---|---|
+| core scripts | yes | yes (same place) |
+| renderer, UI, resolution | same | same |
+| **physics** | **gameplay worker thread** | **frame thread** |
+| `physics_solve_worker` | non-zero | **0.0** |
+| `p3_physics_step` vs `ph_joints` | overlapped | **equal** (10.5/9.3, 10.9/10.0) |
+| `pj_studio_constraints` | off-thread | **9.3-10.0 ms on the frame** |
+
+`start_play_threaded` (`play_worker.rs`) refuses `RunMode::Client` on purpose:
+"a live client's document is written by the join every frame, and the worker
+would own it: two documents, one of them stale." So a join runs its whole
+physics step — which on these places is nearly all `pj_studio_constraints` —
+inline, once per frame, with nothing to overlap it against. Play Solo hands
+the same work to the worker and the frame runs alongside it.
+
+That is a real structural difference and it is worth about 10 ms of a 65 ms
+frame. It is **not** the whole story, and saying it was would be the third
+time the report had misled us.
+
+### What the frame actually contains (join, SM-G988U)
+
+```
+frame            65      (10.7-17.2 fps; the pacing line agrees: 10.6-16.2 fps)
+  play_tick      46.9    physics 12.4 (inline) + client Lua 29.5 + character 3.1
+    p6b_lua      29.0    rt_step 20.8
+      rt_dispatch1 17.2  dis_immediate 19.9, sig_flush 22.0 (nested, overlap)
+    p6b_input_events 5.6
+      input_prompts  5.6 (input_prompt_context) — when prompts are on screen
+  viewport       18.6    vp_sync_draws 5.1, vp_render 4.3
+  scene_sync      4.1    ss_part_draw 3.9
+```
+
+So the frame is ~46% guest Luau, ~19% inline physics, ~29% viewport/draw. The
+renderer is not the problem. **`sig_flush` — the immediate signal flush — is
+the single largest engine cost**, and `rt_dispatch1` is where it runs.
+
+### The measurement that was wrong, twice
+
+1. `dis_immediate` / `sig_flush` are accumulated under **every** `dispatch`
+   call in the frame (three of them), so they are not children of
+   `rt_dispatch1`; against one caller they read 116-145% of it. And nested
+   flushes each opened their own `sig_flush` scope, counting the same wall
+   time more than once (22.0 ms "inside" a 13.9 ms parent).
+2. `rt_timers` was a bare `let _st = scope(...)` binding that lived to the end
+   of the function, so the second dispatch and heap collection counted inside
+   it. Now block-scoped.
+
+Both are fixed; `dis_all` / `dis_calls` give the frame-wide total and the call
+count so the next capture can say "N ms over M dispatches".

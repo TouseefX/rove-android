@@ -7618,11 +7618,19 @@ impl Runtime {
         // switch Custom back to Scriptable before the camera gets its frame.
         {
             let _s = rustudio_core::bench::scope("rt_dispatch1");
+            // rt_dispatch1's parts: the same accumulators `dispatch` writes
+            // (`dis_start`, `dis_immediate`, `dis_deferred`, `dis_events`), so
+            // the coverage line can show what the 17 ms is made of instead of
+            // claiming the whole of it is "dispatch".
             self.dispatch();
         }
+        // Scoped in a block, not bound to the end of the function: the binding
+        // used to live on through the second dispatch (rt_dispatch2) and heap
+        // collection, whose time then counted inside rt_timers and pushed
+        // rt_dispatch1 over its own parent's total.
         let _st = rustudio_core::bench::scope("rt_timers");
         {
-            let Ok(mut s) = sched(lua) else { return };
+            let Ok(mut s) = sched(lua) else { drop(_st); return };
             let step = s.step;
             let wall_now = realtime.then(rustudio_core::sim_clock::now);
             let Sched { timers, ready, .. } = &mut *s;
