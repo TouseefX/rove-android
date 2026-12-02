@@ -60,6 +60,20 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
             _ => None,
         })
         .collect();
+    // Which of those, and of the property writes, land on a `Sound`. Looked up
+    // here because the replay closure holds `game` immutably: asking the
+    // document a question from inside it is a second borrow of the same
+    // `&mut self`.
+    let sounds: std::collections::HashSet<Ref> = changes
+        .iter()
+        .filter_map(|c| match *c {
+            LiveChange::Created { child, .. } | LiveChange::Property { instance: child, .. } => {
+                Some(child)
+            }
+            _ => None,
+        })
+        .filter(|r| game.doc.class_of(*r).is_some_and(|c| c == "Sound"))
+        .collect();
     // A create followed by removal in this batch is no longer in the tree.
     // Do not copy it or synthesize an arrival against its final detached state.
     let mut departing = std::collections::HashSet::new();
@@ -155,11 +169,12 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                     // arrives, nothing downstream can. Counted before every
                     // filter, because "it did not arrive" and "it arrived and
                     // was dropped" are different bugs.
-                    if name.as_str() == "Playing" || name.as_str() == "SoundId" {
+                    if sounds.contains(&instance)
+                        && (name.as_str() == "Playing" || name.as_str() == "SoundId")
+                    {
                         log::info!(
-                            "audio: replicated {} write arrived for {:?} (in the runtime: {})",
+                            "audio: replicated {} write arrived (in the runtime: {})",
                             name.as_str(),
-                            game.doc.class_of(instance),
                             rt.has(instance),
                         );
                     }
