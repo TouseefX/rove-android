@@ -746,12 +746,17 @@ impl Editor {
                     let mut heap = Vec::new();
                     let mut parts = Vec::new();
                     let mut counts = Vec::new();
+                    // This window's per-frame ms, by scope: the coverage line
+                    // below is about the same interval as the list above.
+                    let mut window: Vec<(&'static str, f64)> = Vec::with_capacity(previous.len());
                     for (name, old) in previous {
                         let total = rustudio_core::bench::section_total(name).0;
                         // A benchmark may have drained the shared totals. Heap
                         // sums are samples, not timings, so report separately.
                         if total >= old && frames != 0 {
-                            let entry = format!("{name}={:.1}", (total - old) / frames as f64);
+                            let per = (total - old) / frames as f64;
+                            window.push((name, per));
+                            let entry = format!("{name}={per:.1}");
                             if name.starts_with("pc_heap_") {
                                 heap.push(entry);
                             } else if name == "physics_frame_ticks" {
@@ -771,6 +776,33 @@ impl Editor {
                     }
                     timing.sections = Some(now);
                     log::info!("Live: section wall ms/frame (nested, may include worker, not GPU): {}", report.join(" "));
+                    // **Where a frame's time actually is.** These scopes nest, so
+                    // the same milliseconds show up under one name and then
+                    // another: a bigger number appearing in the list above is
+                    // usually a parent being split, not a cost from nowhere.
+                    // A parent's share of the frame, and how much of it its
+                    // parts explain (over 115% means nested or overlapping
+                    // scopes: the parts are a split, not a subtraction).
+                    let share = |name: &str, children: &[&str]| -> String {
+                        let per = |n: &str| window.iter().find(|(s, _)| *s == n).map_or(0.0, |(_, ms)| *ms);
+                        let p = per(name);
+                        if p <= 0.0 {
+                            return format!("{name}=0%");
+                        }
+                        let c: f64 = children.iter().map(|n| per(n)).sum();
+                        format!("{name}={:.0}% of frame, parts {:.0}%", p / per("frame").max(1e-9) * 100.0, c / p * 100.0)
+                    };
+                    log::info!(
+                        "Live: scope coverage (nested: a part over 115% of its parent is that parent split by instrumentation, not new work): {} | {} | {}",
+                        share("p6b_rt_step", &["rt_domains_step", "rt_dispatch1", "rt_timers", "rt_dispatch2"]),
+                        share("rt_dispatch1", &["dis_start", "dis_immediate", "dis_deferred", "dis_events"]),
+                        share("rt_domains_step", &["dstep_pages", "dstep_web_social", "dstep_avatar", "dstep_data", "dstep_anim", "dstep_world", "dstep_geometry", "dstep_gui_input", "dstep_media", "dstep_services", "dstep_players_chat", "dstep_assets_cloud", "dstep_testing"]),
+                    );
+                    log::info!(
+                        "Live: scope coverage (guest code runs inside these; above 100% of the parent means it nests in the caller): {} | {}",
+                        share("p6b_lua", &["p6b_rt_step", "p6b_input_events", "p6b_layout_changes"]),
+                        share("play_tick", &["p3_physics_step", "p6_client_lua"]),
+                    );
                     log::info!("Live: chat heap samples per frame (KiB before/after, decrease fraction; not proof of GC time): {}", heap.join(" "));
                     log::info!("Live: scene candidate parts/frame (incremental scene sets overlap; includes viewport frames; resolve includes rebuilds): {}", parts.join(" "));
                     log::info!("Live: physics frame counts (world ticks, excludes environment catch-up; not milliseconds): {}", counts.join(" "));
