@@ -260,14 +260,21 @@ impl Automatic {
         }
     }
 
-    fn drop_to_floor(&mut self) {
+    /// Logs a level change: a capture can then say what automatic quality did
+    /// (`RUSTUDIO_QUALITY_TRACE=1` also prints it to stderr in Edit runs).
+    fn trace(&self, line: String) {
         if std::env::var_os("RUSTUDIO_QUALITY_TRACE").is_some() {
-            eprintln!(
-                "render quality {} -> {WEAK_START_LEVEL} (emergency: render {:.2} ms)",
-                self.level,
-                self.render_times.mean(),
-            );
+            eprintln!("{line}");
         }
+        log::info!("{line}");
+    }
+
+    fn drop_to_floor(&mut self) {
+        self.trace(format!(
+            "render quality {} -> {WEAK_START_LEVEL} (emergency: render {:.2} ms)",
+            self.level,
+            self.render_times.mean(),
+        ));
         let hill = &mut self.step_hill[usize::from(self.level - 1)];
         *hill = 8.0;
         self.level = WEAK_START_LEVEL;
@@ -284,13 +291,11 @@ impl Automatic {
 
     fn step(&mut self, up: bool, fast: bool) {
         let previous = self.level;
-        if std::env::var_os("RUSTUDIO_QUALITY_TRACE").is_some() {
-            let next = if up { self.level + 1 } else { self.level - 1 };
-            eprintln!(
-                "render quality {} -> {next} (frame {:.2} ms, render {:.2} ms, fast={fast})",
-                self.level, self.times.mean(), self.render_times.mean(),
-            );
-        }
+        let next = if up { self.level + 1 } else { self.level - 1 };
+        self.trace(format!(
+            "render quality {} -> {next} (frame {:.2} ms, render {:.2} ms, fast={fast})",
+            self.level, self.times.mean(), self.render_times.mean(),
+        ));
         self.level = if up { self.level + 1 } else { self.level - 1 };
         self.times = History::default();
         self.averages = History::default();
