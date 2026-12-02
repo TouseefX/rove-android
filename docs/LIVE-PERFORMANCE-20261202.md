@@ -127,3 +127,23 @@ not distinct part rebuilds or time saved: multiple marks can target the same
 owner, and other marks can still require its rebuild. Compare this counter with
 `ss_full_parts`, `ss_part_draw`, and frame timing on a matched device capture;
 no after capture or measured FPS gain is available yet.
+
+## The chat step's DataModel walk (found from this capture's own report)
+
+`dstep_players_chat` held 10.8–17.0 ms of `rt_domains_step` in the same windows,
+and `pc_ensure_ui` was that whole time: the chat step's `tcs_enabled` asked
+whether the place runs TextChatService, missed its cache, and answered by
+walking the DataModel through `__index` — twice a frame, once for the question
+and once to re-validate the answer it had just derived in Lua. It missed because
+the cache treated *any* journal mark it had not seen as evidence: a chat message
+marks the journal, and the client's own tree edits bumped the document revision.
+So in a live game it missed every frame.
+
+The cache now asks only what can change the answer: a `ChatVersion` write on the
+service, or a tree edit that could reorder the services under the root. A reset
+journal costs one read and re-stamps. `crates/rustudio-engine/src/domains/
+players_chat.rs`, with tests for both sides (`chat_traffic_does_not_invalidate_
+the_chat_version_answer`).
+
+This is a CPU win of up to ~20 ms/frame in the affected windows; it has not been
+measured on a device yet — the next capture's `pc_ensure_ui` should read ~0.
