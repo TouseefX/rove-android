@@ -2004,6 +2004,24 @@ impl Game {
         if let Some(s) = self.play.as_mut() {
             *s.game.sound_fetches.entry(id.clone()).or_insert(0) += 1;
         }
+        // A server change of `Playing` or `SoundId` starts the sound through
+        // the same one-shot Play a script's set does, and a sound that keeps
+        // playing gets an Id on every re-send: each one made the mixer decode
+        // the whole file again (twice: once to learn the length) to play the
+        // same bytes that were already playing. Nothing changed, so do nothing.
+        if let Some(s) = self.play.as_ref() {
+            let t = s.game.tracks.get(&key);
+            let same = t.is_some_and(|t| t.id.as_deref() == Some(id.as_str()))
+                && s.game.audio.as_ref().is_some_and(|a| a.is_playing(key));
+            if same {
+                if let Some(s) = self.play.as_mut() {
+                    if let Some(t) = s.game.tracks.get_mut(&key) {
+                        t.pending = None;
+                    }
+                }
+                return;
+            }
+        }
         match self.sound_bytes(&id) {
             rustudio_core::assets::Fetch::Ready(bytes) => {
                 let graph = self.sound_doc(server, client).map(|(d, r)| {
@@ -3078,6 +3096,31 @@ fn state_overlay(resp: &egui::Response) -> Option<Color32> {
 mod live_sound_tests {
     use super::*;
 
+    /// A 16-bit mono PCM WAV of `secs` seconds (a quiet square wave).
+    fn wav_seconds(secs: f64) -> std::sync::Arc<Vec<u8>> {
+        let rate = 8000u32;
+        let n = (secs * rate as f64).round() as u32;
+        let data_len = n * 2;
+        let mut b = Vec::with_capacity(44 + data_len as usize);
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data_len).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * 2).to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..n {
+            let v = if (i / 20) % 2 == 0 { 4000i16 } else { -4000 };
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        std::sync::Arc::new(b)
+    }
+
     #[test]
     fn live_client_sound_track_survives_cleanup_until_removed() {
         let mut game = Game::new(None);
@@ -3114,6 +3157,38 @@ mod live_sound_tests {
         let state = &game.play.as_ref().unwrap().game;
         assert!(state.tracks.get(&key).is_some_and(|t| t.pending.is_some()));
         assert!(state.sound_fetches.is_empty(), "paused downloads must not begin playback");
+    }
+
+    /// A looping sound the server keeps (its `SoundId` is re-sent on updates)
+    /// was restarted, and its whole file decoded twice, for every re-send.
+    #[test]
+    fn a_sound_already_playing_the_same_asset_is_not_restarted() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let ws = game.doc.workspace().unwrap();
+        let sound = game.doc.dom.insert(ws, InstanceBuilder::new("Sound")
+            .with_property("SoundId", "rbxassetid://777".to_string()));
+        let key = sound_key(sound);
+        {
+            let s = game.play.as_mut().unwrap();
+            s.game.tracks.insert(key, Track {
+                server: None, client: Some(sound), pending: None, id: Some("rbxassetid://777".into()), detached: false,
+            });
+            // The mixer already has this track playing (the device is not
+            // involved: `play` writes the entry whether or not one opened).
+            let mut a = rustudio_engine::audio::Audio::silent();
+            a.play(key, wav_seconds(0.05), 0.5, 1.0, true, 0.0, Default::default())
+                .expect("a silent mixer still times the sound");
+            s.game.audio = Some(a);
+            // A re-sent SoundId leaves the track pending, as a live delta does.
+            s.game.tracks.get_mut(&key).unwrap().pending = Some("rbxassetid://777".into());
+        }
+        game.game_tick_end();
+        let state = &game.play.as_ref().unwrap().game;
+        assert_eq!(state.sound_fetches.get("rbxassetid://777"), None,
+            "a re-sent id decoded the file again instead of leaving the playing sound alone");
+        assert!(state.tracks.get(&key).is_some_and(|t| t.pending.is_none()),
+            "the pending id stayed queued");
     }
 
     #[test]
