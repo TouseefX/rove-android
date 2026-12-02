@@ -429,16 +429,20 @@ impl ChatVersionWatch {
             Variant::Enum(e) => e.to_u32(),
             _ => u32::MAX,
         });
-        let clean = unchanged
-            || live
-                && self.version.is_some()
-                && d.marks_since(pos).is_some_and(|marks| {
+        // A lost journal (marks dropped, or a whole-document rebuild) still
+        // forces a fresh read: that is the one case where the property alone
+        // is not evidence enough.
+        let lost = d.marks_since(pos).is_none();
+        let clean = live
+            && !lost
+            && (unchanged
+                || d.marks_since(pos).is_some_and(|marks| {
                     marks.iter().all(|mark| match *mark {
                         doc::Mark::Prop(r, name) => r != service || name.as_str() != "ChatVersion",
                         doc::Mark::Tree(r) => r != root && r != service
                             && !d.dom.get_by_ref(r).is_some_and(|i| i.parent() == root && i.class.as_str() == "TextChatService"),
                     })
-                });
+                }));
         if clean {
             self.remember(d, service);
         } else {
