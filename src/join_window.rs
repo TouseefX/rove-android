@@ -630,6 +630,10 @@ impl Editor {
                 // solver's connector sync (physics_joints.rs). Without them a
                 // streaming map's 14 ms ph_joints says nothing about which.
                 "pj_apply_joints", "pj_prune_ropes", "pj_studio_constraints",
+                // Why pj_studio_constraints re-read every constraint this window
+                // (a streaming client adds bodies, and that alone is a full read),
+                // and how many joints and dirty reads it took. Counts, not ms.
+                "sj_full_reads", "sj_full_new", "sj_full_bodies", "sj_full_refs", "sj_joints", "sj_dirty",
                 "sv_collide", "sv_gather", "sv_islands", "sv_solve", "sv_integrate", "sv_body_gather", "sv_sleep_pre", "sv_contact_gather", "sv_sleep_post",
                 "physics_frame_ticks", "p6_client_lua", "p6a_prep", "p6b_lua", "p6b_mirror", "p6b_layout_changes",
                 "p6b_input_events", "p6b_touch_humanoid", "p6b_gamepad_keys", "p6b_heartbeat_fire", "p6b_render_fire", "p6b_render_dispatch",
@@ -639,7 +643,9 @@ impl Editor {
                 "dis_start", "dis_immediate", "dis_deferred", "dis_events",
                 // Handlers other threads made run at once, inside a step (not
                 // only inside dispatch): a live frame's Changed/attribute fires.
-                "sig_flush",
+                // sig_fires: how many fires the flush queued (a count; the ms
+                // over it is the per-fire cost of the loop).
+                "sig_flush", "sig_fires",
                 "dstep_pages", "dstep_web_social", "dstep_avatar", "dstep_data", "dstep_anim", "dstep_world",
                 // (every domain `domains::step` runs, and what the chat step spends
                 // its time on: a second capture's fastest frames lost 18-19 ms of
@@ -759,7 +765,10 @@ impl Editor {
                             let entry = format!("{name}={per:.1}");
                             if name.starts_with("pc_heap_") {
                                 heap.push(entry);
-                            } else if name == "physics_frame_ticks" {
+                            } else if name == "physics_frame_ticks"
+                                || name.starts_with("sj_")
+                                || name == "sig_fires"
+                            {
                                 counts.push(entry);
                             } else if matches!(name, "ss_full_parts" | "ss_moved_parts" | "ss_restyled_parts" | "sd_resolve_parts" | "ss_dep_physics_skipped")
                                 || name.starts_with("ss_marks_")
@@ -805,7 +814,7 @@ impl Editor {
                     );
                     log::info!("Live: chat heap samples per frame (KiB before/after, decrease fraction; not proof of GC time): {}", heap.join(" "));
                     log::info!("Live: scene candidate parts/frame (incremental scene sets overlap; includes viewport frames; resolve includes rebuilds): {}", parts.join(" "));
-                    log::info!("Live: physics frame counts (world ticks, excludes environment catch-up; not milliseconds): {}", counts.join(" "));
+                    log::info!("Live: per-frame counts (not milliseconds: world ticks excluding environment catch-up; sj_* = the joint sync's full re-reads, joints and dirty descriptions; sig_fires = immediate fires the flush queued): {}", counts.join(" "));
                 }
             }
         } else {

@@ -125,12 +125,16 @@ pub fn flush_immediate(lua: &Lua) {
         // so this is where a frame's guest code can go without appearing
         // under any of the report's other scopes.
         let _s = rustudio_core::bench::scope("sig_flush");
+        // (`add` scans the section list, so these count once per flush, not
+        // once per fire.)
+        let mut fires = 0u64;
         while let Some((r, name, args, seq)) = it.next() {
             // A native frame step (domains::anim::hook_after) at its place.
             if name.starts_with('\0') {
                 domains::anim::run_hook(lua, &name, &args);
                 continue;
             }
+            fires += 1;
             if !deliver_immediate(lua, r, name, args, seq) {
                 // State got borrowed under us: keep the rest for later.
                 if let Ok(Some(mut w)) = lua.try_app_data_mut::<World>() {
@@ -141,6 +145,10 @@ pub fn flush_immediate(lua: &Lua) {
                 return;
             }
         }
+        // Counts, not milliseconds: how many fires a frame queued and what
+        // ran. A 20 ms `sig_flush` with three handlers a frame is guest code;
+        // the same 20 ms over 30 000 fires is this loop.
+        rustudio_core::bench::add("sig_fires", 0.0, fires);
     }
 }
 
@@ -158,6 +166,28 @@ fn class_of(lua: &Lua, r: Ref) -> String {
 
 fn deliver_immediate(lua: &Lua, r: Ref, name: String, args: Vec<Value>, seq: u64) -> bool {
     let key = (r, name);
+    // `World::fire` queues a fire when anything listens to the *instance*, not
+    // to this event: a part with a Changed handler queues its Touched,
+    // ChildAdded and attribute fires too, and a step's writes do that for
+    // every part they touch. Opening with a re-entrancy entry for each of
+    // those was a String allocation plus two hash operations before `deliver`
+    // went on to collect empty handler and waiter vectors, all for a fire
+    // that runs nothing. Ask first: only a fire with something to run needs
+    // the entry, and the ask is one map lookup delivery was doing anyway.
+    //
+    // `is_listened` is a superset of what `deliver` can run: it ignores the
+    // connect sequence that filters `deliver`'s handlers, and it already
+    // counts a destroyed instance's retired `AncestryChanged` handlers. So a
+    // fire skipped here could not have run a handler, and one that skips a
+    // `once` connection's removal in `deliver` cannot have one to remove (an
+    // empty handler list leaves `removed` false).
+    match has_handlers_try(lua, &key, seq) {
+        Ok(true) => {}
+        // Nothing to run.
+        Ok(false) => return true,
+        // Signals is borrowed further up the stack: keep the fire for later.
+        Err(()) => return false,
+    }
     let depth = {
         let Ok(Some(mut re)) = lua.try_app_data_mut::<Reentry>() else {
             return false;
@@ -228,14 +258,31 @@ pub fn deliver_deferred(lua: &Lua, r: Ref, name: String, args: Vec<Value>, seq: 
     }
 }
 
+/// `has_handlers`, telling "nothing is connected" from "ask again later".
+///
+/// The two must never be confused: a fire skipped while Signals is borrowed
+/// is dropped, not deferred. `Ok(false)` is the only answer that lets a fire
+/// go; `Ok(true)` delivers it, and `Err(())` means the borrow was refused and
+/// the caller returns `false` so `flush_immediate` keeps it for the next
+/// boundary. (No Signals at all is Ok(false): there is nothing to run it.)
+fn has_handlers_try(lua: &Lua, key: &(Ref, String), seq: u64) -> Result<bool, ()> {
+    match lua.try_app_data_ref::<Signals>() {
+        Ok(Some(s)) => Ok(is_listened(&s, key, seq)),
+        Ok(None) => Ok(false),
+        Err(_) => Err(()),
+    }
+}
+
 /// Whether anything is connected to (or waiting on) the event.
 fn has_handlers(lua: &Lua, key: &(Ref, String), seq: u64) -> bool {
-    signals(lua).is_ok_and(|s| {
-        s.conns.get(key).is_some_and(|v| !v.is_empty())
-            || s.waiters.get(key).is_some_and(|v| !v.is_empty())
-            || key.1 == "AncestryChanged" && s.destroyed_ancestry.get(&key.0)
-                .is_some_and(|(cutoff, v)| seq <= *cutoff && !v.is_empty())
-    })
+    signals(lua).is_ok_and(|s| is_listened(&s, key, seq))
+}
+
+fn is_listened(s: &Signals, key: &(Ref, String), seq: u64) -> bool {
+    s.conns.get(key).is_some_and(|v| !v.is_empty())
+        || s.waiters.get(key).is_some_and(|v| !v.is_empty())
+        || key.1 == "AncestryChanged" && s.destroyed_ancestry.get(&key.0)
+            .is_some_and(|(cutoff, v)| seq <= *cutoff && !v.is_empty())
 }
 
 /// Delivers an event immediately to either non-CORE (`core_only = false`) or
@@ -429,6 +476,59 @@ mod tests {
         task.wait()
         print("LATER", table.concat(log, ","))
     "#;
+
+    /// A fire for an instance that listens to *something else* runs nothing,
+    /// and getting there must not disturb the fires that do run. `World::fire`
+    /// queues per instance (`listening`), not per event, so a part with a
+    /// Changed handler also queues Touched / ChildAdded / attribute fires;
+    /// `deliver_immediate` now asks before it opens a re-entrancy entry, and
+    /// this pins that the skip changes neither delivery nor its bookkeeping
+    /// (the depth counter returning to zero for the fires that do run).
+    #[test]
+    fn a_fire_nobody_listens_to_runs_nothing_and_costs_no_entry() {
+        let src = r#"
+            local log = {}
+            local v = Instance.new("IntValue")
+            v.Changed:Connect(function(x) table.insert(log, "changed" .. x) end)
+            -- (The instance listens: Changed is connected, so every fire below
+            -- is queued. Only Changed has a handler.)
+            v.Value = 1
+            v:SetAttribute("A", 1)
+            v:SetAttribute("B", 2)
+            v.Value = 2
+            table.insert(log, "mid")
+            -- Still delivered after the skipped fires, and nested firing of a
+            -- handled event still runs depth-first.
+            local b = Instance.new("BindableEvent")
+            b.Event:Connect(function(n)
+                table.insert(log, "bind" .. n)
+                if n == 1 then b:Fire(2) end
+            end)
+            b:Fire(1)
+            table.insert(log, "end")
+            print("LOG", table.concat(log, ","))
+        "#;
+        let out = run(Some(1), src);
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+        assert_eq!(line(&out, "LOG"), "changed1,changed2,mid,bind1,bind2,end");
+    }
+
+    /// The re-entrancy depth a fire takes is released, not leaked: many fires
+    /// of one event in a row must not approach the limit. (A leaked entry
+    /// would make the 81st fire report "Maximum event re-entrancy depth".)
+    #[test]
+    fn many_fires_of_one_event_do_not_accumulate_depth() {
+        let src = r#"
+            local n = 0
+            local v = Instance.new("IntValue")
+            v.Changed:Connect(function() n += 1 end)
+            for i = 1, 300 do v.Value = i end
+            print("COUNT", n)
+        "#;
+        let out = run(Some(1), src);
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+        assert_eq!(line(&out, "COUNT"), "300");
+    }
 
     #[test]
     fn default_place_is_immediate() {

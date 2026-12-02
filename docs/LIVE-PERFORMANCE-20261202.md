@@ -147,3 +147,63 @@ the_chat_version_answer`).
 
 This is a CPU win of up to ~20 ms/frame in the affected windows; it has not been
 measured on a device yet — the next capture's `pc_ensure_ui` should read ~0.
+
+## The second phone's frame, itemised
+
+Median per-frame on `SM-N986U` (Adreno 650, Turnip), one 10 s window:
+
+```
+frame = 66.9
+  play_tick      43.0
+    p3_physics     9.5-12.8   (ph_joints 8.1-11.6, of which pj_studio_constraints 7.8-11.1)
+    p6_client_lua 27.6
+      p6b_rt_step 16.7-18.8
+        rt_dispatch1 12.2-15.8   (dis_immediate 19.5-19.9 — nests in it)
+        rt_domains_step 3.0      (dstep_players_chat 0.2, was 10.8-17.0)
+      p6b_input_events 5.6       (input_prompts 6.0 in the earlier capture)
+  viewport       15.6-21.2   (ss_part_draw 9.9, vp_render 2.3-4.3)
+  scene_sync     10.3        (ss_part_draw's parent)
+  sig_flush      22.8        (runs inside dis_immediate, a step's own fires)
+```
+
+Two things this already says. Rendering is not the bottleneck: `vp_render` is
+2.3–4.3 ms of a 66.9 ms frame, and `r_submit` ~1.5. And chat is no longer a
+cost — `dstep_players_chat` fell to 0.2 with `pc_ensure_ui` at 0.0, so the
+`ChatVersionWatch` fix held on device.
+
+What is left is two loops, not two features:
+
+- `sig_flush` 22.8 inside `dis_immediate` 19.9 (both windows' maxima are from
+  different frames; they overlap rather than add). `sig_flush` runs the
+  immediate fires a step's own property writes queued.
+- `pj_studio_constraints` 7.8–11.1 of `ph_joints` 8.1–11.6 — the joint graph's
+  connector sync, with `pj_apply_joints` at only 0.5.
+
+### What was changed, and what it should show
+
+`sig_flush` had no attribution: 22.8 ms could be three handlers of guest code or
+thirty thousand queued fires. `World::fire` queues per *instance* (`listening`),
+not per event, so a part with one Changed handler also queues its Touched,
+ChildAdded and attribute fires; `deliver_immediate` opened each of those with a
+`Reentry` entry — a `String` allocation and two hash operations — before
+`deliver` collected empty handler and waiter vectors. It now asks
+`is_listened` first and returns before allocating. `is_listened` is a superset
+of what `deliver` can run (it ignores the connect sequence and already counts a
+destroyed instance's retired `AncestryChanged` handlers), and "borrowed" is kept
+distinct from "nothing connected" — `has_handlers_try` returns `Err(())` for the
+borrow, so the fire is deferred rather than dropped.
+
+New counts, all in the report's per-frame counts line (not milliseconds):
+`sig_fires` (immediate fires a flush queued), and for the joint sync
+`sj_full_reads`, `sj_full_new`, `sj_full_bodies`, `sj_full_refs`, `sj_joints`,
+`sj_dirty`. The `sj_*` set exists because a full re-read is the only path that
+reads every constraint, and a streaming client can force one every frame:
+`sj_full_bodies` counts fulls caused by `dyn_version` / body / collider counts,
+`sj_full_refs` those caused by the constraint list changing. If
+`pj_studio_constraints` is large while `sj_dirty` is near `sj_joints` every
+frame, the cache is being defeated and the fix is in the cache's signature;
+if `sj_dirty` is small, the cost is the per-joint pass itself.
+
+No after-measurement yet: these counters need one device capture, and the
+`sig_flush` change is a per-fire allocation removal whose size follows
+`sig_fires`, which the same capture reports.
