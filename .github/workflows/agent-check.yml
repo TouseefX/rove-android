@@ -7,6 +7,12 @@ name: Focused check
 # a push, and it is not a gate; the full workflows remain the gate.
 
 on:
+  # A push to an `arena/**` branch (an agent's working branch) gets the check
+  # without waiting for the full suites. `pull_request` events read the base
+  # branch's copy of this file, so a PR does not run it, and neither does a
+  # push to main.
+  push:
+    branches: ["arena/**"]
   workflow_dispatch:
     inputs:
       packages:
