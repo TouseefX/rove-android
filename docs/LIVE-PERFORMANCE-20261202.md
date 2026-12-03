@@ -666,3 +666,65 @@ logged** (`grep -c 'is already playing'` = 0), which means the guard's
 those re-triggers — the track's id or the audio state is not what the guard
 expects. That is a self-contained bug with a one-line cause, and it is worth
 fixing before the server-side question.
+
+## Syncing with upstream rustudio: what the attempt established (2026-12-03)
+
+Attempted the cherry-pick sync the user asked for: upstream's engine / render /
+physics / core / player / luau-vm commits only, no Studio (`src/`) work. The
+result is worth recording precisely, because it is not a matter of effort.
+
+**The histories are disjoint.** `rustudio-org/rustudio` and this mirror have
+**no common commit** (`git merge-base` is empty; the clone is not shallow —
+`git rev-parse --is-shallow-repository` says false). `git merge upstream/main`
+is therefore impossible. Every commit has to be replayed individually.
+
+**Triage: 322 commits ahead.** 42 are pure `src/` (Studio UI) — excluded by the
+user's direction. 16 are merges, 17 docs-only, 11 CI, ~24 web/proxy. That
+leaves **155 candidates** touching `engine`, `render`, `physics`, `core`,
+`player`, `luau-vm`.
+
+**129 of 155 apply cleanly**, which is much better than the aggregate diff
+suggests (`engine` alone reads as +19,553/−12,193, but most of that is
+upstream's own churn since the branch point, not a mismatch with us). 32 landed
+on the first pass, including genuinely relevant work:
+
+- *Stop re-posing streamed joints and budget Play's first replication* (#53)
+- *Animator bindings: journal marks are read in place*
+- *Attributes keep non-UTF-8 strings byte for byte*
+- *Play: Cameras never replicate to clients*
+- *FloatCurveKey: Time, Value and Interpolation are writable*
+- *WaitForChild resumes the waiting script when the child arrives*
+- *Luau: a load error fails `luau_load` instead of returning the message*
+- *UIGradient hard edges stay sharp*, *UICorner per-corner radii*, *MeshSize
+  reads InitialSize*, *ScriptProfilerService* members, *Color3 contrast methods*
+
+**But the set does not compile, and the reason is structural.** The applied
+commits are not self-contained: they call helpers added by commits that
+conflicted. Three examples, each traced to its source:
+
+| symbol the build needs | provided by |
+|---|---|
+| `Document::visit_marks_for` | `1ea813bb` *Play frame-time fixes* (conflicted) |
+| `gui::walk::Walk::fullscreen_ext` | `2d42c610` *UIStroke* (not applied) |
+| `rustudio_core::{engine,client}_flags` | `efe3ebd9` *Color3 contrast* — applied, but the `core` half came from a conflicted commit |
+
+The keystone is `1ea813bb` — upstream's **"Play frame-time fixes: StyleSheets,
+bulk destroy and arrival, background stalls"**, which is precisely the kind of
+commit worth having. It is 18 files and **17 conflict hunks across 8 files**
+(`runtime.rs` 7, `physics.rs` 3, `scene.rs` 2, plus `doc.rs`, `gui_input.rs`,
+`world_part.rs`, `runtime_ext.rs`, `play.rs`). Its `doc.rs` hunk alone is an
+enum-discriminant collision: we assign `Modal = 25 … LiveExternalAttachments =
+28`, it assigns `StepPhysics = 25 … StyleProps = 27` — a real merge, not a
+whitespace fight.
+
+So the honest shape of the job: the conflict-free 32 are accidental and
+incomplete; the value is in the conflicted ones, and each needs its 10–20
+hunks read and reconciled by hand against two divergent trees. That is
+doable — it is not doable *blind*, and each one has to be compiled, which
+means one CI round-trip (≈6–10 min) per candidate.
+
+**Also found while doing this:** `render_thread.rs` was never declared in
+`crates/rustudio-render/src/lib.rs`. It was therefore unreachable from any
+crate, which is why "it exists and is tested" and "nothing calls it" were both
+true. Declaring it (`117d845e`) plus the port is what makes the render split
+real.
