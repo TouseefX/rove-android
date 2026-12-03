@@ -1185,7 +1185,7 @@ mod tests {
         doc.dom.insert(arm, InstanceBuilder::new("AnimationConstraint")
             .with_property("Attachment0", a0)
             .with_property("Attachment1", a1));
-        let (rest, _) = assembly_rest_poses(&doc, torso);
+        let rest = assembly_rest_poses(&doc, torso);
         let at = rest.get(&arm).expect("the arm is in the torso's assembly");
         assert!(at.pos.abs_diff_eq(Vec3::new(-1.5, 0.5, 0.0), 1e-5), "{:?}", at.pos);
         assert!(at.rot.abs_diff_eq(Mat3::IDENTITY, 1e-5));
