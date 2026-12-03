@@ -471,7 +471,7 @@ def manifest_issues(path):
         if isinstance(value, dict):
             if value.get("workspace") is True:
                 issues.append(f"{key}: workspace inheritance")
-            if "path" in value and "dependencies" in key.split("."):
+            if "path" in value and any(part in ("dependencies", "dev-dependencies", "build-dependencies") for part in key.split(".")):
                 issues.append(f"{key}: path dependency")
             for k, child in value.items():
                 visit(child, f"{key}.{k}" if key else k)
