@@ -21,3 +21,7 @@ crates/rustudio-android/libs/**/*.so
 # rove/ vendors crates with inner build/ directories (rove/vendor/mlua-sys
 # style layouts): a bare "build/" pattern would drop them, so nothing here
 # may ignore that name.
+
+# Generated local crates; source and identity are not independently verified
+/vendor-github/
+/.rove-vendor-cache/

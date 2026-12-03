@@ -18,22 +18,23 @@ A monorepo is handled by unpacking the tarball and taking the subdirectory
 whose Cargo.toml carries the crate's name *and* version, so workspace members
 such as the wgpu crates need no special case.
 
-The result is a `cargo vendor`-shaped directory source: `vendor-github/<name>-
-<version>/` per crate with a `.cargo-checksum.json`. The `files` map is empty
-on purpose (cargo only verifies what that map lists, and per-file digests of a
-GitHub tarball would not match the `.crate` ones); `package` is the lockfile's
-checksum, which is what cargo checks against the index. The unpacked trees are
-hardlinked at the end, because a workspace tarball otherwise takes its size
-once per member (wgpu's alone is ~10 crates).
+The result is a `cargo vendor`-shaped directory source with hashes for the
+extracted files. The package checksum is copied from Cargo.lock only to meet
+Cargo's directory-source format: it does NOT authenticate the GitHub archive
+or prove it matches the published crate. GitHub release archives may have
+workspace-inherited fields, missing generated files, or altered packaging;
+this is experimental and requires independent review and build validation.
 
 Usage:
     python3 tools/vendor-from-github.py resolve [--limit N]
     python3 tools/vendor-from-github.py fetch   [--limit N]
     python3 tools/vendor-from-github.py report
-    cargo vendor status is `report`; state is in ~/.cache/rove-vendor/.
+    cargo vendor status is `report`; state is in .rove-vendor-cache/.
 """
 
 import io
+import hashlib
+import shutil
 import json
 import os
 import re
@@ -41,6 +42,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import threading
 import time
 import urllib.parse
@@ -49,12 +51,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOCK = os.path.join(ROOT, "Cargo.lock")
-CACHE = os.path.expanduser("~/.cache/rove-vendor")
+CACHE = os.path.join(ROOT, ".rove-vendor-cache")
 REPOS = os.path.join(CACHE, "repos.json")     # "name version" -> {"repo","tag"} | None
 TAGS = os.path.join(CACHE, "tags.json")       # repo -> [tag, ...]
 VENDOR = os.path.join(ROOT, "vendor-github")
-
-SKIP_SOURCES = ("path+", "git+")   # workspace members, [patch] paths: not fetched
 
 SEARCH_PER_MIN = 26       # GitHub allows 30; stay under
 SEARCH_WORKERS = 6
@@ -109,7 +109,7 @@ def lock_packages():
     def flush():
         if not block.get("name"):
             return
-        if str(block.get("source", "")).startswith(SKIP_SOURCES):
+        if not str(block.get("source", "")).startswith("registry+"):
             return
         out.append((block["name"], block["version"], block.get("checksum")))
 
@@ -213,31 +213,36 @@ def _search(query, per_page=8):
 
 
 def resolve_one(name, version, tags_cache, lock):
-    cands = _search(f"{name} in:name language:rust")
-    # Short and generic names (`aes`, `adler2`) are buried by unrelated repos,
-    # and a crate's repo is often spelled differently from the crate
-    # (`android_log-sys` lives in `android_log-sys-rs`). Widen only when the
-    # first pass has come up empty, so the search budget goes where it helps.
-    if not cands or not any(tag_for(name, version, tags_cache.get(r, [])) for r in cands[:2]):
-        for extra in (f"{name} in:name", f"{name}-rs in:name", f"rust-{name} in:name"):
-            for repo in _search(extra):
-                if repo not in cands:
-                    cands.append(repo)
-    # A crate's repo is usually named after it: try those first so the
-    # ls-remote calls below stop early.
-    cands.sort(key=lambda r: r.split("/")[1].lower().replace("_", "-") !=
-               name.lower().replace("_", "-"))
-    for repo in cands[:6]:
-        with lock:
-            have = repo in tags_cache
-        tags = tags_cache[repo] if have else repo_tags(repo)
-        if not have:
+    tried = set()
+
+    def try_candidates(candidates):
+        candidates.sort(key=lambda r: r.split("/")[1].lower().replace("_", "-") !=
+                        name.lower().replace("_", "-"))
+        for repo in candidates[:8]:
+            if repo in tried:
+                continue
+            tried.add(repo)
             with lock:
-                tags_cache[repo] = tags
-                save(TAGS, tags_cache)
-        t = tag_for(name, version, tags)
-        if t:
-            return {"repo": repo, "tag": t}
+                have = repo in tags_cache
+                tags = tags_cache.get(repo)
+            if not have:
+                tags = repo_tags(repo)
+                with lock:
+                    tags_cache[repo] = tags
+                    save(TAGS, tags_cache)
+            tag = tag_for(name, version, tags)
+            if tag:
+                return {"repo": repo, "tag": tag}
+        return None
+
+    # Try real tags from the first search before spending three more searches.
+    # GitHub search omits forks by default; include them for renamed crates.
+    for query in (f"{name} in:name language:rust fork:true",
+                  f"{name} in:name fork:true",
+                  f"{name}-rs in:name fork:true"):
+        result = try_candidates(_search(query))
+        if result:
+            return result
     return None
 
 
@@ -248,8 +253,8 @@ def cmd_resolve(limit=None):
     todo = [p for p in pkgs if f"{p[0]} {p[1]}" not in repos]
     if limit:
         todo = todo[:limit]
-    print(f"{len(pkgs)} registry packages, {len(pkgs) - len(todo)} already resolved, "
-          f"{len(todo)} to go", flush=True)
+    print(f"{len(pkgs)} registry packages, {sum(bool(repos.get(f'{p[0]} {p[1]}')) for p in pkgs)} previously resolved, "
+          f"{len(todo)} to process", flush=True)
     lock = threading.Lock()
     started = time.time()
     state = {"done": 0}
@@ -283,39 +288,65 @@ def cmd_resolve(limit=None):
 # ------------------------------------------------------------------ fetch
 
 def crate_id_from_toml(path):
-    """(name, version) from a Cargo.toml, tolerating an inherited version."""
+    """Read package identity, resolving an inherited workspace version."""
     try:
-        text = open(path, encoding="utf-8", errors="replace").read()
-    except OSError:
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+        package = data.get("package", {})
+        name = package.get("name")
+        version = package.get("version")
+        if isinstance(version, dict) and version.get("workspace") is True:
+            directory = os.path.dirname(os.path.abspath(path))
+            while True:
+                manifest = os.path.join(directory, "Cargo.toml")
+                try:
+                    with open(manifest, "rb") as f:
+                        workspace = tomllib.load(f).get("workspace", {})
+                    version = workspace.get("package", {}).get("version")
+                    if isinstance(version, str):
+                        break
+                except (OSError, tomllib.TOMLDecodeError):
+                    pass
+                parent = os.path.dirname(directory)
+                if parent == directory:
+                    return None
+                directory = parent
+        return (name, version) if isinstance(name, str) and isinstance(version, str) else None
+    except (OSError, tomllib.TOMLDecodeError):
         return None
-    m = re.search(r'(?m)^\[package\][^\[]*?^name\s*=\s*"([^"]+)"', text, re.S)
-    if not m:
-        return None
-    name = m.group(1)
-    sec = text[m.start():]
-    nxt = sec.find("\n[", 10)
-    if nxt != -1:
-        sec = sec[:nxt]
-    v = re.search(r'(?m)^version\s*=\s*"([^"]+)"', sec)
-    if v:
-        return (name, v.group(1))
-    ws = re.search(r'(?m)^\[workspace\.package\][^\[]*?^version\s*=\s*"([^"]+)"', text, re.S)
-    return (name, ws.group(1)) if ws else None
 
 
 def find_subcrate(root, name, version):
-    """The workspace member whose Cargo.toml is this crate and version."""
-    fallback = None
+    """Return only an exact package name and version match."""
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d != "target" and not d.startswith(".git")]
-        if "Cargo.toml" not in filenames:
-            continue
-        got = crate_id_from_toml(os.path.join(dirpath, "Cargo.toml"))
-        if got == (name, version):
+        if "Cargo.toml" in filenames and crate_id_from_toml(os.path.join(dirpath, "Cargo.toml")) == (name, version):
             return dirpath
-        if got and got[0] == name and fallback is None:
-            fallback = dirpath
-    return fallback
+    return None
+
+
+def extract_safely(tf, destination):
+    """Extract regular files and directories only; reject traversal and links.
+
+    Compatible with Python versions that predate tarfile's data filter.
+    """
+    root = os.path.realpath(destination)
+    for member in tf:
+        path = os.path.realpath(os.path.join(root, member.name))
+        if os.path.commonpath((root, path)) != root:
+            raise ValueError(f"archive path escapes destination: {member.name}")
+        if member.isdir():
+            os.makedirs(path, exist_ok=True)
+        elif member.isfile():
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            source = tf.extractfile(member)
+            if source is None:
+                raise ValueError(f"cannot read archive member: {member.name}")
+            with source, open(path, "wb") as out:
+                shutil.copyfileobj(source, out)
+            os.chmod(path, member.mode & 0o777)
+        else:
+            raise ValueError(f"unsupported archive member: {member.name}")
 
 
 def fetch_one(name, version, cksum, info):
@@ -331,21 +362,30 @@ def fetch_one(name, version, cksum, info):
     tmp = tempfile.mkdtemp(dir=CACHE)
     try:
         with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tf:
-            tf.extractall(tmp, filter="data")
+            extract_safely(tf, tmp)
         roots = os.listdir(tmp)
         if len(roots) != 1:
             return "tarball has no single root"
         src = find_subcrate(os.path.join(tmp, roots[0]), name, version)
         if src is None:
-            return "crate not in tarball"
+            return "exact crate/version not in tarball"
         os.makedirs(VENDOR, exist_ok=True)
         if os.path.exists(dest):
             subprocess.run(["rm", "-rf", dest])
         subprocess.run(["cp", "-a", src, dest], check=True)
     finally:
         subprocess.run(["rm", "-rf", tmp])
+    files = {}
+    for directory, _, names in os.walk(dest):
+        for filename in names:
+            path = os.path.join(directory, filename)
+            relative = os.path.relpath(path, dest).replace(os.sep, "/")
+            if relative == ".cargo-checksum.json":
+                continue
+            with open(path, "rb") as source:
+                files[relative] = hashlib.sha256(source.read()).hexdigest()
     with open(os.path.join(dest, ".cargo-checksum.json"), "w") as f:
-        json.dump({"files": {}, "package": cksum or ""}, f)
+        json.dump({"files": files, "package": cksum}, f)
     return "fetched"
 
 
@@ -360,6 +400,7 @@ def cmd_fetch(limit=None):
     if limit:
         todo = todo[:limit]
     print(f"{len(todo)} crates to fetch into {VENDOR}", flush=True)
+    print("WARNING: GitHub source is not the original crates.io archive; lockfile package checksums cannot be verified against it.", flush=True)
     ok = {"fetched": 0, "cached": 0}
     failed = []
     with ThreadPoolExecutor(max_workers=GET_WORKERS) as pool:
@@ -380,6 +421,8 @@ def cmd_fetch(limit=None):
     for f in failed[:60]:
         print("  FAIL", *f)
     print(f"\nfailed {len(failed)} of {len(todo)}")
+    if failed:
+        sys.exit(1)
 
 
 def dedupe_hardlinks():
@@ -415,17 +458,54 @@ def dedupe_hardlinks():
     print(f"hardlinked {n} files, saved {saved / 1e6:.0f} MB")
 
 
+def manifest_issues(path):
+    """Flag source manifests that cannot stand alone as a directory crate."""
+    try:
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        return [f"invalid Cargo.toml: {e}"]
+    issues = []
+
+    def visit(value, key=""):
+        if isinstance(value, dict):
+            if value.get("workspace") is True:
+                issues.append(f"{key}: workspace inheritance")
+            if "path" in value and "dependencies" in key.split("."):
+                issues.append(f"{key}: path dependency")
+            for k, child in value.items():
+                visit(child, f"{key}.{k}" if key else k)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child, key)
+
+    visit(data)
+    return issues
+
+
 def cmd_report():
     pkgs = lock_packages()
     repos = load(REPOS, {})
-    no_tag = [f"{n} {v}" for n, v, _ in pkgs if repos.get(f"{n} {v}") is None]
-    have = [f"{n} {v}" for n, v, _ in pkgs
+    resolved = [f"{n} {v}" for n, v, _ in pkgs if repos.get(f"{n} {v}")]
+    missing = [f"{n} {v}" for n, v, _ in pkgs if not repos.get(f"{n} {v}")]
+    have = [(n, v) for n, v, _ in pkgs
             if os.path.exists(os.path.join(VENDOR, f"{n}-{v}", ".cargo-checksum.json"))]
     print(f"lockfile registry packages: {len(pkgs)}")
-    print(f"vendored:                   {len(have)}")
-    print(f"no repository/tag found:    {len(no_tag)}")
-    for k in no_tag:
-        print("   no tag:", k)
+    print(f"repository/tag candidates:  {len(resolved)}")
+    print(f"downloaded candidates:      {len(have)}")
+    print(f"unresolved candidates:      {len(missing)}")
+    incompatible = []
+    for name, version in have:
+        issues = manifest_issues(os.path.join(VENDOR, f"{name}-{version}", "Cargo.toml"))
+        if issues:
+            incompatible.append((name, version, issues))
+    print(f"manifests needing repair:   {len(incompatible)}")
+    for name, version, issues in incompatible:
+        print(f"   {name} {version}: {', '.join(issues[:3])}")
+    print("Downloaded candidates have NOT been verified against the original crates.io archives.")
+    print("Manifest inspection is incomplete; a successful offline Cargo build is still required.")
+    for k in missing:
+        print("   unresolved:", k)
     if os.path.isdir(VENDOR):
         print(f"vendor size:                {subprocess.run(['du', '-sh', VENDOR], capture_output=True, text=True).stdout.split()[0]}")
 
