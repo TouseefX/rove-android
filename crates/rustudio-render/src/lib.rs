@@ -15,6 +15,10 @@ pub mod postfx;
 pub mod occlusion;
 pub mod render;
 pub mod gpu_timing;
+/// The frame's perform half (finish + submit) on its own thread: the split
+/// Roblox makes at RenderView::renderPrepare / renderPerform. Declared here
+/// because `render::finish_frame` calls it and the app joins it at exit.
+pub mod render_thread;
 pub mod gpu_health;
 pub mod gpu_caps;
 pub mod pipeline_cache;
