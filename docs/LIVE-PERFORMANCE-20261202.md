@@ -605,3 +605,64 @@ which of them it is, and whether posing reaches the worker pool at all.
 5x; it still cannot load the v14 Player app; and the frame's biggest item is
 not the interpreter. Revisit when v14 lands upstream in the fork — that is the
 gate, and it is the user's own stated plan.
+
+## The sound capture settles it: no `Playing` ever arrives (2026-12-03)
+
+Third capture, 16,802 lines, 84 s of a joined session. It answers the question
+the last two could not, and the answer is not the one being investigated.
+
+**The two new log lines were correct and both fired.** The replay's `Playing`/
+`SoundId` counter fired on every replicated `Sound` property write — but the
+*value* is the answer:
+
+```
+grep -c 'Playing=true'                                     0
+grep -c 'audio: replicated Sound changed'               123
+grep -c 'Playing=false'                                123
+grep -c 'Playing=(true|Some(Bool(true)))'                 0
+```
+
+Every replicated Sound property event in the whole session is
+`Playing=false`. There is **no `Playing = true` in the capture at all** — not
+at replication, not later, not once. 250 Sounds replicate (9 distinct SoundIds,
+all in Workspace, all `Playing=false`), 12,818 creates reach the autoplay pass,
+and not one asks to play.
+
+**So the wire decoder is not dropping it.** That was the remaining doubt. It is
+answered by the ack ledger, which is rove's own accounting of *every* property
+change the server sent (`property ack diagnostics: received=…`):
+
+```
+join live: receive · 7284 pkt (7282 rep) · 47184 inst · … · 7283 rows … 503040 written here
+```
+
+503,040 property writes observed and 47,184 instances tracked. If the server
+ever put `Sound.Playing = true` on the wire it would be in
+`property_changes_received`, and the replay's counter would print it. Neither
+happens. **The server never sends it.**
+
+**What that means for the fix.** The previous plan (count more, then find the
+filter) cannot work: there is nothing to filter. The two remaining candidates
+are both on the *outbound* side or in the world model, not in replication:
+
+1. the game starts its sounds from a server script that keeps running only
+   while the player's character is set up the way it expects, and the client
+   never sends what completes that (we have **no property-write uplink** —
+   `ClientRemote` is `Event | Call | ResetCharacter | Contacts |
+   CharacterAnimation`), or
+2. the sound is a `SoundId` write followed by a delayed `Playing=true` that
+   lands outside the 84 s window (unlikely: 12,818 creates do autoplay, and
+   none of the 9 ids ever plays).
+
+**The re-triggering is real and is a separate bug** — and it is the "plays once
+then never" the user describes. `179235828` is started 13 times, `start #1` →
+`#13`, at frames 796, 798, 800, 802, … — every second frame, ~170 ms apart,
+`live_tracks` constant at 1. Same `Sound` `Ref`, so same `sound_key`, so
+`audio.play(key, …)` restarts the file before it can be heard each time. A
+sound that is replaced every 170 ms is indistinguishable from silence. The
+"already playing, so not a restart" guard exists for exactly this and **it never
+logged** (`grep -c 'is already playing'` = 0), which means the guard's
+`tracks[key].id == id && audio.is_playing(key)` test is false on every one of
+those re-triggers — the track's id or the audio state is not what the guard
+expects. That is a self-contained bug with a one-line cause, and it is worth
+fixing before the server-side question.
