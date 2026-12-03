@@ -444,7 +444,7 @@ mod tests {
 }
 
 use egui::Rect;
-use rbx_dom_weak::{Instance, InstanceBuilder, Ustr, ustr, types::{Ref, Variant}};
+use rbx_dom_weak::{Instance, InstanceBuilder, Ustr, types::{Ref, Variant}};
 use rustudio_core::{doc::{Document, Mark, Marks, Reader}, log::LogLine};
 use rustudio_engine::{
     gui::{GuiBox, GuiEvent},
@@ -714,39 +714,11 @@ impl EditorEdits {
         if self.edits.is_empty() {
             return;
         }
-        // Sounds whose `Playing` arrived true: started after the inserts, when
-        // the parents they need to be "in the world" exist.
-        let mut arriving: Vec<Ref> = Vec::new();
         game.with_play_side(self.side, |rt, _, _| {
-            let arriving = &mut arriving;
             for edit in self.edits {
                 match edit {
                     EditorEdit::Name(r, name) => rt.apply_name(r, &name),
-                    EditorEdit::Property(r, key, Some(value)) => {
-                        // **A Sound's `Playing` is the one replicated write
-                        // that is not a plain property.** `apply_prop` stores
-                        // it and fires `Changed`; nothing asks the mixer to
-                        // start. `notify_live_sound` is that step — it compares
-                        // the arrived `Playing` with what this client's audio
-                        // is actually doing and queues the Play/Pause/Resume
-                        // the player acts on — and it had no production caller
-                        // at all, only its own tests. So a Sound the server
-                        // set `Playing = true` on was audible state that never
-                        // became audible: the document said playing, `.Playing`
-                        // read true, and the mixer was never told. `SoundId`
-                        // rides along because a `Playing` and a `SoundId` write
-                        // can arrive in the same interval and the Play must use
-                        // the final id (one Play, not a start-then-restart).
-                        let sound = matches!(key.as_str(), "Playing" | "SoundId")
-                            && rt
-                                .world_mut()
-                                .is_some_and(|w| w.d().class_of(r).as_deref() == Some("Sound"));
-                        let id_changed = key.as_str() == "SoundId";
-                        rt.apply_prop(r, &key, value);
-                        if sound {
-                            rt.notify_live_sound(r, id_changed);
-                        }
-                    }
+                    EditorEdit::Property(r, key, Some(value)) => rt.apply_prop(r, &key, value),
                     EditorEdit::Property(r, key, None) => {
                         if let Some(mut w) = rt.world_mut() {
                             let d = w.dm();
@@ -779,31 +751,10 @@ impl EditorEdits {
                                 } else {
                                     let new = !d.exists(r);
                                     if new {
-                                        // A Sound that arrives **already**
-                                        // `Playing = true` is the case no
-                                        // property change can report: it was
-                                        // true in the first snapshot this
-                                        // client ever saw, so there is no
-                                        // transition to observe and the mixer
-                                        // was never told. `note_live_sound` is
-                                        // the pass written for exactly this
-                                        // (and fed from the change stream, not
-                                        // a document walk), and it also had no
-                                        // caller. Collected here and handed over
-                                        // after the inserts, because it reads
-                                        // the parent chain that the insert is
-                                        // what establishes — autoplay only takes
-                                        // a Sound in the world or SoundService.
-                                        let plays = node.class.as_str() == "Sound"
-                                            && node.properties.get(&ustr("Playing"))
-                                                == Some(&Variant::Bool(true));
                                         let builder = InstanceBuilder::new(node.class).with_referent(r)
                                             .with_name(node.name).with_prop_map(node.properties);
                                         d.dom.insert(Ref::none(), builder);
                                         d.mark_tree(r);
-                                        if plays {
-                                            arriving.push(r);
-                                        }
                                     }
                                     (new || index == 0)
                                         && d.dom.get_by_ref(r).is_some_and(|node| node.parent() != parent)
@@ -820,15 +771,6 @@ impl EditorEdits {
             }
             rt.dispatch();
         });
-        // Only for a joined client: `note_live_sound` is the live path's, and
-        // Play Solo's own world already autoplays at session start. Outside
-        // `with_play_side` because it walks `game`'s session, which that call
-        // holds mutably.
-        if game.play.as_ref().is_some_and(|s| s.mode == RunMode::Client) {
-            for r in arriving {
-                game.note_live_sound(r);
-            }
-        }
     }
 }
 
