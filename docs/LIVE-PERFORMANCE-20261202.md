@@ -505,3 +505,103 @@ the two it is in one line.
 - **`p1_streamed_roots`**: how many subtree roots one streaming step claims
   from. One root per part means every part walks its own subtree, which is
   what the claim path's walk cost is.
+
+## Re-examining luaur as the runtime (2026-12-03)
+
+Asked again, with the fork's head moved on. The three objections from the
+earlier review were re-tested rather than restated; one is now genuinely
+fixed, and the other two are unchanged. Recording the result so this does not
+get re-litigated from memory.
+
+### What is fixed
+
+`b2e46717` (2026-12-03) **"code-gen: fix the ARM64 codegen gate"** is a real
+bug and a good catch. `is_supported()` guarded its two target blocks with
+`#[cfg(CODEGEN_TARGET_A64)]` / `#[cfg(CODEGEN_TARGET_X64)]`, but those names are
+plain `const bool`s derived from `target_arch` — nothing emits those cfgs.
+`#[cfg]` on an unknown bare name is not an error, it is simply never true, so
+both blocks were compiled out on *every* target and `is_supported()` returned
+`false` unconditionally. The A64 encoders were dead code. That is exactly the
+shape of bug this port is prone to (the same silent-cfg pattern cost us the
+`cfg!(windows)`/`target_os` class of problem before), so it is worth noting.
+
+Consequences: all three Android targets now compile in their CI
+(`aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`,
+green on `b2e46717`). **"Does not build for Android" is no longer true.**
+
+It also immediately exposed a second bug, because codegen had never actually
+*run* before: `Test — ubuntu-latest` and `Test — windows-latest` now fail with
+`attempt to multiply with overflow` at
+`const_prop_state_get_combined_array_load_offset_op.rs:24` —
+
+```rust
+let array_addr_offset = function.int_op(op_b_inst)
+    * core::mem::size_of::<luaur_vm::records::lua_t_value::TValue>() as i32;
+```
+
+Faithful to upstream `OptimizeConstProp.cpp:1230` (`intOp(...) * sizeof(TValue)`),
+but C++ signed overflow is UB-that-wraps in practice while Rust debug panics, so
+it fires the moment a const array index exceeds `i32::MAX / 16`. Turning codegen
+back on is what made it reachable. Not a blocker for us — we would build release
+— but "fixed a lot of bugs" is not yet the branch's state: the codegen switch-on
+is mid-surgery.
+
+### What has not changed, and decides the swap
+
+**1. Its bytecode version cannot load the Player app.** luaur is
+`LBC_VERSION_MAX = 11` (`crates/luaur-common/src/enums/luau_bytecode_tag.rs:16`),
+`LBC_TYPE_VERSION_TARGET = 3`. Upstream Luau is `LBC_VERSION_MAX = 14` at
+`0.748`. That gap matters to rove specifically, because rove does not only
+compile *our* bytecode — it parses **Roblox's**:
+
+- `crates/rustudio-join/src/bytecode_format.rs:135` accepts only versions
+  `6 | 9 | 13 | 14` (fixtures are `luau-v9`), and
+- `crates/rustudio-engine/src/player_experience.rs:83` hard-requires
+  `bytecode_version == 14 && type_version == 3` for the signed Player CoreGui
+  patch, then hands those raw bytes to the VM as `ChunkMode::Binary`.
+
+Point (2) is the one that decides it: the Player InExperience app is Roblox's
+own compiled v14 bytecode, signature-checked and hash-pinned. A VM whose max is
+11 cannot execute it, and bytecode cannot be "upgraded" without the matching
+compiler. So the fork can host a game's `Source` text only; it cannot host the
+signed Player app, which is what makes a joined session look like Roblox at all.
+The user's own plan — *"then upstream later"* — is therefore not a nice-to-have,
+it is the **precondition** for any swap, not a follow-up to one.
+
+**2. The 5x figure is not in the project's own measurements.** `docs/PERFORMANCE.md`
+on that branch reports, against `-O3 -DNDEBUG -flto` upstream C++ Luau on its
+12-program suite, best-of-N, interleaved, PGO CI binaries:
+
+> geomean **0.99x (znver3) / 1.00x (generic)**. Eight of twelve are faster than
+> the reference; `mandel` is the one large remaining gap.
+
+and is explicit that earlier 1.2-1.7x-looking per-program numbers were
+artifacts: the suite was once "0.873x → 0.803x" after a change that *looked*
+good per program, and a measurement bug "showed up as a 25% swing on identical
+work". By the port's own standard, 5x is not supported by its numbers; ~1.0x is
+a very good result for a 1:1 translation and is what it claims.
+
+This matters for the decision: the live frame is ~62 ms with **guest Luau at
+`rt_dispatch1` 10-22 ms + `sig_flush` 20-34 ms**, and the largest single item
+inside `sig_flush` turned out not to be the interpreter at all (see below). A
+VM at 1.0x versus `mlua`'s vendored Luau would move a fraction of the frame,
+and not the largest one. The 5x case, if it were true, would be worth the
+migration cost; at 1.0x it is not, on these numbers.
+
+### What the frame is actually made of (new, from the same capture)
+
+`sig_flush` read 20-34 ms/frame while `sig_fires = 0.0` — *zero* handlers ran
+in a 34 ms flush. That is only possible if the time was the runtime's `\0`
+frame hooks, which `runtime_signals::flush_immediate` runs through the same
+loop but which are not fires. They are `animate_step` and `tween_step`
+(`domains::anim::run_hook`). Both — and `animator`, `anim_tracks_advance`,
+`anim_tracks_pose`, `anim_keyframes_parallel` under them — were already
+`bench::scope`d but were **absent from the join report's name list**, so the
+single largest item in a live frame was being printed as "the flush". Five
+names added in `2d5685e`; no new scopes, no new cost. The next capture says
+which of them it is, and whether posing reaches the worker pool at all.
+
+**Decision: stay on `mlua`.** The fork's own measurements put it at parity, not
+5x; it still cannot load the v14 Player app; and the frame's biggest item is
+not the interpreter. Revisit when v14 lands upstream in the fork — that is the
+gate, and it is the user's own stated plan.
