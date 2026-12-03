@@ -728,3 +728,42 @@ means one CI round-trip (≈6–10 min) per candidate.
 crate, which is why "it exists and is tested" and "nothing calls it" were both
 true. Declaring it (`117d845e`) plus the port is what makes the render split
 real.
+
+### The keystone, attempted properly (2026-12-03)
+
+`1ea813bb` was replayed alone on a clean tree so its conflicts were the only
+variable: **8 files, 17 hunks**. All were resolved by hand — the enum collision
+in `doc.rs` (ours `25–28`, theirs `25–27` → ours 25–28, theirs renumbered
+29–31), additive hunks kept from both sides, and two `physics.rs` hunks taken
+from upstream whole because they thread a new `own_root`/`weightless` binding
+through the mass path.
+
+It then needed four things our tree has never had, each found only after the
+previous one compiled:
+
+1. `Document::visit_marks_for` — the journal visitor `1ea813bb` exists to use.
+2. `ext::DeviceInput` (a 23-line struct + `Default`).
+3. **`rustudio_core::devices`** — a *1,098-line module* that does not exist in
+   our tree at all.
+4. `crate::mech::DEVICE_*` constants that `devices.rs` uses.
+
+So `1ea813bb` is not "Play frame-time fixes" in any separable sense: it is the
+**Device Simulator** (device frames, display scaling, safe areas, orientation,
+`CurrentScreenOrientation`/`MouseEnabled` change events), the native
+**StyleSheet engine** (`gui_style_match.rs`, 670 lines), the journal visitor,
+and the scene/physics fixes — landed together, each depending on the last.
+
+That is the finding, and it settles the method question the earlier section
+left open: **upstream's commits are not independently cherry-pickable.** An
+apparently self-contained perf commit is a slice through four subsystems, and
+a mirror that lacks those subsystems cannot take it without taking them too —
+at which point it is the bulk re-base, and the bulk re-base is not possible
+either (no merge base).
+
+What *is* available, and should be used: the **32 commits measured to apply
+cleanly and to be free of these dependencies** (listed in the earlier section),
+which are mostly self-contained fixes — `WaitForChild` resumption, non-UTF-8
+attribute strings, `luau_load` error paths, camera replication, per-corner
+`UICorner`, `MeshSize`, `FloatCurveKey` writability, the profiler service.
+They need one more compile round to confirm the set is closed, which is the
+next step rather than more cherry-picking.
