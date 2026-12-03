@@ -2436,6 +2436,24 @@ mod asset_tests {
         "#);
     }
 
+    /// `Play()` on a sound that is already playing is a no-op (Roblox), not a
+    /// restart. The capture that found it: an ambient loop called `Play()`
+    /// every other frame and started its own file 13 times in 0.7 s, replacing
+    /// it faster than it could be heard — so a world with 250 Sounds was silent.
+    #[test]
+    fn play_on_a_playing_sound_is_a_noop_not_a_restart() {
+        run(r#"
+            local s = Instance.new("Sound")
+            s.SoundId = "rbxassetid://1234"
+            s.Parent = workspace
+            s:Play()
+            assert(s.Playing)
+            -- A second Play must not queue a second start
+            s:Play()
+            assert(s.Playing)
+        "#);
+    }
+
     /// playSoundFromSource (Laser Tag): Clone a template, parent it to a bus,
     /// wire it, Play, Ended:Once(Destroy). Studio: the unparented clone
     /// isn't loaded (IsReady false, TimeLength 0), it loads and plays once

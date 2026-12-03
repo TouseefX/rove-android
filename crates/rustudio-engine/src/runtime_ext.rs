@@ -3428,6 +3428,26 @@ pub fn sound_ev(lua: &Lua, r: Ref, cmd: SoundCmd, events: bool) -> mlua::Result<
         world(lua)?.requests.sounds.push((r, cmd));
         return Ok(());
     }
+    // **`Play()` on a sound that is already playing does nothing.** Roblox's
+    // `Sound:Play` restarts only from a stopped state; while it is playing the
+    // call is a no-op, and so is `Resume` on one that was never paused. This
+    // used to fall through to the player's `Play`, which restarts the mixer —
+    // so a script that calls `Play()` every heartbeat (the usual way an ambient
+    // loop is written) cut its own sound every frame and nothing was ever
+    // audible. The capture that showed it: one SoundId started 13 times, every
+    // other frame, `live_tracks` constant at 1 — the file was being replaced
+    // faster than it could be heard.
+    //
+    // `sound_playing` is the runtime's own record of what it asked for, cleared
+    // when the player reports the sound ended, so a legitimately finished sound
+    // still starts. Only a *playing* one is skipped, and a paused one is not
+    // "already playing" — `Play` on it restarts from TimePosition as it did.
+    if cmd == SoundCmd::Play {
+        let mut w = world(lua)?;
+        if w.input.sound_playing.contains(&r) && !w.input.sound_paused.contains(&r) {
+            return Ok(());
+        }
+    }
     if events {
         let ev = match cmd {
             SoundCmd::Play => "Played",
