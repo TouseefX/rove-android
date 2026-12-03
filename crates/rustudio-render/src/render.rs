@@ -6754,15 +6754,19 @@ impl Renderer {
             true,
         );
         self.probe.flush(queue);
-        let r_scope = rustudio_core::bench::scope("r_finish");
-        let commands = encoder.finish();
-        drop(r_scope);
-        let r_scope = rustudio_core::bench::scope("r_submit");
-        queue.submit([commands]);
-        drop(r_scope);
-        if let Some(c) = self.clouds[cloud_slot].as_mut() {
-            c.after_submit();
-        }
+        // Prepare ends here, as Roblox's RenderView splits at
+        // `renderPrepare`/`renderPerform`: the render thread finishes (encodes)
+        // these passes and submits them while this thread goes on with the
+        // frame. `finish` returning a job and `perform` doing the submit is
+        // upstream's shape (07dd8a15); the join is `render_thread::wait`, which
+        // the window painter runs before egui touches the queue, so the
+        // viewport texture egui shows is this frame's and no frame of latency
+        // is added. RUSTUDIO_RENDER_THREAD=0 performs on this thread.
+        //
+        // (the cover read-back is that job: it must follow the submit, not
+        // precede it, so it cannot run here.)
+        let after = self.clouds[cloud_slot].as_mut().and_then(|c| c.after_submit());
+        crate::render_thread::finish(queue, vec![encoder], after);
         self.stats = stats;
         rustudio_core::bench::perf::end_frame(svc_t0.elapsed().as_secs_f64(), 0.0);
         draw_top::end_frame();

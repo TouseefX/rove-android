@@ -1347,7 +1347,21 @@ pub fn run() -> eframe::Result<()> {
     // status reaches the caller through the headless wrapper's status file.
     let code = app::EXIT_CODE.load(std::sync::atomic::Ordering::Relaxed);
     if code != 0 {
+        drain_render_thread();
         std::process::exit(code);
     }
+    drain_render_thread();
     r
+}
+
+/// Wait for the render thread before process exit, so driver teardown never
+/// races a frame it is still performing.
+///
+/// The frame's `CommandEncoder::finish` and `Queue::submit` run on the render
+/// thread (rustudio_render::render_thread, upstream 07dd8a15): once the last
+/// frame is handed over, exiting without joining it tears the device down
+/// under a submit. The panic is swallowed because a failing join at exit must
+/// not turn a clean shutdown into a crash.
+fn drain_render_thread() {
+    let _ = std::panic::catch_unwind(rustudio_render::render_thread::wait);
 }
