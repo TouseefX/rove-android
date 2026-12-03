@@ -695,6 +695,13 @@ impl Editor {
                 "vp_pick", "vp_prepare", "vp_sync_draws", "lighting", "env_probe", "vp_render",
                 "render_static_rebuild", "r_occlusion", "r_static_cull", "r_per_frame_cull", "r_sort_upload",
                 "r_scene_encode", "r_submit",
+                // `r_finish` was scoped but never listed, so the frame report
+                // could not say what `CommandEncoder::finish` costs here — the
+                // half upstream's render thread exists to take off the main
+                // thread. `render_thread_perform` is that thread's own time once
+                // the hand-over is wired: without both names a split that does
+                // nothing and a split that works look the same.
+                "r_finish", "render_thread_perform", "render_thread_wait",
             ];
             let timing = &mut self.join_win.live_frame_timing;
             if timing.sections.is_none() {
