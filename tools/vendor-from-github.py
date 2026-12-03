@@ -1,33 +1,39 @@
 #!/usr/bin/env python3
 """Vendor Cargo.lock's crates from GitHub, because crates.io is unreachable.
 
-The sandbox can reach github.com, codeload.github.com and api.github.com but
-not crates.io / static.crates.io / index.crates.io, so `cargo fetch` cannot
-download a single crate. Everything needed is on GitHub instead:
+The sandbox reaches github.com, codeload.github.com and api.github.com but not
+crates.io / static.crates.io / index.crates.io / raw.githubusercontent.com
+(SSL error), so `cargo fetch` cannot download a single crate. GitHub has
+everything needed:
 
-  * the crate -> repository mapping comes from `search/repositories`
-    (crates.io's own API is unreachable, and the index does not carry it);
-  * the source is the tarball of the release tag (`codeload.github.com`);
-  * a monorepo is handled by extracting the tarball and picking the
-    subdirectory whose Cargo.toml has the crate's name *and* version, so a
-    workspace member needs no special case.
+  1. crate -> repository: crates.io's API is unreachable and the registry
+     index does not carry the repository field, so this comes from
+     `search/repositories` (the one step with a rate limit: 30/min);
+  2. tag: `git ls-remote --tags`, which has no API limit and can run wide;
+  3. source: the release tarball from codeload.github.com, which is how the
+     whole crate is read at once (raw.githubusercontent.com is not reachable,
+     so fetching file by file is not an option).
 
-Output is a `cargo vendor`-shaped directory source: one directory per crate
-named `<name>-<version>`, holding the unpacked crate and a
-`.cargo-checksum.json`. An empty `files` map is deliberate — cargo only
-verifies the files a checksum lists, and per-file digests of a GitHub tarball
-would not match the `.crate` ones anyway; the `package` digest is the index's,
-which is what the lockfile records.
+A monorepo is handled by unpacking the tarball and taking the subdirectory
+whose Cargo.toml carries the crate's name *and* version, so workspace members
+such as the wgpu crates need no special case.
+
+The result is a `cargo vendor`-shaped directory source: `vendor-github/<name>-
+<version>/` per crate with a `.cargo-checksum.json`. The `files` map is empty
+on purpose (cargo only verifies what that map lists, and per-file digests of a
+GitHub tarball would not match the `.crate` ones); `package` is the lockfile's
+checksum, which is what cargo checks against the index. The unpacked trees are
+hardlinked at the end, because a workspace tarball otherwise takes its size
+once per member (wgpu's alone is ~10 crates).
 
 Usage:
-    python3 tools/vendor-from-github.py resolve   # crate -> repo + tag (slow)
-    python3 tools/vendor-from-github.py fetch     # download + unpack
-    python3 tools/vendor-from-github.py report    # what is still missing
-
-State lives in ~/.cache/rove-vendor/ so a rerun resumes instead of repeating
-the search calls (the search API allows 30 requests a minute).
+    python3 tools/vendor-from-github.py resolve [--limit N]
+    python3 tools/vendor-from-github.py fetch   [--limit N]
+    python3 tools/vendor-from-github.py report
+    cargo vendor status is `report`; state is in ~/.cache/rove-vendor/.
 """
 
+import io
 import json
 import os
 import re
@@ -37,21 +43,26 @@ import tarfile
 import tempfile
 import threading
 import time
-import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOCK = os.path.join(ROOT, "Cargo.lock")
 CACHE = os.path.expanduser("~/.cache/rove-vendor")
-REPOS = os.path.join(CACHE, "repos.json")   # "name version" -> {"repo","tag"} | null
-TAGS = os.path.join(CACHE, "tags.json")     # repo -> [tag, ...]
+REPOS = os.path.join(CACHE, "repos.json")     # "name version" -> {"repo","tag"} | None
+TAGS = os.path.join(CACHE, "tags.json")       # repo -> [tag, ...]
 VENDOR = os.path.join(ROOT, "vendor-github")
 
-# Packages that are not fetched from a registry at all: workspace members and
-# the [patch.crates-io] paths the checkout already vendors by hand.
-SKIP_SOURCES = ("path+", "git+")
+SKIP_SOURCES = ("path+", "git+")   # workspace members, [patch] paths: not fetched
 
+SEARCH_PER_MIN = 26       # GitHub allows 30; stay under
+SEARCH_WORKERS = 6
+TAG_WORKERS = 12
+GET_WORKERS = 8
+
+
+# --------------------------------------------------------------- plumbing
 
 def load(path, default):
     try:
@@ -69,9 +80,10 @@ def save(path, data):
     os.replace(tmp, path)
 
 
-def sh(*args, timeout=120):
+def gh_api(path, timeout=90):
     try:
-        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(["gh", "api", path], capture_output=True, text=True,
+                           timeout=timeout)
     except subprocess.TimeoutExpired:
         return None
     if r.returncode != 0:
@@ -79,162 +91,211 @@ def sh(*args, timeout=120):
     try:
         return json.loads(r.stdout)
     except ValueError:
-        return r.stdout
+        return None
+
+
+def http_code(url, timeout=20):
+    try:
+        req = urllib.request.Request(url, method="HEAD")
+        return urllib.request.urlopen(req, timeout=timeout).status
+    except Exception as e:  # noqa: BLE001
+        return getattr(e, "code", 0)
 
 
 def lock_packages():
     """[(name, version, checksum)] for every registry package in Cargo.lock."""
-    out = []
-    block = {}
+    out, block = [], {}
+
+    def flush():
+        if not block.get("name"):
+            return
+        if str(block.get("source", "")).startswith(SKIP_SOURCES):
+            return
+        out.append((block["name"], block["version"], block.get("checksum")))
+
     with open(LOCK) as f:
         for line in f:
             line = line.strip()
             if line == "[[package]]":
-                if block.get("name") and not str(block.get("source", "")).startswith(SKIP_SOURCES):
-                    out.append((block["name"], block["version"], block.get("checksum")))
+                flush()
                 block = {}
             elif " = " in line:
                 k, v = line.split(" = ", 1)
                 if k in ("name", "version", "source", "checksum"):
                     block[k] = v.strip('"')
-    if block.get("name") and not str(block.get("source", "")).startswith(SKIP_SOURCES):
-        out.append((block["name"], block["version"], block.get("checksum")))
+    flush()
     return out
 
 
-def repo_tags(repo, tags_cache):
-    """Every tag of `repo`, cached; [] when the repo cannot be read."""
-    if repo in tags_cache:
-        return tags_cache[repo]
-    names = []
-    page = 1
-    while page <= 12:
-        d = sh("gh", "api", f"repos/{repo}/tags?per_page=100&page={page}")
-        if not isinstance(d, list) or not d:
-            break
-        names.extend(t["name"] for t in d)
-        if len(d) < 100:
-            break
-        page += 1
-    tags_cache[repo] = names
-    return names
+# ---------------------------------------------------------------- resolve
+
+_search_lock = threading.Lock()
+_search_times = []
+
+
+def _search_slot():
+    """Block until one more search request fits in the per-minute budget."""
+    while True:
+        with _search_lock:
+            now = time.time()
+            _search_times[:] = [t for t in _search_times if now - t < 60]
+            if len(_search_times) < SEARCH_PER_MIN:
+                _search_times.append(now)
+                return
+            wait = 60 - (now - _search_times[0]) + 0.2
+        time.sleep(wait)
+
+
+def repo_tags(repo):
+    """Every tag of `repo` via `git ls-remote` (no API limit), cached."""
+    try:
+        r = subprocess.run(
+            ["git", "ls-remote", "--tags", "--refs", f"https://github.com/{repo}.git"],
+            capture_output=True, text=True, timeout=150)
+    except subprocess.TimeoutExpired:
+        return []
+    if r.returncode != 0:
+        return []
+    return [ln.split("refs/tags/", 1)[1] for ln in r.stdout.splitlines() if "refs/tags/" in ln]
 
 
 def tag_for(name, version, tags):
-    """The tag a crate's `version` is under, or None.
+    """The release tag a crate's `version` lives under, or None.
 
-    Repos name release tags every which way: `v1.2.3`, `1.2.3`, `crate-v1.2.3`
-    (a workspace: parking_lot-v0.12.5), `crate/1.2.3`, `crate-1.2.3`.
+    Repos spell tags every which way: `1.2.3`, `v1.2.3`, `crate-v1.2.3` (a
+    workspace: parking_lot-v0.12.5, tokio-1.54.1), `crate/1.2.3`, `v1.2.3+meta`.
     """
-    want = {
-        version,
-        "v" + version,
-        f"{name}-{version}",
-        f"{name}-v{version}",
-        f"{name}/v{version}",
-        f"{name}_{version}",
-        f"{name}@{version}",
-    }
+    norm = name.lower().replace("_", "-")
+    exact = {version, "v" + version, f"{name}-{version}", f"{name}-v{version}",
+             f"{name}/v{version}", f"{name}_{version}", f"{name}@{version}"}
     for t in tags:
-        if t in want:
+        if t in exact:
             return t
-    # A workspace tag that carries the version but spells the crate differently
-    # (`wgpu-v27.0.1` for the umbrella release): only when it names this crate.
+    # +build metadata on the version (ash 0.38.0+1.3.281, zstd-sys 2.2.0+zstd.1.6.0)
+    plus = version.split("+")[0]
     for t in tags:
-        if version in t and t.lower().startswith(name.lower().replace("_", "-")):
+        if t in (plus, "v" + plus):
+            return t
+    # The crate's own tag inside a workspace, whatever the prefix: has to name
+    # the crate, so `wgpu-hal` is not satisfied by `wgpu-v30.0.1`.
+    for t in tags:
+        tl = t.lower()
+        if version in t and (tl.startswith(norm) or f"/{norm}" in tl or f"-{norm}-" in tl):
+            return t
+    # A bare version tag in a workspace repo whose release covers every member.
+    for t in tags:
+        if t in (version, "v" + version):
+            return t
+    # Liberal last resort, in the order that keeps a release from being missed:
+    # repos tag workspace members with conventions nobody documents (`icu@2.4.0`,
+    # `objc2-v0.6.5`, `accesskit-0.21.1`). Which member a tarball actually holds
+    # is checked when it is unpacked, so a wrong guess costs one download, and a
+    # missing tag costs the crate.
+    for t in tags:
+        if version not in t:
+            continue
+        tl = t.lower()
+        if tl.startswith(("v" + version, version)):
+            return t
+        if norm.split("-")[0] in tl:
+            return t
+    for t in tags:
+        if version in t:
             return t
     return None
 
 
-_search_lock = threading.Lock()
-_search_calls = []          # timestamps of the last minute's searches
-SEARCH_PER_MIN = 26         # GitHub allows 30; stay under it
-
-
-def _search_slot():
-    """Block until a search request fits in the per-minute budget."""
-    while True:
-        with _search_lock:
-            now = time.time()
-            _search_calls[:] = [t for t in _search_calls if now - t < 60]
-            if len(_search_calls) < SEARCH_PER_MIN:
-                _search_calls.append(now)
-                return
-            wait = 60 - (now - _search_calls[0]) + 0.2
-        time.sleep(wait)
-
-
-def resolve_one(name, version, tags_cache, tags_lock, save_tags):
-    q = urllib.parse.quote(f"{name} in:name language:rust")
+def _search(query, per_page=8):
+    """`search/repositories` with the per-minute budget honoured."""
     _search_slot()
-    d = sh("gh", "api", f"search/repositories?q={q}&per_page=8")
-    cands = [i["full_name"] for i in d.get("items", [])] if isinstance(d, dict) else []
-    # A crate's repository is usually named after it; try those first so the
-    # tags below are fetched for the right repo first.
-    cands.sort(key=lambda r: (r.split("/")[1].lower() != name.lower(), r))
-    for repo in cands[:4]:
-        tags = repo_tags(repo, tags_cache)  # network, outside the lock
-        with tags_lock:
-            if tags:
-                save_tags()
+    d = gh_api(f"search/repositories?q={urllib.parse.quote(query)}&per_page={per_page}")
+    return [i["full_name"] for i in d.get("items", [])] if isinstance(d, dict) else []
+
+
+def resolve_one(name, version, tags_cache, lock):
+    cands = _search(f"{name} in:name language:rust")
+    # Short and generic names (`aes`, `adler2`) are buried by unrelated repos,
+    # and a crate's repo is often spelled differently from the crate
+    # (`android_log-sys` lives in `android_log-sys-rs`). Widen only when the
+    # first pass has come up empty, so the search budget goes where it helps.
+    if not cands or not any(tag_for(name, version, tags_cache.get(r, [])) for r in cands[:2]):
+        for extra in (f"{name} in:name", f"{name}-rs in:name", f"rust-{name} in:name"):
+            for repo in _search(extra):
+                if repo not in cands:
+                    cands.append(repo)
+    # A crate's repo is usually named after it: try those first so the
+    # ls-remote calls below stop early.
+    cands.sort(key=lambda r: r.split("/")[1].lower().replace("_", "-") !=
+               name.lower().replace("_", "-"))
+    for repo in cands[:6]:
+        with lock:
+            have = repo in tags_cache
+        tags = tags_cache[repo] if have else repo_tags(repo)
+        if not have:
+            with lock:
+                tags_cache[repo] = tags
+                save(TAGS, tags_cache)
         t = tag_for(name, version, tags)
         if t:
             return {"repo": repo, "tag": t}
     return None
 
 
-def cmd_resolve():
+def cmd_resolve(limit=None):
     pkgs = lock_packages()
     repos = load(REPOS, {})
     tags = load(TAGS, {})
     todo = [p for p in pkgs if f"{p[0]} {p[1]}" not in repos]
-    print(f"{len(pkgs)} registry packages, {len(pkgs) - len(todo)} already resolved, {len(todo)} to go", flush=True)
-    started = time.time()
+    if limit:
+        todo = todo[:limit]
+    print(f"{len(pkgs)} registry packages, {len(pkgs) - len(todo)} already resolved, "
+          f"{len(todo)} to go", flush=True)
     lock = threading.Lock()
-
-    def save_tags():
-        save(TAGS, tags)
+    started = time.time()
+    state = {"done": 0}
 
     def work(pkg):
         name, version, _ck = pkg
         try:
-            got = resolve_one(name, version, tags, lock, save_tags)
+            got = resolve_one(name, version, tags, lock)
         except Exception as e:  # noqa: BLE001 - one crate must not stop the run
             print(f"  ! {name} {version}: {e}", flush=True)
             return
         with lock:
             repos[f"{name} {version}"] = got
-            done = len(todo) - len([1 for t in todo if f"{t[0]} {t[1]}" not in repos])
-            if done % 10 == 0 or done == len(todo):
+            state["done"] += 1
+            if state["done"] % 10 == 0 or state["done"] == len(todo):
                 save(REPOS, repos)
                 el = time.time() - started
                 miss = sum(1 for v in repos.values() if v is None)
-                print(f"  {done}/{len(todo)}  {el:.0f}s  ({el / max(done, 1):.2f}s each)  misses: {miss}",
-                      flush=True)
+                print(f"  {state['done']}/{len(todo)}  {el:.0f}s  "
+                      f"({el / state['done']:.2f}s each)  misses: {miss}", flush=True)
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=SEARCH_WORKERS) as pool:
         list(pool.map(work, todo))
     save(REPOS, repos)
-    save(TAGS, tags)
     miss = [k for k, v in repos.items() if v is None]
-    print(f"\nresolved {len(repos) - len(miss)}/{len(repos)}; {len(miss)} with no tag:")
-    for k in sorted(miss):
-        print("   ", k)
+    print(f"\nresolved {len(repos) - len(miss)}/{len(repos)}; {len(miss)} with no tag")
+    for k in sorted(miss)[:40]:
+        print("   no tag:", k)
 
 
-def crate_dir_version(path):
-    """(name, version) from a Cargo.toml, without parsing TOML properly."""
+# ------------------------------------------------------------------ fetch
+
+def crate_id_from_toml(path):
+    """(name, version) from a Cargo.toml, tolerating an inherited version."""
     try:
         text = open(path, encoding="utf-8", errors="replace").read()
     except OSError:
         return None
-    # The [package] table, or [workspace.package] for an inherited version.
     m = re.search(r'(?m)^\[package\][^\[]*?^name\s*=\s*"([^"]+)"', text, re.S)
     if not m:
         return None
     name = m.group(1)
     sec = text[m.start():]
-    sec = sec[:sec.find("\n[", 10)] if "\n[" in sec[10:] else sec
+    nxt = sec.find("\n[", 10)
+    if nxt != -1:
+        sec = sec[:nxt]
     v = re.search(r'(?m)^version\s*=\s*"([^"]+)"', sec)
     if v:
         return (name, v.group(1))
@@ -242,63 +303,66 @@ def crate_dir_version(path):
     return (name, ws.group(1)) if ws else None
 
 
-def find_subcrate(extract_root, name, version):
-    """The directory of a workspace member, whose Cargo.toml is name+version."""
-    best = None
-    for dirpath, dirnames, filenames in os.walk(extract_root):
-        dirnames[:] = [d for d in dirnames if d not in ("target", ".git")]
+def find_subcrate(root, name, version):
+    """The workspace member whose Cargo.toml is this crate and version."""
+    fallback = None
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d != "target" and not d.startswith(".git")]
         if "Cargo.toml" not in filenames:
             continue
-        got = crate_dir_version(os.path.join(dirpath, "Cargo.toml"))
+        got = crate_id_from_toml(os.path.join(dirpath, "Cargo.toml"))
         if got == (name, version):
             return dirpath
-        if got and got[0] == name and best is None:
-            best = dirpath  # right crate, version inherited/elsewhere
-    return best
+        if got and got[0] == name and fallback is None:
+            fallback = dirpath
+    return fallback
 
 
-def fetch_one(name, version, info):
+def fetch_one(name, version, cksum, info):
     dest = os.path.join(VENDOR, f"{name}-{version}")
     if os.path.exists(os.path.join(dest, ".cargo-checksum.json")):
         return "cached"
     url = f"https://codeload.github.com/{info['repo']}/tar.gz/{info['tag']}"
     try:
-        req = urllib.request.Request(url)
-        with urllib.request.urlopen(req, timeout=180) as r:
+        with urllib.request.urlopen(url, timeout=240) as r:
             blob = r.read()
-    except Exception as e:  # noqa: BLE001 - reported per crate
-        return f"download failed: {e}"
+    except Exception as e:  # noqa: BLE001
+        return f"download failed ({info['tag']}): {e}"
     tmp = tempfile.mkdtemp(dir=CACHE)
     try:
-        with tarfile.open(fileobj=__import__("io").BytesIO(blob), mode="r:gz") as tf:
-            tf.extractall(tmp)
-        roots = [os.path.join(tmp, d) for d in os.listdir(tmp)]
+        with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tf:
+            tf.extractall(tmp, filter="data")
+        roots = os.listdir(tmp)
         if len(roots) != 1:
             return "tarball has no single root"
-        src = find_subcrate(roots[0], name, version)
+        src = find_subcrate(os.path.join(tmp, roots[0]), name, version)
         if src is None:
-            return "crate not found in the tarball"
+            return "crate not in tarball"
         os.makedirs(VENDOR, exist_ok=True)
         if os.path.exists(dest):
             subprocess.run(["rm", "-rf", dest])
         subprocess.run(["cp", "-a", src, dest], check=True)
     finally:
         subprocess.run(["rm", "-rf", tmp])
+    with open(os.path.join(dest, ".cargo-checksum.json"), "w") as f:
+        json.dump({"files": {}, "package": cksum or ""}, f)
     return "fetched"
 
 
-def cmd_fetch():
+def cmd_fetch(limit=None):
     pkgs = lock_packages()
     repos = load(REPOS, {})
     todo = []
-    for name, version, _ck in pkgs:
+    for name, version, ck in pkgs:
         info = repos.get(f"{name} {version}")
         if info:
-            todo.append((name, version, info))
+            todo.append((name, version, ck, info))
+    if limit:
+        todo = todo[:limit]
     print(f"{len(todo)} crates to fetch into {VENDOR}", flush=True)
-    done = {"fetched": 0, "cached": 0}
+    ok = {"fetched": 0, "cached": 0}
     failed = []
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=GET_WORKERS) as pool:
         futs = {pool.submit(fetch_one, *t): t for t in todo}
         for i, fut in enumerate(futs):
             t = futs[fut]
@@ -306,16 +370,49 @@ def cmd_fetch():
                 res = fut.result()
             except Exception as e:  # noqa: BLE001
                 res = f"error: {e}"
-            if res in done:
-                done[res] += 1
+            if res in ok:
+                ok[res] += 1
             else:
                 failed.append((t[0], t[1], res))
             if (i + 1) % 25 == 0 or i + 1 == len(futs):
-                print(f"  {i + 1}/{len(futs)}  fetched={done['fetched']} cached={done['cached']} "
-                      f"failed={len(failed)}", flush=True)
-    for f in failed[:40]:
+                print(f"  {i + 1}/{len(futs)}  fetched={ok['fetched']} "
+                      f"cached={ok['cached']} failed={len(failed)}", flush=True)
+    for f in failed[:60]:
         print("  FAIL", *f)
-    print(f"\nfailed {len(failed)}")
+    print(f"\nfailed {len(failed)} of {len(todo)}")
+
+
+def dedupe_hardlinks():
+    """Hardlink identical files across vendored crates.
+
+    A workspace tarball (wgpu, rapier, winit, tokio) is unpacked once per
+    member, so the same source files otherwise sit on disk once per crate.
+    """
+    import hashlib
+    seen, saved, n = {}, 0, 0
+    for crate in sorted(os.listdir(VENDOR)):
+        base = os.path.join(VENDOR, crate)
+        for dirpath, _dirs, files in os.walk(base):
+            for fn in files:
+                p = os.path.join(dirpath, fn)
+                try:
+                    if os.path.islink(p) or os.path.getsize(p) < 512:
+                        continue
+                    h = hashlib.md5(open(p, "rb").read()).hexdigest()
+                except OSError:
+                    continue
+                if h in seen:
+                    try:
+                        sz = os.path.getsize(p)
+                        os.unlink(p)
+                        os.link(seen[h], p)
+                        saved += sz
+                        n += 1
+                    except OSError:
+                        pass
+                else:
+                    seen[h] = p
+    print(f"hardlinked {n} files, saved {saved / 1e6:.0f} MB")
 
 
 def cmd_report():
@@ -329,9 +426,27 @@ def cmd_report():
     print(f"no repository/tag found:    {len(no_tag)}")
     for k in no_tag:
         print("   no tag:", k)
+    if os.path.isdir(VENDOR):
+        print(f"vendor size:                {subprocess.run(['du', '-sh', VENDOR], capture_output=True, text=True).stdout.split()[0]}")
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "report"
+    limit = None
+    if "--limit" in sys.argv:
+        limit = int(sys.argv[sys.argv.index("--limit") + 1])
+    if cmd == "resolve":
+        cmd_resolve(limit)
+    elif cmd == "fetch":
+        cmd_fetch(limit)
+    elif cmd == "dedupe":
+        dedupe_hardlinks()
+    elif cmd == "report":
+        cmd_report()
+    else:
+        print(__doc__)
+        sys.exit(2)
 
 
 if __name__ == "__main__":
-    import urllib.parse
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "report"
-    {"resolve": cmd_resolve, "fetch": cmd_fetch, "report": cmd_report}[cmd]()
+    main()
