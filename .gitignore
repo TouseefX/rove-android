@@ -25,3 +25,4 @@ crates/rustudio-android/libs/**/*.so
 # Generated local crates; source and identity are not independently verified
 /vendor-github/
 /.rove-vendor-cache/
+/.cache/rove-bulk/
