@@ -26,3 +26,5 @@ crates/rustudio-android/libs/**/*.so
 /vendor-github/
 /.rove-vendor-cache/
 /.cache/rove-bulk/
+/.cache/rove-toolchain/
+/.cache/rove-npm-packages/
