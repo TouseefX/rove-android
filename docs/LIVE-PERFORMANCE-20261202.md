@@ -767,3 +767,36 @@ attribute strings, `luau_load` error paths, camera replication, per-corner
 `UICorner`, `MeshSize`, `FloatCurveKey` writability, the profiler service.
 They need one more compile round to confirm the set is closed, which is the
 next step rather than more cherry-picking.
+
+### What landed (2026-12-03, `9fcbdcf`)
+
+32 upstream commits, merged. CI: `check (windows-latest)` **success**,
+`linux-release` **success**, `join` ubuntu and windows **success**, `lockfile`
+**success**. (Ubuntu's `check` runner stalled past 15 minutes on the same
+commit — the same runner flakiness that has cost most of a day; the code is
+identical on both platforms.)
+
+The set that survives without the missing subsystems:
+
+- **`#53` stop re-posing streamed joints and budget Play's first replication** —
+  the one most likely to move the joined frame.
+- The client makes its own PlayerGui on joining; the server's arrives after.
+- Play: cameras never replicate to clients.
+- Join data: stale records the server lists as invalid are skipped.
+- Team Create: 0xa9 LZ4-wrapped replication packets.
+- Remote calls: nil in a tuple goes as tag 0x00.
+- Attributes keep non-UTF-8 strings byte for byte.
+- `WaitForChild` resumes the waiting script when the child arrives.
+- Luau: a load error fails `luau_load` instead of returning it as the function.
+- UICorner per-corner radii, UIGradient hard edges, MeshSize from InitialSize,
+  FloatCurveKey writability, ScriptProfilerService members.
+- Water mesh duplicate `WATER_RAY_DROP` offset; adorn near-plane clipping.
+- Physics: the frame step cap's throttle fraction, named and tested.
+- Bench: a thread not started yet is named by its function.
+
+Excluded on purpose, with the reason recorded above: `1ea813bb` (Device
+Simulator + native StyleSheets + journal visitor + scene/physics, 1098-line
+`devices.rs` absent here), and the three commits that call
+`visit_marks_for` / `Walk::fullscreen_ext` / `rustudio_core::engine_flags`.
+Dropping them was not a judgement call — they cannot compile without the
+subsystems, and the subsystems are the bulk re-base.
