@@ -1231,11 +1231,10 @@ impl Game {
                         })
                     };
                     let (s, p) = (img(shirt), img(pants));
-                    let r15_tex = r15.and_then(|look| {
-                        // Both images settled (loaded, or absent) first.
-                        if (shirt.is_some() && s.is_none()) || (pants.is_some() && p.is_none()) {
-                            return None;
-                        }
+                    // Composites are made once both images settled (loaded, or
+                    // absent): one made before is kept without the late image.
+                    let settled = !(shirt.is_some() && s.is_none()) && !(pants.is_some() && p.is_none());
+                    let r15_tex = r15.filter(|_| settled).and_then(|look| {
                         let key = format!("r15|{shirt:?}|{pants:?}|{}", look.key());
                         if let Some(i) = textures.composite_index(&key) {
                             return Some(i);
@@ -1255,6 +1254,7 @@ impl Game {
                     let tex = if r15.is_some() { r15_tex } else { match role.layer {
                         ClothingLayer::Shirt => s.as_ref().map(|t| t.index),
                         ClothingLayer::Pants => p.as_ref().map(|t| t.index),
+                        ClothingLayer::Torso if !settled => None,
                         ClothingLayer::Torso => {
                             let key = format!("torso|{shirt:?}|{pants:?}");
                             let made = textures.composite_index(&key);
@@ -1949,13 +1949,11 @@ impl Game {
                 if m.indices.is_empty() {
                     continue;
                 }
-                // Studio draws the water where its rays meet it, half a voxel
-                // under the surface-nets mesh (WATER_RAY_DROP): plates at
-                // 14.25 / 14.75 by Pirate Island's dock (water voxel 62 %
-                // full, mesh at 16.48) sit under / over Studio's water, and
-                // its dock (15.5–16.5) stays dry.
-                let drop = Vec3::Y * rustudio_core::terrain::WATER_RAY_DROP;
-                let m_pos: Vec<Vec3> = m.positions.iter().map(|p| Vec3::from(*p) - drop).collect();
+                // build_water_meshes already applies WATER_RAY_DROP, just as
+                // chunk_water_triangles does for raycasts. Use those world
+                // positions unchanged: another drop puts the visible surface
+                // below the buoyancy and underwater-fog reference level.
+                let m_pos: Vec<Vec3> = m.positions.iter().copied().map(Vec3::from).collect();
                 // Fit the mesh into the unit box the renderer instances.
                 let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
                 for p in &m_pos {
@@ -3867,6 +3865,29 @@ mod sky_turn_tests {
         assert!((18..=21).contains(&turns), "{turns} turns in 10 s");
     }
 
+    /// Flat water's mesh and the camera fog must cross the same level,
+    /// including a partially filled top voxel at a negative elevation.
+    #[test]
+    fn terrain_water_surface_matches_camera_fog() {
+        use rustudio_core::terrain::{self, Voxels};
+        for (row, occupancy) in [(0, 1.0), (-2, 0.5), (0, 0.62)] {
+            let mut voxels = Voxels::empty();
+            for x in 0..4 {
+                for z in 0..4 {
+                    voxels.set([x, row - 1, z], terrain::WATER, 1.0);
+                    voxels.set([x, row, z], terrain::WATER, occupancy);
+                }
+            }
+            let expected = (row as f32 + voxels.water(1, row, 1)) * terrain::VOXEL;
+            let top = terrain::build_water_meshes(&voxels).iter()
+                .flat_map(|m| m.positions.iter().map(|p| p[1]))
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert!((top - expected).abs() < 1e-4, "mesh={top}, water={expected}");
+            assert!(voxels.under_drawn_water([8.0, top - 0.1, 8.0]));
+            assert!(!voxels.under_drawn_water([8.0, top + 0.1, 8.0]));
+        }
+    }
+
     /// A full scene rebuild on the same `Document` (e.g. `mark_all()` or
     /// `Reader::Scene` falling behind while hidden on another workspace) calls
     /// `renderer.clear_items()`, which wipes the terrain water item. `sync_terrain`
@@ -3938,6 +3959,19 @@ mod sky_turn_tests {
             "initial sync should upload terrain water draws"
         );
 
+        // A full water voxel row ends at y=4. The uploaded unit-box mesh
+        // must retain that world-space top, not y=2 (a second WATER_RAY_DROP).
+        let assert_water_height = |game: &Game| {
+            let draws = game.renderer.as_ref().unwrap().item_draws(terrain).unwrap();
+            assert!(!draws.is_empty());
+            let top = draws.iter().map(|d| d.xf.pos.y + d.size.y * 0.5)
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert!((top - 4.0).abs() < 1e-4, "uploaded water top: {top}");
+            assert!(voxels.under_drawn_water([8.0, top - 0.1, 8.0]));
+            assert!(!voxels.under_drawn_water([8.0, top + 0.1, 8.0]));
+        };
+        assert_water_height(&game);
+
         // Simulate Reader::Scene falling behind JOURNAL_READER_LAG while hidden.
         game.doc.mark_all();
         game.scene.sync(&mut game.doc);
@@ -3950,5 +3984,6 @@ mod sky_turn_tests {
                 .is_some_and(|d| !d.is_empty()),
             "terrain water must survive a full scene rebuild on the same document"
         );
+        assert_water_height(&game);
     }
 }

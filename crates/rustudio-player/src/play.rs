@@ -2021,6 +2021,11 @@ impl Game {
         {
             w.groups = groups.clone();
             w.avatar = self.account.avatar().cloned();
+            // The session's first replication phase runs before
+            // finish_client_phase can set this: a client World that thinks
+            // it is fixed-step drains the whole join/streaming backlog
+            // unbudgeted in one frame (a multi-second Play freeze).
+            w.realtime = self.fixed_dt.is_none();
         }
         physics.groups = groups;
         if network_client {
@@ -3859,6 +3864,20 @@ impl Game {
                     }
                     cdoc.mark_prop(cam, ustr("CameraType"));
                 }
+            }
+            // The client makes its own PlayerGui as it joins, so it is there
+            // when ReplicatedFirst's LocalScripts start [verified: Studio
+            // 0.747 Preloaded::loadFromBuffer calls Player::createPlayerGui
+            // (none made when one exists) on the local player; ReplicatedFirst
+            // ::setAllInstancesHaveReplicated starts the scripts without
+            // waiting for one]. The server's arrives as this one
+            // (replicate::arrive).
+            let has_gui = cdoc.dom.get_by_ref(cplayer).is_some_and(|i| {
+                i.children().iter().any(|k| cdoc.dom.get_by_ref(*k).is_some_and(|c| c.class == "PlayerGui"))
+            });
+            if !has_gui {
+                let gui = cdoc.dom.insert(cplayer, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+                cdoc.mark_tree(gui);
             }
             let scripts = cdoc.dom.insert(
                 cplayer,

@@ -318,6 +318,9 @@ pub struct World {
     /// ones or freed any (`Runtime::gc_step` works faster then).
     pub orphans_seen: usize,
     pub gc_busy: bool,
+    /// Where in the watched list the collector's next pass starts: each pass
+    /// stops at its budget, and the next goes on from there.
+    pub gc_cursor: usize,
     /// Unparented targets kept alive by Instance `Variant::Ref` properties
     /// (e.g. `VRInventorySelector.SelectionImageObject = selectorImage`).
     // Indexed by owner so collecting an unrelated instance takes one lookup.
@@ -857,6 +860,7 @@ impl World {
             read_layout: Default::default(),
             orphans_seen: 0,
             gc_busy: true,
+            gc_cursor: 0,
             prop_ref_edges: HashMap::new(),
             prop_ref_counts: HashMap::new(),
             core_scripts: Default::default(),
@@ -1422,6 +1426,19 @@ fn bad_assign(prop: &str, expected: &str, got: &Value) -> mlua::Error {
     ))
 }
 
+/// A Lua string as text for a property, attribute, name or string
+/// argument. Roblox takes any bytes there (a script's `string.sub` can cut a
+/// name mid-character); rustudio's properties hold UTF-8, so the bytes that
+/// aren't are left out (estimate: what is read back never grows past what
+/// was set, so a shorten-until-it-fits loop still ends).
+pub fn lua_text(s: &mlua::String) -> String {
+    let b = s.as_bytes();
+    match std::str::from_utf8(&b) {
+        Ok(t) => t.to_owned(),
+        Err(_) => b.utf8_chunks().map(|c| c.valid()).collect(),
+    }
+}
+
 /// Studio packs Color3uint8 using a truncating signed conversion, then keeps
 /// the low byte. Values outside the signed conversion range produce zero.
 fn pack_color3uint8(c: Color3) -> Color3uint8 {
@@ -1465,20 +1482,20 @@ fn lua_to_variant(
         VariantType::Float32 => Variant::Float32(number()? as f32),
         VariantType::Float64 => Variant::Float64(number()?),
         VariantType::String => match v {
-            Value::String(s) => Variant::String(s.to_str()?.to_string()),
+            Value::String(s) => Variant::String(lua_text(s)),
             Value::Number(n) => Variant::String(n.to_string()),
             Value::Integer(n) => Variant::String(n.to_string()),
             _ => return Err(bad_assign(prop, "string", v)),
         },
         VariantType::ContentId => match v {
-            Value::String(s) => Variant::ContentId(ContentId::from(s.to_str()?.to_string())),
+            Value::String(s) => Variant::ContentId(ContentId::from(lua_text(s))),
             Value::UserData(_) if opt_ud::<editable::LContent>(v).is_some() => Variant::ContentId(ContentId::from(
                 opt_ud::<editable::LContent>(v).and_then(|c| c.0.as_uri().map(str::to_string)).unwrap_or_default(),
             )),
             _ => return Err(bad_assign(prop, "string", v)),
         },
         VariantType::Content => match v {
-            Value::String(s) => Variant::Content(Content::from(s.to_str()?.to_string())),
+            Value::String(s) => Variant::Content(Content::from(lua_text(s))),
             Value::Nil => Variant::Content(Content::none()),
             Value::UserData(_) if opt_ud::<editable::LContent>(v).is_some() => {
                 opt_ud::<editable::LContent>(v).map(|c| c.variant()).unwrap_or(Variant::Content(Content::none()))
@@ -2402,7 +2419,7 @@ fn brightness_write(lua: &Lua, r: Ref, atom: i32, value: f32) -> Option<mlua::Re
         return Some(Ok(no_dispatch));
     }
     let quiet = no_dispatch && !w.listening.contains(&r) && !w.item_changed && !rustudio_core::telemetry::on();
-    Some(store_prop_in_world(lua, w, r, info.canon, value).map(|_| quiet))
+    Some(store_prop_in_world(lua, w, r, info.canon, value, true).map(|_| quiet))
 }
 
 /// A written value read straight off the Lua stack (`typed_write`).
@@ -2458,6 +2475,8 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal)
         || route.special != routes::Special::None
         || route.set_attachment
         || info.read_only
+        // (sets all four corner radii too: newindex_routed)
+        || class_u == "UICorner"
     {
         return None;
     }
@@ -2481,7 +2500,7 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal)
         if instance.properties.get(&*CFRAME) == Some(&value) {
             return Some(Ok(no_dispatch));
         }
-        return Some(store_prop_in_world(lua, w, r, *CFRAME, value).map(|_| no_dispatch));
+        return Some(store_prop_in_world(lua, w, r, *CFRAME, value, true).map(|_| no_dispatch));
     }
     let canon = info.canon.as_str();
     if key == "FontSize" || canon == "Disabled" || (matches!(canon, "Health" | "MaxHealth") && class == "Humanoid")
@@ -2555,7 +2574,7 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal)
         }
         return Some(Ok(true));
     }
-    let done = store_prop_in_world(lua, w, r, info.canon, value).map(|_| quiet);
+    let done = store_prop_in_world(lua, w, r, info.canon, value, true).map(|_| quiet);
     if done.is_ok() && carry.is_some() {
         return Some(carry_assembly(lua, r, carry).map(|_| quiet));
     }
@@ -2673,6 +2692,18 @@ fn index_routed(
     let api_alias = |c: &str| rustudio_core::api::get().map_or(true, |a| a.lookup(c, key).is_some());
     if let Some(cap) = capitalized(key).filter(|c| real_member(&class, c) && api_alias(&class)) {
         return index(lua, r, &cap);
+    }
+    // UICorner's per-corner radii (in the API dump; the reflection database
+    // predates them): a corner nothing set reads the corner radius.
+    if class == "UICorner" && UICORNER_RADII.contains(&key) {
+        let v = {
+            let w = world(lua)?;
+            w.d().prop(r, key).or_else(|| w.d().prop(r, "CornerRadius"))
+        };
+        return match v {
+            Some(v) => variant_to_lua(lua, &v, None),
+            None => Ok(Value::Nil),
+        };
     }
     // A member rustudio has no behaviour for yet still exists (crates/rustudio-engine/src/stubs.rs);
     // members come before children, as in Roblox.
@@ -3580,13 +3611,25 @@ pub fn fire_parent_signals_opts(
     Ok(())
 }
 
+/// UICorner's per-corner radii (API dump): top left, top right, bottom
+/// left, bottom right.
+pub const UICORNER_RADII: [&str; 4] = ["TopLeftRadius", "TopRightRadius", "BottomLeftRadius", "BottomRightRadius"];
+
 pub(crate) fn store_prop(lua: &Lua, r: Ref, name: &str, v: Variant) -> mlua::Result<()> {
     store_prop_key(lua, r, ustr(name), v)
 }
 
+/// A replicated Ref whose instance was still in flight when it was copied
+/// (`replicate::flush_refs`): both sides arrived from the server, which
+/// already posed them. Posing the joint here walked the whole assembly for
+/// every weld of a streaming map (a Play load freeze).
+pub(crate) fn store_prop_arrived(lua: &Lua, r: Ref, name: &str, v: Variant) -> mlua::Result<()> {
+    store_prop_in_world(lua, world(lua)?, r, ustr(name), v, false)
+}
+
 /// `store_prop` by an interned name.
 fn store_prop_key(lua: &Lua, r: Ref, key: rbx_dom_weak::Ustr, v: Variant) -> mlua::Result<()> {
-    store_prop_in_world(lua, world(lua)?, r, key, v)
+    store_prop_in_world(lua, world(lua)?, r, key, v, true)
 }
 
 fn store_prop_in_world(
@@ -3595,6 +3638,7 @@ fn store_prop_in_world(
     r: Ref,
     key: rbx_dom_weak::Ustr,
     v: Variant,
+    pose_joints: bool,
 ) -> mlua::Result<()> {
     let name = key.as_str();
     if name == "Contents" {
@@ -3737,7 +3781,9 @@ fn store_prop_in_world(
         if matches!(name, "Part0" | "Part1" | "Enabled") && w.d().class_of(r).is_some_and(|c| c == "WeldConstraint") {
             weld_rejoined(&mut w, r);
         }
-        if w.mode != RunMode::Edit && matches!(name, "Anchored" | "C0" | "C1" | "Enabled" | "Part0" | "Part1")
+        if pose_joints
+            && w.mode != RunMode::Edit
+            && matches!(name, "Anchored" | "C0" | "C1" | "Enabled" | "Part0" | "Part1")
             && w.d().class_of(r).is_some_and(|class| joint_pose_property(class.as_str(), name))
         {
             let moves = domains::world::part::joint_property_moves(w.d(), r, name, old_frame.as_ref());
@@ -3963,6 +4009,20 @@ fn newindex_routed(
 ) -> mlua::Result<()> {
     let class: &str = class_u.as_str();
     rustudio_core::telemetry::touch(class, key);
+    // UICorner's per-corner radii are stored like any property (Foundation's
+    // StyleSheets round with them: `.radius-circle ::UICorner` sets all four
+    // to $RadiusCircle); CornerRadius sets all four (estimate: the API dump
+    // has it NotReplicated beside them, an alias).
+    if class == "UICorner" && (UICORNER_RADII.contains(&key) || key == "CornerRadius") {
+        let x = opt_ud::<LUDim>(&value).ok_or_else(|| bad_assign(key, "UDim", &value))?;
+        let u = Variant::UDim(UDim::new(x.scale, x.offset));
+        let keys: &[&str] = if key == "CornerRadius" { &["CornerRadius", "TopLeftRadius", "TopRightRadius", "BottomLeftRadius", "BottomRightRadius"] } else { std::slice::from_ref(&key) };
+        for k in keys {
+            store_prop(lua, r, k, u.clone())?;
+            fire_changed(lua, r, k)?;
+        }
+        return Ok(());
+    }
     if (rt.ni_domains != 0 || domains::route_check_on())
         && domains::newindex_masked(lua, r, class, key, &value, rt.ni_domains)?
     {
@@ -4036,7 +4096,7 @@ fn newindex_routed(
     match key {
         "Name" => {
             let s = match &value {
-                Value::String(s) => s.to_str()?.to_string(),
+                Value::String(s) => lua_text(s),
                 Value::Number(n) => n.to_string(),
                 _ => return Err(bad_assign("Name", "string", &value)),
             };
@@ -4570,7 +4630,7 @@ fn arg_str(args: &MultiValue, i: usize, what: &str) -> mlua::Result<String> {
         // Studio's reflected string argument converts what it can
         // (GetService(true) is `'true' is not a valid Service name`,
         // GetService({}) `'{}' …`); only nil is missing.
-        Value::String(s) => Ok(s.to_str()?.to_string()),
+        Value::String(s) => Ok(lua_text(&s)),
         Value::Number(n) => Ok(n.to_string()),
         Value::Integer(n) => Ok(n.to_string()),
         Value::Boolean(b) => Ok(b.to_string()),
@@ -5390,7 +5450,15 @@ fn attribute_value(v: &Value) -> mlua::Result<Option<Variant>> {
         Value::Boolean(b) => Some(Variant::Bool(*b)),
         Value::Number(x) => Some(Variant::Float64(*x)),
         Value::Integer(i) => Some(Variant::Float64(*i as f64)),
-        Value::String(s) => Some(Variant::String(s.to_str()?.to_string())),
+        // An attribute string is bytes, not text: a place file stores it as
+        // raw bytes (attribute type 0x02, read as BinaryString), and games
+        // keep `buffer.tostring` output in one (a game's CFrame codec reads
+        // a 96-byte f64 string back on the client, which Studio runs clean).
+        // Text that isn't UTF-8 stays BinaryString so no byte is dropped.
+        Value::String(s) => Some(match std::str::from_utf8(&s.as_bytes()) {
+            Ok(t) => Variant::String(t.to_owned()),
+            Err(_) => Variant::BinaryString(s.as_bytes().to_vec().into()),
+        }),
         _ => {
             if let Some(e) = opt_ud::<LEnumItem>(v) {
                 Some(Variant::EnumItem(rbx_dom_weak::types::EnumItem {
@@ -6119,16 +6187,46 @@ function __rs_lua_methods.WaitForChild(self, name, timeout)
         src, line = debug.info(lvl, "sl")
         lvl += 1
     until src == nil or (src ~= "[C]" and not string.find(src, "rustudio.", 1, true))
+    -- The waiting thread resumes when the child is added, from that
+    -- ChildAdded, so it runs before the handlers of anything added after
+    -- it, as Roblox's event-driven WaitForChild does. (Polled once a frame,
+    -- it ran after them: a game's tool controller equips the first tool
+    -- whose handler is built; one tool's handler waits on its ToolWeld,
+    -- which arrives in the batch that also brings a second tool, and the
+    -- second tool was equipped instead.) A tick each frame still checks the
+    -- name (a renamed child), the timeout and the warning.
+    local thread, armed, waiting = coroutine.running(), false, true
+    local key = tostring(name)
+    local function wake()
+        if armed and coroutine.status(thread) == "suspended" then
+            armed = false
+            task.spawn(thread)
+        end
+    end
+    local added = self.ChildAdded:Connect(function(child)
+        if child.Name == key then wake() end
+    end)
+    task.spawn(function()
+        while waiting and coroutine.status(thread) ~= "dead" do
+            task.wait()
+            wake()
+        end
+        added:Disconnect()
+    end)
     while true do
-        task.wait()
+        armed = true
+        coroutine.yield()
         c = self:FindFirstChild(name)
-        if c then return c end
-        if timeout and time() - start >= timeout then return nil end
+        if c then break end
+        if timeout and time() - start >= timeout then break end
         if not timeout and not warned and time() - start >= 5 then
             warned = true
             rs_output("warn_stack", "Infinite yield possible on '" .. full .. ":WaitForChild(\"" .. tostring(name) .. "\")'", debug.traceback(nil, 2), line)
         end
     end
+    waiting = false
+    added:Disconnect()
+    return c
 end
 -- Invoke before the callback exists yields until it is set: a
 -- BindableFunction's Invoke "yields until the corresponding callback is
@@ -7740,12 +7838,19 @@ impl Runtime {
             return Vec::new();
         }
         let root = w.d().dom.root_ref();
-        let candidates: Vec<Ref> = w.orphans.iter().copied().collect();
+        let mut candidates: Vec<Ref> = w.orphans.iter().copied().collect();
+        // Each pass starts where the last one stopped at its budget, so the
+        // unparented instances scripts still hold (templates kept in a table)
+        // can't take every pass and keep the rest from ever being looked at.
+        let from = w.gc_cursor % candidates.len();
+        candidates.rotate_left(from);
+        w.gc_cursor = 0;
         let mut looked = 0usize;
         let mut freed: Vec<Ref> = Vec::new();
         let mut subtree = Vec::new();
-        for r in candidates {
+        for (k, r) in candidates.into_iter().enumerate() {
             if looked >= budget {
+                w.gc_cursor = from + k;
                 break;
             }
             let d = w.d();
@@ -8239,7 +8344,9 @@ fn function_label(f: &Function) -> String {
 }
 
 /// "Chunk:line" where a suspended thread is waiting (bench labels): the
-/// first frame outside rustudio's own chunks (wait / task.wait).
+/// first frame outside rustudio's own chunks (wait / task.wait). A thread
+/// not started yet (a signal's handler, a spawned function) has no frames:
+/// it is named by the function waiting on its stack, where it is defined.
 fn thread_label(lua: &Lua, th: &Thread) -> String {
     let Ok(info) = lua
         .globals()
@@ -8259,13 +8366,38 @@ fn thread_label(lua: &Lua, th: &Thread) -> String {
             _ => break,
         }
     }
-    "(resume) ?".to_string()
+    unstarted_label(th).unwrap_or_else(|| "(resume) ?".to_string())
 }
 
-/// `resume`, timed per thread while a bench runs.
+/// The function at the bottom of a thread's stack, "chunk:line defined",
+/// when it is Lua outside rustudio's chunks.
+fn unstarted_label(th: &Thread) -> Option<String> {
+    // SAFETY: a Thread's pointer is its lua_State, alive while `th` is; the
+    // index stays within its stack and getinfo only reads.
+    unsafe {
+        let l = th.to_pointer() as *mut mlua::ffi::lua_State;
+        let n = mlua::ffi::lua_gettop(l);
+        if n < 1 {
+            return None;
+        }
+        let mut ar: mlua::ffi::lua_Debug = std::mem::zeroed();
+        if mlua::ffi::lua_getinfo(l, -n, c"sl".as_ptr(), &mut ar) == 0 || ar.source.is_null() {
+            return None;
+        }
+        let src = std::ffi::CStr::from_ptr(ar.source).to_string_lossy();
+        let src = src.trim_start_matches(['=', '@']);
+        (!src.starts_with('[') && !src.starts_with("rustudio.")).then(|| format!("(resume) {src}:{}", ar.linedefined))
+    }
+}
+
+/// `resume`, timed per thread while a bench runs. A new thread is labelled
+/// before it runs: once resumed it may have finished, and a finished
+/// thread's stack names nothing ("(resume) ?").
 fn resume_thread_timed(lua: &Lua, th: &Thread, args: Vec<Value>) {
     if rustudio_core::bench::lua_prof_on() && th.status() == ThreadStatus::Resumable {
-        rustudio_core::bench::lua_timed(th.to_pointer() as usize, || thread_label(lua, th), || resume(lua, th, args))
+        let key = th.to_pointer() as usize;
+        let pre = (!rustudio_core::bench::lua_seen(key)).then(|| thread_label(lua, th));
+        rustudio_core::bench::lua_timed(key, || pre.filter(|l| l != "(resume) ?").unwrap_or_else(|| thread_label(lua, th)), || resume(lua, th, args))
     } else {
         resume(lua, th, args)
     }
@@ -9173,6 +9305,19 @@ impl Runtime {
 
     /// Replication: sets a property as the server did (fires Changed here).
     pub fn apply_prop(&self, r: Ref, name: &str, v: Variant) {
+        self.apply_prop_opts(r, name, v, true)
+    }
+
+    /// A replicated Ref property whose target was still in flight when the
+    /// instance was copied (`replicate::flush_refs`): both sides arrived
+    /// from the server, which already posed them, so the joint assembly
+    /// pose walk is wasted (one whole-assembly walk per weld of a
+    /// streaming map).
+    pub fn apply_prop_arrived(&self, r: Ref, name: &str, v: Variant) {
+        self.apply_prop_opts(r, name, v, false)
+    }
+
+    fn apply_prop_opts(&self, r: Ref, name: &str, v: Variant, pose_joints: bool) {
         // A Humanoid's Health from the server fires HealthChanged here, and
         // Died when it reaches 0 (Roblox fires both on the clients too).
         let health = (name == "Health")
@@ -9196,7 +9341,12 @@ impl Runtime {
             ("Character", Variant::Ref(c)) if c.is_some() => Some(*c),
             _ => None,
         };
-        if let Err(e) = store_prop(&self.lua, r, name, v) {
+        let stored = if pose_joints {
+            store_prop(&self.lua, r, name, v)
+        } else {
+            store_prop_arrived(&self.lua, r, name, v)
+        };
+        if let Err(e) = stored {
             report(&self.lua, &e);
         }
         // The LocalPlayer's Character set: the LocalScripts already in that
@@ -10019,6 +10169,161 @@ mod tests {
         rt.leave().output
     }
 
+    /// MeshSize reads the size a union was made at (InitialSize), not its
+    /// Size, and isn't 0 when the property itself never arrived (it is
+    /// neither saved nor replicated) [Studio: TriangleMeshPartProp's MeshSize
+    /// is getInitialSize].
+    #[test]
+    fn mesh_size_reads_the_initial_size() {
+        use rbx_dom_weak::types::Vector3;
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        d.dom.insert(ws, InstanceBuilder::new("UnionOperation").with_name("U")
+            .with_property("Size", Vector3::new(3.0, 4.0, 25.0))
+            .with_property("InitialSize", Vector3::new(3.0, 4.0, 19.375)));
+        let out = run_in_place(d, r#"
+            print("MESH", tostring(workspace.U.MeshSize))
+        "#);
+        assert!(out.iter().any(|(_, s)| s.starts_with("MESH 3, 4, 19.375")), "{out:?}");
+    }
+
+    /// Vector2 and Vector3 take `lerp` as well as `Lerp` (Studio: 2, 3 and
+    /// 2, 3, 4 halfway from (1, 2) to (3, 4) and (1, 2, 3) to (3, 4, 5)).
+    #[test]
+    fn vectors_lerp_in_lowercase_too() {
+        let out = run(r#"
+            print("V2", tostring(Vector2.new(1, 2):lerp(Vector2.new(3, 4), 0.5)))
+            print("V3", tostring(Vector3.new(1, 2, 3):lerp(Vector3.new(3, 4, 5), 0.5)))
+        "#);
+        assert!(out.iter().any(|(_, s)| s.starts_with("V2 2, 3")), "{out:?}");
+        assert!(out.iter().any(|(_, s)| s.starts_with("V3 2, 3, 4")), "{out:?}");
+    }
+
+    /// A class neither the reflection database nor the API dump lists (a
+    /// place saved by a newer Studio, an internal class) is still an
+    /// Instance [Roblox docs: Instance]: it has Instance's members.
+    #[test]
+    fn an_unlisted_class_has_instance_members() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let odd = d.dom.insert(ws, InstanceBuilder::new("NoSuchClassInTheDump").with_name("Odd"));
+        d.dom.insert(odd, InstanceBuilder::new("Folder").with_name("Inner"));
+        let out = run_in_place(d, r#"
+            local odd = workspace:WaitForChild("Odd")
+            print("unlisted", odd:IsA("BasePart"), odd:FindFirstChild("Inner") ~= nil, #odd:GetChildren(), odd:GetFullName())
+        "#);
+        assert!(out.iter().any(|(_, t)| t.starts_with("unlisted false true 1 Workspace.Odd")), "{out:?}");
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+    }
+
+    /// Text cut mid-character by `string.sub` (a display name shortened to
+    /// fit) is taken where Roblox takes any bytes: in names and string
+    /// properties the whole characters stay; an attribute keeps every byte
+    /// (attribute_value: games keep `buffer.tostring` output in one).
+    #[test]
+    fn properties_names_and_attributes_take_non_utf8_strings() {
+        let out = run(r#"
+            local bad = "abcdef\xE2\x80" .. "..."
+            local f = Instance.new("Folder", workspace)
+            local v = Instance.new("StringValue", f)
+            v.Value = bad
+            v.Name = bad
+            f:SetAttribute("a", bad)
+            local bytes = buffer.tostring(buffer.fromstring(string.pack("<dd", 1, -2.5)))
+            f:SetAttribute("b", bytes)
+            print("utf8", v.Value, v.Name, f:GetAttribute("a") == bad, f:FindFirstChild(bad) == v,
+                f:GetAttribute("b") == bytes, #f:GetAttribute("b"), typeof(f:GetAttribute("b")))
+        "#);
+        assert!(out.iter().any(|(_, t)| t.starts_with("utf8 abcdef... abcdef... true true true 16 string")), "{out:?}");
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+    }
+
+    /// TextFits before a label's first layout measures its text against its
+    /// box (Roblox answers at once; SettingsHub's version footer turns
+    /// TextScaled on for a label whose TextFits is false right after making
+    /// it).
+    #[test]
+    fn text_fits_before_the_first_layout() {
+        let out = run(r#"
+            local sg = Instance.new("ScreenGui", workspace)
+            local roomy = Instance.new("TextLabel")
+            roomy.Size = UDim2.fromOffset(300, 50)
+            roomy.TextSize = 14
+            roomy.Text = "Version 1"
+            roomy.Parent = sg
+            local tight = Instance.new("TextLabel")
+            tight.Size = UDim2.fromOffset(10, 5)
+            tight.TextSize = 14
+            tight.Text = "A line of text far wider than its box"
+            tight.Parent = sg
+            print("fits", roomy.TextFits, tight.TextFits)
+        "#);
+        assert!(out.iter().any(|(_, t)| t.starts_with("fits true false")), "{out:?}");
+    }
+
+    /// The Developer Console's Script Profiler tab: ClientStart / ClientStop
+    /// then ClientRequestData answers on OnNewData with the player and a
+    /// session in the console's JSON form, and DeserializeJSON turns the
+    /// wire form's FunctionIds / NodeIds into Children with self Duration.
+    #[test]
+    fn script_profiler_service_answers_the_console() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let r = security::with_main_identity(&rt.lua, security::CORE, || {
+            rt.lua
+                .load(r#"
+                    local sp = game:GetService("ScriptProfilerService")
+                    local me = Instance.new("Folder")
+                    sp.OnNewData:Connect(function(player, json)
+                        local d = sp:DeserializeJSON(json)
+                        print("data", player == me, d.Version, #d.Nodes, d.SessionEndTime >= d.SessionStartTime)
+                    end)
+                    sp:ClientStart(me, 1000)
+                    sp:ClientStop(me)
+                    sp:ClientRequestData(me)
+                    local d = sp:DeserializeJSON('{"Version":2,"Categories":[{"Name":"Heartbeat","NodeId":1}],'
+                        .. '"Nodes":[{"TotalDuration":10,"FunctionIds":[1,2],"NodeIds":[2,3]},{"TotalDuration":4},{"TotalDuration":5}],'
+                        .. '"Functions":[{"Name":"a","TotalDuration":4},{"Name":"b","TotalDuration":5}]}')
+                    print("tree", d.Nodes[1].Children[1], d.Nodes[1].Children[2], d.Nodes[1].Duration,
+                        d.Nodes[2].Children, d.Nodes[2].Duration, d.Nodes[1].FunctionIds, sp:DeserializeJSON(nil))
+                "#)
+                .set_name("=core")
+                .exec()
+        });
+        assert!(r.is_ok(), "{r:?}");
+        rt.step(1.0 / 60.0);
+        let out = rt.leave().output;
+        assert!(out.iter().any(|(_, t)| t.starts_with("tree 2 3 1 nil 4 nil nil")), "{out:?}");
+        assert!(out.iter().any(|(_, t)| t.starts_with("data true 2 0 true")), "{out:?}");
+    }
+
+    /// Bytecode whose loader raises an error (a constant table keyed by a
+    /// constant not loaded yet: "table index is nil") fails to load, with
+    /// native code on. The loader used to report success with the message
+    /// where the closure goes, and the native compile of that "closure"
+    /// segfaulted (a game's LocalScript whose bytecode had been mangled into
+    /// UTF-8 text).
+    #[test]
+    fn a_loader_error_fails_the_load_with_native_code_on() {
+        let mut bytes = crate::bytecode_cache::compiler().compile("--!native\nlocal t = {zz = {}} return t").unwrap();
+        // The table constant {zz}: LBC_CONSTANT_TABLE (5) or
+        // LBC_CONSTANT_TABLE_WITH_CONSTANTS (8), one key, constant 0 ("zz"),
+        // right after the "zz" string constant (3, string 1). Point its key
+        // at the table's own slot (1), still nil while it is built.
+        let at = bytes.windows(5).position(|w| w[..2] == [3, 1] && (w[2] == 5 || w[2] == 8) && w[3..] == [1, 0]).expect("the {zz} constant");
+        bytes[at + 4] = 1;
+        let lua = Lua::new();
+        lua.enable_jit(true);
+        let err = lua.load(&bytes[..]).set_mode(mlua::chunk::ChunkMode::Binary).set_name("=T").into_function().unwrap_err();
+        assert!(err.to_string().contains("T: table index is nil"), "{err}");
+        // The stack is as it was: a good chunk loads and runs after.
+        let good = crate::bytecode_cache::compiler().compile("--!native\nreturn 1 + 2").unwrap();
+        assert_eq!(lua.load(&good[..]).set_mode(mlua::chunk::ChunkMode::Binary).eval::<i32>().unwrap(), 3);
+    }
+
     #[test]
     fn camera_zoom_limits_clamp_the_property_being_set() {
         let mut doc = Document::new_place();
@@ -10365,6 +10670,53 @@ mod tests {
             assert(not child:IsA("a class that doesn't exist"))
         "#);
         assert!(out.iter().all(|(level, _)| *level != Level::Error), "{out:?}");
+    }
+
+    /// WaitForChild resumes from the child's arrival, before the handlers
+    /// of what is added after it in the same step: the gun's handler, waiting
+    /// on its ToolWeld, finishes before the knife's, which comes whole right
+    /// after (a game that equips whichever tool's handler is built first).
+    /// Polled once a frame, the knife's ran first. The timeout and a
+    /// renamed child still end the wait.
+    #[test]
+    fn wait_for_child_resumes_when_the_child_arrives() {
+        let out = run(r#"
+            local bp = Instance.new("Folder")
+            bp.Name = "Backpack"
+            bp.Parent = workspace
+            local order = {}
+            bp.ChildAdded:Connect(function(tool)
+                tool:WaitForChild("ToolWeld")
+                table.insert(order, tool.Name)
+            end)
+            local gun = Instance.new("Folder")
+            gun.Name = "Gun"
+            gun.Parent = bp
+            task.wait()
+            task.wait()
+            local weld = Instance.new("Motor6D")
+            weld.Name = "ToolWeld"
+            weld.Parent = gun
+            local knife = Instance.new("Folder")
+            knife.Name = "Knife"
+            local kweld = Instance.new("Motor6D")
+            kweld.Name = "ToolWeld"
+            kweld.Parent = knife
+            knife.Parent = bp
+            task.wait()
+            task.wait()
+            print("order " .. table.concat(order, ","))
+            print("timeout " .. tostring(workspace:WaitForChild("Nope", 0.1)))
+            local f = Instance.new("Folder")
+            f.Name = "x"
+            f.Parent = workspace
+            task.delay(0.1, function() f.Name = "Renamed" end)
+            print("renamed " .. workspace:WaitForChild("Renamed").Name)
+        "#);
+        let has = |want: &str| out.iter().any(|(_, s)| s.starts_with(want));
+        assert!(has("order Gun,Knife "), "{out:?}");
+        assert!(has("timeout nil "), "{out:?}");
+        assert!(has("renamed Renamed "), "{out:?}");
     }
 
     #[test]
@@ -12567,6 +12919,24 @@ mod weld_offset_tests {
         assert_eq!(line(&out, "LEGACY_SVC"), "ContentProvider", "{out:?}");
     }
 
+    /// UICorner's per-corner radii are real properties: a corner nothing set
+    /// reads the corner radius, a set one keeps its value, and CornerRadius
+    /// sets all four (Foundation's `.radius-circle ::UICorner` sets them).
+    #[test]
+    fn ui_corner_radii_per_corner() {
+        let out = run(|_| {}, r#"
+            local c = Instance.new("UICorner")
+            local a = tostring(c.TopLeftRadius)
+            c.TopLeftRadius = UDim.new(0.5, 0)
+            local b = tostring(c.TopLeftRadius) .. "/" .. tostring(c.BottomRightRadius)
+            c.CornerRadius = UDim.new(0, 4)
+            local d = tostring(c.TopLeftRadius) .. "/" .. tostring(c.BottomRightRadius)
+            print("CORNERS", a, b, d)
+        "#);
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+        assert_eq!(line(&out, "CORNERS"), "0, 8 0.5, 0/0, 8 0, 4/0, 4", "{out:?}");
+    }
+
     #[test]
     fn hidden_core_services_invisible_to_game_scripts() {
         let out = run(
@@ -13290,6 +13660,52 @@ mod weld_offset_tests {
         let out = rt.leave().output;
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(line(&out, "OK"), "", "{out:?}");
+    }
+
+    /// Unparented instances a script keeps (templates in a table) don't hold
+    /// up the collector: each pass, cut at its budget, starts where the last
+    /// one stopped, so the unreachable ones behind them are freed in time.
+    /// (Every pass started over at the same held instances and never got
+    /// past them.)
+    #[test]
+    fn collector_passes_go_on_past_held_instances() {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("S").with_property(
+                "Source",
+                r#"
+                _G.kept = {}
+                for i = 1, 50 do
+                    local f = Instance.new("Folder")
+                    f.Name = "Held"
+                    table.insert(_G.kept, f)
+                end
+                for i = 1, 5 do
+                    Instance.new("Folder").Name = "Free"
+                end
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        rt.lua.gc_collect().unwrap();
+        rt.lua.gc_collect().unwrap();
+        for _ in 0..60 {
+            rt.collect(&|_| false, 3);
+        }
+        // (the 50 held Folders are still watched; the 5 others were freed)
+        let names: Vec<String> = {
+            let w = rt.world_mut().unwrap();
+            let d = w.d();
+            w.orphans.iter().filter_map(|r| d.dom.get_by_ref(*r)).map(|i| i.name.clone()).collect()
+        };
+        assert_eq!(names.len(), 50, "{names:?}");
+        assert!(names.iter().all(|n| n == "Held"), "{names:?}");
     }
 
     #[test]

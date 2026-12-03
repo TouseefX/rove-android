@@ -3670,7 +3670,8 @@ pub fn dress_from_description(lua: &Lua, model: Ref, desc: Ref) -> mlua::Result<
                 i.properties.insert(ustr("Anchored"), Variant::Bool(false));
                 i.properties.insert(ustr("CanCollide"), Variant::Bool(false));
             }
-            if let Some(Variant::Vector3(v)) = size {
+            // (the MeshPart form carries its own: Studio's handles have one)
+            if let (Some(Variant::Vector3(v)), None) = (size, d.find_named(handle, "OriginalSize")) {
                 d.dom.insert(handle, InstanceBuilder::new("Vector3Value").with_name("OriginalSize").with_property("Value", Variant::Vector3(v)));
             }
             if !a.layered {
@@ -5024,6 +5025,22 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
                 Some(x) => inst_value(lua, x)?,
                 None => Value::Nil,
             }))
+        }
+        (_, "MeshSize") if doc::is_a(class, "TriangleMeshPart") => {
+            // Neither saved nor replicated (API dump: NotReplicated, CanLoad
+            // false): it reads InitialSize, the size the mesh or union was
+            // made at [verified: Studio 0.747 TriangleMeshPartProp.cpp
+            // registers MeshSize with TriangleMeshPartProp::getInitialSize;
+            // a map's resized unions read MeshSize 19.375 long at Size 9.86
+            // to 25]. rustudio's own mesh parts keep a MeshSize; with neither,
+            // Size (an estimate). Scripts read 0, 0, 0 for every union.
+            let w = world(lua)?;
+            let d = w.d();
+            let v = |k: &str| rustudio_render::scene::vec3_of(d.prop(r, k)).filter(|v| v.max_element() > 0.0);
+            let s = v("MeshSize").or_else(|| v("InitialSize")).or_else(|| v("Size")).unwrap_or(Vec3::ZERO);
+            drop(d);
+            drop(w);
+            Ok(Some(vec3_value(lua, s)?))
         }
         (_, "Mass" | "AssemblyMass") if doc::is_a(class, "BasePart") => {
             // Plastic density × volume; a character's assembly is its whole

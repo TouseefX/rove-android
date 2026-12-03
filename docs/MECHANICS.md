@@ -211,7 +211,7 @@ by id.
 | Formats | Roblox mesh 1.00–5.00, 6.00 and 7.00 (plain COREMESH), OBJ; Draco-compressed 7.00 meshes are skipped with an Output warning | community-documented mesh format |
 | Sources | `rbxasset://` → the content folder you choose (RUSTUDIO_CONTENT_DIR, else ~/.local/share/rustudio/content); `file://`, absolute and relative paths (for a place's own properties in Edit only: while scripts run (Play/Run) place content — images, meshes, sounds — loads only `rbxasset://` inside the content folder, cloud ids and engine-generated `rbxtemp://` ids, checked before every cache, since what renders or plays can be read back; RUSTUDIO_ALLOW_LOCAL_CONTENT=1 lifts that for local development. A place folder holding a `.rustudio-local-content` marker keeps its own files loadable in Play too. A script loading content itself (CreateEditableMeshAsync / CreateEditableImageAsync) never gets local files, except files inside such a marked folder, named as a MeshId would name them); `rbxassetid://`, `?id=` and plain ids download (below) | clean room: no Roblox program files, no private endpoints |
 | MeshPart | mesh stretched to the part's Size | Roblox docs |
-| SpecialMesh (FileMesh) | mesh at its own size × Scale, shifted by Offset | Roblox docs |
+| SpecialMesh (FileMesh) | mesh at its own size × Scale, placed by the mesh's own origin, shifted by Offset | Roblox docs; origin: Studio 0.747's MeshPart conversion of hair 16627529 moves its attachment by exactly the mesh's bounds centre |
 
 ## Asset download
 
