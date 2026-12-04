@@ -1181,7 +1181,8 @@ fn blend(poses: &mut [(i64, Xform, f64)]) -> Option<Xform> {
     // One track at full weight is the common case (idle / walk / run): take 1,
     // w = pw * 1 / pw = 1 and used = 1, so the NLERP below would only round-trip
     // Mat3 -> Quat -> f64 -> Mat3 (adding float noise on every joint every frame).
-    if let &[(_, cf, pw)] = poses {
+    if poses.len() == 1 {
+        let (_, cf, pw) = poses[0];
         if pw >= 1.0 {
             return Some(cf);
         }

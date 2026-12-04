@@ -3783,7 +3783,7 @@ fn store_prop_in_world(
         Variant::Ref(target) if target.is_some() => Some(*target),
         _ => None,
     };
-    set_prop_ref_edge(w, r, key, target);
+    set_prop_ref_edge(&mut w, r, key, target);
     // A property never set reads its default: writing that same value
     // changes nothing and fires nothing (Studio: Anchored = false on a new
     // Part fires no Changed, captures/misc2.txt).
@@ -8649,16 +8649,16 @@ fn prop_ref_externally_held(
                 return true;
             }
             let Some(inst) = w.d().dom.get_by_ref(cur) else { break };
-            match inst.parent() {
-                Some(p) if p.is_some() => cur = p,
-                _ => {
-                    // Another unparented subtree's root: holds `x` only if
-                    // something external holds that root in turn.
-                    if prop_ref_externally_held(w, cur, orphan_root, tree_root, pinned, lua_alive, depth - 1) {
-                        return true;
-                    }
-                    break;
+            let parent = inst.parent();
+            if parent.is_some() {
+                cur = parent;
+            } else {
+                // Another unparented subtree's root: holds `x` only if
+                // something external holds that root in turn.
+                if prop_ref_externally_held(w, cur, orphan_root, tree_root, pinned, lua_alive, depth - 1) {
+                    return true;
                 }
+                break;
             }
         }
     }
@@ -13000,7 +13000,7 @@ pub fn notify_prop_in(lua: &Lua, r: Ref, name: &str) {
     // keep the collector's Ref edges in step before any listener early-out.
     let key = ustr(name);
     let new_target = match w.d().prop(r, name) {
-        Some(Variant::Ref(t)) if t.is_some() => Some(*t),
+        Some(Variant::Ref(t)) if t.is_some() => Some(t),
         _ => None,
     };
     if new_target.is_some()
