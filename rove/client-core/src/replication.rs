@@ -5352,9 +5352,11 @@ mod tests {
         wire.extend_from_slice(&[30, 1, 9, 1]); // nested ValueArray(true)
         wire.push(0); // end of packet
         let packet = decoder.packet(&wire).unwrap();
-        assert_eq!(packet.events[0]["arguments"], json!([[
+        // Untagged tuple: the ValueArray's elements are the event arguments
+        // themselves (upstream 0b9088764), not one nested array argument.
+        assert_eq!(packet.events[0]["arguments"], json!([
             {"$remote_variant":{"type":12,"value":2.5}},
             {"$remote_variant":{"type":30,"value":[{"$remote_variant":{"type":9,"value":true}}]}}
-        ]]));
+        ]));
     }
 }

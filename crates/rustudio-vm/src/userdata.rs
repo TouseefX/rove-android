@@ -566,10 +566,12 @@ impl<M: luaur_rt::UserDataMethods<Ud<T>>, T: 'static> UserDataMethods<T> for Lua
         A: FromLuaMulti,
         R: IntoLuaMulti,
     {
+        let cell = RefCell::new(function);
         self.0.add_meta_function_mut(name.into(), move |l_lua, args: FromLuaurMulti<A>| {
+            let mut f = cell.try_borrow_mut().map_err(|_| luaur_rt::Error::RecursiveMutCallback)?;
             let lua = Lua::Luaur(l_lua.clone());
             let _g = lua.enter();
-            function(&lua, args.0).map(IntoLuaurMulti).map_err(luaur_rt::Error::from)
+            (*f)(&lua, args.0).map(IntoLuaurMulti).map_err(luaur_rt::Error::from)
         });
     }
 }
