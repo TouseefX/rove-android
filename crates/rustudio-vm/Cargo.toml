@@ -1,0 +1,20 @@
+[package]
+name = "rustudio-vm"
+description = "Dual-backend Luau VM facade (mlua C++ Luau and pure-Rust luaur) with mlua 0.12 API compatibility"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mlua_c = { package = "mlua", version = "0.12", features = ["luau", "luau-jit"] }
+luaur-rt = { path = "../../vendor/luaur-rt" }
+luaur-vm = { git = "https://github.com/TouseefX/luaur.git", rev = "8bb78731f3dbcbe3252ce6eb8a774f8df95f984d" }
+luaur-common = { git = "https://github.com/TouseefX/luaur.git", rev = "8bb78731f3dbcbe3252ce6eb8a774f8df95f984d" }
+either = "1"
+
+[features]
+default = ["luau", "luau-jit"]
+luau = []
+luau-jit = ["mlua_c/luau-jit"]
+# Selects which VM `Lua::new()` creates when RUSTUDIO_VM is unset.
+default-luaur = []

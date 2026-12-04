@@ -3563,6 +3563,7 @@ impl Game {
             }
             (_, me) => me,
         };
+        let old_provisional = self.play.as_ref().and_then(|s| s.live_provisional);
         if let Some(s) = self.play.as_mut() {
             if provisional_created.is_some() {
                 s.live_provisional = provisional_created;
@@ -3570,8 +3571,7 @@ impl Game {
                 s.live_provisional = None;
             }
         }
-        let was_provisional = self.play.as_ref().and_then(|s| s.live_provisional)
-            .is_some_and(|p| me != Some(p));
+        let was_provisional = old_provisional.is_some_and(|p| me != Some(p));
         let prev_player = self.play.as_ref().map(|s| s.player);
         if let (Some(prev), Some(next)) = (prev_player.filter(|_| was_provisional), me) {
             if prev != next
