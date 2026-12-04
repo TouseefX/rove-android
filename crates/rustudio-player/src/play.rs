@@ -1065,6 +1065,9 @@ pub struct PlaySession {
     live_core: Option<Result<(rustudio_core::core_scripts::Installed, String), String>>,
     /// `Players.LocalPlayer` was named and its client half started (`live_bound`).
     live_bound: bool,
+    /// The local provisional `Player` this client created while waiting for the
+    /// server's replicated `Player`. Only this ref is destroyed on handoff.
+    live_provisional: Option<Ref>,
     /// The "LocalPlayer has no character to bind" line was printed once.
     live_character_wait_logged: bool,
     /// Character whose local lifecycle was delivered, independently of when
@@ -1204,6 +1207,7 @@ impl PlaySession {
             other_doc: None,
             live_core: None,
             live_bound: false,
+            live_provisional: None,
             live_character_wait_logged: false,
             live_notified_character: None,
             live_camera_follow: None,
@@ -3465,11 +3469,22 @@ impl Game {
         // provisional one: when the server's replicated Player for us arrives,
         // it takes over LocalPlayer (and inherits our local PlayerGui).
         if !self.play.as_ref().is_some_and(|s| {
-            s.server.is_none()
-                && (!s.live_bound || !self.doc.replicated_peer.contains_key(&s.player))
+            if s.server.is_some() {
+                return false;
+            }
+            if s.live_bound && self.doc.replicated_peer.contains_key(&s.player) {
+                return false;
+            }
+            let already_current = self
+                .doc
+                .find_child(self.doc.dom.root_ref(), "Players")
+                .and_then(|p| self.doc.prop(p, "LocalPlayer"))
+                == Some(Variant::Ref(s.player));
+            !(s.live_bound && already_current && self.doc.exists(s.player))
         }) {
             return;
         }
+        let mut provisional_created = None;
         // Everything that reads or writes the document happens in this block,
         // which returns only owned values: `self.info`, `self.with_side` and
         // `sync_view_size` all take `&mut self`, and a `&mut self.doc` held
@@ -3493,14 +3508,15 @@ impl Game {
         // for us, and it is what `account` says we are. A server that has not
         // sent `Players` yet is not an error: the caller runs this once the
         // world has arrived.
+        let current_provisional = self.play.as_ref().and_then(|s| s.live_provisional);
         let me = players.and_then(|players| {
-            // A server that already named `Players.LocalPlayer` has answered
-            // this for us; trust it even when there is no signed-in account
-            // (offline tests / pre-login joins) to match `UserId` against.
+            // A server (or an already-bound client world) that named
+            // `Players.LocalPlayer` has answered this for us; trust it even
+            // when there is no signed-in account (offline tests / pre-login
+            // joins) to match `UserId` against. Our own provisional Player
+            // does not count: keep looking for the server's replicated one.
             if let Some(Variant::Ref(p)) = doc.prop(players, "LocalPlayer") {
-                if doc.replicated_peer.contains_key(&p)
-                    && doc.class_of(p).is_some_and(|k| k == "Player")
-                {
+                if doc.class_of(p).is_some_and(|k| k == "Player") && Some(p) != current_provisional {
                     return Some(p);
                 }
             }
@@ -3522,6 +3538,7 @@ impl Game {
                 })
             })
         });
+        let me = me.or_else(|| current_provisional.filter(|&p| doc.exists(p)));
         let me = match (players, me) {
             (Some(players), None) => {
                 // Roblox has `Players.LocalPlayer` and its `PlayerGui` before
@@ -3541,11 +3558,22 @@ impl Game {
                 }
                 doc.mark_prop(players, ustr("LocalPlayer"));
                 doc.mark_tree(provisional);
+                provisional_created = Some(provisional);
                 Some(provisional)
             }
             (_, me) => me,
         };
-        if let (Some(prev), Some(next)) = (self.play.as_ref().map(|s| s.player), me) {
+        if let Some(s) = self.play.as_mut() {
+            if provisional_created.is_some() {
+                s.live_provisional = provisional_created;
+            } else if me.is_some_and(|m| Some(m) != s.live_provisional) {
+                s.live_provisional = None;
+            }
+        }
+        let was_provisional = self.play.as_ref().and_then(|s| s.live_provisional)
+            .is_some_and(|p| me != Some(p));
+        let prev_player = self.play.as_ref().map(|s| s.player);
+        if let (Some(prev), Some(next)) = (prev_player.filter(|_| was_provisional), me) {
             if prev != next
                 && doc.class_of(prev).is_some_and(|k| k == "Player")
                 && !doc.replicated_peer.contains_key(&prev)
