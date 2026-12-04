@@ -164,11 +164,9 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                     }
                 }
                 LiveChange::Property { instance, name } => {
-                    // A replicated `Playing` on a Sound is the one write that
-                    // makes the world's music and effects start; if it never
-                    // arrives, nothing downstream can. Counted before every
-                    // filter, because "it did not arrive" and "it arrived and
-                    // was dropped" are different bugs.
+                    // Count ordinary Sound property writes before filtering.
+                    // Playback can also arrive as a separate server event;
+                    // lack of a Playing property write does not rule that out.
                     if sounds.contains(&instance)
                         && (name.as_str() == "Playing" || name.as_str() == "SoundId")
                     {

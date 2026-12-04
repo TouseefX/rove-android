@@ -205,6 +205,7 @@ pub(crate) fn apply_ordered(
         let name = action.get("name").and_then(Value::as_str);
         let event = kind == Some("event") && name == Some("OnClientEvent");
         let animation = kind == Some("event") && matches!(name, Some("OnCombinedUpdate" | "OnCombinedUpdate2"));
+        let sound_event = kind == Some("event") && name == Some("PlayingUpdatedFromServer");
         let invoke_result = kind == Some("live_invoke_result");
         // During play, dispatch each received attribute at its position, before
         // later writes can overwrite the value observed by its signal handler.
@@ -214,7 +215,7 @@ pub(crate) fn apply_ordered(
         // if a later write in this batch changes Playing or the asset again.
         let sound_state = game.play.is_some() && kind == Some("set")
             && action.get("fields").is_some_and(|fields| fields.get("Playing").is_some() || fields.get("SoundId").is_some());
-        if !event && !animation && !invoke_result && !attribute && !sound_state { continue; }
+        if !event && !animation && !sound_event && !invoke_result && !attribute && !sound_state { continue; }
         if attribute || sound_state {
             if start < index {
                 let stats = live.apply(&mut game.doc, &actions[start..index], converter);
@@ -246,6 +247,11 @@ pub(crate) fn apply_ordered(
         } else if animation {
             match AnimationEvent::read(action, live, &game.doc) {
                 Ok(event) => pending.send_animation(game, event),
+                Err(reason) => pending.refuse(reason),
+            }
+        } else if sound_event {
+            match SoundPlayingEvent::read(action, live, &game.doc) {
+                Ok(event) => pending.send_sound(game, event),
                 Err(reason) => pending.refuse(reason),
             }
         } else if invoke_result {
@@ -351,11 +357,32 @@ impl AnimationEvent {
     fn size(&self) -> usize { self.update.id.len() + 64 }
 }
 
-enum BufferedEvent { Remote(Event), Animation(AnimationEvent) }
-impl BufferedEvent {
-    fn size(&self) -> usize { match self { Self::Remote(e) => e.size, Self::Animation(e) => e.size() } }
+/// The hidden network event is a boolean property update, not Sound:Play().
+/// A true update resumes a paused sound; a false update preserves its position.
+struct SoundPlayingEvent { sound: Ref, playing: bool }
+impl SoundPlayingEvent {
+    fn read(action: &Value, live: &rustudio_live::live::Live, doc: &rustudio_core::doc::Document) -> Result<Self> {
+        let id = action.get("id").and_then(Value::as_str).ok_or("missing sound id")?;
+        let sound = live.referent(id).filter(|r| doc.exists(*r) && doc.replicated_peer.contains_key(r))
+            .ok_or("sound not received")?;
+        if !doc.class_of(sound).is_some_and(|c| c == "Sound") { return Err("sound target has wrong class"); }
+        let args = action.get("arguments").and_then(Value::as_array).ok_or("invalid sound arguments")?;
+        if args.len() != 1 { return Err("invalid sound argument count"); }
+        let playing = args[0].as_bool().ok_or("invalid sound playing state")?;
+        Ok(Self { sound, playing })
+    }
     fn deliver(&self, rt: &rustudio_engine::runtime::Runtime) {
-        match self { Self::Remote(e) => e.deliver(rt), Self::Animation(e) => e.deliver(rt) }
+        if !rt.has(self.sound) { return; }
+        rt.notify_live_sound_playing(self.sound, self.playing);
+        rt.dispatch();
+    }
+}
+
+enum BufferedEvent { Remote(Event), Animation(AnimationEvent), Sound(SoundPlayingEvent) }
+impl BufferedEvent {
+    fn size(&self) -> usize { match self { Self::Remote(e) => e.size, Self::Animation(e) => e.size(), Self::Sound(_) => 32 } }
+    fn deliver(&self, rt: &rustudio_engine::runtime::Runtime) {
+        match self { Self::Remote(e) => e.deliver(rt), Self::Animation(e) => e.deliver(rt), Self::Sound(e) => e.deliver(rt) }
     }
 }
 
@@ -400,6 +427,18 @@ impl Pending {
             event.deliver(rt);
         }).is_none() {
             self.push_buffered(BufferedEvent::Animation(event));
+        }
+    }
+
+    fn send_sound(&mut self, game: &mut crate::game::Game, event: SoundPlayingEvent) {
+        if game.with_live_client(|rt| {
+            while let Some(queued) = self.queue.pop_front() {
+                self.bytes -= queued.size();
+                queued.deliver(rt);
+            }
+            event.deliver(rt);
+        }).is_none() {
+            self.push_buffered(BufferedEvent::Sound(event));
         }
     }
 
@@ -713,6 +752,36 @@ mod tests {
             let w = rustudio_engine::runtime::world(&rt.lua).unwrap();
             assert_eq!(w.requests.sounds, vec![(sound, SoundCmd::Play), (sound, SoundCmd::Pause), (sound, SoundCmd::Resume)]);
             assert!(w.input.sound_playing.contains(&sound));
+        }).unwrap();
+    }
+
+    #[test]
+    fn live_sound_server_boolean_events_are_ordered_and_validated() {
+        use rustudio_engine::runtime::{ext::SoundCmd, RunMode};
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        let mut pending = Pending::default();
+        let mut changes = Vec::new();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"create", "id":"3:1", "node":{"id":"3:1", "class_name":"Workspace", "properties":{}}}),
+            json!({"kind":"create", "id":"3:2", "node":{"id":"3:2", "class_name":"Sound", "parent":"3:1", "properties":{"Playing":false}}}),
+            json!({"kind":"event", "id":"3:2", "name":"PlayingUpdatedFromServer", "arguments":[true]}),
+            json!({"kind":"event", "id":"3:2", "name":"PlayingUpdatedFromServer", "arguments":[false]}),
+            json!({"kind":"event", "id":"3:2", "name":"PlayingUpdatedFromServer", "arguments":[true]}),
+            json!({"kind":"event", "id":"3:2", "name":"PlayingUpdatedFromServer", "arguments":[true]}),
+            json!({"kind":"event", "id":"3:1", "name":"PlayingUpdatedFromServer", "arguments":[true]}),
+            json!({"kind":"event", "id":"3:2", "name":"PlayingUpdatedFromServer", "arguments":[1]}),
+        ]);
+        crate::live_bridge::replay(&mut game, &changes);
+        let sound = live.referent("3:2").unwrap();
+        assert_eq!(pending.refused, 2);
+        game.with_live_client(|rt| {
+            let w = rustudio_engine::runtime::world(&rt.lua).unwrap();
+            assert_eq!(w.requests.sounds, vec![(sound, SoundCmd::Play), (sound, SoundCmd::Pause), (sound, SoundCmd::Resume)]);
+            assert!(w.input.sound_playing.contains(&sound));
+            assert!(matches!(w.d().prop(sound, "Playing"), Some(Variant::Bool(true))));
         }).unwrap();
     }
 

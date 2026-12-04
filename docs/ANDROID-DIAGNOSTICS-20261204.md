@@ -34,3 +34,32 @@ implemented differently in this tree (the normalizer preserves absent names and
 the document/network constructor supplies defaults). Its large-game journal
 and shared-string changes alter resource/security bounds and are not included
 without further review. No complete upstream sync or game VM port is claimed.
+
+## 13:55–13:57 capture
+
+The output device was unmuted and thirteen ten-second final-mix reports had
+nonzero peaks (about 0.069–0.487). That proves samples passed the software
+meter, not that any particular server Sound played or was audible. The sampled
+Sound change messages showed `Playing=false`, including repeated changes for
+asset 131323304. The old logging did not record all sound protocol events, so
+these messages cannot establish which playback commands the server sent.
+
+In later windows the reported frame time rose from about 51 ms to 69 ms
+(roughly 20 to 14.5 FPS). At 69 ms, client Lua was 33 ms (including guest
+code), physics 13 ms, and studio constraints 11.6 ms inside physics. These
+scopes overlap; differing scene population makes before/after speed claims
+invalid.
+
+The public API reference lists hidden `PlayingUpdatedFromServer(bool)`,
+`TimePositionUpdatedFromServer(double, double)` and `playbackActionSync(int)`
+events for Sound, distinct from the non-replicated `Playing` property:
+https://robloxapi.github.io/ref/class/Sound.html. The prior event replay path
+dropped all three. The new path handles the boolean event in wire order and
+adds bounded protocol diagnostics, without guessing the meaning of action
+codes or time synchronization. This is a targeted compatibility fix, not proof
+that this capture used that event or that every server playback mode works.
+The regression uses the published event signature and synthetic actions, not a
+recorded packet. A controlled device run should trigger an isolated known
+server sound and a known local sound and collect the `sound protocol event`
+lines; the other synchronization events and physical audibility still need
+verification.

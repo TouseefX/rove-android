@@ -9518,6 +9518,28 @@ impl Runtime {
         }
     }
 
+    /// Apply the hidden server boolean playback update to a replicated Sound.
+    /// This is equivalent to a Playing property assignment, not Play(): it
+    /// must preserve position and not manufacture Played/Paused events.
+    pub fn notify_live_sound_playing(&self, r: Ref, on: bool) {
+        let cmd = {
+            let Ok(w) = world(&self.lua) else { return };
+            if w.mode != RunMode::Client || !w.d().replicated_peer.contains_key(&r)
+                || w.d().class_of(r).as_deref() != Some("Sound") { return; }
+            let playing = w.input.sound_playing.contains(&r);
+            let paused = w.input.sound_paused.contains(&r);
+            match (on, playing, paused) {
+                (true, false, true) => Some(ext::SoundCmd::Resume),
+                (true, false, false) => Some(ext::SoundCmd::Play),
+                (false, true, _) => Some(ext::SoundCmd::Pause),
+                _ => None,
+            }
+        };
+        if let Some(cmd) = cmd {
+            if let Err(err) = ext::sound_ev(&self.lua, r, cmd, false) { report(&self.lua, &err); }
+        }
+    }
+
     /// Report an attribute already written by the live replication bridge.
     pub fn notify_attribute(&self, r: Ref, name: &str) {
         if let (Ok(name_value), Ok(mut w)) = (self.lua.create_string(name), world(&self.lua)) {

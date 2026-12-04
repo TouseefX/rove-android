@@ -363,6 +363,7 @@ pub struct Session {
     pub remote_events_seen: u64,
     /// Only the count of a known animation event, never its arguments or ID.
     animation_events_seen: u64,
+    sound_events_seen: u64,
     /// Correlation is bound to this allocation, received Player and schema.
     rpc: Option<rove_client_core::rpc::RpcSession>,
     announced_players: Option<rove_client_core::rpc::AnnouncedPlayers>,
@@ -618,6 +619,7 @@ impl Session {
             rows_applied: 0,
             remote_events_seen: 0,
             animation_events_seen: 0,
+            sound_events_seen: 0,
             rpc: None,
             announced_players: None,
             streamer_seen: false,
@@ -1974,6 +1976,28 @@ impl Session {
             // server-to-client RemoteFunction callbacks are still unsupported.
             for event in &row.value.events {
                 let name = event.get("name").and_then(serde_json::Value::as_str).unwrap_or("unknown");
+                if matches!(name, "PlayingUpdatedFromServer" | "TimePositionUpdatedFromServer" | "playbackActionSync")
+                    && event.get("event").and_then(|v| v.as_u64())
+                        .and_then(|id| self.core.schema().and_then(|schema| schema.events.get(id as usize)
+                            .and_then(|desc| schema.classes.get(desc.class))))
+                        .is_some_and(|class| class.name == "Sound") {
+                    self.sound_events_seen = self.sound_events_seen.saturating_add(1);
+                    let n = self.sound_events_seen;
+                    // Only protocol event names and playback control values: no
+                    // instance identifiers, asset IDs, or game remote payloads.
+                    if n <= 16 || n.is_power_of_two() {
+                        let args = event.get("arguments").and_then(|v| v.as_array());
+                        let detail = match (name, args) {
+                            ("PlayingUpdatedFromServer", Some(a)) if a.len() == 1 =>
+                                a[0].as_bool().map(|v| format!("playing={v}")),
+                            ("playbackActionSync", Some(a)) if a.len() == 1 =>
+                                a[0].as_i64().map(|v| format!("action={v}")),
+                            ("TimePositionUpdatedFromServer", Some(a)) => Some(format!("arguments={}", a.len())),
+                            _ => None,
+                        }.unwrap_or_else(|| "invalid arguments".into());
+                        log::info!("session: sound protocol event {name} #{n} {detail}");
+                    }
+                }
                 if matches!(name, "OnCombinedUpdate" | "OnCombinedUpdate2") {
                     self.animation_events_seen = self.animation_events_seen.saturating_add(1);
                     let n = self.animation_events_seen;
