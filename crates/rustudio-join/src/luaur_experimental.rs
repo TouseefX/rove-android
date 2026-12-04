@@ -114,8 +114,8 @@ mod tests {
 
     #[test]
     fn game_style_binary_executes_ported_vector3_host() {
-        // Compile with the same mlua compiler configuration as the game's
-        // source path, then run those binary bytes in the luaur adapter with
+        // Compile with the game's optimization-1 mlua compiler configuration,
+        // then run those binary bytes in the luaur adapter with
         // its Vector3 host installed. This is a fixture, not a live script.
         let source = r#"
             local a, b = Vector3.new(3, 4, 0), Vector3.new(0, 0, 2)
@@ -127,7 +127,7 @@ mod tests {
             .set_debug_level(1)
             .set_vector_ctor("Vector3.new")
             .set_vector_type("Vector3")
-            .set_mutable_globals(["Vector3", "game", "workspace", "script", "_G"])
+            .set_mutable_globals(["Game", "Workspace", "_G", "game", "plugin", "script", "shared", "workspace"])
             .compile(source).unwrap();
         let function = unsafe {
             load_authenticated(&bytes, |lua| {
