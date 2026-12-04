@@ -1466,6 +1466,122 @@ mod tests {
     }
 
     #[test]
+    fn live_tool_equip_unequip_hotbar_and_grip_follow_character() {
+        use rustudio_engine::runtime::RunMode;
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        let mut pending = Pending::default();
+        let mut changes = Vec::new();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"create","id":"1:1","node":{"id":"1:1","class_name":"Players","parent":null,"properties":{}}}),
+            json!({"kind":"create","id":"1:2","node":{"id":"1:2","class_name":"Player","name":"Me","parent":"1:1","properties":{"UserId":42}}}),
+            json!({"kind":"create","id":"1:3","node":{"id":"1:3","class_name":"Backpack","parent":"1:2","properties":{}}}),
+            json!({"kind":"create","id":"1:4","node":{"id":"1:4","class_name":"Tool","name":"Lantern","parent":"1:3","properties":{"RequiresHandle":true}}}),
+            json!({"kind":"create","id":"1:5","node":{"id":"1:5","class_name":"Part","name":"Handle","parent":"1:4","properties":{
+                "Size":{"$vector3":[1,1,2]},
+                "CFrame":{"$cframe":{"position":[0,0,0],"rotation_id":2}}
+            }}}),
+            json!({"kind":"create","id":"1:6","node":{"id":"1:6","class_name":"Model","name":"Me","parent":null,"properties":{}}}),
+            json!({"kind":"create","id":"1:7","node":{"id":"1:7","class_name":"Humanoid","parent":"1:6","properties":{"RigType":1}}}),
+            json!({"kind":"create","id":"1:8","node":{"id":"1:8","class_name":"Part","name":"HumanoidRootPart","parent":"1:6","properties":{
+                "Anchored":true,"CFrame":{"$cframe":{"position":[0,3,0],"rotation_id":2}}
+            }}}),
+            json!({"kind":"create","id":"1:9","node":{"id":"1:9","class_name":"Part","name":"Right Arm","parent":"1:6","properties":{
+                "CFrame":{"$cframe":{"position":[1.5,4.5,0],"rotation_id":2}}
+            }}}),
+            json!({"kind":"set","id":"1:1","fields":{"LocalPlayer":{"$ref":"1:2"}}}),
+            json!({"kind":"set","id":"1:2","fields":{"Character":{"$ref":"1:6"}}}),
+        ]);
+        let ws = game.doc.workspace().unwrap();
+        let model = live.referent("1:6").unwrap();
+        if game.doc.dom.get_by_ref(model).unwrap().parent() != ws {
+            game.doc.dom.transfer_within(model, ws);
+        }
+        crate::live_bridge::replay(&mut game, &changes);
+        let ctx = egui::Context::default();
+        game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        game.with_live_client(|rt| {
+            rt.lua.load(r#"assert(game:GetService("Players").LocalPlayer.Character ~= nil, "live character bound")"#).exec().unwrap();
+        }).unwrap();
+
+        // Client EquipTool → tool moves into character, Equipped fires with
+        // Parent already the character, hotbar marks it active.
+        game.with_live_client(|rt| {
+            rt.lua.load(r#"
+                local lp = game:GetService("Players").LocalPlayer
+                local tool = lp.Backpack:WaitForChild("Lantern")
+                _G.events = {}
+                tool.Equipped:Connect(function()
+                    table.insert(_G.events, "equipped:" .. tostring(tool.Parent == lp.Character))
+                end)
+                tool.Unequipped:Connect(function()
+                    table.insert(_G.events, "unequipped:" .. tostring(tool.Parent == lp.Backpack))
+                end)
+                lp.Character.Humanoid:EquipTool(tool)
+            "#).exec().unwrap();
+            rt.dispatch();
+        }).unwrap();
+        game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        let tool = live.referent("1:4").unwrap();
+        let handle = live.referent("1:5").unwrap();
+        let arm = live.referent("1:9").unwrap();
+        assert_eq!(game.doc.dom.get_by_ref(tool).unwrap().parent(), model, "tool parented into character on equip");
+        let hotbar = game.play_hotbar();
+        assert_eq!(hotbar.len(), 1);
+        assert_eq!(hotbar[0].0, "Lantern");
+        assert!(hotbar[0].2, "hotbar highlights the equipped tool");
+        // Handle was posed relative to the right arm's grip, not left at origin.
+        let arm_pos = rustudio_render::scene::xform_of(&game.doc, arm).unwrap().pos;
+        let handle_pos = rustudio_render::scene::xform_of(&game.doc, handle).unwrap().pos;
+        assert!((handle_pos - arm_pos).length() < 4.0, "handle follows hand grip: arm={arm_pos:?} handle={handle_pos:?}");
+
+        // UnequipTools → back into Backpack (previously stayed in character in live mode).
+        game.with_live_client(|rt| {
+            rt.lua.load(r#"game:GetService("Players").LocalPlayer.Character.Humanoid:UnequipTools()"#).exec().unwrap();
+            rt.dispatch();
+        }).unwrap();
+        game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        let bp = live.referent("1:3").unwrap();
+        assert_eq!(game.doc.dom.get_by_ref(tool).unwrap().parent(), bp, "unequipped tool returned to Backpack");
+        assert!(!game.play_hotbar()[0].2, "hotbar no longer highlights it");
+        game.with_live_client(|rt| {
+            let ev: Vec<String> = rt.lua.globals().get::<mlua::Table>("_G").unwrap()
+                .get::<mlua::Table>("events").unwrap()
+                .sequence_values::<String>().collect::<Result<_, _>>().unwrap();
+            assert!(ev.iter().any(|s| s == "equipped:true"), "{ev:?}");
+            assert!(ev.iter().any(|s| s == "unequipped:true"), "{ev:?}");
+        }).unwrap();
+
+        // Server-initiated equip (replicated Parent change into character).
+        changes.clear();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"set","id":"1:4","fields":{"Parent":"1:6"}}),
+        ]);
+        crate::live_bridge::replay(&mut game, &changes);
+        game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        assert!(game.play_hotbar()[0].2, "server-equipped tool is tracked and highlighted");
+        let arm_pos = rustudio_render::scene::xform_of(&game.doc, arm).unwrap().pos;
+        let handle_pos = rustudio_render::scene::xform_of(&game.doc, handle).unwrap().pos;
+        assert!((handle_pos - arm_pos).length() < 4.0, "server-equipped handle posed at hand: {handle_pos:?}");
+        changes.clear();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"set","id":"1:4","fields":{"Parent":"1:3"}}),
+        ]);
+        crate::live_bridge::replay(&mut game, &changes);
+        game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        assert!(!game.play_hotbar()[0].2, "server-unequipped tool released");
+        game.with_live_client(|rt| {
+            let ev: Vec<String> = rt.lua.globals().get::<mlua::Table>("_G").unwrap()
+                .get::<mlua::Table>("events").unwrap()
+                .sequence_values::<String>().collect::<Result<_, _>>().unwrap();
+            assert_eq!(ev.iter().filter(|s| s.as_str() == "equipped:true").count(), 2, "{ev:?}");
+            assert_eq!(ev.iter().filter(|s| s.as_str() == "unequipped:true").count(), 2, "{ev:?}");
+        }).unwrap();
+    }
+
+    #[test]
     fn live_client_has_player_gui_before_scripts_and_is_not_studio() {
         use rustudio_engine::runtime::RunMode;
         let mut game = crate::game::Game::new(None);

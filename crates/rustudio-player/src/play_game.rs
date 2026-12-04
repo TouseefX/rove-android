@@ -1082,9 +1082,24 @@ impl Game {
                 .play
                 .as_ref()
                 .and_then(|s| s.game.equipped.as_ref().map(|e| e.tool));
+            let client_equipped = self
+                .play
+                .as_ref()
+                .and_then(|s| s.game.client_tool.as_ref().map(|e| e.tool));
+            let live = self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client);
             match tool {
+                Some(t) if Some(t) == client_equipped => self.unequip_client_tool(true),
+                Some(t) if live && !self.doc.replicated_peer.contains_key(&t) => {
+                    self.unequip_tool();
+                    self.equip_client_tool(t);
+                }
                 Some(t) if Some(t) == equipped => self.unequip_tool(),
-                Some(t) => self.equip_tool(t),
+                Some(t) => {
+                    if client_equipped.is_some() {
+                        self.unequip_client_tool(true);
+                    }
+                    self.equip_tool(t);
+                }
                 None => {}
             }
         }
@@ -1279,8 +1294,11 @@ impl Game {
                 continue;
             }
             if side == Side::Client {
+                let live = self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client);
                 match tool {
-                    Some(t) if self.server_of(t).is_none() => {
+                    Some(t) if self.server_of(t).is_none()
+                        || (live && !self.doc.replicated_peer.contains_key(&t)) => {
+                        self.unequip_tool();
                         self.equip_client_tool(t);
                         continue;
                     }
@@ -1392,7 +1410,14 @@ impl Game {
             return;
         }
         self.unequip_tool();
-        self.with_side(Side::Server, |rt, _, _| rt.apply_parent(tool, model));
+        if self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client) {
+            // No server VM exists in a live join: parent in the client's
+            // DataModel so `tool.Parent` is the character when `Equipped`
+            // fires (via `tell_client_equipped`, which also passes Mouse).
+            self.with_side(Side::Client, |rt, _, _| rt.apply_parent(tool, model));
+        } else {
+            self.with_side(Side::Server, |rt, _, _| rt.apply_parent(tool, model));
+        }
         let handle = tool_handle(&self.doc, tool);
         let parts: Vec<Ref> = self
             .doc
@@ -1482,7 +1507,12 @@ impl Game {
         s.client_sim.hold(&parts, false);
         s.client_sim.set_keep_awake(Vec::new());
         let player = s.player;
-        let bp = self.client_of(player).and_then(|cp| self.play.as_ref()?.other_doc.as_ref()?.find_child(cp, "Backpack"));
+        let live = s.mode == RunMode::Client;
+        let bp = if live {
+            self.doc.find_child(player, "Backpack")
+        } else {
+            self.client_of(player).and_then(|cp| self.play.as_ref()?.other_doc.as_ref()?.find_child(cp, "Backpack"))
+        };
         let tool = e.tool;
         self.with_side(Side::Client, |rt, _, _| {
             if let (true, Some(bp)) = (to_backpack, bp) {
@@ -1578,6 +1608,7 @@ impl Game {
     /// Once a frame: a client-only Tool a script moved out of the character (or
     /// destroyed) isn't held any more.
     pub(super) fn check_client_tool(&mut self) {
+        self.sync_live_equipped_tool();
         let Some(s) = self.play.as_ref() else { return };
         let Some(e) = s.game.client_tool.as_ref() else { return };
         // A live client's character model is its own ref (`s2c` is empty), and
@@ -1595,6 +1626,75 @@ impl Game {
         } else {
             self.follow_client_tool_welds();
         }
+    }
+
+    /// Live client only: the server (or a script) parented a replicated Tool
+    /// into or out of our character without going through `equip_tool`. Keep
+    /// `game.equipped` and `physics.skip` in step and fire Equipped /
+    /// Unequipped once on the client.
+    fn sync_live_equipped_tool(&mut self) {
+        let Some(s) = self.play.as_ref() else { return };
+        if s.mode != RunMode::Client { return; }
+        let model = self.character_model();
+        let held = model.and_then(|m| self.doc.dom.get_by_ref(m)).and_then(|ch| {
+            ch.children().iter().copied().find(|&c| {
+                self.doc.replicated_peer.contains_key(&c)
+                    && self.doc.class_of(c).is_some_and(|k| doc::is_a(&k, "BackpackItem"))
+            })
+        });
+        let current = s.game.equipped.as_ref().map(|e| e.tool);
+        match (current, held) {
+            (None, None) => return,
+            (Some(t), h) if Some(t) == h
+                && self.doc.exists(t)
+                && self.doc.dom.get_by_ref(t).is_some_and(|i| Some(i.parent()) == model) => return,
+            _ => {}
+        }
+        if let Some(old) = self.play.as_mut().and_then(|s| s.game.equipped.take()) {
+            let parts: Vec<Ref> = old.offsets.iter().map(|(r, _)| *r).collect();
+            if let Some(s) = self.play.as_mut() {
+                s.physics.skip.retain(|r| !parts.contains(r));
+                s.physics.refresh(parts);
+            }
+            if old.client_told && self.doc.exists(old.tool) {
+                self.with_side(Side::Client, |rt, _, _| rt.fire(old.tool, "Unequipped", vec![]));
+            }
+        }
+        if let Some(tool) = held {
+            let parts: Vec<Ref> = self.doc.dom.descendants_of(tool)
+                .filter(|i| doc::is_a(&i.class, "BasePart"))
+                .map(|i| i.referent()).collect();
+            let base = tool_handle(&self.doc, tool)
+                .and_then(|h| rustudio_render::scene::xform_of(&self.doc, h));
+            let offsets: Vec<(Ref, Xform)> = match base {
+                Some(b) => parts.iter().filter_map(|p| {
+                    rustudio_render::scene::xform_of(&self.doc, *p)
+                        .map(|x| (*p, rustudio_engine::ltypes::cf_mul(&rustudio_engine::ltypes::cf_inv(&b), &x)))
+                }).collect(),
+                None => Vec::new(),
+            };
+            if let Some(s) = self.play.as_mut() {
+                s.physics.skip.extend(parts.iter().copied());
+                s.physics.refresh(parts);
+                s.game.equipped = Some(Equipped { tool, offsets, client_told: false });
+            }
+            self.place_live_held_tools_now();
+            self.tell_client_equipped();
+        }
+    }
+
+    /// Pose held tools from the current document hand frame (for live clients
+    /// whose limb poses come from the server rather than the local solve).
+    pub(super) fn place_live_held_tools_now(&mut self) {
+        if !self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client) { return; }
+        let Some(model) = self.character_model() else { return };
+        let Some(hand) = self.doc.find_named(model, "RightHand").or_else(|| self.doc.find_named(model, "Right Arm")) else { return };
+        let Some(hx) = rustudio_render::scene::xform_of(&self.doc, hand) else { return; }
+        let body = [(hand, hx)];
+        let server_tool = self.tool_pose(&body);
+        let client_tool = self.client_tool_pose(&body);
+        rustudio_engine::rig::write_pose(&mut self.doc, &server_tool, None);
+        rustudio_engine::rig::write_pose(&mut self.doc, &client_tool, None);
     }
 
     /// The client-only Tool's parts (client refs) for this frame's body pose.
@@ -1654,7 +1754,11 @@ impl Game {
         }
         if let Some(bp) = self.backpack() {
             if self.doc.exists(e.tool) {
-                self.with_side(Side::Server, |rt, _, _| rt.apply_parent(e.tool, bp));
+                if self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client) {
+                    self.with_side(Side::Client, |rt, _, _| rt.apply_parent(e.tool, bp));
+                } else {
+                    self.with_side(Side::Server, |rt, _, _| rt.apply_parent(e.tool, bp));
+                }
             }
         }
         self.fire_both(e.tool, "Unequipped");
@@ -1717,9 +1821,14 @@ impl Game {
                 }));
             }
         }
-        if let Some(e) = self.play.as_ref().and_then(|s| s.game.equipped.as_ref()) {
-            if self.doc.exists(e.tool) {
-                present.push(e.tool);
+        if let Some(s) = self.play.as_ref() {
+            for e in [s.game.equipped.as_ref(), s.game.client_tool.as_ref()].into_iter().flatten() {
+                let shown = if s.mode == RunMode::Client { Some(&self.doc) } else { s.other_doc.as_ref() };
+                if self.doc.exists(e.tool) || shown.is_some_and(|d| d.exists(e.tool)) {
+                    if !present.contains(&e.tool) {
+                        present.push(e.tool);
+                    }
+                }
             }
         }
         let Some(s) = self.play.as_mut() else { return };
@@ -3000,12 +3109,13 @@ impl Game {
         true
     }
 
-    pub(crate) fn play_hotbar(&self) -> Vec<(String, String, bool)> {
+    pub fn play_hotbar(&self) -> Vec<(String, String, bool)> {
         let Some(s) = self.play.as_ref() else { return Vec::new() };
         if let Some(view) = s.presentation.as_ref() {
             return view.hotbar.clone();
         }
-        let equipped = s.game.equipped.as_ref().map(|e| e.tool);
+        let equipped = s.game.equipped.as_ref().map(|e| e.tool)
+            .or_else(|| s.game.client_tool.as_ref().map(|e| e.tool));
         s.game.slots.iter().map(|&tool| {
             // Slots hold server refs even when the client is shown.
             let d = if self.doc.exists(tool) { Some(&self.doc) } else { self.play_other_doc() };

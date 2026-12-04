@@ -70,42 +70,75 @@ jobs:
           sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev pkg-config
       # A run's log is a blob this repository's reviewer cannot always read;
       # a failure's lines go into annotations, which the checks API serves.
+      - name: Prepare failure reporter
+        run: |
+          cat > /tmp/report_failure.py <<'PY'
+          import re, sys
+          title, path = sys.argv[1], sys.argv[2]
+          def esc(s: str) -> str:
+              return s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print(f"::error title=step failed::{esc(title)}", flush=True)
+          text = open(path, errors="replace").read()
+          text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
+          lines = text.splitlines()
+          start = re.compile(r"^(error(\[|:)|warning: unused|thread '.*' panicked|---- .* stdout ----|test .* FAILED)")
+          stop = re.compile(r"^(For more information about (this|an) error|Some errors have detailed explanations|error: aborting|warning: .* generated|test result:)")
+          blocks, cur = [], []
+          for line in lines:
+              if start.match(line):
+                  if cur: blocks.append(cur)
+                  cur = [line]
+              elif cur:
+                  if stop.match(line) or len(cur) >= 30:
+                      blocks.append(cur); cur = []
+                  else:
+                      cur.append(line)
+          if cur: blocks.append(cur)
+          if not blocks:
+              tail = lines[-30:]
+              if tail: blocks = [tail]
+          # GitHub caps annotations per step; keep a summary + up to 8 blocks.
+          for i, block in enumerate(blocks[:8], 1):
+              msg = esc("\n".join(block))
+              print(f"::error title=detail {i}::{msg}", flush=True)
+          PY
       - name: Check
         run: |
-          set -o pipefail
           fail() {
-            echo "::error title=check failed::$1"
-            grep -E "^(error|warning: unused|thread)" -A 6 "$2" | head -40 | while IFS= read -r line; do
-              echo "::error title=check detail::$line"
-            done
+            python3 /tmp/report_failure.py "$1" "$2"
             exit 1
           }
           args=()
           for p in $PACKAGES; do args+=(-p "$p"); done
-          cargo check --locked "${args[@]}" 2>&1 | tee /tmp/check.log | tail -40 || fail "$PACKAGES did not check" /tmp/check.log
+          cargo check --locked "${args[@]}" > /tmp/check.log 2>&1 || fail "$PACKAGES did not check" /tmp/check.log
+          tail -5 /tmp/check.log
           if echo " $PACKAGES " | grep -q " rustudio "; then
-            cargo check --locked -p rustudio --features "$FEATURES" 2>&1 | tee /tmp/check-root.log | tail -40 \
+            cargo check --locked -p rustudio --features "$FEATURES" > /tmp/check-root.log 2>&1 \
               || fail "rustudio --features $FEATURES did not check" /tmp/check-root.log
+            tail -5 /tmp/check-root.log
           fi
       # These are opt-in partial host bindings, not a selectable game VM.
       - name: Experimental luaur host checks
         run: |
-          set -o pipefail
-          cargo check --locked -p rustudio-engine --features experimental-luaur --lib 2>&1 | tee /tmp/luaur-check.log | tail -40
-          cargo test --locked -p rustudio-join --features experimental-luaur --lib luaur_experimental:: 2>&1 | tee /tmp/luaur-test.log | tail -40
+          cargo check --locked -p rustudio-engine --features experimental-luaur --lib > /tmp/luaur-check.log 2>&1 \
+            || { python3 /tmp/report_failure.py "experimental-luaur engine check" /tmp/luaur-check.log; exit 1; }
+          tail -5 /tmp/luaur-check.log
+          cargo test --locked -p rustudio-join --features experimental-luaur --lib luaur_experimental:: > /tmp/luaur-test.log 2>&1 \
+            || { python3 /tmp/report_failure.py "experimental-luaur join tests" /tmp/luaur-test.log; exit 1; }
+          tail -10 /tmp/luaur-test.log
       - name: Ordered server sound event regression
-        run: cargo test --locked -p rustudio --features live --lib live_sound_server_boolean_events_are_ordered_and_validated
+        run: |
+          cargo test --locked -p rustudio --features live --lib live_sound_server_boolean_events_are_ordered_and_validated > /tmp/sound-test.log 2>&1 \
+            || { python3 /tmp/report_failure.py "ordered server sound event regression" /tmp/sound-test.log; exit 1; }
+          tail -10 /tmp/sound-test.log
       - name: Audio output meter regression
-        run: cargo test --locked -p rustudio-engine --lib audio_final_mix_meter_survives_idle_and_reports_samples
+        run: |
+          cargo test --locked -p rustudio-engine --lib audio_final_mix_meter_survives_idle_and_reports_samples > /tmp/audio-test.log 2>&1 \
+            || { python3 /tmp/report_failure.py "audio output meter regression" /tmp/audio-test.log; exit 1; }
+          tail -10 /tmp/audio-test.log
       - name: Unit tests
         if: ${{ env.TEST_PACKAGE != '' }}
         run: |
-          set -o pipefail
-          cargo test --locked -p "$TEST_PACKAGE" --lib "$TEST_FILTER" 2>&1 | tee /tmp/test.log | tail -40
-          status=${PIPESTATUS[0]}
-          if [ "$status" -ne 0 ]; then
-            echo "::error title=unit tests failed::$TEST_PACKAGE --lib $TEST_FILTER"
-            grep -E "^(error|test .* FAILED|thread '.*' panicked|---- )" -A 8 /tmp/test.log | head -60 \
-              | while IFS= read -r line; do echo "::error title=test detail::$line"; done
-            exit "$status"
-          fi
+          cargo test --locked -p "$TEST_PACKAGE" --lib "$TEST_FILTER" > /tmp/test.log 2>&1 \
+            || { python3 /tmp/report_failure.py "unit tests: $TEST_PACKAGE --lib $TEST_FILTER" /tmp/test.log; exit 1; }
+          tail -15 /tmp/test.log

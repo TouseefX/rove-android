@@ -620,6 +620,7 @@ impl Live {
                     }
                 }
             }
+            let mut changed_keys: Vec<rbx_dom_weak::Ustr> = Vec::new();
             if let Some(instance) = doc.dom.get_by_ref_mut(r) {
                 for (property, value) in values {
                     let key = ustr(&property);
@@ -632,7 +633,7 @@ impl Live {
                     stats.properties += 1;
                     if changed {
                         stats.changes.push(LiveChange::Property { instance: r, name: key });
-                        doc.mark_prop(r, key);
+                        changed_keys.push(key);
                     }
                     // **A create's properties are written properties too.**
                     // Only `set` recorded them, so the report's per-property
@@ -643,6 +644,9 @@ impl Live {
                     // the M3 report is read for.
                     self.count_written(class, &property);
                 }
+            }
+            for key in changed_keys {
+                doc.mark_prop(r, key);
             }
         }
         self.attribute_snapshot(doc, r, node, conv, stats);
