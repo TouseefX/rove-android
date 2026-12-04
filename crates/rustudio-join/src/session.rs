@@ -1977,11 +1977,6 @@ impl Session {
             self.cursor = row.sequence;
             through = row.sequence;
             self.rows_applied += 1;
-            // Record only the fact that the provisional binary-field fallback
-            // committed; do not log the input-mapping bytes or instance ID.
-            if row.value.metadata.iter().any(|m| m.get("kind").and_then(|v| v.as_str()) == Some("input_mapping_raw_fallback")) {
-                log::info!("session: accepted packet using provisional PlayerGui input-mapping raw decoding");
-            }
             // Count protocol events, not arguments or instance IDs. Incoming
             // server-to-client RemoteFunction callbacks are still unsupported.
             for event in &row.value.events {

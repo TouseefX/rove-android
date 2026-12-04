@@ -129,7 +129,7 @@ impl Thread {
 
     pub fn equals(&self, other: &Thread) -> Result<bool> {
         match (self, other) {
-            (Thread::Mlua(a), Thread::Mlua(b)) => a.equals(b).map_err(Error::from),
+            (Thread::Mlua(a), Thread::Mlua(b)) => Ok(a.to_pointer() == b.to_pointer()),
             (Thread::Luaur(a), Thread::Luaur(b)) => Ok(a == b),
             _ => Ok(false),
         }

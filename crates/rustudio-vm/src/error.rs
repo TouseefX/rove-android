@@ -155,6 +155,15 @@ impl std::error::Error for Error {
     }
 }
 
+#[derive(Debug)]
+struct ExternalMessage(String);
+impl fmt::Display for ExternalMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for ExternalMessage {}
+
 impl From<mlua_c::Error> for Error {
     fn from(e: mlua_c::Error) -> Self {
         use mlua_c::Error as M;
@@ -162,7 +171,6 @@ impl From<mlua_c::Error> for Error {
             M::SyntaxError { message, incomplete_input } => Error::SyntaxError { message, incomplete_input },
             M::RuntimeError(s) => Error::RuntimeError(s),
             M::MemoryError(s) => Error::MemoryError(s),
-            M::GarbageCollectorError(s) => Error::GarbageCollectorError(s),
             M::SafetyError(s) => Error::SafetyError(s),
             M::MemoryControlNotAvailable => Error::MemoryControlNotAvailable,
             M::RecursiveMutCallback => Error::RecursiveMutCallback,
@@ -176,9 +184,7 @@ impl From<mlua_c::Error> for Error {
                 cause: Arc::new(Error::from((*cause).clone())),
             },
             M::FromLuaConversionError { from, to, message } => Error::FromLuaConversionError { from, to, message },
-            M::ToLuaConversionError { from, to, message } => Error::ToLuaConversionError { from, to, message },
             M::CoroutineUnresumable => Error::CoroutineUnresumable,
-            M::CoroutineInactive => Error::CoroutineInactive,
             M::UserDataTypeMismatch => Error::UserDataTypeMismatch,
             M::UserDataDestructed => Error::UserDataDestructed,
             M::UserDataBorrowError => Error::UserDataBorrowError,
@@ -193,7 +199,9 @@ impl From<mlua_c::Error> for Error {
                 traceback,
                 cause: Arc::new(Error::from((*cause).clone())),
             },
-            M::ExternalError(err) => Error::ExternalError(err),
+            // mlua without `error-send` erases Send+Sync on DynStdError; keep
+            // the message in a Send+Sync wrapper so facade Error stays Send+Sync.
+            M::ExternalError(err) => Error::ExternalError(Arc::new(ExternalMessage(err.to_string()))),
             other => Error::RuntimeError(other.to_string()),
         }
     }
@@ -206,7 +214,8 @@ impl From<Error> for mlua_c::Error {
             Error::SyntaxError { message, incomplete_input } => M::SyntaxError { message, incomplete_input },
             Error::RuntimeError(s) => M::RuntimeError(s),
             Error::MemoryError(s) => M::MemoryError(s),
-            Error::GarbageCollectorError(s) => M::GarbageCollectorError(s),
+            // LUA_ERRGCMM does not exist on Luau (mlua gates it to lua52/lua53).
+            Error::GarbageCollectorError(s) => M::RuntimeError(s),
             Error::SafetyError(s) => M::SafetyError(s),
             Error::MemoryControlNotAvailable => M::MemoryControlNotAvailable,
             Error::RecursiveMutCallback => M::RecursiveMutCallback,
@@ -220,9 +229,12 @@ impl From<Error> for mlua_c::Error {
                 cause: Arc::new(mlua_c::Error::from((*cause).clone())),
             },
             Error::FromLuaConversionError { from, to, message } => M::FromLuaConversionError { from, to, message },
-            Error::ToLuaConversionError { from, to, message } => M::ToLuaConversionError { from, to, message },
+            // mlua 0.12 removed ToLuaConversionError.
+            Error::ToLuaConversionError { from, to, message } => M::RuntimeError(
+                message.unwrap_or_else(|| format!("error converting {from} to {to}")),
+            ),
             Error::CoroutineUnresumable => M::CoroutineUnresumable,
-            Error::CoroutineInactive => M::CoroutineInactive,
+            Error::CoroutineInactive => M::CoroutineUnresumable,
             Error::UserDataTypeMismatch => M::UserDataTypeMismatch,
             Error::UserDataDestructed => M::UserDataDestructed,
             Error::UserDataBorrowError => M::UserDataBorrowError,

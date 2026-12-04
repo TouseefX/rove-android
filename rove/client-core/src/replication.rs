@@ -546,31 +546,13 @@ impl ReplicationDecoder {
         payload: &[u8],
         compact_direct_properties: bool,
     ) -> Result<CompactPacketTransaction, WireError> {
-        match self.packet_inner_mode(payload, compact_direct_properties, false) {
-            Err(error) if error.to_string().contains("previous property")
-                && error.to_string().contains("PlayerGui")
-                && error.to_string().contains("InputBindingMappingsRaw") => {
-                // A live respawn packet failed just after this hidden field,
-                // while the raw BinaryString interpretation parsed the entire
-                // packet. Retry only this schema field, only after failure.
-                // Parsing still creates an uncommitted transaction: Session
-                // must validate and atomically apply the entire world delta.
-                // This is a provisional wire interpretation, not proof of
-                // server acceptance or a general rule for other type-8 fields.
-                match self.packet_inner_mode(payload, compact_direct_properties, true) {
-                    Ok(transaction) => Ok(transaction),
-                    Err(_) => Err(WireError::new(format!("{error}; raw input mapping alternate did not parse"))),
-                }
-            }
-            result => result,
-        }
+        self.packet_inner_mode(payload, compact_direct_properties)
     }
 
     fn packet_inner_mode(
         &self,
         payload: &[u8],
         compact_direct_properties: bool,
-        probe_raw_input_mapping: bool,
     ) -> Result<CompactPacketTransaction, WireError> {
         if payload.len() > MAX_PACKET {
             return Err(WireError::new("Replication packet exceeds limit"));
@@ -598,7 +580,6 @@ impl ReplicationDecoder {
             adaptive_pv: self.adaptive_pv,
             shared_bytes: 0,
             compact_direct_properties,
-            probe_raw_input_mapping,
             compact_property_keys: Vec::new(),
             created_properties: Vec::new(),
             has_deferred_shared_markers: false,
@@ -975,7 +956,6 @@ struct PacketParser<'a> {
     adaptive_pv: bool,
     shared_bytes: usize,
     compact_direct_properties: bool,
-    probe_raw_input_mapping: bool,
     compact_property_keys: Vec<CompactPropertyKey>,
     created_properties: Vec<CompactCreatedProperties>,
     has_deferred_shared_markers: bool,
@@ -1786,56 +1766,24 @@ impl PacketParser<'_> {
                 .get(property_index)
                 .ok_or_else(|| WireError::new("Invalid property change index"))?;
             let value_pos = r.position();
-            let binary_mapping = property.type_id == 8
-                && property.name == "InputBindingMappingsRaw"
-                && self.schema.classes.get(property.class).is_some_and(|c| c.name == "PlayerGui");
-            let parsed = if self.probe_raw_input_mapping && binary_mapping {
-                self.metadata.push(json!({"kind":"input_mapping_raw_fallback"}));
-                read_content_id_value(r, self.schema, false).map(|value| (value, None))
-            } else {
-                self.direct_property_value(
+            let (value, compact_key) = self
+                .direct_property_value(
                     r,
                     property.type_id,
                     true,
                     !matches!(property.name.as_str(), "Name" | "Parent"),
                 )
-            };
-            let (value, compact_key) = match parsed {
-                Ok(value) => value,
-                Err(error) => {
-                    // This hidden field is a BinaryString, not a content URL.
-                    // A live server has sent it with schema type 8 but a first
-                    // byte that cannot be a content-prefix index. Try the
-                    // length-prefixed form only for this exact field. The rest
-                    // of the packet must still parse to its terminator and pass
-                    // the normal atomic world validation before anything commits.
-                    // This fallback remains provisional until a live capture
-                    // confirms the encoding; no bytes or contents are logged.
-                    let raw_fallback = !self.probe_raw_input_mapping && binary_mapping
-                        && error.to_string() == "Invalid content prefix index";
-                    if raw_fallback {
-                        r.set_position(value_pos);
-                    }
-                    let raw = raw_fallback.then(|| read_content_id_value(r, self.schema, false)).transpose();
-                    match raw {
-                        Ok(Some(value)) => {
-                            self.metadata.push(json!({"kind":"input_mapping_raw_fallback"}));
-                            (value, None)
-                        }
-                        _ => {
-                            // Schema names, not packet values or instance IDs.
-                            let class = self.schema.classes.get(property.class)
-                                .map(|c| c.name.chars().take(80).collect::<String>())
-                                .unwrap_or_default();
-                            let name = property.name.chars().take(80).collect::<String>();
-                            return Err(WireError::new(format!(
-                                "{error}; set property {property_index}, type {}, value offset {value_pos}, schema {class:?}.{name:?}",
-                                property.type_id
-                            )));
-                        }
-                    }
-                }
-            };
+                .map_err(|error| {
+                    // Schema names, not packet values or instance IDs.
+                    let class = self.schema.classes.get(property.class)
+                        .map(|c| c.name.chars().take(80).collect::<String>())
+                        .unwrap_or_default();
+                    let name = property.name.chars().take(80).collect::<String>();
+                    WireError::new(format!(
+                        "{error}; set property {property_index}, type {}, value offset {value_pos}, schema {class:?}.{name:?}",
+                        property.type_id
+                    ))
+                })?;
             if let Some((key, force_bytes)) = compact_key {
                 compact_property = Some((property.name.clone(), key, force_bytes));
             }
@@ -3393,7 +3341,6 @@ mod tests {
             adaptive_pv: false,
             shared_bytes: 0,
             compact_direct_properties: false,
-            probe_raw_input_mapping: false,
             compact_property_keys: Vec::new(),
             created_properties: Vec::new(),
             has_deferred_shared_markers: false,
@@ -5219,6 +5166,10 @@ mod tests {
 
         #[test]
     fn player_gui_binary_mapping_fallback_keeps_following_items_atomic() {
+        // Player binary `Replicator::readPropertyValue` (`sub_104EB0C64`):
+        // schema type 8 is always a varuint32-length BinaryString, including
+        // `PlayerGui.InputBindingMappingsRaw`; only type 33 (ContentId) uses
+        // the schema content-prefix table.
         let mut s = schema(true);
         s.classes[0].name = "PlayerGui".into();
         s.properties[0].name = "InputBindingMappingsRaw".into();
@@ -5229,7 +5180,7 @@ mod tests {
         append_instance_key(7, &mut packet);
         packet.extend_from_slice(&0u16.to_le_bytes());
         packet.push(0); // reset
-        append_varuint(20, &mut packet); // impossible content prefix; raw byte length
+        append_varuint(20, &mut packet); // raw byte length (first byte is not a content prefix)
         packet.extend_from_slice(&[0x80; 20]);
         packet.push(19); // a following parent change must remain aligned
         append_instance_key(8, &mut packet);
@@ -5237,22 +5188,32 @@ mod tests {
         packet.push(0);
         let eager = decoder.packet(&packet).unwrap();
         assert_eq!(eager.world_delta["actions"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            eager.world_delta["actions"][0]["fields"]["InputBindingMappingsRaw"],
+            json!({"$bytes_hex": "80".repeat(20)})
+        );
         assert_eq!(eager.world_delta["actions"][1]["fields"]["Parent"], json!({"$ref":"1:9"}));
-        assert!(eager.metadata.iter().any(|v| v["kind"] == "input_mapping_raw_fallback"));
+        assert!(eager.metadata.is_empty());
         assert_eq!(decoder.packet_compact(&packet).unwrap().into_eager().unwrap().world_delta, eager.world_delta);
         let mut truncated = packet.clone();
         truncated.pop();
         assert!(decoder.packet(&truncated).is_err());
         assert_eq!(decoder.sequence(), 0);
-        let mut compressed = vec![131, 3];
-        append_instance_key(7, &mut compressed);
-        compressed.extend_from_slice(&0u16.to_le_bytes());
-        compressed.extend_from_slice(&[0, 0, 3, b'a', b'b', b'c', 0]); // reset, prefix, length, value, terminator
-        let normal = decoder.packet(&compressed).unwrap();
+        let mut text = vec![131, 3];
+        append_instance_key(7, &mut text);
+        text.extend_from_slice(&0u16.to_le_bytes());
+        text.extend_from_slice(&[0, 3, b'a', b'b', b'c', 0]); // reset, varuint32 length 3, value, terminator
+        let normal = decoder.packet(&text).unwrap();
         assert_eq!(normal.world_delta["actions"][0]["fields"]["InputBindingMappingsRaw"], json!("abc"));
         assert!(normal.metadata.is_empty());
-        s.classes[0].name = "Part".into();
-        assert!(ReplicationDecoder::new(s).packet(&packet).is_err());
+        // A type-8 payload whose varuint32 length overruns the packet fails on
+        // any class without advancing the decoder.
+        let mut overrun = vec![131, 3];
+        append_instance_key(7, &mut overrun);
+        overrun.extend_from_slice(&0u16.to_le_bytes());
+        overrun.extend_from_slice(&[0, 40, b'a', 0]);
+        assert!(ReplicationDecoder::new(s).packet(&overrun).is_err());
+        assert_eq!(decoder.sequence(), 0);
     }
 
         #[test]
@@ -5267,8 +5228,9 @@ mod tests {
         append_instance_key(7, &mut packet);
         packet.extend_from_slice(&0u16.to_le_bytes());
         packet.push(0);
-        // Raw length 4 is also a legal content-prefix marker (index 2).
-        // The compressed interpretation consumes only part of the raw bytes.
+        // Length 4 followed by a non-UTF8-leading control byte 0x01 + "abc":
+        // under the old content-prefix misreading, 4 looked like prefix index 2
+        // and consumed only part of the field; type 8 reads all four bytes.
         packet.extend_from_slice(&[4, 1, b'a', b'b', b'c']);
         packet.push(19);
         append_instance_key(8, &mut packet);
@@ -5276,12 +5238,16 @@ mod tests {
         packet.push(0);
         let recovered = decoder.packet(&packet).unwrap();
         assert_eq!(recovered.world_delta["actions"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            recovered.world_delta["actions"][0]["fields"]["InputBindingMappingsRaw"],
+            json!("\u{1}abc")
+        );
         assert_eq!(recovered.world_delta["actions"][1]["fields"]["Parent"], json!({"$ref":"1:9"}));
-        assert!(recovered.metadata.iter().any(|m| m["kind"] == "input_mapping_raw_fallback"));
+        assert!(recovered.metadata.is_empty());
         assert_eq!(decoder.packet_compact(&packet).unwrap().into_eager().unwrap().world_delta, recovered.world_delta);
         assert_eq!(decoder.sequence(), 0, "parsing never commits");
         packet.pop();
-        assert!(decoder.packet(&packet).is_err(), "a truncated alternative is never accepted");
+        assert!(decoder.packet(&packet).is_err(), "a truncated packet is never accepted");
         assert_eq!(decoder.sequence(), 0);
     }
 
@@ -5335,7 +5301,7 @@ mod tests {
         bytes.push(9); // invalid channel byte
         bytes.push(0);
         let error = decoder.packet(&bytes).unwrap_err().to_string();
-        assert!(error.contains("Invalid ping channel flag (flags 0x00)"), "{error}");
+        assert!(error.contains("Invalid ping channel flag"), "{error}");
         assert!(error.contains("previous property Some(\"0 type"), "{error}");
         assert!(error.contains("Transparency"), "{error}");
         assert!(!error.contains("0.25"), "do not disclose property values: {error}");

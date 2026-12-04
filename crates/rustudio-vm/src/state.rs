@@ -10,7 +10,9 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::chunk::Chunk;
 use crate::ffi;
-use crate::userdata::{FromLuaur, FromMlua, IntoLuaur, IntoMlua, Ud};
+use crate::userdata::{
+    FromLuaurMulti, FromMluaMulti, IntoLuaurMulti, IntoMluaMulti, Ud,
+};
 use crate::{
     AnyUserData, Buffer, Compiler, Debug, Error, FromLua, FromLuaMulti, Function, IntoLua,
     IntoLuaMulti, LuaString, Number, Result, Table, Thread, UserData, Value, Vector, VmState,
@@ -303,18 +305,18 @@ impl Lua {
     {
         match self {
             Lua::Mlua(m) => m
-                .create_function(move |m_lua, args: FromMlua<A>| {
+                .create_function(move |m_lua, args: FromMluaMulti<A>| {
                     let lua = Lua::Mlua(m_lua.clone());
                     let _g = lua.enter();
-                    func(&lua, args.0).map(IntoMlua).map_err(mlua_c::Error::from)
+                    func(&lua, args.0).map(IntoMluaMulti).map_err(mlua_c::Error::from)
                 })
                 .map(Function::Mlua)
                 .map_err(Error::from),
             Lua::Luaur(l) => l
-                .create_function(move |l_lua, args: FromLuaur<A>| {
+                .create_function(move |l_lua, args: FromLuaurMulti<A>| {
                     let lua = Lua::Luaur(l_lua.clone());
                     let _g = lua.enter();
-                    func(&lua, args.0).map(IntoLuaur).map_err(luaur_rt::Error::from)
+                    func(&lua, args.0).map(IntoLuaurMulti).map_err(luaur_rt::Error::from)
                 })
                 .map(Function::Luaur)
                 .map_err(Error::from),
@@ -330,18 +332,18 @@ impl Lua {
         let mut func = func;
         match self {
             Lua::Mlua(m) => m
-                .create_function_mut(move |m_lua, args: FromMlua<A>| {
+                .create_function_mut(move |m_lua, args: FromMluaMulti<A>| {
                     let lua = Lua::Mlua(m_lua.clone());
                     let _g = lua.enter();
-                    func(&lua, args.0).map(IntoMlua).map_err(mlua_c::Error::from)
+                    func(&lua, args.0).map(IntoMluaMulti).map_err(mlua_c::Error::from)
                 })
                 .map(Function::Mlua)
                 .map_err(Error::from),
             Lua::Luaur(l) => l
-                .create_function_mut(move |l_lua, args: FromLuaur<A>| {
+                .create_function_mut(move |l_lua, args: FromLuaurMulti<A>| {
                     let lua = Lua::Luaur(l_lua.clone());
                     let _g = lua.enter();
-                    func(&lua, args.0).map(IntoLuaur).map_err(luaur_rt::Error::from)
+                    func(&lua, args.0).map(IntoLuaurMulti).map_err(luaur_rt::Error::from)
                 })
                 .map(Function::Luaur)
                 .map_err(Error::from),
@@ -711,7 +713,7 @@ impl Lua {
                 }
                 Lua::Luaur(l) => {
                     let mut out = std::ptr::null_mut();
-                    let _ = l.exec_raw::<()>((), |s| {
+                    let _ = l.exec_raw::<(), _>((), |s| {
                         out = std::ptr::addr_of_mut!(
                             (*luaur_vm::functions::lua_callbacks::lua_callbacks(s)).interrupt
                         )
@@ -739,7 +741,7 @@ impl Lua {
                     .map_err(Error::from),
                 Lua::Luaur(l) => {
                     luaur_userthread_shim::install(hook);
-                    l.exec_raw::<()>((), |s| {
+                    l.exec_raw::<(), _>((), |s| {
                         (*luaur_vm::functions::lua_callbacks::lua_callbacks(s)).userthread =
                             Some(luaur_userthread_shim::dispatch);
                     })
@@ -764,7 +766,7 @@ impl Lua {
                     .map_err(Error::from),
                 Lua::Luaur(l) => {
                     luaur_useratom_shim::install(hook);
-                    l.exec_raw::<()>((), |s| {
+                    l.exec_raw::<(), _>((), |s| {
                         (*luaur_vm::functions::lua_callbacks::lua_callbacks(s)).useratom =
                             Some(luaur_useratom_shim::dispatch);
                     })
@@ -797,14 +799,14 @@ impl Lua {
         match self {
             Lua::Mlua(m) => {
                 let mv = args.into_lua_multi(self)?;
-                let m_args = IntoMlua(mv);
-                let out: FromMlua<R> = m.exec_raw(m_args, |s| f(s)).map_err(Error::from)?;
+                let m_args = IntoMluaMulti(mv);
+                let out: FromMluaMulti<R> = m.exec_raw(m_args, |s| f(s)).map_err(Error::from)?;
                 Ok(out.0)
             }
             Lua::Luaur(l) => {
                 let mv = args.into_lua_multi(self)?;
-                let l_args = IntoLuaur(mv);
-                let out: FromLuaur<R> = l
+                let l_args = IntoLuaurMulti(mv);
+                let out: FromLuaurMulti<R> = l
                     .exec_raw(l_args, |s| f(s.cast()))
                     .map_err(Error::from)?;
                 Ok(out.0)
@@ -842,8 +844,8 @@ impl Lua {
                 let mut mv = luaur_rt::MultiValue::new();
                 mv.push_back(luaur_rt::Value::UserData(ud));
                 unsafe {
-                    l.exec_raw::<()>(mv, |s| {
-                        if s.cast_mut().cast::<ffi::lua_State>() != state {
+                    l.exec_raw::<(), _>(mv, |s| {
+                        if s.cast::<ffi::lua_State>() != state {
                             luaur_vm::functions::lua_xmove::lua_xmove(s, state.cast(), 1);
                         }
                     })
@@ -878,10 +880,7 @@ impl Lua {
         idx: std::os::raw::c_int,
     ) -> Option<T> {
         match self {
-            Lua::Mlua(m) => m
-                .userdata_copy_of::<Ud<T>>(state, idx)
-                .map(|u| u.0)
-                .or_else(|| m.userdata_copy_of::<T>(state, idx)),
+            Lua::Mlua(m) => m.userdata_copy_of::<Ud<T>>(state, idx).map(|u| u.0),
             Lua::Luaur(l) => l.with_current_state(state.cast(), || {
                 let Ok(luaur_rt::Value::UserData(u)) = luaur_rt::value_from_stack(l, idx) else {
                     return None;
@@ -904,10 +903,7 @@ impl Lua {
         idx: std::os::raw::c_int,
     ) -> Option<T> {
         match self {
-            Lua::Mlua(m) => m
-                .peek_userdata_copy::<Ud<T>>(state, idx)
-                .map(|u| u.0)
-                .or_else(|| m.peek_userdata_copy::<T>(state, idx)),
+            Lua::Mlua(_) => unsafe { self.userdata_copy_of::<T>(state, idx) },
             Lua::Luaur(l) => unsafe { self.userdata_copy_of::<T>(state, idx) },
         }
     }

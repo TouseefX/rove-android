@@ -18,7 +18,7 @@ impl fmt::Debug for Buffer {
 impl PartialEq for Buffer {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Buffer::Mlua(a), Buffer::Mlua(b)) => a.to_pointer() == b.to_pointer(),
+            (Buffer::Mlua(a), Buffer::Mlua(b)) => a == b,
             (Buffer::Luaur(a), Buffer::Luaur(b)) => a.to_pointer() == b.to_pointer(),
             _ => false,
         }

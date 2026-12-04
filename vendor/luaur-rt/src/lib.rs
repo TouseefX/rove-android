@@ -165,7 +165,7 @@ pub use async_support::AsyncThread;
 pub use userdata::{
     AnyUserData, UserData, UserDataFields, UserDataMethods, UserDataRef, UserDataRefMut,
 };
-pub use value::{Integer, Number, Value};
+pub use value::{value_from_stack, Integer, Number, Value};
 pub use vector::Vector;
 
 /// `Value::Nil`, re-exported as a bare name (the enum *variant*, so it works in

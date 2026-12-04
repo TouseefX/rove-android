@@ -133,7 +133,7 @@ impl Chunk {
         self.inner = match (self.inner, env) {
             (ChunkInner::Mlua(c), Table::Mlua(t)) => ChunkInner::Mlua(c.set_environment(t)),
             (ChunkInner::Luaur(c), Table::Luaur(t)) => ChunkInner::Luaur(c.set_environment(t)),
-            _ => return self,
+            (inner, _) => inner,
         };
         self
     }

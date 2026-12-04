@@ -17,6 +17,7 @@ use crate::{
 /// `#[repr(transparent)]`, `mlua`'s inline userdata slot holds `T` at offset 0,
 /// keeping `ltypes.rs` / `runtime_routes.rs` raw reads valid on mlua.
 #[repr(transparent)]
+#[derive(Clone, Copy)]
 pub struct Ud<T>(pub T);
 
 pub trait UserData: Sized {
@@ -124,12 +125,14 @@ impl<T: FromLua> mlua_c::FromLua for FromMlua<T> {
             .map_err(mlua_c::Error::from)
     }
 }
-impl<T: FromLuaMulti> mlua_c::FromLuaMulti for FromMlua<T> {
+pub struct FromMluaMulti<T>(pub T);
+
+impl<T: FromLuaMulti> mlua_c::FromLuaMulti for FromMluaMulti<T> {
     fn from_lua_multi(values: mlua_c::MultiValue, lua: &mlua_c::Lua) -> mlua_c::Result<Self> {
         let f_lua = Lua::Mlua(lua.clone());
         let mv = MultiValue::from_vec(values.into_iter().map(Value::from_mlua).collect());
         T::from_lua_multi(mv, &f_lua)
-            .map(FromMlua)
+            .map(FromMluaMulti)
             .map_err(mlua_c::Error::from)
     }
 }
@@ -146,7 +149,9 @@ impl<T: IntoLua> mlua_c::IntoLua for IntoMlua<T> {
             .map_err(mlua_c::Error::from)
     }
 }
-impl<T: IntoLuaMulti> mlua_c::IntoLuaMulti for IntoMlua<T> {
+pub struct IntoMluaMulti<T>(pub T);
+
+impl<T: IntoLuaMulti> mlua_c::IntoLuaMulti for IntoMluaMulti<T> {
     fn into_lua_multi(self, lua: &mlua_c::Lua) -> mlua_c::Result<mlua_c::MultiValue> {
         let f_lua = Lua::Mlua(lua.clone());
         let mv = self.0.into_lua_multi(&f_lua).map_err(mlua_c::Error::from)?;
@@ -169,12 +174,14 @@ impl<T: FromLua> luaur_rt::FromLua for FromLuaur<T> {
             .map_err(luaur_rt::Error::from)
     }
 }
-impl<T: FromLuaMulti> luaur_rt::FromLuaMulti for FromLuaur<T> {
+pub struct FromLuaurMulti<T>(pub T);
+
+impl<T: FromLuaMulti> luaur_rt::FromLuaMulti for FromLuaurMulti<T> {
     fn from_lua_multi(values: luaur_rt::MultiValue, lua: &luaur_rt::Lua) -> luaur_rt::Result<Self> {
         let f_lua = Lua::Luaur(lua.clone());
         let mv = MultiValue::from_vec(values.into_iter().map(Value::from_luaur).collect());
         T::from_lua_multi(mv, &f_lua)
-            .map(FromLuaur)
+            .map(FromLuaurMulti)
             .map_err(luaur_rt::Error::from)
     }
 }
@@ -191,7 +198,9 @@ impl<T: IntoLua> luaur_rt::IntoLua for IntoLuaur<T> {
             .map_err(luaur_rt::Error::from)
     }
 }
-impl<T: IntoLuaMulti> luaur_rt::IntoLuaMulti for IntoLuaur<T> {
+pub struct IntoLuaurMulti<T>(pub T);
+
+impl<T: IntoLuaMulti> luaur_rt::IntoLuaMulti for IntoLuaurMulti<T> {
     fn into_lua_multi(self, lua: &luaur_rt::Lua) -> luaur_rt::Result<luaur_rt::MultiValue> {
         let f_lua = Lua::Luaur(lua.clone());
         let mv = self.0.into_lua_multi(&f_lua).map_err(luaur_rt::Error::from)?;
@@ -288,10 +297,10 @@ impl<M: mlua_c::UserDataMethods<Ud<T>>, T: 'static> UserDataMethods<T> for MluaM
         A: FromLuaMulti,
         R: IntoLuaMulti,
     {
-        self.0.add_method(name, move |m_lua, this: &Ud<T>, args: FromMlua<A>| {
+        self.0.add_method(name, move |m_lua, this: &Ud<T>, args: FromMluaMulti<A>| {
             let lua = Lua::Mlua(m_lua.clone());
             let _g = lua.enter();
-            method(&lua, &this.0, args.0).map(IntoMlua).map_err(mlua_c::Error::from)
+            method(&lua, &this.0, args.0).map(IntoMluaMulti).map_err(mlua_c::Error::from)
         });
     }
     fn add_method_mut<G, A, R>(&mut self, name: impl Into<String>, mut method: G)
@@ -300,10 +309,10 @@ impl<M: mlua_c::UserDataMethods<Ud<T>>, T: 'static> UserDataMethods<T> for MluaM
         A: FromLuaMulti,
         R: IntoLuaMulti,
     {
-        self.0.add_method_mut(name, move |m_lua, this: &mut Ud<T>, args: FromMlua<A>| {
+        self.0.add_method_mut(name, move |m_lua, this: &mut Ud<T>, args: FromMluaMulti<A>| {
             let lua = Lua::Mlua(m_lua.clone());
             let _g = lua.enter();
-            method(&lua, &mut this.0, args.0).map(IntoMlua).map_err(mlua_c::Error::from)
+            method(&lua, &mut this.0, args.0).map(IntoMluaMulti).map_err(mlua_c::Error::from)
         });
     }
     fn add_function<G, A, R>(&mut self, name: impl Into<String>, function: G)
@@ -312,10 +321,10 @@ impl<M: mlua_c::UserDataMethods<Ud<T>>, T: 'static> UserDataMethods<T> for MluaM
         A: FromLuaMulti,
         R: IntoLuaMulti,
     {
-        self.0.add_function(name, move |m_lua, args: FromMlua<A>| {
+        self.0.add_function(name, move |m_lua, args: FromMluaMulti<A>| {
             let lua = Lua::Mlua(m_lua.clone());
             let _g = lua.enter();
-            function(&lua, args.0).map(IntoMlua).map_err(mlua_c::Error::from)
+            function(&lua, args.0).map(IntoMluaMulti).map_err(mlua_c::Error::from)
         });
     }
     fn add_function_mut<G, A, R>(&mut self, name: impl Into<String>, mut function: G)
@@ -324,10 +333,10 @@ impl<M: mlua_c::UserDataMethods<Ud<T>>, T: 'static> UserDataMethods<T> for MluaM
         A: FromLuaMulti,
         R: IntoLuaMulti,
     {
-        self.0.add_function_mut(name, move |m_lua, args: FromMlua<A>| {
+        self.0.add_function_mut(name, move |m_lua, args: FromMluaMulti<A>| {
             let lua = Lua::Mlua(m_lua.clone());
             let _g = lua.enter();
-            function(&lua, args.0).map(IntoMlua).map_err(mlua_c::Error::from)
+            function(&lua, args.0).map(IntoMluaMulti).map_err(mlua_c::Error::from)
         });
     }
     fn add_meta_method<G, A, R>(&mut self, name: impl Into<String>, method: G)
@@ -336,10 +345,10 @@ impl<M: mlua_c::UserDataMethods<Ud<T>>, T: 'static> UserDataMethods<T> for MluaM
         A: FromLuaMulti,
         R: IntoLuaMulti,
     {
-        self.0.add_meta_method(name.into(), move |m_lua, this: &Ud<T>, args: FromMlua<A>| {
+        self.0.add_meta_method(name.into(), move |m_lua, this: &Ud<T>, args: FromMluaMulti<A>| {
             let lua = Lua::Mlua(m_lua.clone());
             let _g = lua.enter();
-            method(&lua, &this.0, args.0).map(IntoMlua).map_err(mlua_c::Error::from)
+            method(&lua, &this.0, args.0).map(IntoMluaMulti).map_err(mlua_c::Error::from)
         });
     }
     fn add_meta_method_mut<G, A, R>(&mut self, name: impl Into<String>, mut method: G)
@@ -348,10 +357,10 @@ impl<M: mlua_c::UserDataMethods<Ud<T>>, T: 'static> UserDataMethods<T> for MluaM
         A: FromLuaMulti,
         R: IntoLuaMulti,
     {
-        self.0.add_meta_method_mut(name.into(), move |m_lua, this: &mut Ud<T>, args: FromMlua<A>| {
+        self.0.add_meta_method_mut(name.into(), move |m_lua, this: &mut Ud<T>, args: FromMluaMulti<A>| {
             let lua = Lua::Mlua(m_lua.clone());
             let _g = lua.enter();
-            method(&lua, &mut this.0, args.0).map(IntoMlua).map_err(mlua_c::Error::from)
+            method(&lua, &mut this.0, args.0).map(IntoMluaMulti).map_err(mlua_c::Error::from)
         });
     }
     fn add_meta_function<G, A, R>(&mut self, name: impl Into<String>, function: G)
@@ -360,10 +369,10 @@ impl<M: mlua_c::UserDataMethods<Ud<T>>, T: 'static> UserDataMethods<T> for MluaM
         A: FromLuaMulti,
         R: IntoLuaMulti,
     {
-        self.0.add_meta_function(name.into(), move |m_lua, args: FromMlua<A>| {
+        self.0.add_meta_function(name.into(), move |m_lua, args: FromMluaMulti<A>| {
             let lua = Lua::Mlua(m_lua.clone());
             let _g = lua.enter();
-            function(&lua, args.0).map(IntoMlua).map_err(mlua_c::Error::from)
+            function(&lua, args.0).map(IntoMluaMulti).map_err(mlua_c::Error::from)
         });
     }
     fn add_meta_function_mut<G, A, R>(&mut self, name: impl Into<String>, mut function: G)
@@ -372,10 +381,10 @@ impl<M: mlua_c::UserDataMethods<Ud<T>>, T: 'static> UserDataMethods<T> for MluaM
         A: FromLuaMulti,
         R: IntoLuaMulti,
     {
-        self.0.add_meta_function_mut(name.into(), move |m_lua, args: FromMlua<A>| {
+        self.0.add_meta_function_mut(name.into(), move |m_lua, args: FromMluaMulti<A>| {
             let lua = Lua::Mlua(m_lua.clone());
             let _g = lua.enter();
-            function(&lua, args.0).map(IntoMlua).map_err(mlua_c::Error::from)
+            function(&lua, args.0).map(IntoMluaMulti).map_err(mlua_c::Error::from)
         });
     }
 }
@@ -469,10 +478,10 @@ impl<M: luaur_rt::UserDataMethods<Ud<T>>, T: 'static> UserDataMethods<T> for Lua
         A: FromLuaMulti,
         R: IntoLuaMulti,
     {
-        self.0.add_method(name, move |l_lua, this: &Ud<T>, args: FromLuaur<A>| {
+        self.0.add_method(name, move |l_lua, this: &Ud<T>, args: FromLuaurMulti<A>| {
             let lua = Lua::Luaur(l_lua.clone());
             let _g = lua.enter();
-            method(&lua, &this.0, args.0).map(IntoLuaur).map_err(luaur_rt::Error::from)
+            method(&lua, &this.0, args.0).map(IntoLuaurMulti).map_err(luaur_rt::Error::from)
         });
     }
     fn add_method_mut<G, A, R>(&mut self, name: impl Into<String>, method: G)
@@ -482,11 +491,11 @@ impl<M: luaur_rt::UserDataMethods<Ud<T>>, T: 'static> UserDataMethods<T> for Lua
         R: IntoLuaMulti,
     {
         let cell = RefCell::new(method);
-        self.0.add_method_mut(name, move |l_lua, this: &mut Ud<T>, args: FromLuaur<A>| {
+        self.0.add_method_mut(name, move |l_lua, this: &mut Ud<T>, args: FromLuaurMulti<A>| {
             let mut f = cell.try_borrow_mut().map_err(|_| luaur_rt::Error::RecursiveMutCallback)?;
             let lua = Lua::Luaur(l_lua.clone());
             let _g = lua.enter();
-            (*f)(&lua, &mut this.0, args.0).map(IntoLuaur).map_err(luaur_rt::Error::from)
+            (*f)(&lua, &mut this.0, args.0).map(IntoLuaurMulti).map_err(luaur_rt::Error::from)
         });
     }
     fn add_function<G, A, R>(&mut self, name: impl Into<String>, function: G)
@@ -495,10 +504,10 @@ impl<M: luaur_rt::UserDataMethods<Ud<T>>, T: 'static> UserDataMethods<T> for Lua
         A: FromLuaMulti,
         R: IntoLuaMulti,
     {
-        self.0.add_function(name, move |l_lua, args: FromLuaur<A>| {
+        self.0.add_function(name, move |l_lua, args: FromLuaurMulti<A>| {
             let lua = Lua::Luaur(l_lua.clone());
             let _g = lua.enter();
-            function(&lua, args.0).map(IntoLuaur).map_err(luaur_rt::Error::from)
+            function(&lua, args.0).map(IntoLuaurMulti).map_err(luaur_rt::Error::from)
         });
     }
     fn add_function_mut<G, A, R>(&mut self, name: impl Into<String>, mut function: G)
@@ -507,10 +516,10 @@ impl<M: luaur_rt::UserDataMethods<Ud<T>>, T: 'static> UserDataMethods<T> for Lua
         A: FromLuaMulti,
         R: IntoLuaMulti,
     {
-        self.0.add_function_mut(name, move |l_lua, args: FromLuaur<A>| {
+        self.0.add_function_mut(name, move |l_lua, args: FromLuaurMulti<A>| {
             let lua = Lua::Luaur(l_lua.clone());
             let _g = lua.enter();
-            function(&lua, args.0).map(IntoLuaur).map_err(luaur_rt::Error::from)
+            function(&lua, args.0).map(IntoLuaurMulti).map_err(luaur_rt::Error::from)
         });
     }
     fn add_meta_method<G, A, R>(&mut self, name: impl Into<String>, method: G)
@@ -519,10 +528,10 @@ impl<M: luaur_rt::UserDataMethods<Ud<T>>, T: 'static> UserDataMethods<T> for Lua
         A: FromLuaMulti,
         R: IntoLuaMulti,
     {
-        self.0.add_meta_method(name.into(), move |l_lua, this: &Ud<T>, args: FromLuaur<A>| {
+        self.0.add_meta_method(name.into(), move |l_lua, this: &Ud<T>, args: FromLuaurMulti<A>| {
             let lua = Lua::Luaur(l_lua.clone());
             let _g = lua.enter();
-            method(&lua, &this.0, args.0).map(IntoLuaur).map_err(luaur_rt::Error::from)
+            method(&lua, &this.0, args.0).map(IntoLuaurMulti).map_err(luaur_rt::Error::from)
         });
     }
     fn add_meta_method_mut<G, A, R>(&mut self, name: impl Into<String>, method: G)
@@ -532,11 +541,11 @@ impl<M: luaur_rt::UserDataMethods<Ud<T>>, T: 'static> UserDataMethods<T> for Lua
         R: IntoLuaMulti,
     {
         let cell = RefCell::new(method);
-        self.0.add_meta_method_mut(name.into(), move |l_lua, this: &mut Ud<T>, args: FromLuaur<A>| {
+        self.0.add_meta_method_mut(name.into(), move |l_lua, this: &mut Ud<T>, args: FromLuaurMulti<A>| {
             let mut f = cell.try_borrow_mut().map_err(|_| luaur_rt::Error::RecursiveMutCallback)?;
             let lua = Lua::Luaur(l_lua.clone());
             let _g = lua.enter();
-            (*f)(&lua, &mut this.0, args.0).map(IntoLuaur).map_err(luaur_rt::Error::from)
+            (*f)(&lua, &mut this.0, args.0).map(IntoLuaurMulti).map_err(luaur_rt::Error::from)
         });
     }
     fn add_meta_function<G, A, R>(&mut self, name: impl Into<String>, function: G)
@@ -545,10 +554,10 @@ impl<M: luaur_rt::UserDataMethods<Ud<T>>, T: 'static> UserDataMethods<T> for Lua
         A: FromLuaMulti,
         R: IntoLuaMulti,
     {
-        self.0.add_meta_function(name.into(), move |l_lua, args: FromLuaur<A>| {
+        self.0.add_meta_function(name.into(), move |l_lua, args: FromLuaurMulti<A>| {
             let lua = Lua::Luaur(l_lua.clone());
             let _g = lua.enter();
-            function(&lua, args.0).map(IntoLuaur).map_err(luaur_rt::Error::from)
+            function(&lua, args.0).map(IntoLuaurMulti).map_err(luaur_rt::Error::from)
         });
     }
     fn add_meta_function_mut<G, A, R>(&mut self, name: impl Into<String>, function: G)
@@ -557,10 +566,10 @@ impl<M: luaur_rt::UserDataMethods<Ud<T>>, T: 'static> UserDataMethods<T> for Lua
         A: FromLuaMulti,
         R: IntoLuaMulti,
     {
-        self.0.add_meta_function_mut(name.into(), move |l_lua, args: FromLuaur<A>| {
+        self.0.add_meta_function_mut(name.into(), move |l_lua, args: FromLuaurMulti<A>| {
             let lua = Lua::Luaur(l_lua.clone());
             let _g = lua.enter();
-            function(&lua, args.0).map(IntoLuaur).map_err(luaur_rt::Error::from)
+            function(&lua, args.0).map(IntoLuaurMulti).map_err(luaur_rt::Error::from)
         });
     }
 }
@@ -748,7 +757,7 @@ impl AnyUserData {
 
     pub fn equals(&self, other: &AnyUserData) -> Result<bool> {
         match (self, other) {
-            (AnyUserData::Mlua(a), AnyUserData::Mlua(b)) => a.equals(b).map_err(Error::from),
+            (AnyUserData::Mlua(a), AnyUserData::Mlua(b)) => Ok(a.to_pointer() == b.to_pointer()),
             (AnyUserData::Luaur(a), AnyUserData::Luaur(b)) => Ok(a == b),
             _ => Ok(false),
         }
@@ -756,7 +765,20 @@ impl AnyUserData {
 
     pub fn metatable(&self) -> Result<Table> {
         match self {
-            AnyUserData::Mlua(u) => u.metatable().map(Table::Mlua).map_err(Error::from),
+            AnyUserData::Mlua(u) => {
+                // `UserDataMetatable` does not expose its inner `Table` in mlua
+                // 0.12; read the real metatable off the stack (not __metatable).
+                let lua = u.weak_lua().upgrade();
+                unsafe {
+                    lua.exec_raw::<mlua_c::Table>(u.clone(), |l| {
+                        if mlua_c::ffi::lua_getmetatable(l, -1) == 0 {
+                            mlua_c::ffi::lua_pushnil(l);
+                        }
+                    })
+                }
+                .map(Table::Mlua)
+                .map_err(Error::from)
+            }
             AnyUserData::Luaur(u) => u.get_metatable().map(Table::Luaur).map_err(Error::from),
         }
     }
@@ -779,7 +801,9 @@ impl AnyUserData {
         let k = key.into_lua(&lua)?;
         let v = match (self, k) {
             (AnyUserData::Mlua(u), k) => {
-                Value::from_mlua(u.get::<mlua_c::Value>(k.into_mlua()?).map_err(Error::from)?)
+                Value::from_mlua(
+                mlua_c::ObjectLike::get::<mlua_c::Value>(u, k.into_mlua()?).map_err(Error::from)?,
+            )
             }
             (AnyUserData::Luaur(u), k) => {
                 Value::from_luaur(u.get::<luaur_rt::Value>(k.into_luaur()?).map_err(Error::from)?)
@@ -793,9 +817,9 @@ impl AnyUserData {
         let k = key.into_lua(&lua)?;
         let v = value.into_lua(&lua)?;
         match (self, k, v) {
-            (AnyUserData::Mlua(u), k, v) => u
-                .set(k.into_mlua()?, v.into_mlua()?)
-                .map_err(Error::from),
+            (AnyUserData::Mlua(u), k, v) => {
+                mlua_c::ObjectLike::set(u, k.into_mlua()?, v.into_mlua()?).map_err(Error::from)
+            }
             (AnyUserData::Luaur(u), k, v) => u
                 .set(k.into_luaur()?, v.into_luaur()?)
                 .map_err(Error::from),

@@ -22,9 +22,10 @@ Local adaptations retained on top of `0b9088764`:
 - `client-core/src/property_acknowledgments.rs`: `changes_received`,
   `changes_skipped_ineligible`, and `observe_errors` counters read by
   `rustudio-join` diagnostics (identity pruning uses upstream `created_sequence`).
-- `client-core/src/replication.rs`: provisional `PlayerGui.InputBindingMappingsRaw`
-  raw fallback and content-free preceding-property error context on top of
-  upstream's type-8 `BinaryString` fix.
+- `client-core/src/replication.rs`: content-free preceding-property error
+  context on top of upstream's verified type-8 `BinaryString` decode (which
+  supersedes our earlier provisional `PlayerGui.InputBindingMappingsRaw`
+  content-prefix fallback, now removed).
 - `client-core/src/instance_state.rs`: `DateTime` range check
   (`-17_987_443_200_000..=253_402_300_799_999` ms).
 - `rust-client/src/lib.rs` omits removed host modules; `live_runtime.rs` keeps

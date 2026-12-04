@@ -59,64 +59,7 @@ impl MetaMethod {
         }
     }
 
-    pub(crate) fn to_mlua(self) -> mlua_c::MetaMethod {
-        use mlua_c::MetaMethod as M;
-        match self {
-            MetaMethod::Add => M::Add,
-            MetaMethod::Sub => M::Sub,
-            MetaMethod::Mul => M::Mul,
-            MetaMethod::Div => M::Div,
-            MetaMethod::Mod => M::Mod,
-            MetaMethod::Pow => M::Pow,
-            MetaMethod::Unm => M::Unm,
-            MetaMethod::IDiv => M::IDiv,
-            MetaMethod::Concat => M::Concat,
-            MetaMethod::Len => M::Len,
-            MetaMethod::Eq => M::Eq,
-            MetaMethod::Lt => M::Lt,
-            MetaMethod::Le => M::Le,
-            MetaMethod::Index => M::Index,
-            MetaMethod::NewIndex => M::NewIndex,
-            MetaMethod::Call => M::Call,
-            MetaMethod::ToString => M::ToString,
-            MetaMethod::Iter => M::Iter,
-            MetaMethod::Type => M::Type,
-            MetaMethod::Metatable => M::Metatable,
-            MetaMethod::Mode => M::Mode,
-            MetaMethod::Gc => M::Gc,
-            MetaMethod::Namecall => M::Namecall,
-        }
-    }
 
-    pub(crate) fn to_luaur(self) -> luaur_rt::MetaMethod {
-        use luaur_rt::MetaMethod as L;
-        match self {
-            MetaMethod::Add => L::Add,
-            MetaMethod::Sub => L::Sub,
-            MetaMethod::Mul => L::Mul,
-            MetaMethod::Div => L::Div,
-            MetaMethod::Mod => L::Mod,
-            MetaMethod::Pow => L::Pow,
-            MetaMethod::Unm => L::Unm,
-            MetaMethod::IDiv => L::IDiv,
-            MetaMethod::Concat => L::Concat,
-            MetaMethod::Len => L::Len,
-            MetaMethod::Eq => L::Eq,
-            MetaMethod::Lt => L::Lt,
-            MetaMethod::Le => L::Le,
-            MetaMethod::Index => L::Index,
-            MetaMethod::NewIndex => L::NewIndex,
-            MetaMethod::Call => L::Call,
-            MetaMethod::ToString => L::ToString,
-            MetaMethod::Iter => L::Iter,
-            MetaMethod::Type => L::Type,
-            MetaMethod::Metatable | MetaMethod::Mode | MetaMethod::Gc | MetaMethod::Namecall => {
-                // Callers pass these as string names rather than MetaMethod;
-                // unreachable for Luau-supported metamethods.
-                L::Type
-            }
-        }
-    }
 }
 
 impl From<MetaMethod> for String {
@@ -134,14 +77,14 @@ pub enum ThreadStatus {
     Error,
 }
 
-impl From<mlua_c::ThreadStatus> for ThreadStatus {
-    fn from(s: mlua_c::ThreadStatus) -> Self {
+impl From<mlua_c::thread::ThreadStatus> for ThreadStatus {
+    fn from(s: mlua_c::thread::ThreadStatus) -> Self {
         match s {
-            mlua_c::ThreadStatus::Resumable => ThreadStatus::Resumable,
-            mlua_c::ThreadStatus::Running => ThreadStatus::Running,
-            mlua_c::ThreadStatus::Normal => ThreadStatus::Normal,
-            mlua_c::ThreadStatus::Finished => ThreadStatus::Finished,
-            mlua_c::ThreadStatus::Error => ThreadStatus::Error,
+            mlua_c::thread::ThreadStatus::Resumable => ThreadStatus::Resumable,
+            mlua_c::thread::ThreadStatus::Running => ThreadStatus::Running,
+            mlua_c::thread::ThreadStatus::Normal => ThreadStatus::Normal,
+            mlua_c::thread::ThreadStatus::Finished => ThreadStatus::Finished,
+            mlua_c::thread::ThreadStatus::Error => ThreadStatus::Error,
         }
     }
 }
@@ -209,7 +152,7 @@ pub struct Debug {
 }
 
 impl Debug {
-    pub(crate) fn from_mlua(d: &mlua_c::Debug) -> Self {
+    pub(crate) fn from_mlua(d: &mlua_c::debug::Debug<'_>) -> Self {
         let src = d.source();
         let names = d.names();
         Debug {
@@ -279,8 +222,8 @@ impl Debug {
     }
 }
 
-impl From<mlua_c::FunctionInfo> for FunctionInfo {
-    fn from(i: mlua_c::FunctionInfo) -> Self {
+impl From<mlua_c::function::FunctionInfo> for FunctionInfo {
+    fn from(i: mlua_c::function::FunctionInfo) -> Self {
         FunctionInfo {
             name: i.name,
             source: i.source,

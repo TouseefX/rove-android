@@ -6,7 +6,7 @@ use crate::{BorrowedBytes, BorrowedStr, Error, Lua, Result};
 
 #[derive(Clone)]
 pub enum LuaString {
-    Mlua(mlua_c::String),
+    Mlua(mlua_c::LuaString),
     Luaur(luaur_rt::LuaString),
 }
 

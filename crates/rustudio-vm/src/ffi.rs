@@ -600,7 +600,7 @@ pub unsafe fn lua_pushcclosurek(
         unsafe {
             // Extra trailing upvalues (nup + 1 = target fn, nup + 2 = target
             // continuation) leave user upvalues 1..=nup at their indices.
-            l_pushlightud(ls(L), f.map_or(std::ptr::null_mut(), |f| f as *mut c_void), 0);
+            l_pushlightud(ls(L), f as *mut c_void, 0);
             l_pushlightud(
                 ls(L),
                 cont.map_or(std::ptr::null_mut(), |c| c as *mut c_void),

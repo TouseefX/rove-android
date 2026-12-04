@@ -40,7 +40,7 @@ impl Table {
     pub fn weak_lua(&self) -> WeakLua {
         match self {
             Table::Mlua(t) => WeakLua::Mlua(t.weak_lua().clone()),
-            Table::Luaur(t) => WeakLua::Luaur(t.weak_lua()),
+            Table::Luaur(t) => WeakLua::Luaur(t.lua().weak()),
         }
     }
 
@@ -250,7 +250,7 @@ impl Table {
                 let _g = self.lua().enter();
                 let l = t.lua();
                 unsafe {
-                    let _ = l.exec_raw::<()>(t.clone(), |s| {
+                    let _ = l.exec_raw::<(), _>(t.clone(), |s| {
                         luaur_vm::functions::lua_setsafeenv::lua_setsafeenv(s, -1, enabled as i32);
                     });
                 }
@@ -337,7 +337,7 @@ impl Table {
 
 pub enum TablePairs<'a, K, V> {
     Mlua {
-        inner: mlua_c::TablePairs<'a, mlua_c::Value, mlua_c::Value>,
+        inner: mlua_c::table::TablePairs<'a, mlua_c::Value, mlua_c::Value>,
         lua: Lua,
         _marker: std::marker::PhantomData<(K, V)>,
     },
@@ -367,7 +367,7 @@ impl<K: FromLua, V: FromLua> Iterator for TablePairs<'_, K, V> {
 
 pub enum TableSequence<'a, V> {
     Mlua {
-        inner: mlua_c::TableSequence<'a, mlua_c::Value>,
+        inner: mlua_c::table::TableSequence<'a, mlua_c::Value>,
         lua: Lua,
         _marker: std::marker::PhantomData<V>,
     },

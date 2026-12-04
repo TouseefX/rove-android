@@ -121,7 +121,7 @@ impl Function {
 
     pub fn equals(&self, other: &Function) -> Result<bool> {
         match (self, other) {
-            (Function::Mlua(a), Function::Mlua(b)) => a.equals(b).map_err(Error::from),
+            (Function::Mlua(a), Function::Mlua(b)) => Ok(a.to_pointer() == b.to_pointer()),
             (Function::Luaur(a), Function::Luaur(b)) => Ok(a == b),
             _ => Ok(false),
         }
@@ -132,36 +132,36 @@ impl Function {
             Function::Mlua(f) => f.deep_clone().map(Function::Mlua).map_err(Error::from),
             Function::Luaur(f) => {
                 let lua = f.lua();
-                let clonefn: Function = lua
+                let clonefn: luaur_rt::Function = lua
                     .globals()
-                    .raw_get::<Value>("clonefunction")
-                    .and_then(|v| <Function as crate::FromLua>::from_lua(v, &Lua::Luaur(lua)))?;
-                clonefn.call(self.clone())
+                    .raw_get("clonefunction")
+                    .map_err(Error::from)?;
+                clonefn.call(f.clone()).map(Function::Luaur).map_err(Error::from)
             }
         }
     }
 
-    pub fn wrap<F, A, R>(func: F) -> WrappedFunction<F>
+    pub fn wrap<F, A, R>(func: F) -> WrappedFunction<F, A, R>
     where
         F: Fn(&Lua, A) -> Result<R> + 'static,
         A: FromLuaMulti,
         R: IntoLuaMulti,
     {
-        WrappedFunction(func)
+        WrappedFunction(func, std::marker::PhantomData)
     }
 
-    pub fn wrap_mut<F, A, R>(func: F) -> WrappedFunctionMut<F>
+    pub fn wrap_mut<F, A, R>(func: F) -> WrappedFunctionMut<F, A, R>
     where
         F: FnMut(&Lua, A) -> Result<R> + 'static,
         A: FromLuaMulti,
         R: IntoLuaMulti,
     {
-        WrappedFunctionMut(func)
+        WrappedFunctionMut(func, std::marker::PhantomData)
     }
 }
 
-pub struct WrappedFunction<F>(pub F);
-impl<F, A, R> IntoLua for WrappedFunction<F>
+pub struct WrappedFunction<F, A, R>(pub F, pub(crate) std::marker::PhantomData<fn(A) -> R>);
+impl<F, A, R> IntoLua for WrappedFunction<F, A, R>
 where
     F: Fn(&Lua, A) -> Result<R> + 'static,
     A: FromLuaMulti,
@@ -172,8 +172,8 @@ where
     }
 }
 
-pub struct WrappedFunctionMut<F>(pub F);
-impl<F, A, R> IntoLua for WrappedFunctionMut<F>
+pub struct WrappedFunctionMut<F, A, R>(pub F, pub(crate) std::marker::PhantomData<fn(A) -> R>);
+impl<F, A, R> IntoLua for WrappedFunctionMut<F, A, R>
 where
     F: FnMut(&Lua, A) -> Result<R> + 'static,
     A: FromLuaMulti,

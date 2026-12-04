@@ -484,11 +484,9 @@ impl<const N: usize> IntoLua for &[u8; N] {
         Ok(Value::String(lua.create_string(self)?))
     }
 }
-impl<const N: usize> IntoLua for [u8; N] {
-    fn into_lua(self, lua: &Lua) -> Result<Value> {
-        Ok(Value::String(lua.create_string(self)?))
-    }
-}
+// Note: like mlua 0.12, by-value `[u8; N]` uses the generic `[T; N]` table impl
+// (specializing it conflicts with `[T; N]: IntoLua` under coherence); pass
+// `&bytes[..]` / `&[u8; N]` or `Lua::create_string` for a Lua string.
 
 impl<T: IntoLua, const N: usize> IntoLua for [T; N] {
     fn into_lua(self, lua: &Lua) -> Result<Value> {
