@@ -720,6 +720,11 @@ impl RpcSession {
                 self.pending.remove(&key);
             }
         }
+        if self.client_pending.iter().any(|(node, _)| !view.contains(node)) {
+            self.client_pending.retain(|(node, _)| view.contains(node));
+            self.client_reply_queued.retain(|(node, _)| view.contains(node));
+            self.client_replies.retain(|reply| view.contains(&reply.node));
+        }
         for event in &record.events {
             let seq = event
                 .get("sequence")
@@ -843,6 +848,30 @@ impl RpcSession {
         Ok(())
     }
 
+    /// Validate and encode one live client `OnClientInvoke` answer immediately
+    /// (in VM outbox order, like `prepare_server_call`). The correlation slot
+    /// is consumed before transport write so an ambiguous write can never
+    /// answer the same `(node, request_id)` twice.
+    pub fn encode_client_reply_once(
+        &mut self,
+        scope: u64,
+        schema: &Schema,
+        view: &WorldView,
+        reply: &ClientReply,
+    ) -> Result<Vec<u8>, RpcError> {
+        self.bind(scope, view)?;
+        let key = (reply.node.clone(), reply.request_id);
+        if !self.client_pending.contains(&key) {
+            return Err(RpcError::Invalid(
+                "Remote reply has no outstanding server request".into(),
+            ));
+        }
+        let payload = encode_client_reply(schema, view, reply)?;
+        self.client_pending.remove(&key);
+        self.client_reply_queued.remove(&key);
+        Ok(payload)
+    }
+
     pub fn queue_client_reply(&mut self, scope: u64, reply: ClientReply) -> Result<(), RpcError> {
         self.check_scope(scope)?;
         let key = (reply.node.clone(), reply.request_id);
@@ -913,7 +942,19 @@ impl RpcSession {
                 }
                 1 => {
                     if let Some(reply) = self.client_replies.front().cloned() {
-                        let payload = encode_client_reply(schema, view, &reply)?;
+                        let payload = match encode_client_reply(schema, view, &reply) {
+                            Ok(payload) => payload,
+                            Err(err) => {
+                                // Drop the unencodable reply (e.g. its remote was
+                                // destroyed) and release its correlation slot so
+                                // it cannot block every later outbound RPC.
+                                self.client_replies.pop_front();
+                                let key = (reply.node, reply.request_id);
+                                self.client_pending.remove(&key);
+                                self.client_reply_queued.remove(&key);
+                                return Err(err);
+                            }
+                        };
                         transport
                             .send_with_kind(1, &payload, RpcOutboundKind::ClientReply)
                             .map_err(RpcError::Transport)?;
@@ -926,7 +967,14 @@ impl RpcSession {
                 }
                 _ => {
                     if let Some(event) = self.server_events.front().cloned() {
-                        let (channel, payload) = encode_server_event(schema, view, &event)?;
+                        let (channel, payload) = match encode_server_event(schema, view, &event) {
+                            Ok(encoded) => encoded,
+                            Err(err) => {
+                                // Same: one stale remote must not wedge the queue.
+                                self.server_events.pop_front();
+                                return Err(err);
+                            }
+                        };
                         transport
                             .send_with_kind(channel, &payload, RpcOutboundKind::ServerEvent)
                             .map_err(RpcError::Transport)?;
@@ -2971,6 +3019,48 @@ mod tests {
         assert_eq!(results[0].request_id, 88);
         assert_eq!(results[0].values, Some(vec![json!(42)]));
         assert_eq!(rpc.pending_len(), 0);
+    }
+
+    #[test]
+    fn encode_client_reply_once_requires_live_correlation_and_is_single_use() {
+        let schema = test_schema();
+        let view = test_world();
+        let mut rpc = RpcSession::new(9, 7, (1, 2), 0x100000).unwrap();
+        let reply = ClientReply {
+            node: "1:3".into(), request_id: -41, ok: true,
+            values: vec![json!({"$enum":{"type":"PartType","value":1}})], error: None,
+        };
+        assert!(rpc.encode_client_reply_once(9, &schema, &view, &reply).is_err());
+        rpc.observe_record(9, &schema, &view,
+            &record(1, vec![json!({"key":"1:3","event":0,"arguments":[-41,[]]})]),
+            &HashSet::new()).unwrap();
+        let payload = rpc.encode_client_reply_once(9, &schema, &view, &reply).unwrap();
+        assert_eq!(&payload[..2], &[0x83, 0x07]);
+        // Same request id cannot be answered a second time.
+        assert!(rpc.encode_client_reply_once(9, &schema, &view, &reply).is_err());
+    }
+
+    #[test]
+    fn unencodable_head_reply_does_not_wedge_later_outbound_replies() {
+        let schema = test_schema();
+        let view = test_world();
+        let mut rpc = RpcSession::new(9, 7, (1, 2), 0x100000).unwrap();
+        rpc.observe_record(9, &schema, &view,
+            &record(1, vec![json!({"key":"1:3","event":0,"arguments":[2,[]]})]),
+            &HashSet::new()).unwrap();
+        // A queued reply whose receiver disappeared before send.
+        rpc.client_pending.insert(("9:9".into(), 1));
+        rpc.queue_client_reply(9, ClientReply {
+            node: "9:9".into(), request_id: 1, ok: true, values: vec![], error: None,
+        }).unwrap();
+        rpc.queue_client_reply(9, ClientReply {
+            node: "1:3".into(), request_id: 2, ok: true, values: vec![json!(7)], error: None,
+        }).unwrap();
+        let mut tx = MockTransport::default();
+        assert!(rpc.drain_outbound(9, &schema, &view, 1, &mut tx, 16).is_err());
+        assert!(!rpc.client_pending.contains(&("9:9".into(), 1)));
+        assert_eq!(rpc.drain_outbound(9, &schema, &view, 1, &mut tx, 16).unwrap(), 1);
+        assert_eq!(tx.0.len(), 1);
     }
 
     #[test]

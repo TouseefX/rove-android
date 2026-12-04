@@ -139,6 +139,9 @@ pub enum RemoteKind {
     Invoke(u64),
     /// The server's answer to an invoke: (id, ok).
     Reply(u64, bool),
+    /// A live client's answer to a server's `InvokeClient` (`OnClientInvoke`):
+    /// `(wire_request_id, ok)` on `RemoteMsg::inst`. Play Solo uses `Reply`.
+    ClientReply(i32, bool),
 }
 
 /// A remote call waiting to be delivered to the other side.
@@ -5912,7 +5915,11 @@ fn call_method_routed(
             one(Value::Boolean(w.side == Side::Client || w.mode == RunMode::Edit))
         }
         "IsServer" => one(Value::Boolean(world(lua)?.side == Side::Server)),
-        "IsStudio" => one(Value::Boolean(true)),
+        // Studio Edit / Run / Play Solo run inside Studio (true); a joined
+        // network client (RunMode::Client) is a production client (false),
+        // matching `program_vm` and Roblox. Games branch on this (e.g.
+        // PromptPurchase / social shop guards).
+        "IsStudio" => one(Value::Boolean(world(lua)?.mode != RunMode::Client)),
         "IsRunning" => one(Value::Boolean(world(lua)?.mode != RunMode::Edit)),
         "IsRunMode" => one(Value::Boolean(world(lua)?.mode == RunMode::Run)),
         "IsEdit" => one(Value::Boolean(world(lua)?.mode == RunMode::Edit)),
@@ -9024,9 +9031,9 @@ function __rs_serve_client_invoke(remote, id, ...)
     end
     local res = table.pack(pcall(cb, ...))
     if res[1] then
-        __rs_invoke_reply(id, true, table.unpack(res, 2, res.n))
+        __rs_invoke_reply(remote, id, true, table.unpack(res, 2, res.n))
     else
-        __rs_invoke_reply(id, false, tostring(res[2]))
+        __rs_invoke_reply(remote, id, false, tostring(res[2]))
     end
 end
 -- Server side of InvokeServer: held until OnServerInvoke is set, as Roblox
@@ -9040,9 +9047,9 @@ function __rs_serve_invoke(remote, player, id, ...)
     end
     local res = table.pack(pcall(cb, player, ...))
     if res[1] then
-        __rs_invoke_reply(id, true, table.unpack(res, 2, res.n))
+        __rs_invoke_reply(nil, id, true, table.unpack(res, 2, res.n))
     else
-        __rs_invoke_reply(id, false, tostring(res[2]))
+        __rs_invoke_reply(nil, id, false, tostring(res[2]))
     end
 end
 "##;
@@ -9091,14 +9098,26 @@ impl Runtime {
             "__rs_invoke_reply",
             lua.create_function(|lua, args: MultiValue| {
                 let mut it = args.into_iter();
-                let id = it.next().and_then(|v| num(&v)).unwrap_or(0.0) as u64;
+                let remote = it.next().and_then(|v| opt_inst(&v)).unwrap_or_else(Ref::none);
+                let raw_id = it.next().and_then(|v| num(&v)).unwrap_or(0.0);
                 let ok = matches!(it.next(), Some(Value::Boolean(true)));
                 let payload: Vec<Xfer> = it.map(|v| export(&v, 0)).collect();
-                world(lua)?.outbox.push(RemoteMsg {
-                    inst: Ref::none(),
-                    kind: RemoteKind::Reply(id, ok),
-                    args: payload,
-                });
+                let mut w = world(lua)?;
+                if w.mode == RunMode::Client && !remote.is_none() {
+                    // Live client's OnClientInvoke answer: the wire request id
+                    // is signed i32 (exact in f64) and scoped to `remote`.
+                    w.outbox.push(RemoteMsg {
+                        inst: remote,
+                        kind: RemoteKind::ClientReply(raw_id as i32, ok),
+                        args: payload,
+                    });
+                } else {
+                    w.outbox.push(RemoteMsg {
+                        inst: Ref::none(),
+                        kind: RemoteKind::Reply(raw_id as u64, ok),
+                        args: payload,
+                    });
+                }
                 Ok(())
             })?,
         )?;
@@ -9212,11 +9231,33 @@ impl Runtime {
         args: &[Xfer],
         map: &dyn Fn(Ref) -> Option<Ref>,
     ) {
+        self.run_client_invoke(remote, id as f64, args, map);
+    }
+
+    /// Live network client's `RemoteOnInvokeClient`: the wire request id is a
+    /// signed `i32`, which is passed to Lua and echoed back without truncation.
+    pub fn serve_live_client_invoke(
+        &self,
+        remote: Ref,
+        request_id: i32,
+        args: &[Xfer],
+        map: &dyn Fn(Ref) -> Option<Ref>,
+    ) {
+        self.run_client_invoke(remote, f64::from(request_id), args, map);
+    }
+
+    fn run_client_invoke(
+        &self,
+        remote: Ref,
+        id: f64,
+        args: &[Xfer],
+        map: &dyn Fn(Ref) -> Option<Ref>,
+    ) {
         let lua = &self.lua;
         let run = || -> mlua::Result<()> {
             let f: Function = lua.globals().get("__rs_serve_client_invoke")?;
             let th = domains::assets_cloud::scene::create_thread(lua,f)?;
-            let mut vals = vec![self.inst(remote), Value::Number(id as f64)];
+            let mut vals = vec![self.inst(remote), Value::Number(id)];
             for a in args {
                 vals.push(import(lua, a, map)?);
             }

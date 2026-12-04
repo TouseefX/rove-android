@@ -3553,6 +3553,18 @@ impl Game {
             }
             doc.mark_tree(scripts);
         }
+        // Roblox creates the local PlayerGui before ReplicatedFirst / client
+        // scripts run; the server's PlayerGui binds into this unmapped one
+        // when it arrives (`Live::create`, matching Play Solo's `arrive`).
+        // Without it, an early `LocalPlayer:WaitForChild("PlayerGui")` yielded
+        // until the server sent its own container.
+        if doc.find_child(player, "PlayerGui").is_none() {
+            let gui = doc.dom.insert(
+                player,
+                InstanceBuilder::new("PlayerGui").with_name("PlayerGui"),
+            );
+            doc.mark_tree(gui);
+        }
         // Workspace.CurrentCamera, Custom — the PlayerModule's cameras drive it.
         if let Some(ws) = doc.workspace() {
             let has = matches!(doc.prop(ws, "CurrentCamera"), Some(Variant::Ref(c)) if doc.exists(c));
@@ -4184,7 +4196,7 @@ impl Game {
                             RemoteKind::Invoke(id) => {
                                 rt.serve_invoke(remote, player, id, &msg.args, &c2s)
                             }
-                            RemoteKind::Reply(..) => {}
+                            RemoteKind::Reply(..) | RemoteKind::ClientReply(..) => {}
                         }
                     }
                     rt.dispatch();
@@ -4223,6 +4235,7 @@ impl Game {
                             }
                         }
                         RemoteKind::Reply(id, ok) => rt.finish_invoke(id, ok, &msg.args, &s2c),
+                        RemoteKind::ClientReply(..) => {}
                         RemoteKind::Invoke(id) => {
                             if let Some(remote) = m.s2c.get(&msg.inst).copied() {
                                 rt.serve_client_invoke(remote, id, &msg.args, &s2c);

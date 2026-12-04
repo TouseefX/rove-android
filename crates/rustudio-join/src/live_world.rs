@@ -43,7 +43,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value as J;
-pub use rove_client_core::rpc::{ServerCall, ServerEvent};
+pub use rove_client_core::rpc::{ClientReply, ServerCall, ServerEvent};
 
 /// A solver-observed transition; IDs are received instance IDs, not names.
 #[derive(Debug, Clone)]
@@ -58,6 +58,8 @@ pub struct ContactTransition {
 pub(crate) enum ClientRemote {
     Event(ServerEvent),
     Call(ServerCall),
+    /// Client's answer to a server's `InvokeClient` (`OnClientInvoke`).
+    Reply(ClientReply),
     /// Explicit menu confirmation; checked against the current local Player's
     /// Character on the session thread immediately before encoding.
     ResetCharacter(String),
@@ -495,6 +497,10 @@ impl LiveWorld {
         let bytes = match &message {
             ClientRemote::Event(event) => serde_json::to_vec(&event.arguments).map_err(|_| "invalid remote arguments")?.len(),
             ClientRemote::Call(call) => serde_json::to_vec(&call.arguments).map_err(|_| "invalid remote arguments")?.len(),
+            ClientRemote::Reply(reply) => {
+                let values = serde_json::to_vec(&reply.values).map_err(|_| "invalid remote arguments")?.len();
+                values + reply.error.as_ref().map_or(0, |e| e.chars().take(4096).count())
+            }
             ClientRemote::ResetCharacter(character) => {
                 if character.len() > 32 { return Err("invalid character reference"); }
                 character.len()
@@ -537,6 +543,10 @@ impl LiveWorld {
         self.queue_remote(ClientRemote::Call(call))
     }
 
+    pub fn queue_client_reply(&self, reply: ClientReply) -> Result<(), &'static str> {
+        self.queue_remote(ClientRemote::Reply(reply))
+    }
+
     /// Queue only on an explicit menu confirmation, not on ordinary deaths or
     /// character streaming. This is an experimental server request, not proof
     /// that the server will reset the character.
@@ -564,6 +574,10 @@ impl LiveWorld {
 
     pub fn pending_server_calls(&self) -> usize {
         self.inner.remote_outgoing.lock().map(|q| q.iter().filter(|(m, _)| matches!(m, ClientRemote::Call(_))).count()).unwrap_or(0)
+    }
+
+    pub fn pending_client_replies(&self) -> usize {
+        self.inner.remote_outgoing.lock().map(|q| q.iter().filter(|(m, _)| matches!(m, ClientRemote::Reply(_))).count()).unwrap_or(0)
     }
 
     pub(crate) fn take_client_remotes(&self) -> Vec<ClientRemote> {

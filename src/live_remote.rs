@@ -7,7 +7,7 @@ use std::collections::{HashSet, VecDeque};
 use glam::{Vec2, Vec3};
 use rbx_dom_weak::types::Ref;
 use rustudio_core::math::Xform;
-use rustudio_engine::ltypes::{LRay, LUDim, LUDim2};
+use rustudio_engine::ltypes::{LEnumItem, LRay, LUDim, LUDim2};
 use rustudio_engine::runtime::Xfer;
 use serde_json::Value;
 
@@ -33,8 +33,13 @@ fn outbound_value(value: &Xfer, live: &rustudio_live::live::Live, depth: usize, 
             Err(_) => j!({"$bytes_hex": bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()}),
         },
         Xfer::Buffer(bytes) if bytes.len() <= MAX_BYTES => j!({"$buffer_hex": bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()}),
-        Xfer::Inst(r) if r.is_none() => j!({"$ref":null}),
-        Xfer::Inst(r) => j!({"$ref":live.id_of(*r).ok_or("remote reference is not received")?}),
+        // Roblox marshals instances the server does not know (client-only
+        // parts, camera, PlayerGui-local objects) as nil, not a dropped call.
+        Xfer::Inst(r) => j!({"$ref": if r.is_none() { None } else { live.id_of(*r) }}),
+        Xfer::EnumItem(e) => j!({"$enum":{"type":e.enum_type,"name":e.name,"value":e.value}}),
+        Xfer::Ray(r) if r.origin.is_finite() && r.direction.is_finite() => j!({"$ray":[
+            {"$vector3":[r.origin.x,r.origin.y,r.origin.z]},
+            {"$vector3":[r.direction.x,r.direction.y,r.direction.z]}]}),
         Xfer::V2(v) if v.is_finite() => j!({"$vector2":[v.x,v.y]}),
         Xfer::V3(v) if v.is_finite() => j!({"$vector3":[v.x,v.y,v.z]}),
         // Xform stores columns; the wire encoder expects a row-major matrix.
@@ -111,10 +116,31 @@ pub(crate) fn flush_outgoing_events(game: &mut crate::game::Game, live: &rustudi
                     }
                     handover.queue_server_call(rustudio_join::live_world::ServerCall { node, request_id: *id, arguments })
                 }
-                RemoteKind::Reply(..) => Err("live OnClientInvoke is not supported"),
+                RemoteKind::ClientReply(request_id, ok) => {
+                    if game.doc.class_of(message.inst).as_deref() != Some("RemoteFunction") {
+                        return Err("remote receiver has wrong class");
+                    }
+                    let (values, error) = if *ok {
+                        (arguments, None)
+                    } else {
+                        let text = match arguments.first() {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(v @ Value::Object(_)) => hex(v).ok()
+                                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                                .unwrap_or_else(|| "OnClientInvoke failed".into()),
+                            _ => "OnClientInvoke failed".into(),
+                        };
+                        (Vec::new(), Some(text))
+                    };
+                    handover.queue_client_reply(rustudio_join::live_world::ClientReply {
+                        node, request_id: *request_id, ok: *ok, values, error,
+                    })
+                }
+                RemoteKind::Reply(..) => Err("unexpected local invoke reply in live client"),
             }
         };
         if let Err(reason) = send() {
+            if rejected < 3 { log::warn!("Live: client remote message refused before send: {reason}"); }
             if let RemoteKind::Invoke(id) = message.kind { failed_invokes.push((id, reason)); }
             else { rejected += 1; }
         }
@@ -204,6 +230,7 @@ pub(crate) fn apply_ordered(
         let kind = action.get("kind").and_then(Value::as_str);
         let name = action.get("name").and_then(Value::as_str);
         let event = kind == Some("event") && name == Some("OnClientEvent");
+        let client_invoke = kind == Some("event") && name == Some("RemoteOnInvokeClient");
         let animation = kind == Some("event") && matches!(name, Some("OnCombinedUpdate" | "OnCombinedUpdate2"));
         let sound_event = kind == Some("event") && name == Some("PlayingUpdatedFromServer");
         let invoke_result = kind == Some("live_invoke_result");
@@ -215,7 +242,7 @@ pub(crate) fn apply_ordered(
         // if a later write in this batch changes Playing or the asset again.
         let sound_state = game.play.is_some() && kind == Some("set")
             && action.get("fields").is_some_and(|fields| fields.get("Playing").is_some() || fields.get("SoundId").is_some());
-        if !event && !animation && !sound_event && !invoke_result && !attribute && !sound_state { continue; }
+        if !event && !client_invoke && !animation && !sound_event && !invoke_result && !attribute && !sound_state { continue; }
         if attribute || sound_state {
             if start < index {
                 let stats = live.apply(&mut game.doc, &actions[start..index], converter);
@@ -242,6 +269,11 @@ pub(crate) fn apply_ordered(
                 // it borrowed until send knows whether a startup queue size
                 // is needed; immediate delivery never serializes it again.
                 Ok(event) => pending.send(game, event, &action["arguments"]),
+                Err(reason) => pending.refuse(reason),
+            }
+        } else if client_invoke {
+            match ClientInvoke::read(action, live, &game.doc) {
+                Ok(invoke) => pending.send_client_invoke(game, invoke, &action["arguments"]),
                 Err(reason) => pending.refuse(reason),
             }
         } else if animation {
@@ -319,6 +351,44 @@ impl Event {
     }
 }
 
+/// Server `RemoteFunction:InvokeClient` (`RemoteOnInvokeClient`). Its wire
+/// arguments are `[request_id, [arg0, ...]]`, unlike `OnClientEvent`'s
+/// one-argument ValueArray tuple.
+struct ClientInvoke {
+    remote: Ref,
+    request_id: i32,
+    args: Vec<Xfer>,
+    size: usize,
+}
+
+impl ClientInvoke {
+    fn read(action: &Value, live: &rustudio_live::live::Live, doc: &rustudio_core::doc::Document) -> Result<Self> {
+        let id = action.get("id").and_then(Value::as_str).ok_or("missing remote id")?;
+        let remote = live.referent(id).filter(|r| doc.exists(*r)).ok_or("remote not present")?;
+        if doc.class_of(remote).as_deref() != Some("RemoteFunction") {
+            return Err("remote target is not a RemoteFunction");
+        }
+        let outer = action.get("arguments").and_then(Value::as_array)
+            .filter(|a| a.len() == 2).ok_or("invalid remote callback request")?;
+        let request_id = outer[0].as_i64().and_then(|v| i32::try_from(v).ok())
+            .ok_or("invalid remote callback request id")?;
+        let tuple = outer[1].as_array().ok_or("invalid remote callback arguments")?;
+        if tuple.len() > MAX_ARGS { return Err("too many remote arguments"); }
+        check_budget(&outer[1])?;
+        let args = tuple.iter().map(|v| {
+            convert(v, &|id| live.referent(id).filter(|r| doc.exists(*r)), 0)
+        }).collect::<Result<Vec<_>>>()?;
+        Ok(Self { remote, request_id, args, size: 0 })
+    }
+
+    fn deliver(&self, rt: &rustudio_engine::runtime::Runtime) {
+        if !rt.has(self.remote) { return; }
+        rt.serve_live_client_invoke(self.remote, self.request_id, &self.args,
+            &|r| rt.has(r).then_some(r));
+        rt.dispatch();
+    }
+}
+
 /// One received Animator event, validated before it enters the VM.
 struct AnimationEvent {
     animator: Ref,
@@ -378,11 +448,16 @@ impl SoundPlayingEvent {
     }
 }
 
-enum BufferedEvent { Remote(Event), Animation(AnimationEvent), Sound(SoundPlayingEvent) }
+enum BufferedEvent { Remote(Event), ClientInvoke(ClientInvoke), Animation(AnimationEvent), Sound(SoundPlayingEvent) }
 impl BufferedEvent {
-    fn size(&self) -> usize { match self { Self::Remote(e) => e.size, Self::Animation(e) => e.size(), Self::Sound(_) => 32 } }
+    fn size(&self) -> usize { match self { Self::Remote(e) => e.size, Self::ClientInvoke(e) => e.size, Self::Animation(e) => e.size(), Self::Sound(_) => 32 } }
     fn deliver(&self, rt: &rustudio_engine::runtime::Runtime) {
-        match self { Self::Remote(e) => e.deliver(rt), Self::Animation(e) => e.deliver(rt), Self::Sound(e) => e.deliver(rt) }
+        match self {
+            Self::Remote(e) => e.deliver(rt),
+            Self::ClientInvoke(e) => e.deliver(rt),
+            Self::Animation(e) => e.deliver(rt),
+            Self::Sound(e) => e.deliver(rt),
+        }
     }
 }
 
@@ -468,6 +543,19 @@ impl Pending {
             self.push(event);
         }
     }
+
+    pub(crate) fn send_client_invoke(&mut self, game: &mut crate::game::Game, mut invoke: ClientInvoke, tuple: &Value) {
+        if game.with_live_client(|rt| {
+            while let Some(queued) = self.queue.pop_front() {
+                self.bytes -= queued.size();
+                queued.deliver(rt);
+            }
+            invoke.deliver(rt);
+        }).is_none() {
+            invoke.size = tuple.to_string().len();
+            self.push_buffered(BufferedEvent::ClientInvoke(invoke));
+        }
+    }
 }
 
 /// Read the wire descriptor's one ValueArray argument. Its elements are the
@@ -549,6 +637,19 @@ fn convert(value: &Value, resolve: &dyn Fn(&str) -> Option<Ref>, depth: usize) -
             Value::String(id) => Ok(resolve(id).map_or(Xfer::Nil, Xfer::Inst)),
             _ => Err("invalid remote reference"),
         },
+        "$enum" => {
+            let e = data.as_object().ok_or("invalid remote EnumItem")?;
+            let enum_type = e.get("type").and_then(Value::as_str).ok_or("remote EnumItem missing type")?;
+            let value = e.get("value").and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()).ok_or("invalid remote EnumItem value")?;
+            let item = LEnumItem::from_value(enum_type, value).unwrap_or_else(|| {
+                // Forward-compatible with enum values newer than our API dump.
+                let name = e.get("name").and_then(Value::as_str)
+                    .map_or_else(|| value.to_string(), str::to_owned);
+                LEnumItem { enum_type: enum_type.to_owned(), name, value }
+            });
+            Ok(Xfer::EnumItem(item))
+        }
         "$bytes_hex" => Ok(Xfer::Str(hex(data)?)),
         "$buffer_hex" => Ok(Xfer::Buffer(hex(data)?)),
         "$remote_array" => {
@@ -973,7 +1074,9 @@ mod tests {
         let r = live.referent("1:9").unwrap();
         let mut budget = MAX_ITEMS;
         assert_eq!(outbound_value(&Xfer::Inst(r), &live, 0, &mut budget).unwrap(), json!({"$ref":"1:9"}));
-        assert!(outbound_value(&Xfer::Inst(Ref::new()), &live, 0, &mut budget).is_err());
+        // Roblox marshals an instance the peer does not have as nil.
+        assert_eq!(outbound_value(&Xfer::Inst(Ref::new()), &live, 0, &mut budget).unwrap(), json!({"$ref":null}));
+        assert_eq!(outbound_value(&Xfer::Inst(Ref::none()), &live, 0, &mut budget).unwrap(), json!({"$ref":null}));
         let table = Xfer::Table(vec![(Xfer::Num(2.0), Xfer::Bool(false)), (Xfer::Num(1.0), Xfer::Bool(true))]);
         assert_eq!(outbound_value(&table, &live, 0, &mut budget).unwrap(), json!({"$remote_array":[true,false]}));
         assert!(outbound_value(&Xfer::Num(f64::NAN), &live, 0, &mut budget).is_err());
@@ -1279,5 +1382,103 @@ mod tests {
         let values = arguments(&json!([[{"$ref":"gone"},{"$vector3":[1,2,3]}]]), &|_| None).unwrap();
         assert!(matches!(values[0], Xfer::Nil));
         assert!(matches!(values[1], Xfer::V3(v) if v == Vec3::new(1.0, 2.0, 3.0)));
+    }
+
+    #[test]
+    fn enum_items_and_rays_round_trip_in_both_directions() {
+        let live = rustudio_live::live::Live::new();
+        let mut budget = MAX_ITEMS;
+        let item = LEnumItem::from_value("PartType", 1).expect("PartType.Cylinder in API dump");
+        let wire = outbound_value(&Xfer::EnumItem(item.clone()), &live, 0, &mut budget).unwrap();
+        assert_eq!(wire, json!({"$enum":{"type":"PartType","name":"Cylinder","value":1}}));
+        match convert(&wire, &|_| None, 0).unwrap() {
+            Xfer::EnumItem(back) => assert_eq!(back, item),
+            other => panic!("expected EnumItem, got {other:?}"),
+        }
+        // Inbound from replication's kind-7 variant wrapper.
+        let wrapped = json!({"$remote_variant":{"type":7,"value":{"$enum":{"type":"PartType","value":2,"enum_id":4}}}});
+        match convert(&wrapped, &|_| None, 0).unwrap() {
+            Xfer::EnumItem(back) => {
+                assert_eq!(back.enum_type, "PartType");
+                assert_eq!(back.value, 2);
+                assert_eq!(back.name, "Ball");
+            }
+            other => panic!("expected EnumItem, got {other:?}"),
+        }
+        let ray = LRay { origin: Vec3::new(1.0, 2.0, 3.0), direction: Vec3::new(0.0, -5.0, 0.5) };
+        let wire = outbound_value(&Xfer::Ray(ray), &live, 0, &mut budget).unwrap();
+        match convert(&wire, &|_| None, 0).unwrap() {
+            Xfer::Ray(back) => assert_eq!(back, ray),
+            other => panic!("expected Ray, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn live_on_client_invoke_replies_with_wire_request_id_and_typed_values() {
+        use rustudio_engine::runtime::RunMode;
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        live.apply(&mut game.doc, &[
+            json!({"kind":"create", "id":"1:1", "node":{"id":"1:1", "class_name":"ReplicatedStorage", "parent":null, "properties":{}}}),
+            json!({"kind":"create", "id":"1:2", "node":{"id":"1:2", "class_name":"RemoteFunction", "name":"Ask", "parent":"1:1", "properties":{}}}),
+        ], &mut converter);
+        let remote = live.referent("1:2").unwrap();
+        game.with_live_client(|rt| {
+            rt.lua.load(r#"
+                local rf = game:GetService("ReplicatedStorage"):WaitForChild("Ask")
+                assert(game:GetService("RunService"):IsStudio() == false, "live client is not Studio")
+                rf.OnClientInvoke = function(item, localOnly)
+                    assert(typeof(item) == "EnumItem" and item == Enum.PartType.Ball)
+                    assert(localOnly == nil, "client-only argument must arrive as nil")
+                    return Enum.Material.Neon, Ray.new(Vector3.new(1, 2, 3), Vector3.new(0, -1, 0))
+                end
+            "#).exec().unwrap();
+            rt.dispatch();
+        }).unwrap();
+
+        let mut pending = Pending::default();
+        let mut changes = Vec::new();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"sequence":1,"kind":"event","id":"1:2","name":"RemoteOnInvokeClient","arguments":[
+                -37,
+                [{"$remote_variant":{"type":7,"value":{"$enum":{"type":"PartType","value":2}}}},
+                 {"$remote_variant":{"type":28,"value":{"$ref":null}}}]
+            ]}),
+        ]);
+        crate::live_bridge::replay(&mut game, &changes);
+        game.play_tick_hidden(1.0 / 60.0, &mut (), false);
+
+        let handover = rustudio_join::live_world::LiveWorld::new();
+        flush_outgoing_events(&mut game, &live, &handover);
+        assert_eq!(handover.pending_client_replies(), 1, "OnClientInvoke queued one reply");
+        flush_outgoing_events(&mut game, &live, &handover);
+        assert_eq!(handover.pending_client_replies(), 1, "reply was not emitted twice");
+        // Also verify the exact values `queue_client_reply` received.
+        let neon = LEnumItem::from_value("Material", 288).unwrap();
+        let mut budget = MAX_ITEMS;
+        assert_eq!(
+            outbound_value(&Xfer::EnumItem(neon), &live, 0, &mut budget).unwrap(),
+            json!({"$enum":{"type":"Material","name":"Neon","value":288}}),
+        );
+        let _ = remote;
+    }
+
+    #[test]
+    fn live_client_has_player_gui_before_scripts_and_is_not_studio() {
+        use rustudio_engine::runtime::RunMode;
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        game.with_live_client(|rt| {
+            rt.lua.load(r#"
+                local lp = game:GetService("Players").LocalPlayer
+                assert(lp ~= nil, "LocalPlayer bound")
+                local gui = lp:FindFirstChildOfClass("PlayerGui")
+                assert(gui ~= nil, "local PlayerGui exists before server container arrives")
+                assert(game:GetService("RunService"):IsStudio() == false)
+                assert(game:GetService("RunService"):IsClient() == true)
+            "#).exec().unwrap();
+        }).unwrap();
     }
 }

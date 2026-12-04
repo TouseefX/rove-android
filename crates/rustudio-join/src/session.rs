@@ -1816,16 +1816,22 @@ impl Session {
             let is_event = action.get("kind").and_then(serde_json::Value::as_str) == Some("event");
             let name = action.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
             let is_result = is_event && matches!(name, "RemoteOnInvokeSuccess" | "RemoteOnInvokeError");
+            // Server → client InvokeClient requests must also register their
+            // (receiver, request_id) in RpcBridge so the client's reply can be
+            // correlated instead of being dropped as "no outstanding request".
+            let is_callback = is_event && name == "RemoteOnInvokeClient";
             let received = if is_event { events.next() } else { None };
             let seq = action.get("sequence").and_then(serde_json::Value::as_u64);
             let matches_received = received.is_some_and(|event| {
                 event.get("name") == action.get("name") && event.get("key") == action.get("id")
             });
             ordered.push(action);
-            if !is_result { continue; }
+            if !is_result && !is_callback { continue; }
             let Some((event, seq)) = received.zip(seq).filter(|_| matches_received) else {
-                if let Ok(failed) = rpc.fail_all_prepared_calls(scope, "Live RPC event ordering was lost") {
-                    ordered.extend(failed.into_iter().map(rpc_result_action));
+                if is_result {
+                    if let Ok(failed) = rpc.fail_all_prepared_calls(scope, "Live RPC event ordering was lost") {
+                        ordered.extend(failed.into_iter().map(rpc_result_action));
+                    }
                 }
                 continue;
             };
@@ -1834,9 +1840,12 @@ impl Session {
             let observation = rpc_record(seq, vec![event]);
             match rpc.observe_record(scope, schema, &view, &observation, &active) {
                 Ok(results) => ordered.extend(results.into_iter().map(rpc_result_action)),
-                Err(_) => {
-                    if let Ok(failed) = rpc.fail_all_prepared_calls(scope, "Live RPC reply could not be processed") {
-                        ordered.extend(failed.into_iter().map(rpc_result_action));
+                Err(error) => {
+                    log_rpc_error(if is_callback { "client callback observation" } else { "RPC reply observation" }, &error);
+                    if is_result {
+                        if let Ok(failed) = rpc.fail_all_prepared_calls(scope, "Live RPC reply could not be processed") {
+                            ordered.extend(failed.into_iter().map(rpc_result_action));
+                        }
                     }
                 }
             }
@@ -1846,7 +1855,8 @@ impl Session {
         let observation = rpc_record(record.world_sequence, Vec::new());
         match rpc.observe_record(scope, schema, &view, &observation, &active) {
             Ok(results) => ordered.extend(results.into_iter().map(rpc_result_action)),
-            Err(_) => {
+            Err(error) => {
+                log_rpc_error("RPC record observation", &error);
                 if let Ok(failed) = rpc.fail_all_prepared_calls(scope, "Live RPC session is no longer valid") {
                     ordered.extend(failed.into_iter().map(rpc_result_action));
                 }
@@ -3076,6 +3086,34 @@ impl UnreliableWriter {
     }
 }
 
+/// Bounded, content-free RPC diagnostics. `RpcError::Invalid` carries only
+/// static codec/validation descriptions (never instance names or argument
+/// values); transport strings are kept out of logs. Power-of-two throttling
+/// keeps a misbehaving script from flooding logcat.
+fn log_rpc_error(context: &str, error: &rove_client_core::rpc::RpcError) {
+    use rove_client_core::rpc::RpcError;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static INVALID: AtomicUsize = AtomicUsize::new(0);
+    static OTHER: AtomicUsize = AtomicUsize::new(0);
+    let slot = if matches!(error, RpcError::Invalid(_)) { &INVALID } else { &OTHER };
+    let n = slot.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    if n > 8 && !n.is_power_of_two() { return; }
+    match error {
+        RpcError::Invalid(reason) => log::warn!("session: {context} refused: {reason}"),
+        other => {
+            let kind = match other {
+                RpcError::WrongSession => "wrong session",
+                RpcError::QueueFull => "queue full",
+                RpcError::PendingLimit => "pending limit",
+                RpcError::JournalOverrun => "journal overrun",
+                RpcError::Transport(_) => "transport failure",
+                RpcError::Invalid(_) => unreachable!(),
+            };
+            log::warn!("session: {context} refused ({kind})");
+        }
+    }
+}
+
 /// Send events queued by the live VM. Schema and the session's canonical
 /// received world are the authority, not the editor's possibly stale copy.
 #[cfg(feature = "transport")]
@@ -3093,10 +3131,17 @@ async fn flush_remote_events(
     for message in messages {
         match message {
             crate::live_world::ClientRemote::Event(event) => {
-                let encoded = session.core.schema().zip(session.core.world_view()).and_then(|(schema, view)| {
-                    rove_client_core::rpc::encode_server_event(schema, &view, &event).ok()
-                });
-                let Some((channel, payload)) = encoded else { refused += 1; continue };
+                let encoded = session.core.schema().zip(session.core.world_view())
+                    .ok_or(rove_client_core::rpc::RpcError::Invalid("session world unavailable".into()))
+                    .and_then(|(schema, view)| rove_client_core::rpc::encode_server_event(schema, &view, &event));
+                let (channel, payload) = match encoded {
+                    Ok(encoded) => encoded,
+                    Err(error) => {
+                        log_rpc_error("RemoteEvent send", &error);
+                        refused += 1;
+                        continue;
+                    }
+                };
                 let ok = match channel {
                     1 => send_bounded(session, sender, 4, 1, &payload).await.is_ok(),
                     3 => unreliable.send(session, sender, connection, 4, 3, 6, &payload).await.is_ok(),
@@ -3194,6 +3239,30 @@ async fn flush_remote_events(
                     Err(reason) => log::warn!("session: menu character request refused: {reason}"),
                 }
             }
+            crate::live_world::ClientRemote::Reply(reply) => {
+                let encoded = session.ensure_rpc().and_then(|()| {
+                    let scope = session.core.scope().ok_or("session scope unavailable")?;
+                    let schema = session.core.schema().ok_or("session schema unavailable")?;
+                    let view = session.core.world_view().ok_or("session world unavailable")?;
+                    session.rpc.as_mut().ok_or("RPC unavailable")?
+                        .encode_client_reply_once(scope, schema, &view, &reply)
+                        .map_err(|error| {
+                            log_rpc_error("OnClientInvoke reply", &error);
+                            "RPC reply rejected"
+                        })
+                });
+                match encoded {
+                    Ok(payload) => {
+                        if send_bounded(session, sender, 4, 1, &payload).await.is_ok() {
+                            sent += 1;
+                        } else {
+                            log::warn!("session: OnClientInvoke reply write failed");
+                            refused += 1;
+                        }
+                    }
+                    Err(_) => { refused += 1; }
+                }
+            }
             crate::live_world::ClientRemote::Call(call) => {
                 // A cancelled script must never cause a network call later.
                 if !handover.active_invokes().contains(&call.request_id) { continue; }
@@ -3204,7 +3273,10 @@ async fn flush_remote_events(
                     let sequence = session.core.world_sequence().ok_or("session sequence unavailable")?;
                     session.rpc.as_mut().ok_or("RPC unavailable")?
                         .prepare_server_call(scope, schema, &view, sequence, &call)
-                        .map_err(|_| "RPC call rejected")
+                        .map_err(|error| {
+                            log_rpc_error("InvokeServer prepare", &error);
+                            "RPC call rejected"
+                        })
                 });
                 match prepared {
                     Err(reason) => {

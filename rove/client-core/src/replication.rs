@@ -2643,11 +2643,24 @@ impl PacketParser<'_> {
             return Err(WireError::new("Value nesting exceeds limit"));
         }
         let kind = r.u8()?;
-        if kind == 7 {
-            let _enum_id = r.u16()?;
-        }
+        let enum_id = if kind == 7 { Some(r.u16()?) } else { None };
         let value = self.value(r, kind, false, depth, preserve_variants)?;
         if preserve_variants {
+            let value = match enum_id {
+                Some(id) => {
+                    // An EnumItem needs both its enum type and its item value;
+                    // previously `enum_id` was discarded and kind 7 reached the
+                    // VM as a bare number / unsupported marker.
+                    let mut e = serde_json::Map::new();
+                    if let Some(desc) = self.schema.enums.iter().find(|e| e.id == usize::from(id)) {
+                        e.insert("type".into(), json!(desc.name));
+                    }
+                    e.insert("value".into(), value);
+                    e.insert("enum_id".into(), json!(id));
+                    json!({"$enum": Value::Object(e)})
+                }
+                None => value,
+            };
             Ok(json!({"$remote_variant":{"type":kind,"value":value}}))
         } else {
             Ok(value)

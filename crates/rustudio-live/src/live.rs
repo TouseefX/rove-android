@@ -542,12 +542,26 @@ impl Live {
         // actions that follow name that id, and they must land on the service
         // the rest of the client reads.
         let existing = if parent_ref == root_ref && rustudio_core::doc::is_service(class) {
-            doc.find_child(root_ref, class)
+            doc.find_child(root_ref, class).filter(|r| !self.refs.contains_key(r))
         } else if class == "Terrain" && doc.workspace() == Some(parent_ref) {
             // Document::ensure_services also constructs Workspace.Terrain.
             // Reuse it only when the received parent is already resolved and
             // the local singleton has not been bound to a different wire id.
             doc.find_child(parent_ref, "Terrain").filter(|r| !self.refs.contains_key(r))
+        } else if matches!(class, "PlayerGui" | "Backpack" | "StarterGear" | "PlayerScripts")
+            && doc.class_of(parent_ref).as_deref() == Some("Player")
+        {
+            // As in Play Solo's `replicate::arrive`, the local client makes
+            // its own PlayerGui (and may have local PlayerScripts / Backpack
+            // children) before the server's container arrives. Bind the
+            // unmapped one under *this* Player rather than inserting a sibling
+            // duplicate that `FindFirstChild("PlayerGui")` would miss.
+            doc.dom.get_by_ref(parent_ref).and_then(|p| {
+                p.children().iter().copied().find(|&k| {
+                    !self.refs.contains_key(&k)
+                        && doc.class_of(k).as_deref() == Some(class)
+                })
+            })
         } else {
             None
         };
@@ -606,15 +620,20 @@ impl Live {
                     }
                 }
             }
-            let bound_marks: Vec<_> = if bound {
-                values.iter().map(|(property, _)| ustr(property)).collect()
-            } else {
-                Vec::new()
-            };
             if let Some(instance) = doc.dom.get_by_ref_mut(r) {
                 for (property, value) in values {
-                    instance.properties.insert(ustr(&property), value);
+                    let key = ustr(&property);
+                    // A bound singleton/container already existed: report the
+                    // initial server write just as `set` does so `Changed` /
+                    // `GetPropertyChangedSignal` handlers see e.g. Gravity or
+                    // ResetOnSpawn on arrival rather than never firing.
+                    let changed = bound && instance.properties.get(&key) != Some(&value);
+                    instance.properties.insert(key, value);
                     stats.properties += 1;
+                    if changed {
+                        stats.changes.push(LiveChange::Property { instance: r, name: key });
+                        doc.mark_prop(r, key);
+                    }
                     // **A create's properties are written properties too.**
                     // Only `set` recorded them, so the report's per-property
                     // count was a count of *updates*: a joined world whose
@@ -624,9 +643,6 @@ impl Live {
                     // the M3 report is read for.
                     self.count_written(class, &property);
                 }
-            }
-            for key in bound_marks {
-                doc.mark_prop(r, key);
             }
         }
         self.attribute_snapshot(doc, r, node, conv, stats);
@@ -1298,6 +1314,71 @@ mod tests {
 
     fn action(v: J) -> J {
         v
+    }
+
+    #[test]
+    fn local_player_containers_bind_without_duplicates_and_keep_local_children() {
+        use serde_json::json;
+        let (mut doc, mut live) = empty_world();
+        let mut conv = ValueConverter::default();
+        live.apply(&mut doc, &[
+            action(json!({"kind":"create","id":"1:1","node":{"id":"1:1","class_name":"Players","parent":null,"properties":{}}})),
+            action(json!({"kind":"create","id":"1:2","node":{"id":"1:2","class_name":"Player","parent":"1:1","properties":{"Name":"Me"}}})),
+            action(json!({"kind":"create","id":"1:5","node":{"id":"1:5","class_name":"Player","parent":"1:1","properties":{"Name":"Other"}}})),
+        ], &mut conv);
+        let me = live.referent("1:2").unwrap();
+        let other = live.referent("1:5").unwrap();
+        // The local join setup / a loading LocalScript made PlayerGui and a
+        // local ScreenGui before the server's PlayerGui arrived.
+        let own_gui = doc.dom.insert(me, rbx_dom_weak::InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let local_screen = doc.dom.insert(own_gui, rbx_dom_weak::InstanceBuilder::new("ScreenGui").with_name("Loading"));
+        let own_pack = doc.dom.insert(me, rbx_dom_weak::InstanceBuilder::new("Backpack").with_name("Backpack"));
+
+        let stats = live.apply(&mut doc, &[
+            action(json!({"kind":"create","id":"1:3","node":{"id":"1:3","class_name":"PlayerGui","parent":"1:2","properties":{"ResetOnSpawn":false}}})),
+            action(json!({"kind":"create","id":"1:4","node":{"id":"1:4","class_name":"ScreenGui","parent":"1:3","properties":{"Name":"Hud"}}})),
+            action(json!({"kind":"create","id":"1:7","node":{"id":"1:7","class_name":"Backpack","parent":"1:2","properties":{}}})),
+            action(json!({"kind":"create","id":"1:8","node":{"id":"1:8","class_name":"Tool","parent":"1:7","properties":{"Name":"Sword"}}})),
+            action(json!({"kind":"create","id":"1:6","node":{"id":"1:6","class_name":"PlayerGui","parent":"1:5","properties":{}}})),
+        ], &mut conv);
+
+        assert_eq!(live.referent("1:3"), Some(own_gui), "server PlayerGui binds the client's unmapped one");
+        assert_eq!(live.referent("1:7"), Some(own_pack));
+        let guis: Vec<_> = doc.dom.get_by_ref(me).unwrap().children().iter().copied()
+            .filter(|&c| doc.class_of(c).as_deref() == Some("PlayerGui")).collect();
+        assert_eq!(guis, vec![own_gui], "no sibling duplicate PlayerGui under the local Player");
+        assert!(doc.dom.get_by_ref(me).unwrap().children().contains(&local_screen), "local GUI children survive the bind");
+        let hud = live.referent("1:4").unwrap();
+        assert_eq!(doc.dom.get_by_ref(hud).unwrap().parent(), own_gui);
+        let sword = live.referent("1:8").unwrap();
+        assert_eq!(doc.dom.get_by_ref(sword).unwrap().parent(), own_pack);
+        assert_eq!(doc.prop(own_gui, "ResetOnSpawn"), Some(Variant::Bool(false)));
+        assert!(stats.changes.contains(&LiveChange::Property { instance: own_gui, name: ustr("ResetOnSpawn") }));
+        let other_gui = live.referent("1:6").unwrap();
+        assert_ne!(other_gui, own_gui, "another Player's PlayerGui is never merged into ours");
+        assert_eq!(doc.dom.get_by_ref(other_gui).unwrap().parent(), other);
+    }
+
+    #[test]
+    fn bound_service_create_emits_property_changes_for_changed_initial_values() {
+        use serde_json::json;
+        let (mut doc, mut live) = empty_world();
+        let mut conv = ValueConverter::default();
+        let ws = doc.workspace().unwrap();
+        let before = doc.prop(ws, "StreamingEnabled");
+        let stats = live.apply(&mut doc, &[action(json!({"kind":"create","id":"2:1","node":{
+            "id":"2:1","class_name":"Workspace","parent":null,"properties":{"StreamingEnabled":true}}}))], &mut conv);
+        assert_eq!(live.referent("2:1"), Some(ws));
+        assert_eq!(doc.prop(ws, "StreamingEnabled"), Some(Variant::Bool(true)));
+        let notified = before != Some(Variant::Bool(true));
+        assert_eq!(
+            stats.changes.contains(&LiveChange::Property { instance: ws, name: ustr("StreamingEnabled") }),
+            notified,
+        );
+        // Re-stating an identical value on a bound singleton is not a change.
+        let stats = live.apply(&mut doc, &[action(json!({"kind":"create","id":"2:2","node":{
+            "id":"2:2","class_name":"Terrain","parent":"2:1","properties":{}}}))], &mut conv);
+        assert!(stats.changes.is_empty(), "{:?}", stats.changes);
     }
 
     #[test]

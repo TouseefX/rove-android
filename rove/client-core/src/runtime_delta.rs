@@ -795,6 +795,15 @@ pub fn normalize_remote_variant(value: &Value, depth: usize) -> Result<Value, St
                 .ok_or("remote Rect value is invalid")?;
             Ok(json!({"$rect":[{"$vector2":parts[0]},{"$vector2":parts[1]}]}))
         }
+        7 => {
+            if raw.get("$enum").is_some() {
+                Ok(raw.clone())
+            } else if raw.as_u64().is_some_and(|v| v <= u64::from(u32::MAX)) {
+                Ok(json!({"$enum":{"value":raw}}))
+            } else {
+                Err("remote EnumItem value is invalid".into())
+            }
+        }
         0 | 2 | 3 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 18 | 19 | 20 | 21 | 22 | 28 | 37 | 48 | 56
         | 69 => Ok(raw.clone()),
         // Truly unknown payloads keep the kind only, matching the documented
@@ -1826,7 +1835,15 @@ mod tests {
         );
         assert_eq!(
             normalize_remote_variant(&typed(7, json!(2)), 0).unwrap(),
-            json!({"$unsupported_remote_type":7})
+            json!({"$enum":{"value":2}})
+        );
+        assert_eq!(
+            normalize_remote_variant(
+                &typed(7, json!({"$enum":{"type":"PartType","value":1,"enum_id":4}})),
+                0,
+            )
+            .unwrap(),
+            json!({"$enum":{"type":"PartType","value":1,"enum_id":4}})
         );
         assert!(normalize_remote_variant(&typed(30, json!({})), 0).is_err());
 
