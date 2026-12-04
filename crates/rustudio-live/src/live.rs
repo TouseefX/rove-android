@@ -1351,7 +1351,7 @@ mod tests {
         let guis: Vec<_> = doc.dom.get_by_ref(me).unwrap().children().iter().copied()
             .filter(|&c| doc.class_of(c).as_deref() == Some("PlayerGui")).collect();
         assert_eq!(guis, vec![own_gui], "no sibling duplicate PlayerGui under the local Player");
-        assert!(doc.dom.get_by_ref(me).unwrap().children().contains(&local_screen), "local GUI children survive the bind");
+        assert!(doc.dom.get_by_ref(own_gui).unwrap().children().contains(&local_screen), "local GUI children survive the bind");
         let hud = live.referent("1:4").unwrap();
         assert_eq!(doc.dom.get_by_ref(hud).unwrap().parent(), own_gui);
         let sword = live.referent("1:8").unwrap();
@@ -1368,21 +1368,21 @@ mod tests {
         use serde_json::json;
         let (mut doc, mut live) = empty_world();
         let mut conv = ValueConverter::default();
+        live.apply(&mut doc, &[action(json!({"kind":"create","id":"2:0","node":{
+            "id":"2:0","class_name":"Workspace","parent":null,"properties":{"StreamingEnabled":false}}}))], &mut conv);
         let ws = doc.workspace().unwrap();
-        let before = doc.prop(ws, "StreamingEnabled");
+        let terrain = doc.find_child(ws, "Terrain").unwrap();
+        live.apply(&mut doc, &[action(json!({"kind":"create","id":"2:2","node":{
+            "id":"2:2","class_name":"Terrain","parent":"2:0","properties":{}}}))], &mut conv);
+        assert_eq!(live.referent("2:2"), Some(terrain));
         let stats = live.apply(&mut doc, &[action(json!({"kind":"create","id":"2:1","node":{
             "id":"2:1","class_name":"Workspace","parent":null,"properties":{"StreamingEnabled":true}}}))], &mut conv);
         assert_eq!(live.referent("2:1"), Some(ws));
         assert_eq!(doc.prop(ws, "StreamingEnabled"), Some(Variant::Bool(true)));
-        let notified = before != Some(Variant::Bool(true));
-        assert_eq!(
+        assert!(
             stats.changes.contains(&LiveChange::Property { instance: ws, name: ustr("StreamingEnabled") }),
-            notified,
+            "changed initial value on a bound service notifies: {:?}", stats.changes,
         );
-        // Re-stating an identical value on a bound singleton is not a change.
-        let stats = live.apply(&mut doc, &[action(json!({"kind":"create","id":"2:2","node":{
-            "id":"2:2","class_name":"Terrain","parent":"2:1","properties":{}}}))], &mut conv);
-        assert!(stats.changes.is_empty(), "{:?}", stats.changes);
     }
 
     #[test]

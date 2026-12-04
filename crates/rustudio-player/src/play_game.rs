@@ -1687,7 +1687,7 @@ impl Game {
     /// whose limb poses come from the server rather than the local solve).
     pub(super) fn place_live_held_tools_now(&mut self) {
         if !self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client) { return; }
-        let Some(model) = self.character_model() else { return };
+        let Some(model) = self.character_model() else { return };;
         let Some(hand) = self.doc.find_named(model, "RightHand").or_else(|| self.doc.find_named(model, "Right Arm")) else { return };
         let Some(hx) = rustudio_render::scene::xform_of(&self.doc, hand) else { return; }
         let body = [(hand, hx)];

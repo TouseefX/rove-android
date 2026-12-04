@@ -81,7 +81,7 @@ jobs:
           text = open(path, errors="replace").read()
           text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
           lines = text.splitlines()
-          start = re.compile(r"^(error(\[|:)|warning: unused|thread '.*' panicked|---- .* stdout ----|test .* FAILED)")
+          start = re.compile(r"^(error(\[|:)|thread '.*' panicked|---- .* stdout ----|test .* FAILED)")
           stop = re.compile(r"^(For more information about (this|an) error|Some errors have detailed explanations|error: aborting|warning: .* generated|test result:)")
           blocks, cur = [], []
           for line in lines:
@@ -97,8 +97,9 @@ jobs:
           if not blocks:
               tail = lines[-30:]
               if tail: blocks = [tail]
-          # GitHub caps annotations per step; keep a summary + up to 8 blocks.
-          for i, block in enumerate(blocks[:8], 1):
+          # GitHub caps annotations per step; keep first 4 + last 4 error blocks.
+          shown = blocks if len(blocks) <= 8 else blocks[:4] + blocks[-4:]
+          for i, block in enumerate(shown, 1):
               msg = esc("\n".join(block))
               print(f"::error title=detail {i}::{msg}", flush=True)
           PY
