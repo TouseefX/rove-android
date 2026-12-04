@@ -1386,6 +1386,14 @@ impl Game {
 
     fn backpack(&self) -> Option<Ref> {
         let p = self.play.as_ref()?.player;
+        // A live client can already have `Players.LocalPlayer` before the
+        // UserId bind has set `s.player` (or when it replaced a provisional
+        // local Player); unequipping must still find its Backpack.
+        let p = if self.doc.class_of(p).is_some_and(|k| k == "Player") {
+            p
+        } else {
+            self.local_player_ref()?
+        };
         self.doc.find_child(p, "Backpack")
     }
 
@@ -3117,10 +3125,10 @@ impl Game {
     }
 
     pub fn play_hotbar(&self) -> Vec<(String, String, bool)> {
+        // Always computed from live `s.game.slots`: `play_worker` builds each
+        // `PlayView.hotbar` *from* this method, so returning the previous
+        // presentation's copy here fed an initially-empty hotbar back forever.
         let Some(s) = self.play.as_ref() else { return Vec::new() };
-        if let Some(view) = s.presentation.as_ref() {
-            return view.hotbar.clone();
-        }
         let equipped = s.game.equipped.as_ref().map(|e| e.tool)
             .or_else(|| s.game.client_tool.as_ref().map(|e| e.tool));
         s.game.slots.iter().map(|&tool| {
