@@ -140,7 +140,14 @@ jobs:
           cache-all-crates: true
           cache-workspace-crates: true
       - name: Test ordered create, reparent and removal bursts
-        run: cargo test -p rove-client-core --lib --locked indexed_removals -- --nocapture
+        run: |
+          set -o pipefail
+          if cargo test -p rove-client-core --lib --locked indexed_removals -- --nocapture 2>&1 | tee /tmp/rove-indexed-removals.log; then
+            exit 0
+          else
+            python3 tools/ci/annotate.py /tmp/rove-indexed-removals.log || true
+            exit 1
+          fi
       - name: Test runtime normalization and snapshot parity
         run: |
           set -o pipefail

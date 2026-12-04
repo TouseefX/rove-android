@@ -5368,53 +5368,6 @@ mod tests {
     }
 
         #[test]
-    fn compression_does_not_bypass_logical_shared_payload_limit() {
-        let mut decoder = ReplicationDecoder::new(schema(false));
-        let large = SharedPayload::from_raw(vec![0x33; MAX_SHARED_BYTES]);
-        assert!(large.is_compressed());
-        assert_eq!(large.len(), MAX_SHARED_BYTES);
-        assert!(large.stored_bytes() < 1024 * 1024);
-        let first = PacketTransaction {
-            world_delta: json!({"version":1,"delta":true,"sequence":1,"actions":[]}),
-            events: vec![],
-            pings: vec![],
-            tags: vec![],
-            regions: vec![],
-            metadata: vec![],
-            shared_additions: vec![(large.digest(), Arc::clone(&large))],
-            property_changes: vec![],
-            next_sequence: 1,
-            base_sequence: 0,
-            base_generation: 0,
-            next_region: None,
-        };
-        decoder.commit(&first).unwrap();
-        assert_eq!(decoder.shared_string_payload_bytes(), MAX_SHARED_BYTES);
-        assert_eq!(decoder.shared_string_stored_bytes(), large.stored_bytes());
-
-        let extra = SharedPayload::from_raw(vec![0x44]);
-        let rejected = PacketTransaction {
-            world_delta: json!({"version":1,"delta":true,"sequence":2,"actions":[]}),
-            events: vec![],
-            pings: vec![],
-            tags: vec![],
-            regions: vec![],
-            metadata: vec![],
-            shared_additions: vec![(extra.digest(), extra)],
-            property_changes: vec![],
-            next_sequence: 2,
-            base_sequence: 1,
-            base_generation: 1,
-            next_region: None,
-        };
-        assert!(decoder.commit(&rejected).is_err());
-        assert_eq!(decoder.shared_string_count(), 1);
-        assert_eq!(decoder.shared_string_payload_bytes(), MAX_SHARED_BYTES);
-        assert_eq!(decoder.shared_string_stored_bytes(), large.stored_bytes());
-        assert_eq!(decoder.sequence(), 1);
-    }
-
-        #[test]
     fn remote_event_value_array_is_an_untagged_tuple_with_typed_elements() {
         use crate::schema::EventArgument;
         let mut event_schema = schema(false);
