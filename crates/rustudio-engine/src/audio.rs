@@ -1426,17 +1426,24 @@ mod tests {
     /// it from 0 on every replication batch.
     #[test]
     fn audio_looped_sound_survives_a_drained_device_sink() {
-        let (mixer, _out) = rodio::mixer::mixer(
-            ChannelCount::new(2).unwrap(),
-            SampleRate::new(dsp::RATE).unwrap(),
+        let rate = 8000u32;
+        let (mixer, mut out) = rodio::mixer::mixer(
+            ChannelCount::new(1).unwrap(),
+            SampleRate::new(rate).unwrap(),
         );
         let mut a = Audio::with_mixer(mixer);
-        a.play(7, wav(0.05, 8000), 0.5, 1.0, true, 0.0, Region::default()).unwrap();
-        if let Some(p) = a.sounds.get(&7).and_then(|s| s.player.as_ref()) {
-            p.stop();
+        a.play(7, wav(0.05, rate), 0.5, 1.0, false, 0.0, Region::default()).unwrap();
+        // Pull a quarter second of output: the non-looped source drains the
+        // sink completely, so `Player::empty()` is true (as after an underrun).
+        for _ in 0..(rate as usize / 4) {
+            out.next();
         }
         assert!(a.sounds.get(&7).and_then(|s| s.player.as_ref()).is_some_and(|p| p.empty()));
-        assert!(a.is_playing(7), "a looped sound is still playing after an underrun");
+        assert!(!a.is_playing(7), "a drained non-looped sound has ended");
+        // With `looped` set on that same empty sink, `finished` must ignore
+        // `Player::empty()` instead of evicting it from `poll_finished`.
+        a.set_looped(7, true);
+        assert!(a.is_playing(7), "a looped sound is still playing on an empty sink");
         assert!(a.poll_finished().is_empty(), "a looped sound must never report Ended");
         assert!(a.is_playing(7), "still tracked after poll_finished");
     }
