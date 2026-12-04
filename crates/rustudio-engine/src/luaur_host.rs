@@ -59,9 +59,94 @@ pub(crate) fn install_identity_hook(lua: &Lua) -> luaur_rt::Result<()> {
     if installed { Ok(()) } else { Err(luaur_rt::Error::runtime("thread hook already installed")) }
 }
 
+/// Match the engine's thread-data encoding: an unset identity is a game
+/// script, and nonzero pointers carry identity + 1 without an allocation.
+/// This is not a capability check; a caller must still enforce the engine's
+/// existing rules at every privileged API boundary.
+#[allow(dead_code)]
+pub(crate) fn identity(thread: &luaur_rt::Thread) -> u8 {
+    let state = thread.state();
+    let raw = luaur_vm::functions::lua_getthreaddata::lua_getthreaddata(state) as usize;
+    if raw == 0 { 2 } else { (raw - 1) as u8 }
+}
+
+#[allow(dead_code)]
+pub(crate) fn set_identity(thread: &luaur_rt::Thread, identity: u8) {
+    unsafe {
+        luaur_vm::functions::lua_setthreaddata::lua_setthreaddata(
+            thread.state(), (identity as usize + 1) as *mut _,
+        );
+    }
+}
+
+/// Temporarily change one rooted thread's identity, restoring it even if the
+/// Rust caller unwinds. This does not confer privileges on any other VM.
+#[allow(dead_code)]
+pub(crate) fn with_identity<R>(thread: &luaur_rt::Thread, value: u8, f: impl FnOnce() -> R) -> R {
+    struct Restore<'a> { thread: &'a luaur_rt::Thread, data: *mut std::ffi::c_void }
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            unsafe { luaur_vm::functions::lua_setthreaddata::lua_setthreaddata(self.thread.state(), self.data) }
+        }
+    }
+    let data = luaur_vm::functions::lua_getthreaddata::lua_getthreaddata(thread.state());
+    let _restore = Restore { thread, data };
+    set_identity(thread, value);
+    f()
+}
+
+/// A per-resume wall-time budget prototype for a luaur host. This uses the
+/// VM's normal safepoint interrupts, not the mlua runtime's cross-thread
+/// watchdog, and is not yet installed in live game sessions.
+#[allow(dead_code)]
+pub(crate) struct ResumeBudget {
+    started: std::cell::Cell<Option<std::time::Instant>>,
+    timed_out: std::cell::Cell<bool>,
+    limit: std::time::Duration,
+}
+
+#[allow(dead_code)]
+impl ResumeBudget {
+    pub(crate) fn install(lua: &Lua, limit: std::time::Duration) -> std::rc::Rc<Self> {
+        let budget = std::rc::Rc::new(Self {
+            started: std::cell::Cell::new(None),
+            timed_out: std::cell::Cell::new(false),
+            limit,
+        });
+        let captured = budget.clone();
+        lua.set_interrupt(move |_| {
+            if let Some(started) = captured.started.get() {
+                if captured.timed_out.get() || started.elapsed() >= captured.limit {
+                    captured.timed_out.set(true);
+                    return Err(luaur_rt::Error::runtime("Script timeout: exhausted allowed execution time"));
+                }
+            }
+            Ok(luaur_rt::VmState::Continue)
+        });
+        budget
+    }
+
+    pub(crate) fn begin(&self) {
+        self.timed_out.set(false);
+        self.started.set(Some(std::time::Instant::now()));
+    }
+
+    /// Check this before accepting a resume result: guest code can catch the
+    /// interrupt error with pcall, but it must not turn an expired run into success.
+    pub(crate) fn timed_out(&self) -> bool {
+        self.timed_out.get()
+    }
+
+    pub(crate) fn end(&self) {
+        self.started.set(None);
+        self.timed_out.set(false);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use luaur_rt::Value;
 
     #[test]
     fn userdata_fields_methods_and_type_metadata_work() {
@@ -104,6 +189,70 @@ mod tests {
         ).eval().unwrap();
         assert!(ok);
         assert_eq!(identity, 5);
+    }
+
+    #[test]
+    fn thread_identity_restores_and_nested_coroutines_inherit() {
+        let lua = Lua::new();
+        let other = Lua::new();
+        install_identity_hook(&lua).unwrap();
+        install_identity_hook(&other).unwrap();
+        let main = lua.current_thread();
+        assert_eq!(identity(&main), 2);
+        let read = lua.create_function(|lua, ()| Ok(identity(&lua.current_thread()))).unwrap();
+        lua.globals().set("identity", read).unwrap();
+        with_identity(&main, 4, || {
+            let result: (bool, bool, u8) = lua.load(r#"
+                local outer = coroutine.create(function()
+                    local inner = coroutine.create(function() return identity() end)
+                    return coroutine.resume(inner)
+                end)
+                return coroutine.resume(outer)
+            "#).eval().unwrap();
+            assert_eq!(result, (true, true, 4));
+            assert_eq!(identity(&other.current_thread()), 2);
+        });
+        assert_eq!(identity(&main), 2);
+        let raised = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_identity(&main, 5, || panic!("restore identity"));
+        }));
+        assert!(raised.is_err());
+        assert_eq!(identity(&main), 2);
+    }
+
+    #[test]
+    fn resume_budget_interrupts_then_allows_a_new_resume() {
+        let lua = Lua::new();
+        let budget = ResumeBudget::install(&lua, std::time::Duration::from_millis(5));
+        let infinite = lua.load("local x = 0 while true do x += 1 end").into_function().unwrap();
+        budget.begin();
+        let err = infinite.call::<()>(()).expect_err("loop must hit the VM interrupt");
+        assert!(err.to_string().contains("Script timeout"), "{err}");
+        assert!(budget.timed_out.get());
+        budget.end();
+        budget.begin();
+        let value: i64 = lua.load("return 42").eval().unwrap();
+        budget.end();
+        assert_eq!(value, 42);
+    }
+
+    #[test]
+    fn guarded_callback_observes_inherited_identity() {
+        let lua = Lua::new();
+        install_identity_hook(&lua).unwrap();
+        lua.globals().set("guarded", lua.create_function(|lua, ()| {
+            if identity(&lua.current_thread()) != 4 {
+                return Err(luaur_rt::Error::runtime("permission denied"));
+            }
+            Ok("allowed")
+        }).unwrap()).unwrap();
+        let source = "local co = coroutine.create(function() return guarded() end); return coroutine.resume(co)";
+        let (ok, _): (bool, Value) = lua.load(source).eval().unwrap();
+        assert!(!ok, "ordinary game identity must not get core access");
+        let result = with_identity(&lua.current_thread(), 4, || lua.load(source).eval::<(bool, String)>()).unwrap();
+        assert_eq!(result, (true, "allowed".into()));
+        let (ok, _): (bool, Value) = lua.load(source).eval().unwrap();
+        assert!(!ok, "temporary elevation must not leak");
     }
 
 }

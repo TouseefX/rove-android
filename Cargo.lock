@@ -4825,6 +4825,7 @@ version = "0.5.2"
 dependencies = [
  "base64 0.23.1",
  "blake3",
+ "glam 0.30.10",
  "log",
  "luaur-rt",
  "luaur-vm",

@@ -119,3 +119,30 @@ The standalone raw probe can be recreated with
 `python3 tools/bootstrap-local-rust.py` followed by
 `python3 tools/luaur-probe/run.py`; see the setup documentation for the local
 compiler and verified crate-source limitations.
+
+## Further host work (experimental, not the game VM)
+
+The experimental engine module now installs a native luaur `Vector3` type,
+with component reads, common vector methods and protected metatable. An
+isolated test compiles a fixture with the existing mlua compiler settings,
+normalizes its binary, and executes it against that luaur binding. The port is
+not a complete `Vector3` parity implementation: error text/stack details and
+`FromNormalId`/`FromAxis` are examples still missing. `luaur_host` now also has
+identity encoding/restoration and a safepoint execution-budget prototype; tests
+cover nested coroutines, a sample guarded callback, VM isolation and a timed
+loop. The sample guard is **not** the engine's real capability enforcement, and
+safepoint interrupts are **not** its cross-thread watchdog. Thread destruction
+cleanup is still absent. None of these adapters is installed in the game's
+runtime. Do not run untrusted replicated scripts in this VM.
+
+To see the isolated host execute (after the documented bootstrap):
+
+```
+python3 tools/local-cargo.py run -p rustudio-join --example luaur_vector3_demo --features experimental-luaur
+```
+
+The example prints `typeof=Vector3, magnitude=5, dot=0, cross=(8, -6, 0)`.
+This is a small host demonstration, **not** an Android app option, live game,
+or working luaur backend. A diagnostic scratch swap of the actual game engine
+still produced 1,807 errors, including missing ffi APIs, userdata traits and
+object APIs; many are cascading and the scratch swap is not a game build.

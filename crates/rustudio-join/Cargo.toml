@@ -68,6 +68,8 @@ features = ["json"]
 optional = true
 
 [dev-dependencies]
+# Reuse the engine's experimental Vector3 binding in host-only tests.
+glam = "0.30"
 # The world the replay builds is inspected through rustudio's own document,
 # whose nodes are rbx_dom_weak instances.
 rbx_dom_weak = "4"
@@ -81,3 +83,8 @@ rbx_dom_weak = "4"
 [[example]]
 name = "crosscheck"
 path = "examples/crosscheck.rs"
+
+[[example]]
+name = "luaur_vector3_demo"
+path = "examples/luaur_vector3_demo.rs"
+required-features = ["experimental-luaur"]

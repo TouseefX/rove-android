@@ -113,6 +113,33 @@ mod tests {
     }
 
     #[test]
+    fn game_style_binary_executes_ported_vector3_host() {
+        // Compile with the same mlua compiler configuration as the game's
+        // source path, then run those binary bytes in the luaur adapter with
+        // its Vector3 host installed. This is a fixture, not a live script.
+        let source = r#"
+            local a, b = Vector3.new(3, 4, 0), Vector3.new(0, 0, 2)
+            local c = a:Cross(b)
+            return typeof(a), a.Magnitude, a:Dot(b), c.X, c.Y, (a + b).Z
+        "#;
+        let bytes = mlua::chunk::Compiler::new()
+            .set_optimization_level(1)
+            .set_debug_level(1)
+            .set_vector_ctor("Vector3.new")
+            .set_vector_type("Vector3")
+            .set_mutable_globals(["Vector3", "game", "workspace", "script", "_G"])
+            .compile(source).unwrap();
+        let function = unsafe {
+            load_authenticated(&bytes, |lua| {
+                super::vector3_tests::install(lua)?;
+                Ok(lua.globals())
+            })
+        }.unwrap();
+        let value: (String, f64, f64, f64, f64, f64) = function.call(()).unwrap();
+        assert_eq!(value, ("Vector3".to_string(), 5., 0., 8., -6., 2.));
+    }
+
+    #[test]
     fn accepts_v13_and_rejects_the_actual_unsupported_instruction() {
         crate::bytecode_format::normalize_for_luaur(PCALL_V13).expect("v13 fixture");
         // v13 and v14 share the framing used by this fixture; the header
@@ -138,3 +165,7 @@ mod tests {
 #[cfg(test)]
 #[path = "../../rustudio-engine/src/luaur_host.rs"]
 mod host_tests;
+
+#[cfg(test)]
+#[path = "../../rustudio-engine/src/luaur_vector3.rs"]
+mod vector3_tests;
