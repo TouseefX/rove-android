@@ -583,6 +583,25 @@ impl Physics {
             }
             _ => true,
         };
+        // Why a full re-read happened, when one does: `pj_studio_constraints`
+        // is 11 ms on a streaming client against 0.5 ms for the joints
+        // themselves, and "full" is the only path that reads every
+        // constraint. A streaming frame adds bodies (dyn_version), so this
+        // says whether that 11 ms is the stream or the per-frame reads.
+        if full {
+            rustudio_core::bench::add("sj_full_reads", 1.0, 1);
+            if new {
+                rustudio_core::bench::add("sj_full_new", 1.0, 1);
+            }
+            if let Some(c) = &self.sj_cache {
+                if c.sig != sig {
+                    rustudio_core::bench::add("sj_full_bodies", 1.0, 1);
+                }
+                if c.refs != refs {
+                    rustudio_core::bench::add("sj_full_refs", 1.0, 1);
+                }
+            }
+        }
         let mut cache = if full { None } else { self.sj_cache.take() };
         let dirty: Vec<usize> = match (&cache, &marks) {
             (Some(c), doc::Marks::Some(ms)) => {
@@ -601,6 +620,8 @@ impl Physics {
             }
             _ => Vec::new(),
         };
+        rustudio_core::bench::add("sj_joints", refs.len() as f64, refs.len() as u64);
+        rustudio_core::bench::add("sj_dirty", dirty.len() as f64, dirty.len() as u64);
         let mut c = match cache.take() {
             Some(mut c) => {
                 for &i in &dirty {
@@ -613,6 +634,13 @@ impl Physics {
                 let mut c = SjCache { sig, known: refs.iter().copied().collect(), refs: refs.clone(), descs: Vec::with_capacity(refs.len()), volatile: Vec::new(), deps: HashMap::default() };
                 for (i, &r) in refs.iter().enumerate() {
                     c.descs.push(self.studio_desc_of(doc, ws, r));
+                    // NoCollisionConstraint has no connector description: its
+                    // Part0/Part1 collision filter is maintained separately by
+                    // apply_joints. Do not re-read it when a parent moves or
+                    // on every frame merely because its parent is a Humanoid.
+                    if doc.class_of(r).as_deref() == Some("NoCollisionConstraint") {
+                        continue;
+                    }
                     let mut dep = vec![r];
                     let mut live = self.hums.owned_movers.contains(&r);
                     let parent = doc.dom.get_by_ref(r).map(|x| x.parent());
@@ -715,7 +743,7 @@ impl Physics {
 
     pub(super) fn studio_desc(&mut self, doc: &Document, ws: Ref, r: Ref) -> Option<solver_joints::Desc> {
         let class = doc.class_of(r)?;
-        if !doc.is_ancestor(ws, r) || class == "NoCollisionConstraint" {
+        if class == "NoCollisionConstraint" || !doc.is_ancestor(ws, r) {
             return None;
         }
         let n = |name: &str, d: f32| num(doc, r, name, d);
@@ -1118,6 +1146,32 @@ mod tests {
         let b = pos(&doc, bob);
         assert!(b.x.abs() < 0.05 && b.z.abs() < 0.05, "stays on the axis: {b:?}");
         assert!((b.y - 296.0).abs() < 0.2, "rests on the 4-stud limit: {b:?}");
+    }
+
+    #[test]
+    fn no_collision_uses_contact_filter_not_connector_dependencies() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let a = doc.dom.insert(ws, part("A", Vec3::new(0.0, 300.0, 0.0), false));
+        let b = doc.dom.insert(ws, part("B", Vec3::new(0.0, 300.0, 0.0), false));
+        let joint = doc.dom.insert(a, InstanceBuilder::new("NoCollisionConstraint")
+            .with_property("Part0", a).with_property("Part1", b));
+        let mut p = Physics::new(&mut doc);
+        p.studio = Some(Box::new(crate::solver::StudioSolver::new(crate::solver::SolverKind::Studio)));
+        p.sync(&mut doc);
+        p.step(&mut doc, 1.0 / 60.0);
+        let cache = p.sj_cache.as_ref().unwrap();
+        let index = cache.refs.iter().position(|r| *r == joint).expect("constraint tracked");
+        assert!(cache.descs[index].is_none());
+        assert!(!cache.volatile.contains(&index));
+        assert!(!cache.deps.contains_key(&joint));
+        assert_eq!(p.studio.as_ref().unwrap().contacts.no_collide.len(), 1,
+                   "the independent collision filter is still active");
+        doc.set_prop_live(joint, "Enabled".into(), false.into());
+        p.sync(&mut doc);
+        p.step(&mut doc, 1.0 / 60.0);
+        assert!(p.studio.as_ref().unwrap().contacts.no_collide.is_empty(),
+                "disabling the constraint must update the collision filter");
     }
 
     #[test]

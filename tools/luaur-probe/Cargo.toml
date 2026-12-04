@@ -1,0 +1,11 @@
+# Isolated compatibility probe. Not part of the production workspace.
+[workspace]
+
+[package]
+name = "rove-luaur-probe"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+luaur-vm = { path = "../../.cache/luaur-current/crates/luaur-vm" }
+luaur-rt = { path = "../../.cache/luaur-current/crates/luaur-rt" }

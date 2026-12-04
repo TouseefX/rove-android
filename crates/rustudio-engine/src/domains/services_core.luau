@@ -433,6 +433,17 @@ M["ExperienceService.StopCrossExperience"] = function() end
 M["ExperienceService.RegisterForExperienceJoin"] = function() return dummy_conn() end
 M["ExperienceService.RegisterForExperienceLeave"] = function() return dummy_conn() end
 
+------------------------------------------------------------ AppUpdateService
+-- CoreScripts ask before launching a game and launch when the handler
+-- hears there's no update (a handler never called left Play doing
+-- nothing). This build is the one in use: NotAvailable.
+M["AppUpdateService.CheckForUpdate"] = function(_, handler)
+	if type(handler) == "function" then
+		task.spawn(handler, Enum.AppUpdateStatus.NotAvailable)
+	end
+end
+M["AppUpdateService.CanPerformBinaryUpdate"] = function() return false end
+
 ------------------------------------------------------------ PolicyService / SafetyService / PermissionsService / UserGameSettings
 M["PolicyService.GetPolicyInfoForServerRobloxOnlyAsync"] = function()
 	return { ArePaidRandomItemsRestricted = false, IsSubjectToChinaPolicies = false }
@@ -843,5 +854,82 @@ M["Animator.LoadAnimationCoreScript"] = function(self, anim)
 end
 M["Animator.StepAnimationsInternal"] = function() end
 M["Animator.SynchronizeWith"] = function() end
+
+------------------------------------------------------------ ScriptProfilerService
+-- The Developer Console's Script Profiler tab (CoreScripts
+-- DevConsole/Components/ScriptProfiler/MainViewScriptProfiler.lua): Start /
+-- Stop a session for the client (ClientStart(player, frequency?)) or the
+-- server (ServerStart(frequency?)), then RequestData, answered by OnNewData
+-- (player, or nil for the server's data, and the session's JSON) [verified:
+-- Studio's API dump: ClientStart, ClientStop, ClientRequestData,
+-- ServerStart, ServerStop, ServerRequestData, DeserializeJSON and OnNewData,
+-- all PluginSecurity]. rustudio samples no Luau call stacks, so a session's
+-- data is the console's format (ProfilerDataFormatV2.lua: Version 2, the
+-- session's start and end in Unix ms) with no categories, nodes or
+-- functions (an estimate of what an idle session reports).
+local profiling = {} -- "client" / "server" -> { start = ms, stop = ms? }
+local function now_ms() return DateTime.now().UnixTimestampMillis end
+local function profile_start(side)
+	profiling[side] = { start = now_ms() }
+end
+local function profile_stop(side)
+	local s = profiling[side]
+	if s and not s.stop then s.stop = now_ms() end
+end
+local function profile_json(side)
+	local s = profiling[side]
+	if not s then return nil end
+	return game:GetService("HttpService"):JSONEncode({
+		Version = 2,
+		SessionStartTime = s.start,
+		SessionEndTime = s.stop or now_ms(),
+		Categories = {},
+		Nodes = {},
+		Functions = {},
+	})
+end
+M["ScriptProfilerService.ClientStart"] = function(_, player) profile_start("client") end
+M["ScriptProfilerService.ClientStop"] = function(_, player) profile_stop("client") end
+M["ScriptProfilerService.ServerStart"] = function() profile_start("server") end
+M["ScriptProfilerService.ServerStop"] = function() profile_stop("server") end
+-- The answer arrives later, as the server's does over the network
+-- (estimate: deferred one resumption).
+M["ScriptProfilerService.ClientRequestData"] = function(self, player)
+	local json = profile_json("client")
+	if json then task.defer(rs.fire, self, "OnNewData", player, json) end
+end
+M["ScriptProfilerService.ServerRequestData"] = function(self)
+	local json = profile_json("server")
+	if json then task.defer(rs.fire, self, "OnNewData", nil, json) end
+end
+-- The wire form lists each node's children as parallel FunctionIds /
+-- NodeIds arrays (CoreScripts' ScriptProfiler/TestData.lua); the console
+-- reads `Children` ({[FunctionId] = NodeId}) and `Duration` (self time)
+-- from the decoded table (ProfilerUtil.lua getDurations /
+-- standardizeChildren). Self time is the node's TotalDuration less its
+-- children's (estimate: the binary's decoder was not read).
+M["ScriptProfilerService.DeserializeJSON"] = function(_, json)
+	if json == nil then return nil end
+	local data = game:GetService("HttpService"):JSONDecode(str_arg(json, 1))
+	for _, node in data.Nodes or {} do
+		local children
+		local fids, nids = node.FunctionIds, node.NodeIds
+		if fids and nids then
+			children = {}
+			for i, fid in fids do children[fid] = nids[i] end
+		end
+		node.FunctionIds, node.NodeIds = nil, nil
+		node.Children = children
+	end
+	for _, node in data.Nodes or {} do
+		local self_time = node.TotalDuration or 0
+		for _, nid in node.Children or {} do
+			local child = data.Nodes[nid]
+			if child then self_time -= child.TotalDuration or 0 end
+		end
+		node.Duration = self_time
+	end
+	return data
+end
 
 return M

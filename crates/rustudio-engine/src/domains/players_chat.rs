@@ -384,34 +384,78 @@ impl ChatServiceWatch {
 
 /// Per-VM cache stamp for the successful ChatVersion read. It never caches a
 /// missing service or a failed read, and a lost journal forces a fresh read.
+///
+/// What invalidates it, and only that: the service instance is gone or moved,
+/// its class or `ChatVersion` changed, or a tree edit could reorder the
+/// services under the root. Chat traffic is *not* one of them. A live session's
+/// fastest frames spent 10-17 ms of `rt_domains_step` here, because every
+/// message's journal marks (and the client's own tree edits, which bumped
+/// `revision`) answered "unclean" and made the next frame's `tcs_enabled` walk
+/// the whole DataModel again.
 #[derive(Default)]
 struct ChatVersionWatch {
-    stamp: Option<(u64, Ref, Ref, u64, u64)>,
+    stamp: Option<(u64, Ref, Ref, u64)>,
+    /// What that read answered, so the cached result alone settles a step.
+    cached: bool,
 }
 
 impl ChatVersionWatch {
+    fn remember_with(&mut self, d: &doc::Document, service: Ref, cached: bool) {
+        self.stamp = Some((d.id, d.dom.root_ref(), service, d.journal_end()));
+        self.cached = cached;
+    }
+
     fn remember(&mut self, d: &doc::Document, service: Ref) {
-        self.stamp = Some((d.id, d.dom.root_ref(), service, d.revision, d.journal_end()));
+        let cached = self.cached;
+        self.remember_with(d, service, cached);
     }
 
     fn valid(&mut self, d: &doc::Document, service: Ref) -> bool {
+        let Some((id, old_root, old_service, pos)) = self.stamp else { return false };
         let root = d.dom.root_ref();
-        let Some((id, old_root, old_service, revision, pos)) = self.stamp else { return false };
         let live = id == d.id && root == old_root && service == old_service
             && d.dom.get_by_ref(service).is_some_and(|i| i.parent() == root && i.class.as_str() == "TextChatService");
-        let clean = live && (revision == d.revision || d.marks_since(pos).is_some_and(|marks| {
-            marks.iter().all(|mark| match *mark {
-                doc::Mark::Prop(r, name) => r != service || name.as_str() != "ChatVersion",
-                doc::Mark::Tree(r) => r != root && r != service
-                    && !d.dom.get_by_ref(r).is_some_and(|i| i.parent() == root && i.class.as_str() == "TextChatService"),
-            })
-        }));
+        // Only marks that can change which chat system the place runs count.
+        // The journal in a live session carries a message or a moving part
+        // every frame; treating those as evidence re-walked the DataModel
+        // (`tcs_enabled`'s `pc_ensure_ui`) 10-17 ms of every frame, twice.
+        // A lost journal (mark_all, or falling off it) is a reset of the very
+        // history this stamp was measured against: one fresh read, and the
+        // re-stamp below carries the new base, so the next frame is a hit.
+        let marks = match d.marks_since(pos) {
+            Some(m) => m,
+            None => {
+                self.stamp = None;
+                return false;
+            }
+        };
+        let relevant = marks.iter().any(|mark| match *mark {
+            // A write of ChatVersion (a place switching chat systems; a script
+            // re-setting it to the same value is rare and not worth a
+            // property read to tell apart here).
+            doc::Mark::Prop(r, name) => r == service && name.as_str() == "ChatVersion",
+            // A tree edit that could reorder the services under the root.
+            doc::Mark::Tree(r) => {
+                r == root
+                    || r == service
+                    || d.dom.get_by_ref(r).is_some_and(|i| i.parent() == root && i.class.as_str() == "TextChatService")
+            }
+        });
+        let clean = live && !relevant;
         if clean {
             self.remember(d, service);
         } else {
             self.stamp = None;
         }
         clean
+    }
+
+    /// The cached answer, when the stamp still holds: `tcs_enabled`'s step
+    /// needs nothing else, so it no longer re-enters Lua to answer what this
+    /// already knows (the `pc_ensure_ui` walk of the DataModel happened twice
+    /// a frame: once from `tcs_enabled` and once from its cache re-entry).
+    fn cached_if_valid(&mut self, d: &doc::Document, service: Ref) -> Option<bool> {
+        self.valid(d, service).then_some(self.cached)
     }
 }
 
@@ -1402,22 +1446,31 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     let chat_version_watch = std::sync::Arc::new(Mutex::new(ChatVersionWatch::default()));
     let version_reader = chat_version_watch.clone();
+    // One call, not valid-then-remember: the Luau cache asks every frame and a
+    // validation that has to answer also needs to re-stamp, so two entries cost
+    // two walks of the DataModel for one answer.
     r.set(
-        "chat_version_cache_valid",
-        lua.create_function(move |lua, value: Value| {
+        "chat_version_cache_read",
+        lua.create_function(move |lua, (value, cached): (Value, bool)| {
             let _scope = rustudio_core::bench::scope("pc_version_validate");
-            let Some(service) = opt_inst(&value) else { return Ok(false) };
+            let Some(service) = opt_inst(&value) else { return Ok(Value::Nil) };
             let w = world(lua)?;
             let mut watch = version_reader.lock().unwrap_or_else(|e| e.into_inner());
-            Ok(watch.valid(w.d(), service))
+            Ok(match watch.cached_if_valid(w.d(), service) {
+                Some(v) => Value::Boolean(v),
+                None => Value::Nil,
+            })
         })?,
     )?;
     r.set(
         "chat_version_cache_remember",
-        lua.create_function(move |lua, value: Value| {
+        lua.create_function(move |lua, (value, cached): (Value, bool)| {
             if let Some(service) = opt_inst(&value) {
                 let w = world(lua)?;
-                chat_version_watch.lock().unwrap_or_else(|e| e.into_inner()).remember(w.d(), service);
+                chat_version_watch
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remember_with(w.d(), service, cached);
             }
             Ok(())
         })?,
@@ -1926,17 +1979,58 @@ mod tests {
         assert!(watch.valid(&d, service));
         d.mark_prop(service, rbx_dom_weak::ustr("CreateDefaultCommands"));
         assert!(watch.valid(&d, service));
+        // The place switching chat systems: this is what invalidates, and it
+        // is why the check reads the journal at all rather than only the value
+        // (a mark says a write happened; the value alone can miss a change
+        // made and undone between two steps).
         d.mark_prop(service, rbx_dom_weak::ustr("ChatVersion"));
         assert!(!watch.valid(&d, service));
+        // (A fresh read re-stamps: the base moved with the journal reset, so
+        // the next step is a hit rather than another walk.)
         watch.remember(&d, service);
+        assert!(watch.valid(&d, service));
         d.mark_all();
         assert!(!watch.valid(&d, service));
         watch.remember(&d, service);
+        assert!(watch.valid(&d, service));
         d.mark_tree(root);
         assert!(!watch.valid(&d, service));
         watch.remember(&d, service);
         d.dom.destroy(service);
         assert!(!watch.valid(&d, service));
+    }
+
+    /// A live session chats constantly: messages mark the journal and the
+    /// client's own tree edits bump `revision`, neither of which can change
+    /// ChatVersion. Both used to answer "unclean", and the next step walked the
+    /// DataModel again (10-17 ms of a frame in the second capture).
+    #[test]
+    fn chat_traffic_does_not_invalidate_the_chat_version_answer() {
+        let mut d = Document::new_place();
+        d.ensure_services();
+        let root = d.dom.root_ref();
+        let service = d.find_child(root, "TextChatService").unwrap();
+        let general = d.dom.insert(
+            service,
+            rbx_dom_weak::InstanceBuilder::new("TextChannel").with_name("RBXGeneral"),
+        );
+        // Start from LegacyChatService, so the switch below is a real change.
+        let legacy = LEnumItem::from_name("ChatVersion", "LegacyChatService").unwrap().value;
+        if let Some(inst) = d.dom.get_by_ref_mut(service) {
+            inst.properties
+                .insert(rbx_dom_weak::ustr("ChatVersion"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(legacy)));
+        }
+        let mut watch = ChatVersionWatch::default();
+        assert_eq!(watch.cached_if_valid(&d, service), None);
+        watch.remember_with(&d, service, true);
+        assert_eq!(watch.cached_if_valid(&d, service), Some(true));
+        // A message: a mark on the channel, not on the service.
+        d.mark_prop(general, rbx_dom_weak::ustr("DisplaySystemMessage"));
+        assert_eq!(watch.cached_if_valid(&d, service), Some(true));
+        // The place switching chat systems is what must invalidate.
+        let modern = LEnumItem::from_name("ChatVersion", "TextChatService").unwrap().value;
+        d.set_prop_live(service, rbx_dom_weak::ustr("ChatVersion"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(modern)));
+        assert_eq!(watch.cached_if_valid(&d, service), None);
     }
 
     #[test]
@@ -2131,6 +2225,56 @@ mod tests {
         assert_eq!(res, "ok");
     }
 
+    /// A player's message comes with the default PrefixText the Roblox
+    /// client gives it: the sender's DisplayName and a colon in its name
+    /// colour as rich text, the colour its Name hashes to (Roblox's classic
+    /// palette) or, on a team, the team's colour. ExpChat draws it as it is.
+    #[test]
+    fn message_prefix_is_the_sender_name_in_its_colour() {
+        let mut doc = Document::new_place();
+        doc.ensure_services();
+        let root = doc.dom.root_ref();
+        let players = doc.find_child(root, "Players").unwrap();
+        let teams = doc.find_child(root, "Teams").unwrap();
+        let red = doc.dom.insert(
+            teams,
+            rbx_dom_weak::InstanceBuilder::new("Team")
+                .with_name("Red")
+                .with_property("TeamColor", Variant::BrickColor(rbx_dom_weak::types::BrickColor::ReallyRed)),
+        );
+        let player = |name: &str, display: &str, id: i64| {
+            rbx_dom_weak::InstanceBuilder::new("Player")
+                .with_name(name)
+                .with_property("DisplayName", display.to_string())
+                .with_property("UserId", Variant::Int64(id))
+        };
+        doc.dom.insert(players, player("Builderman", "Builder", 156));
+        doc.dom.insert(
+            players,
+            player("Teamed", "OnRed", 157).with_property("Team", Variant::Ref(red)).with_property("TeamColor", Variant::BrickColor(rbx_dom_weak::types::BrickColor::ReallyRed)),
+        );
+        let rt = Runtime::new().expect("runtime");
+        rt.enter(World::new(doc, RunMode::Play));
+        rt.bind_globals().expect("globals");
+        step(&rt.lua, 1.0 / 60.0).expect("step");
+        let res: String = rt
+            .lua
+            .load(
+                r#"
+                local T = game:GetService("TextChatService")
+                local general = T:FindFirstChild("TextChannels"):FindFirstChild("RBXGeneral")
+                local got = {}
+                T.MessageReceived:Connect(function(m) table.insert(got, m.PrefixText) end)
+                __rs_pc_client_receive(general, 156, "text", "hi", "hi", "", "m1")
+                __rs_pc_client_receive(general, 157, "text", "hi", "hi", "", "m2")
+                return table.concat(got, "|")
+                "#,
+            )
+            .eval()
+            .expect("messages");
+        assert_eq!(res, r##"<font color="#6b327c">Builder:</font>|<font color="#ff0000">OnRed:</font>"##);
+    }
+
     #[test]
     fn player_team_and_team_color_sync() {
         let mut doc = Document::new_place();
@@ -2210,5 +2354,59 @@ mod tests {
             .eval()
             .expect("team sync test");
         assert!(res.contains("-Spec:P1") && res.contains("+RED:P1") && res.contains("-RED:P1"), "got {res}");
+    }
+}
+
+#[cfg(test)]
+mod removed_player_tests {
+    use rbx_dom_weak::types::{Enum, Variant};
+    use rbx_dom_weak::InstanceBuilder;
+    use rustudio_core::doc::Document;
+    use rustudio_core::log::Level;
+
+    use crate::runtime::*;
+
+    /// Replication's delete removes a Player that left from the server
+    /// side's DataModel outright (no Destroy, no Lua). The server's chat
+    /// step still drops that player's TextSources, without touching the
+    /// removed Player ("attempt to use an Instance that no longer exists"
+    /// every frame before).
+    #[test]
+    fn chat_sources_of_a_removed_player_go_without_errors() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let players = d.find_child(root, "Players").unwrap_or_else(|| d.dom.insert(root, InstanceBuilder::new("Players").with_name("Players")));
+        let player = d.dom.insert(
+            players,
+            InstanceBuilder::new("Player").with_name("Leaver").with_property("UserId", Variant::Int64(42)),
+        );
+        let tcs = d
+            .find_child(root, "TextChatService")
+            .unwrap_or_else(|| d.dom.insert(root, InstanceBuilder::new("TextChatService").with_name("TextChatService")));
+        if let Some(i) = d.dom.get_by_ref_mut(tcs) {
+            i.properties.insert("ChatVersion".into(), Variant::Enum(Enum::from_u32(1)));
+            i.properties.insert("CreateDefaultTextChannels".into(), Variant::Bool(true));
+        }
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Server;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        for _ in 0..5 {
+            rt.step(1.0 / 60.0);
+        }
+        let sources = |rt: &Runtime| {
+            let w = rt.world_mut().unwrap();
+            let d = w.d();
+            d.dom.descendants().filter(|i| i.class == "TextSource").count()
+        };
+        assert_eq!(sources(&rt), 2, "RBXSystem and RBXGeneral sources for the player");
+        rt.world_mut().unwrap().dm().dom.destroy(player);
+        for _ in 0..5 {
+            rt.step(1.0 / 60.0);
+        }
+        assert_eq!(sources(&rt), 0);
+        let out = rt.leave().output;
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
     }
 }

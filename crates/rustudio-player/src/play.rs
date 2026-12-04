@@ -1103,6 +1103,10 @@ pub struct PlaySession {
     live_claimed_journal: u64,
     /// Parts handed over since Play started (the report's number).
     live_claimed_parts: u64,
+    /// Parts claimed since the last "claimed for physics" line, and when that
+    /// line last went out (the claim log is once a second, not once a step).
+    live_claim_said_at: u64,
+    live_claim_log_at: Option<f64>,
     /// Which DataModel the editor shows (Explorer, Properties, viewport).
     pub showing: Side,
     pub map: RepMap,
@@ -1214,6 +1218,8 @@ impl PlaySession {
             live_claimed_ancestors: HashSet::new(),
             live_claimed_journal: 0,
             live_claimed_parts: 0,
+            live_claim_said_at: 0,
+            live_claim_log_at: None,
             // **A live client is the client side, always.** `showing` is which
             // of the two documents `self.doc` is; `RunMode::Client` has one
             // document and it is the replicated place, so it is the client's.
@@ -2015,6 +2021,11 @@ impl Game {
         {
             w.groups = groups.clone();
             w.avatar = self.account.avatar().cloned();
+            // The session's first replication phase runs before
+            // finish_client_phase can set this: a client World that thinks
+            // it is fixed-step drains the whole join/streaming backlog
+            // unbudgeted in one frame (a multi-second Play freeze).
+            w.realtime = self.fixed_dt.is_none();
         }
         physics.groups = groups;
         if network_client {
@@ -2743,6 +2754,27 @@ impl Game {
     ///
     /// Cheap when there is nothing to do (one property read), so it runs every
     /// frame; it acts once per character.
+    /// The local `Player` in a live client's replicated world (`Players.LocalPlayer`).
+    ///
+    /// Read from the document, never from a client-side binding: in a join the
+    /// Player and its Character are the server's, and `s.character` is only the
+    /// camera/controls handle the bound-character path makes.
+    fn local_player_ref(&self) -> Option<Ref> {
+        let players = self.doc.find_child(self.doc.dom.root_ref(), "Players")?;
+        match self.doc.prop(players, "LocalPlayer") {
+            Some(Variant::Ref(p)) if self.doc.exists(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// The local Player's `Character`, if the server has replicated one.
+    fn live_player_character(&self, player: Option<Ref>) -> Option<Ref> {
+        match self.doc.prop(player?, "Character") {
+            Some(Variant::Ref(c)) if self.doc.exists(c) => Some(c),
+            _ => None,
+        }
+    }
+
     fn bind_live_character(&mut self) {
         // Both facts taken in one statement so no borrow of `self.play` lives
         // on into the work below.
@@ -3130,27 +3162,77 @@ impl Game {
         tree: (u64, Ref, u64),
         journal_end: u64,
     ) -> bool {
-        let Some(s) = self.play.as_ref() else { return false };
-        if !s.live_claimed_tree.is_some_and(|(id, old_ws, _)| id == self.doc.id && old_ws == ws) {
-            return false;
-        }
-        let Some(marks) = self.doc.marks_since(s.live_claimed_journal) else { return false };
-        let mut roots = Vec::new();
-        for mark in marks {
-            let doc::Mark::Tree(r) = *mark else { continue };
-            if s.live_claimed_ancestors.contains(&r) {
+        // Scoped so this borrow of `self.play` ends with the root collection:
+        // the dedupe below walks the document and the walk after it needs
+        // `self.play` mutable, and holding both is what made the borrow checker
+        // want a clone of a 4,887-entry set every frame.
+        let mut roots = {
+            let Some(s) = self.play.as_ref() else { return false };
+            if !s.live_claimed_tree.is_some_and(|(id, old_ws, _)| id == self.doc.id && old_ws == ws) {
                 return false;
             }
-            let mut at = r;
-            while let Some(i) = self.doc.dom.get_by_ref(at) {
-                if at == ws {
-                    roots.push(r);
-                    break;
+            let Some(marks) = self.doc.marks_since(s.live_claimed_journal) else { return false };
+            let mut roots = Vec::new();
+            for mark in marks {
+                let doc::Mark::Tree(r) = *mark else { continue };
+                if s.live_claimed_ancestors.contains(&r) {
+                    return false;
                 }
-                at = i.parent();
+                let mut at = r;
+                while let Some(i) = self.doc.dom.get_by_ref(at) {
+                    if at == ws {
+                        roots.push(r);
+                        break;
+                    }
+                    at = i.parent();
+                }
             }
-        }
+            roots
+        };
+        // **How far a streaming step's roots are spread.** A step that claims
+        // parts from a handful of trees is cheap whatever its count; one that
+        // claims them from hundreds of separate subtrees walks a subtree per
+        // part, and the step's cost is in the walk, not the parts. This is the
+        // number that says which kind of step is arriving while a person moves
+        // through the map, so the claim path can be fixed where it is hot
+        // instead of guessed at.
+        // Count in the amount slot, the convention the report reads
+        // (`section_total(name).0`); `calls` is the third argument and is a
+        // `u64`, which is what the compiler caught here.
+        rustudio_core::bench::add("p1_streamed_roots", roots.len() as f64, roots.len() as u64);
         let scan = rustudio_core::bench::scope("p1_streamed_incremental");
+        // **One walk per tree, and only the outermost.** The marks are per
+        // instance, so a burst that names a model and its parts gives a root
+        // per instance, and `descendants_of` on each then walks the same
+        // subtree once per part: a 7-part model cost 7 walks of 7 instances.
+        // Sorted by depth first, keeping a root only when it is not already
+        // inside a kept one, leaves exactly the trees this step has to look at.
+        // (`seen` below made the *result* correct; this makes the walk cheap.)
+        if roots.len() > 1 {
+            let depth = |r: Ref| {
+                let mut n = 0u32;
+                let mut at = r;
+                while let Some(i) = self.doc.dom.get_by_ref(at) {
+                    if at == ws { break; }
+                    n += 1;
+                    at = i.parent();
+                }
+                n
+            };
+            let mut by_depth: Vec<(u32, Ref)> = roots.iter().map(|r| (depth(*r), *r)).collect();
+            by_depth.sort_unstable_by_key(|(d, _)| *d);
+            let mut kept: Vec<Ref> = Vec::with_capacity(by_depth.len());
+            'keep: for (_, r) in by_depth {
+                let mut at = r;
+                while let Some(i) = self.doc.dom.get_by_ref(at) {
+                    if at == ws { break; }
+                    if kept.contains(&at) { continue 'keep; }
+                    at = i.parent();
+                }
+                kept.push(r);
+            }
+            roots = kept;
+        }
         let mut seen = HashSet::new();
         let mut fresh = Vec::new();
         let mut ancestors = HashSet::new();
@@ -3161,7 +3243,7 @@ impl Game {
                 }
                 let r = i.referent();
                 if !seen.insert(r) { continue; }
-                if !s.live_claimed.contains(&r) { fresh.push(r); }
+                fresh.push(r);
                 let mut at = r;
                 while at.is_some() && ancestors.insert(at) {
                     at = self.doc.dom.get_by_ref(at).map(|node| node.parent()).unwrap_or(Ref::none());
@@ -3169,8 +3251,13 @@ impl Game {
             }
         }
         drop(scan);
-        let count = fresh.len();
         let s = self.play.as_mut().expect("live session checked above");
+        // Filtered here, after the borrow: `seen` is every part under this
+        // step's trees and `live_claimed` is what was already physical, so
+        // this is the same set the walk used to build against the live table —
+        // without holding that table's borrow while walking the document.
+        fresh.retain(|r| !s.live_claimed.contains(r));
+        let count = fresh.len();
         s.live_claimed.extend(seen);
         s.live_claimed_ancestors.extend(ancestors);
         if count > 0 {
@@ -3180,8 +3267,23 @@ impl Game {
         }
         s.live_claimed_tree = Some(tree);
         s.live_claimed_journal = journal_end;
+        // Said once a second, not once a streaming step: a client moving
+        // through a map claims five parts every few hundred ms, and each line
+        // was an INFO format plus a logcat write on the frame thread (5,000+
+        // of them in one capture) for a number nobody reads at that rate. The
+        // total is what matters and it only ever grows.
         if count > 0 {
-            log::info!("Live: {count} streamed part(s) claimed for physics ({} total so far; incremental)", s.live_claimed_parts);
+            s.live_claim_said_at += count as u64;
+            let due = s.live_claim_log_at.is_none_or(|at| s.time - at >= 1.0);
+            if due {
+                s.live_claim_log_at = Some(s.time);
+                log::info!(
+                    "Live: {} part(s) claimed for physics since the last line ({} total so far; incremental)",
+                    s.live_claim_said_at,
+                    s.live_claimed_parts
+                );
+                s.live_claim_said_at = 0;
+            }
         }
         true
     }
@@ -3762,6 +3864,20 @@ impl Game {
                     }
                     cdoc.mark_prop(cam, ustr("CameraType"));
                 }
+            }
+            // The client makes its own PlayerGui as it joins, so it is there
+            // when ReplicatedFirst's LocalScripts start [verified: Studio
+            // 0.747 Preloaded::loadFromBuffer calls Player::createPlayerGui
+            // (none made when one exists) on the local player; ReplicatedFirst
+            // ::setAllInstancesHaveReplicated starts the scripts without
+            // waiting for one]. The server's arrives as this one
+            // (replicate::arrive).
+            let has_gui = cdoc.dom.get_by_ref(cplayer).is_some_and(|i| {
+                i.children().iter().any(|k| cdoc.dom.get_by_ref(*k).is_some_and(|c| c.class == "PlayerGui"))
+            });
+            if !has_gui {
+                let gui = cdoc.dom.insert(cplayer, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+                cdoc.mark_tree(gui);
             }
             let scripts = cdoc.dom.insert(
                 cplayer,
@@ -5908,6 +6024,25 @@ impl Game {
         let elapsed = dt.clamp(0.0, rustudio_core::mech::MAX_FRAME_DT);
         if realtime && dt > elapsed {
             rustudio_core::bench::add("physics_elapsed_clipped", f64::from(dt - elapsed) * 1000.0, 1);
+            // How many frames are losing game time *in a row*. One number says
+            // whether this is a join's catch-up burst (a few frames, then
+            // normal) or every frame of a session (a phone at 10 fps, where the
+            // 1/15 s cap is below the real frame time and time() quietly runs
+            // slow). `physics_elapsed_clipped` alone cannot tell them apart,
+            // and this was read as the former when it was the latter.
+            rustudio_core::bench::add("physics_clip_streak", 1.0, 1);
+            if self.play.as_mut().is_some_and(|s| {
+                let n = s.game.clip_streak + 1;
+                s.game.clip_streak = n;
+                // A streak long enough to be a steady state says so, once.
+                n == 120
+            }) {
+                self.warn(
+                    "Frame rate: the game is running under 15 fps, so time(), physics and animations run slow (the 1/15 s frame cap). This is the frame loop, not the network."
+                );
+            }
+        } else if let Some(s) = self.play.as_mut() {
+            s.game.clip_streak = 0;
         }
         let dt = elapsed;
         // The in-game menu's Leave stops the session; Reset Character kills
@@ -5952,19 +6087,42 @@ impl Game {
             }
         }
         self.server_front();
-        if let Some((h, model)) = self.play.as_mut().and_then(|s| {
-            std::mem::take(&mut s.game.reset_request)
-                .then(|| s.character.as_ref().map(|c| (c.humanoid, c.model)))
-                .flatten()
-        }) {
+        let reset_requested = self
+            .play
+            .as_mut()
+            .is_some_and(|s| std::mem::take(&mut s.game.reset_request));
+        // `RunMode::Client` is a join (`network_client`, start_play): Play Solo
+        // is `RunMode::Play` with two DataModels, and there the server is this
+        // process, so its reset is a local death.
+        if reset_requested {
             if mode == RunMode::Client {
-                // There is no local server VM in a live join. Hand the exact
-                // confirmed character to the session bridge; never fabricate a
-                // death or spawn, and refuse a stale character at send time.
-                if let Some(s) = self.play.as_mut() {
-                    s.game.live_reset_character = Some(model);
+                // There is no local server VM in a live join: the character is
+                // the *server's*, so the only reset that exists is a request to
+                // it. Hand the character and let the bridge send it; never
+                // fabricate a death or a spawn, and refuse a stale character at
+                // send time.
+                //
+                // Read it from the replicated world rather than from
+                // `s.character`: that binding is a client-side convenience the
+                // camera and controls use, and it is absent on a healthy join
+                // when the client did not take the bound-character path. This
+                // used to need it, so on such a join Reset Character did
+                // nothing at all and said nothing.
+                let player = self.local_player_ref();
+                let model = self.live_player_character(player);
+                let no_player = player.is_none();
+                match (player, model) {
+                    (Some(_), Some(model)) => {
+                        if let Some(s) = self.play.as_mut() {
+                            s.game.live_reset_character = Some(model);
+                        }
+                    }
+                    _ => self.warn(format!(
+                        "Reset Character: {} — the server owns this character, so it has to do the reset",
+                        if no_player { "the local Player is not in the world yet" } else { "the local Player has no Character" }
+                    )),
                 }
-            } else {
+            } else if let Some((h, _)) = self.play.as_ref().and_then(|s| s.character.as_ref().map(|c| (c.humanoid, c.model))) {
                 self.with_side(Side::Server, |rt, _, _| {
                     rt.set(h, "Health", Value::Number(0.0));
                 });
@@ -9182,6 +9340,50 @@ mod character_set_tests {
         tick(&mut game, 1);
         assert!(game.play.as_ref().unwrap().game.live_reset_character.is_none(), "no automatic repeat");
         assert_ne!(game.doc.prop(hum, "Health"), Some(Variant::Float32(0.0)));
+    }
+
+    /// The phone's case: the server made the character and the client never
+    /// took the bound-character path, so `s.character` is empty while
+    /// `Players.LocalPlayer.Character` names the model. Reset must still be
+    /// handed to the bridge — it used to need `s.character` and so did
+    /// nothing, silently, on exactly this join.
+    #[test]
+    fn live_menu_reset_reads_the_server_character_without_a_bound_character() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let ws = game.doc.workspace().unwrap();
+        let players = game.doc.find_child(game.doc.dom.root_ref(), "Players").unwrap();
+        let player = game.doc.dom.insert(players, InstanceBuilder::new("Player"));
+        let server_character = game.doc.dom.insert(ws, InstanceBuilder::new("Model"));
+        game.doc.dom.insert(server_character, InstanceBuilder::new("Humanoid"));
+        game.doc.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        game.doc.set_prop_live(player, ustr("Character"), Variant::Ref(server_character));
+        assert!(game.play.as_ref().unwrap().character.is_none(), "no locally bound character");
+        game.play.as_mut().unwrap().game.reset_request = true;
+        tick(&mut game, 1);
+        assert_eq!(
+            game.play.as_mut().unwrap().game.live_reset_character.take(),
+            Some(server_character),
+            "the server's character is what gets named in the request"
+        );
+    }
+
+    /// And when there is no character to name, say so instead of nothing.
+    #[test]
+    fn live_menu_reset_without_a_character_warns_and_sends_nothing() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let players = game.doc.find_child(game.doc.dom.root_ref(), "Players").unwrap();
+        let player = game.doc.dom.insert(players, InstanceBuilder::new("Player"));
+        game.doc.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        game.play.as_mut().unwrap().game.reset_request = true;
+        tick(&mut game, 1);
+        assert!(game.play.as_mut().unwrap().game.live_reset_character.is_none());
+        assert!(
+            game.log.iter().any(|l| l.text.contains("Reset Character")),
+            "a reset that cannot be sent is reported: {:?}",
+            game.log.iter().map(|l| l.text.clone()).collect::<Vec<_>>()
+        );
     }
 
     #[test]

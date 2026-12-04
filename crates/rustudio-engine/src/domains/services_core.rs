@@ -282,6 +282,7 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
             | "RbxAnalyticsService"
             | "SessionService"
             | "ExperienceService"
+            | "AppUpdateService"
             | "PolicyService"
             | "SafetyService"
             | "PermissionsService"
@@ -309,6 +310,7 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
             | "AudioFocusService"
             | "SoundService"
             | "MaterialService"
+            | "ScriptProfilerService"
     ) {
         let m: Table = lua.named_registry_value("svc_core_impl")?;
         if let Ok(f) = m.get::<Function>(format!("{owner}.{name}")) {

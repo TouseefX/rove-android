@@ -56,6 +56,9 @@ pub mod program_check;
 // Luau bytecode normalization, and the isolated VM a verified challenge runs in.
 pub mod bytecode_format;
 pub mod program_vm;
+// Experimental adapter only; neither the game nor the join path selects it.
+#[cfg(feature = "experimental-luaur")]
+mod luaur_experimental;
 // The character-root physics uplink: `(4, 6)` on wire id 8, the records that
 // tell the server where this client's own character actually is.
 pub mod physics_codec;

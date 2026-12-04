@@ -357,7 +357,13 @@ end
 -- timed interval. A failed lookup is never cached.
 local tcs_cached, tcs_service, tcs_game = false, nil, nil
 local function tcs_enabled()
-	if game == tcs_game and tcs_service and R.chat_version_cache_valid(tcs_service) then return tcs_cached end
+	if game == tcs_game and tcs_service then
+		-- One call answers and re-stamps: the answer alone settles a step, so
+		-- the per-frame check no longer re-enters Lua (and the DataModel) to
+		-- re-derive what it already has.
+		local hit = R.chat_version_cache_read(tcs_service, tcs_cached)
+		if hit ~= nil then return hit end
+	end
 	local ok, v, service = pcall(chat_version)
 	if not ok or not service then
 		tcs_service = nil
@@ -365,7 +371,7 @@ local function tcs_enabled()
 	end
 	tcs_cached = v == Enum.ChatVersion.TextChatService
 	tcs_service, tcs_game = service, game
-	R.chat_version_cache_remember(service)
+	R.chat_version_cache_remember(service, tcs_cached)
 	return tcs_cached
 end
 
@@ -490,9 +496,36 @@ local function source_of(ch, uid)
 	end
 end
 
+-- The default PrefixText: the sender's DisplayName and a colon in its name
+-- colour, rich text, as the Roblox client formats it (`<font
+-- color="#%s">%s</font>`): its team's colour on a team, else the colour its
+-- Name hashes to (Roblox's classic GetNameValue and palette, as
+-- players_chat_ui.luau `name_color`). ExpChat draws PrefixText as it is.
+local NAME_COLORS = {
+	Color3.fromRGB(253, 41, 67),
+	Color3.fromRGB(1, 162, 255),
+	Color3.fromRGB(2, 184, 87),
+	Color3.fromRGB(107, 50, 124),
+	Color3.fromRGB(218, 133, 65),
+	Color3.fromRGB(245, 205, 48),
+	Color3.fromRGB(232, 186, 200),
+	Color3.fromRGB(215, 197, 154),
+}
+local function name_color(player)
+	if player.Team ~= nil then return player.TeamColor.Color end
+	local name, val = player.Name, 0
+	for i = 1, #name do
+		local rev = #name - i + 1
+		if #name % 2 == 1 then rev -= 1 end
+		local b = string.byte(name, i)
+		if rev % 4 >= 2 then val -= b else val += b end
+	end
+	return NAME_COLORS[val % 8 + 1]
+end
+
 local function prefix_for(channel, sender)
 	if not sender then return "" end
-	local base = sender.DisplayName .. ":"
+	local base = string.format('<font color="#%s">%s:</font>', name_color(sender):ToHex(), sender.DisplayName)
 	if channel then
 		local cn = channel.Name
 		if cn:sub(1, 7) == "RBXTeam" then
@@ -1272,7 +1305,7 @@ local function server_sources()
 
 		for _, p in players do
 			if not sourced[p] then
-				sourced[p] = true
+				sourced[p] = p.UserId
 				for _, n in { "RBXSystem", "RBXGeneral" } do
 					local ch = folder:FindFirstChild(n)
 					if ch then make_text_source(ch, p, n == "RBXGeneral") end
@@ -1303,14 +1336,21 @@ local function server_sources()
 		end
 	end
 
-	-- 3. Remove TextSources for departed players
-	for p in sourced do
-		if p.Parent == nil then
+	-- 3. Remove TextSources for departed players. A player who left is told
+	-- by its id missing from GetPlayers, never through its Player:
+	-- replication's delete removes that Player from this DataModel outright
+	-- (no Destroy), and touching it would raise every frame.
+	local present = {}
+	for _, p in players do
+		present[p.UserId] = true
+	end
+	for p, uid in sourced do
+		if not present[uid] then
 			sourced[p] = nil
 			player_team_channel[p] = nil
 			for _, ch in T:GetDescendants() do
 				if ch:IsA("TextChannel") then
-					local s = source_of(ch, p.UserId)
+					local s = source_of(ch, uid)
 					if s then s:Destroy() end
 				end
 			end

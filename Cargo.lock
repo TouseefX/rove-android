@@ -2772,6 +2772,61 @@ dependencies = [
 ]
 
 [[package]]
+name = "luaur-ast"
+version = "0.1.8"
+source = "git+https://github.com/TouseefX/luaur.git?rev=cd667b6cf1bce8a03e82dfbaadc555ba804ada04#cd667b6cf1bce8a03e82dfbaadc555ba804ada04"
+dependencies = [
+ "luaur-common",
+]
+
+[[package]]
+name = "luaur-bytecode"
+version = "0.1.8"
+source = "git+https://github.com/TouseefX/luaur.git?rev=cd667b6cf1bce8a03e82dfbaadc555ba804ada04#cd667b6cf1bce8a03e82dfbaadc555ba804ada04"
+dependencies = [
+ "luaur-common",
+]
+
+[[package]]
+name = "luaur-common"
+version = "0.1.8"
+source = "git+https://github.com/TouseefX/luaur.git?rev=cd667b6cf1bce8a03e82dfbaadc555ba804ada04#cd667b6cf1bce8a03e82dfbaadc555ba804ada04"
+dependencies = [
+ "libc",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "luaur-compiler"
+version = "0.1.8"
+source = "git+https://github.com/TouseefX/luaur.git?rev=cd667b6cf1bce8a03e82dfbaadc555ba804ada04#cd667b6cf1bce8a03e82dfbaadc555ba804ada04"
+dependencies = [
+ "luaur-ast",
+ "luaur-bytecode",
+ "luaur-common",
+]
+
+[[package]]
+name = "luaur-rt"
+version = "0.1.8"
+source = "git+https://github.com/TouseefX/luaur.git?rev=cd667b6cf1bce8a03e82dfbaadc555ba804ada04#cd667b6cf1bce8a03e82dfbaadc555ba804ada04"
+dependencies = [
+ "luaur-ast",
+ "luaur-bytecode",
+ "luaur-common",
+ "luaur-compiler",
+ "luaur-vm",
+]
+
+[[package]]
+name = "luaur-vm"
+version = "0.1.8"
+source = "git+https://github.com/TouseefX/luaur.git?rev=cd667b6cf1bce8a03e82dfbaadc555ba804ada04#cd667b6cf1bce8a03e82dfbaadc555ba804ada04"
+dependencies = [
+ "luaur-common",
+]
+
+[[package]]
 name = "lz4_flex"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4736,6 +4791,8 @@ dependencies = [
  "image",
  "libc",
  "log",
+ "luaur-rt",
+ "luaur-vm",
  "md-5",
  "mlua",
  "rapier3d",
@@ -4768,7 +4825,10 @@ version = "0.5.2"
 dependencies = [
  "base64 0.23.1",
  "blake3",
+ "glam 0.30.10",
  "log",
+ "luaur-rt",
+ "luaur-vm",
  "mlua",
  "rbx_dom_weak",
  "rove-client-core",

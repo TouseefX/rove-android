@@ -1,0 +1,111 @@
+name: Focused check
+
+# A short compile-and-test loop for work on the player and the renderer, when
+# the full suites (ci.yml, live.yml, performance-regression.yml) are too slow to
+# iterate against: `cargo check` of the crates a change touches, and the unit
+# tests whose names it asks for. Dispatched by hand only — nothing here runs on
+# a push, and it is not a gate; the full workflows remain the gate.
+
+on:
+  # A push to an `arena/**` branch (an agent's working branch) gets the check
+  # without waiting for the full suites. `pull_request` events read the base
+  # branch's copy of this file, so a PR does not run it, and neither does a
+  # push to main.
+  push:
+    branches: ["arena/**"]
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: "cargo check -p … (space separated)"
+        required: false
+        default: "rustudio-render rustudio-engine rustudio"
+        type: string
+      test_package:
+        description: "Package whose unit tests run (empty: none)"
+        required: false
+        default: "rustudio-render"
+        type: string
+      test_filter:
+        description: "Test name filter for the unit tests"
+        required: false
+        default: "skin::"
+        type: string
+      features:
+        description: "Features for the root package's check"
+        required: false
+        default: "live"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: focused-check-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Inputs are empty on a push (they exist only for workflow_dispatch).
+  PACKAGES: ${{ inputs.packages || 'rustudio-render rustudio-engine rustudio' }}
+  TEST_PACKAGE: ${{ inputs.test_package || 'rustudio-render' }}
+  TEST_FILTER: ${{ inputs.test_filter || 'skin::' }}
+  FEATURES: ${{ inputs.features || 'live' }}
+
+jobs:
+  check:
+    name: Check and unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust-all-crates
+          cache-all-crates: true
+          cache-workspace-crates: true
+      - name: Install build libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev pkg-config
+      # A run's log is a blob this repository's reviewer cannot always read;
+      # a failure's lines go into annotations, which the checks API serves.
+      - name: Check
+        run: |
+          set -o pipefail
+          fail() {
+            echo "::error title=check failed::$1"
+            grep -E "^(error|warning: unused|thread)" -A 6 "$2" | head -40 | while IFS= read -r line; do
+              echo "::error title=check detail::$line"
+            done
+            exit 1
+          }
+          args=()
+          for p in $PACKAGES; do args+=(-p "$p"); done
+          cargo check --locked "${args[@]}" 2>&1 | tee /tmp/check.log | tail -40 || fail "$PACKAGES did not check" /tmp/check.log
+          if echo " $PACKAGES " | grep -q " rustudio "; then
+            cargo check --locked -p rustudio --features "$FEATURES" 2>&1 | tee /tmp/check-root.log | tail -40 \
+              || fail "rustudio --features $FEATURES did not check" /tmp/check-root.log
+          fi
+      # These are opt-in partial host bindings, not a selectable game VM.
+      - name: Experimental luaur host checks
+        run: |
+          set -o pipefail
+          cargo check --locked -p rustudio-engine --features experimental-luaur --lib 2>&1 | tee /tmp/luaur-check.log | tail -40
+          cargo test --locked -p rustudio-join --features experimental-luaur --lib luaur_experimental:: 2>&1 | tee /tmp/luaur-test.log | tail -40
+      - name: Ordered server sound event regression
+        run: cargo test --locked -p rustudio --features live --lib live_sound_server_boolean_events_are_ordered_and_validated
+      - name: Audio output meter regression
+        run: cargo test --locked -p rustudio-engine --lib audio_final_mix_meter_survives_idle_and_reports_samples
+      - name: Unit tests
+        if: ${{ env.TEST_PACKAGE != '' }}
+        run: |
+          set -o pipefail
+          cargo test --locked -p "$TEST_PACKAGE" --lib "$TEST_FILTER" 2>&1 | tee /tmp/test.log | tail -40
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            echo "::error title=unit tests failed::$TEST_PACKAGE --lib $TEST_FILTER"
+            grep -E "^(error|test .* FAILED|thread '.*' panicked|---- )" -A 8 /tmp/test.log | head -60 \
+              | while IFS= read -r line; do echo "::error title=test detail::$line"; done
+            exit "$status"
+          fi

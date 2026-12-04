@@ -147,6 +147,10 @@ pub struct GameState {
     pub audio_starts: HashMap<u64, u32>,
     /// The same per SoundId, and how often each id was fetched (self-test).
     pub audio_starts_by_id: HashMap<String, u32>,
+    /// Tracks whose re-send was already reported as "not a restart" (one line each).
+    pub audio_skips: HashSet<u64>,
+    /// Sounds the autoplay pass has already asked to play, once each.
+    pub autoplay_asked: HashSet<Ref>,
     pub sound_fetches: HashMap<String, u32>,
     /// Sound ids that came back unavailable: not fetched again this session.
     sound_unavailable: HashSet<String>,
@@ -180,6 +184,10 @@ pub struct GameState {
     pub menu: game_menu::MenuState,
     /// The menu's Reset Character / Leave were chosen.
     pub reset_request: bool,
+    /// Consecutive frames that lost simulated time to the 1/15 s cap (a
+    /// session below 15 fps loses it every frame; a join's catch-up burst
+    /// loses a few and stops). Read by `play_tick`'s clip report.
+    pub clip_streak: u32,
     /// A confirmed live menu reset, for the join bridge. It is not a local
     /// death or an ownership grant; the server decides whether to respawn.
     pub live_reset_character: Option<Ref>,
@@ -2001,6 +2009,35 @@ impl Game {
         {
             return;
         }
+        // A server change of `Playing` or `SoundId` starts the sound through
+        // the same one-shot Play a script's set does, and a sound that keeps
+        // playing gets an Id on every re-send: each one made the mixer decode
+        // the whole file again (twice: once to learn the length) to play the
+        // same bytes that were already playing. Nothing changed, so do nothing.
+        //
+        // Before the fetch counter below, not after: the counter is what says
+        // this went back to the fetch path, so a skip that still counted would
+        // report a decode that did not happen (and did, in the first cut of
+        // this: a_sound_already_playing_the_same_asset_is_not_restarted).
+        if let Some(s) = self.play.as_ref() {
+            let t = s.game.tracks.get(&key);
+            let same = t.is_some_and(|t| t.id.as_deref() == Some(id.as_str()))
+                && s.game.audio.as_ref().is_some_and(|a| a.is_playing(key));
+            if same {
+                // Say it once per track: "not restarting" and "never started"
+                // sound the same to a person, and they are different bugs.
+                let first = self.play.as_mut().is_some_and(|s| s.game.audio_skips.insert(key));
+                if first {
+                    log::info!("audio: {id} is already playing, so the re-send is not a restart");
+                }
+                if let Some(s) = self.play.as_mut() {
+                    if let Some(t) = s.game.tracks.get_mut(&key) {
+                        t.pending = None;
+                    }
+                }
+                return;
+            }
+        }
         if let Some(s) = self.play.as_mut() {
             *s.game.sound_fetches.entry(id.clone()).or_insert(0) += 1;
         }
@@ -2017,11 +2054,16 @@ impl Game {
                 });
                 let len = Audio::length(&bytes);
                 let Some(s) = self.play.as_mut() else { return };
+                // The first eight starts can all be distant footsteps: keep one
+                // set of parameters per asset instead, including client sounds.
+                let first_for_asset = !s.game.audio_starts_by_id.contains_key(&id);
                 let audio = s.game.audio.get_or_insert_with(Audio::new);
                 if let Some((groups, settings)) = graph {
-                    static LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-                    if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
-                        log::info!("audio: start parameters volume={volume:.3} spatial_gain={:.3} groups={} speed={speed:.3}", settings.gain, groups.len());
+                    static PARAMETER_LOGS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                    if first_for_asset && PARAMETER_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                        log::info!("audio: {id} parameters volume={volume:.3} spatial_gain={:.3} pan={:?} groups={} speed={speed:.3} looped={looped} muted={} master={:.2} studio_main={:.2}",
+                            settings.gain, settings.pan, groups.len(), rustudio_engine::audio::muted(),
+                            rustudio_engine::audio::master_volume(), rustudio_engine::audio::studio_main_volume());
                     }
                     audio.configure(key, groups, settings);
                 }
@@ -2119,6 +2161,14 @@ impl Game {
     fn log_audio_start(&mut self, key: u64, id: &str) {
         let frame = self.frame_no;
         let Some(s) = self.play.as_mut() else { return };
+        // To logcat, not only to RUSTUDIO_AUDIO_LOG's file: a phone capture is
+        // how a sound bug is reported, and a file nobody can read from the
+        // export made "is it playing?" unanswerable from the log that reported
+        // it. Every start, because the count per sound is the thing that says
+        // whether a replicated `Playing` started it twice or not at all.
+        let n = s.game.audio_starts_by_id.get(id).copied().unwrap_or(0) + 1;
+        let live_tracks = s.game.audio.as_ref().map_or(0, |a| a.playing_count());
+        log::info!("audio: start {id} (start #{n}, {live_tracks} playing, frame {frame})");
         *s.game.audio_starts_by_id.entry(id.to_string()).or_insert(0) += 1;
         let n = s.game.audio_starts.entry(key).or_insert(0);
         *n += 1;
@@ -2457,6 +2507,65 @@ impl Game {
     /// Sounds saved with Playing = true start when the game does. Not the ones
     /// a script already started during its first run (their Play() sets
     /// Playing = true too and is queued): that started every such sound twice.
+    /// A live Sound that arrived (or changed) after the session started: see
+    /// whether it is asking to play and hand it to the autoplay pass.
+    ///
+    /// Fed from the replication changes rather than by walking the document
+    /// every frame: a joined world is 116k instances and the walk was the only
+    /// reason the pass could not run per frame. A Sound that is *already*
+    /// playing when it replicates fires no `Playing` change, so this is the
+    /// only chance to notice it (`autoplay_asked` keeps it to once a Sound).
+    pub fn note_live_sound(&mut self, r: Ref) {
+        // The bridge passes all created instances; only a Sound can autoplay.
+        // Filtering first avoids logging and probing every streamed object.
+        let class = self.doc.class_of(r);
+        if class.as_deref() != Some("Sound") {
+            return;
+        }
+        static CREATE_LOGS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if CREATE_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            log::info!(
+                "audio: replicated create reached the autoplay pass: {class:?}, SoundId={:?}, Playing={:?}, in world={}, in SoundService={}",
+                self.doc.prop(r, "SoundId"),
+                self.doc.prop(r, "Playing"),
+                self.doc.workspace().is_some_and(|ws| self.doc.is_ancestor(ws, r)),
+                self.doc
+                    .find_child(self.doc.dom.root_ref(), "SoundService")
+                    .is_some_and(|s| self.doc.is_ancestor(s, r)),
+            );
+        }
+        let asked = self.play.as_ref().is_some_and(|s| s.game.autoplay_asked.contains(&r));
+        if asked || !matches!(self.doc.prop(r, "Playing"), Some(Variant::Bool(true))) {
+            return;
+        }
+        // Same containers the session-start pass takes: a Sound in the world or
+        // in SoundService autoplays; one inside a client-only GUI does not.
+        let in_place = self
+            .doc
+            .workspace()
+            .is_some_and(|ws| self.doc.is_ancestor(ws, r))
+            || self
+                .doc
+                .find_child(self.doc.dom.root_ref(), "SoundService")
+                .is_some_and(|s| self.doc.is_ancestor(s, r));
+        if !in_place {
+            return;
+        }
+        log::info!("audio: a replicated Sound arrived already playing: {:?}", self.doc.prop(r, "SoundId"));
+        self.autoplay_play(r);
+    }
+
+    pub(super) fn autoplay_play(&mut self, r: Ref) {
+        if let Some(s) = self.play.as_mut() {
+            s.game.autoplay_asked.insert(r);
+        }
+        let client = self.client_of(r);
+        self.sound_command(Some(r), client, SoundCmd::Play);
+        self.set_sound_info(Some(r), client, |inp, x| {
+            inp.sound_playing.insert(x);
+        });
+    }
+
     pub(super) fn start_autoplay_sounds(&mut self) {
         let queued: HashSet<Ref> = self
             .play
@@ -2476,6 +2585,17 @@ impl Game {
                     .collect()
             })
             .unwrap_or_default();
+        // Already asked for, and why this list is not just `!queued`: asked is
+        // per Sound, once a session. Play's autoplay pass used to run only at
+        // start_play, when a join's world holds almost nothing. A Sound the
+        // server replicates already playing arrives with `Playing = true` and
+        // nobody to see it — no `Playing` change to report, because it was
+        // true when it arrived — so it never started. Silence.
+        let asked = self
+            .play
+            .as_ref()
+            .map(|s| s.game.autoplay_asked.clone())
+            .unwrap_or_default();
         let sounds: Vec<Ref> = self
             .doc
             .dom
@@ -2488,7 +2608,7 @@ impl Game {
                     )
             })
             .map(|i| i.referent())
-            .filter(|r| !queued.contains(r))
+            .filter(|r| !queued.contains(r) && !asked.contains(r))
             .collect();
         for r in sounds {
             if self
@@ -2500,11 +2620,7 @@ impl Game {
                     .find_child(self.doc.dom.root_ref(), "SoundService")
                     .is_some_and(|s| self.doc.is_ancestor(s, r))
             {
-                let client = self.client_of(r);
-                self.sound_command(Some(r), client, SoundCmd::Play);
-                self.set_sound_info(Some(r), client, |inp, x| {
-                    inp.sound_playing.insert(x);
-                });
+                self.autoplay_play(r);
             }
         }
     }
@@ -3078,6 +3194,31 @@ fn state_overlay(resp: &egui::Response) -> Option<Color32> {
 mod live_sound_tests {
     use super::*;
 
+    /// A 16-bit mono PCM WAV of `secs` seconds (a quiet square wave).
+    fn wav_seconds(secs: f64) -> std::sync::Arc<Vec<u8>> {
+        let rate = 8000u32;
+        let n = (secs * rate as f64).round() as u32;
+        let data_len = n * 2;
+        let mut b = Vec::with_capacity(44 + data_len as usize);
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data_len).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * 2).to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..n {
+            let v = if (i / 20) % 2 == 0 { 4000i16 } else { -4000 };
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        std::sync::Arc::new(b)
+    }
+
     #[test]
     fn live_client_sound_track_survives_cleanup_until_removed() {
         let mut game = Game::new(None);
@@ -3114,6 +3255,38 @@ mod live_sound_tests {
         let state = &game.play.as_ref().unwrap().game;
         assert!(state.tracks.get(&key).is_some_and(|t| t.pending.is_some()));
         assert!(state.sound_fetches.is_empty(), "paused downloads must not begin playback");
+    }
+
+    /// A looping sound the server keeps (its `SoundId` is re-sent on updates)
+    /// was restarted, and its whole file decoded twice, for every re-send.
+    #[test]
+    fn a_sound_already_playing_the_same_asset_is_not_restarted() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let ws = game.doc.workspace().unwrap();
+        let sound = game.doc.dom.insert(ws, InstanceBuilder::new("Sound")
+            .with_property("SoundId", "rbxassetid://777".to_string()));
+        let key = sound_key(sound);
+        {
+            let s = game.play.as_mut().unwrap();
+            s.game.tracks.insert(key, Track {
+                server: None, client: Some(sound), pending: None, id: Some("rbxassetid://777".into()), detached: false,
+            });
+            // The mixer already has this track playing (the device is not
+            // involved: `play` writes the entry whether or not one opened).
+            let mut a = rustudio_engine::audio::Audio::silent();
+            a.play(key, wav_seconds(0.05), 0.5, 1.0, true, 0.0, Default::default())
+                .expect("a silent mixer still times the sound");
+            s.game.audio = Some(a);
+            // A re-sent SoundId leaves the track pending, as a live delta does.
+            s.game.tracks.get_mut(&key).unwrap().pending = Some("rbxassetid://777".into());
+        }
+        game.game_tick_end();
+        let state = &game.play.as_ref().unwrap().game;
+        assert_eq!(state.sound_fetches.get("rbxassetid://777"), None,
+            "a re-sent id went back to the fetch path (and decoded the file) instead of leaving the playing sound alone");
+        assert!(state.tracks.get(&key).is_some_and(|t| t.pending.is_none()),
+            "the pending id stayed queued");
     }
 
     #[test]

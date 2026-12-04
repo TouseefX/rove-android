@@ -21,3 +21,22 @@ crates/rustudio-android/libs/**/*.so
 # rove/ vendors crates with inner build/ directories (rove/vendor/mlua-sys
 # style layouts): a bare "build/" pattern would drop them, so nothing here
 # may ignore that name.
+
+# Generated local crates; source and identity are not independently verified
+/vendor-github/
+/.rove-vendor-cache/
+/.cache/rove-bulk/
+/.cache/rove-toolchain/
+/.cache/rove-npm-packages/
+/.cache/rove-verified/
+/local-crate-archives/
+
+# Temporary inspection checkout (not part of this repository)
+/.cache/luaur-inspect/
+
+# Pinned experimental VM probe sources and build output
+/.cache/luaur-current/
+/.cache/luaur-cd667b6c.tar.gz
+/.cache/luaur-probe-target/
+
+/.cache/luaur-engine-probe/

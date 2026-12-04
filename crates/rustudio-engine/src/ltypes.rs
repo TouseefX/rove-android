@@ -170,6 +170,8 @@ pub fn install_vector3(lua: &Lua) -> LResult<()> {
     method!("Dot", LVector3, |a, o| Ok(Value::Number(a.dot(o.0) as f64)));
     method!("Cross", LVector3, |a, o| Ok(LVector3(a.cross(o.0)).into_value()));
     method!("Lerp", (LVector3, f32), |a, (o, t)| Ok(LVector3(a.lerp(o.0, t)).into_value()));
+    // (lowercase too: Studio answers Vector3.new(1, 2, 3):lerp(Vector3.new(3, 4, 5), 0.5) with 2, 3, 4)
+    method!("lerp", (LVector3, f32), |a, (o, t)| Ok(LVector3(a.lerp(o.0, t)).into_value()));
     method!("Abs", (), |a, ()| Ok(LVector3(a.abs()).into_value()));
     method!("Floor", (), |a, ()| Ok(LVector3(a.floor()).into_value()));
     method!("Ceil", (), |a, ()| Ok(LVector3(a.ceil()).into_value()));
@@ -244,9 +246,11 @@ impl UserData for LVector2 {
 
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_method("Dot", |_, this, o: LVector2| Ok(this.0.dot(o.0) as f64));
-        m.add_method("Lerp", |_, this, (o, a): (LVector2, f32)| {
-            Ok(LVector2(this.0.lerp(o.0, a)))
-        });
+        // (lowercase too: Studio answers Vector2.new(1, 2):lerp(Vector2.new(3, 4), 0.5)
+        // with 2, 3; a game's lens flare calls it every frame)
+        for name in ["Lerp", "lerp"] {
+            m.add_method(name, |_, this, (o, a): (LVector2, f32)| Ok(LVector2(this.0.lerp(o.0, a))));
+        }
         // Roblox's Vector2 component-wise helpers (Min / Max take any
         // number of vectors).
         m.add_method("Min", |_, this, o: mlua::Variadic<LVector2>| {
@@ -2166,9 +2170,14 @@ impl UserData for LNumberSequenceKeypoint {
     }
 }
 
-/// FloatCurveKey (FloatCurve keys, HapticEffect waveforms): Time, Value and
-/// Interpolation fixed at creation; the tangents (nil until set) writable.
-/// Place D's second admin script builds its haptics from them as its client loads.
+/// FloatCurveKey (FloatCurve keys, HapticEffect waveforms): every field
+/// writable after creation, the tangents nil until set [verified:
+/// RobloxPlayer 0.747 has a setter for Time, Value, LeftTangent,
+/// RightTangent and Interpolation next to their getters (0x1014b5964 …
+/// 0x1014b5af0); Time and Value read argument 3 with lua_tonumberx and
+/// store NaN when it isn't a number]. Place D's second admin script builds
+/// its haptics from them as its client loads; a game's anti-tamper
+/// script writes `key.Value` as it starts.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LFloatCurveKey {
     pub time: f32,
@@ -2189,6 +2198,23 @@ impl UserData for LFloatCurveKey {
         });
         f.add_field_method_get("LeftTangent", |_, this| Ok(this.left_tangent.map(|v| v as f64)));
         f.add_field_method_get("RightTangent", |_, this| Ok(this.right_tangent.map(|v| v as f64)));
+        f.add_field_method_set("Time", |lua, this, v: Value| {
+            this.time = key_number(lua, v)?;
+            Ok(())
+        });
+        f.add_field_method_set("Value", |lua, this, v: Value| {
+            this.value = key_number(lua, v)?;
+            Ok(())
+        });
+        f.add_field_method_set("Interpolation", |_, this, v: Value| {
+            const ENUM: &str = "KeyInterpolationMode";
+            this.interpolation = match ud::<LEnumItem>(&v) {
+                Some(e) if e.enum_type == ENUM => e,
+                Some(e) => return Err(rt_err(format!("Invalid type '{}' for enum '{ENUM}'", e.enum_type))),
+                None => return Err(rt_err(format!("Invalid value for enum '{ENUM}'"))),
+            };
+            Ok(())
+        });
         f.add_field_method_set("LeftTangent", |_, this, v: Option<f32>| {
             this.left_tangent = v;
             Ok(())
@@ -2203,6 +2229,12 @@ impl UserData for LFloatCurveKey {
         m.add_meta_method(MetaMethod::ToString, |_, _, ()| Ok("FloatCurveKey"));
         m.add_meta_method(MetaMethod::Eq, |_, this, o: LFloatCurveKey| Ok(*this == o));
     }
+}
+
+/// A curve key's number field as Roblox's setters read it: lua_tonumberx
+/// (numeric strings too), NaN for anything else (see [`LFloatCurveKey`]).
+fn key_number(lua: &Lua, v: Value) -> LResult<f32> {
+    Ok(lua.coerce_number(v)?.map_or(f32::NAN, |n| n as f32))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -4339,6 +4371,33 @@ mod tests {
             "#,
         );
         assert_eq!(s, "FloatCurveKey 1 0.5 Constant nil Cubic 3");
+    }
+
+    /// FloatCurveKey's Time, Value and Interpolation are writable, as in
+    /// RobloxPlayer 0.747 (a game's anti-tamper script writes
+    /// `key.Value` as it starts): numbers and numeric strings, NaN for
+    /// anything else; Interpolation takes only a KeyInterpolationMode item.
+    #[test]
+    fn ltypes_float_curve_key_fields_are_writable() {
+        let lua = lua();
+        let s: String = eval(
+            &lua,
+            r#"
+            local k = FloatCurveKey.new(1, 0.5)
+            k.Value = 8
+            k.Time = "2.5"
+            k.Interpolation = Enum.KeyInterpolationMode.Linear
+            local bad = FloatCurveKey.new(0, 1)
+            bad.Value = {}
+            local okType, eType = pcall(function() k.Interpolation = Enum.KeyCode.A end)
+            local okNil, eNil = pcall(function() k.Interpolation = nil end)
+            local function has(e, text) return tostring(string.find(tostring(e), text, 1, true) ~= nil) end
+            return table.concat({k.Value, k.Time, k.Interpolation.Name, tostring(bad.Value ~= bad.Value),
+                tostring(okType), has(eType, "Invalid type 'KeyCode' for enum 'KeyInterpolationMode'"),
+                tostring(okNil), has(eNil, "Invalid value for enum 'KeyInterpolationMode'")}, " | ")
+            "#,
+        );
+        assert_eq!(s, "8 | 2.5 | Linear | true | false | true | false | true");
     }
 
     #[test]

@@ -670,16 +670,24 @@ impl CloudsGpu {
     }
 
     /// After the frame's submit: start mapping the sun cover copied this frame.
-    pub fn after_submit(&mut self) {
-        if self.readback == 1 {
-            self.readback = 2;
-            self.mapped.store(0, Ordering::Release);
-            let m = self.mapped.clone();
-            self.cover_buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+    /// What must follow this frame's submit — the cover texture's read-back
+    /// `map_async` — as a job for whoever performs the submit. It cannot run
+    /// here: with the frame handed to the render thread the submit happens
+    /// after this returns, and mapping before it submits would map a buffer
+    /// the queue has not been told to fill.
+    pub fn after_submit(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
+        self.active = false;
+        if self.readback != 1 {
+            return None;
+        }
+        self.readback = 2;
+        self.mapped.store(0, Ordering::Release);
+        let (m, buf) = (self.mapped.clone(), self.cover_buf.clone());
+        Some(Box::new(move || {
+            buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
                 m.store(if r.is_ok() { 1 } else { 2 }, Ordering::Release);
             });
-        }
-        self.active = false;
+        }))
     }
 
     /// No clouds this frame: forget the cover.

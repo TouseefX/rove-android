@@ -3428,6 +3428,26 @@ pub fn sound_ev(lua: &Lua, r: Ref, cmd: SoundCmd, events: bool) -> mlua::Result<
         world(lua)?.requests.sounds.push((r, cmd));
         return Ok(());
     }
+    // **`Play()` on a sound that is already playing does nothing.** Roblox's
+    // `Sound:Play` restarts only from a stopped state; while it is playing the
+    // call is a no-op, and so is `Resume` on one that was never paused. This
+    // used to fall through to the player's `Play`, which restarts the mixer —
+    // so a script that calls `Play()` every heartbeat (the usual way an ambient
+    // loop is written) cut its own sound every frame and nothing was ever
+    // audible. The capture that showed it: one SoundId started 13 times, every
+    // other frame, `live_tracks` constant at 1 — the file was being replaced
+    // faster than it could be heard.
+    //
+    // `sound_playing` is the runtime's own record of what it asked for, cleared
+    // when the player reports the sound ended, so a legitimately finished sound
+    // still starts. Only a *playing* one is skipped, and a paused one is not
+    // "already playing" — `Play` on it restarts from TimePosition as it did.
+    if cmd == SoundCmd::Play {
+        let mut w = world(lua)?;
+        if w.input.sound_playing.contains(&r) && !w.input.sound_paused.contains(&r) {
+            return Ok(());
+        }
+    }
     if events {
         let ev = match cmd {
             SoundCmd::Play => "Played",
@@ -3650,7 +3670,8 @@ pub fn dress_from_description(lua: &Lua, model: Ref, desc: Ref) -> mlua::Result<
                 i.properties.insert(ustr("Anchored"), Variant::Bool(false));
                 i.properties.insert(ustr("CanCollide"), Variant::Bool(false));
             }
-            if let Some(Variant::Vector3(v)) = size {
+            // (the MeshPart form carries its own: Studio's handles have one)
+            if let (Some(Variant::Vector3(v)), None) = (size, d.find_named(handle, "OriginalSize")) {
                 d.dom.insert(handle, InstanceBuilder::new("Vector3Value").with_name("OriginalSize").with_property("Value", Variant::Vector3(v)));
             }
             if !a.layered {
@@ -5004,6 +5025,22 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
                 Some(x) => inst_value(lua, x)?,
                 None => Value::Nil,
             }))
+        }
+        (_, "MeshSize") if doc::is_a(class, "TriangleMeshPart") => {
+            // Neither saved nor replicated (API dump: NotReplicated, CanLoad
+            // false): it reads InitialSize, the size the mesh or union was
+            // made at [verified: Studio 0.747 TriangleMeshPartProp.cpp
+            // registers MeshSize with TriangleMeshPartProp::getInitialSize;
+            // a map's resized unions read MeshSize 19.375 long at Size 9.86
+            // to 25]. rustudio's own mesh parts keep a MeshSize; with neither,
+            // Size (an estimate). Scripts read 0, 0, 0 for every union.
+            let w = world(lua)?;
+            let d = w.d();
+            let v = |k: &str| rustudio_render::scene::vec3_of(d.prop(r, k)).filter(|v| v.max_element() > 0.0);
+            let s = v("MeshSize").or_else(|| v("InitialSize")).or_else(|| v("Size")).unwrap_or(Vec3::ZERO);
+            drop(d);
+            drop(w);
+            Ok(Some(vec3_value(lua, s)?))
         }
         (_, "Mass" | "AssemblyMass") if doc::is_a(class, "BasePart") => {
             // Plastic density × volume; a character's assembly is its whole

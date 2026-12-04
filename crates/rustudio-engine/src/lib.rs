@@ -12,6 +12,11 @@
 //! editor.
 
 pub mod lua_bridge;
+// Partial luaur bindings only; the active runtime remains mlua.
+#[cfg(feature = "experimental-luaur")]
+mod luaur_host;
+#[cfg(feature = "experimental-luaur")]
+mod luaur_vector3;
 pub mod bytecode_cache;
 pub mod env_probe;
 pub mod game_avatar;

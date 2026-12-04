@@ -347,7 +347,13 @@ impl StudioSolver {
             drop(_contacts);
             self.touch_events(world, events);
             // (JOINTS: the constraint Instances' connectors, physics_joints.rs studio_constraints)
-            self.joints.gather_studio(&self.bodies);
+            // Timed: `pj_studio_constraints` is only the description sync, per frame;
+            // this runs once per physics tick (5-12 a frame), so the two are not
+            // the same work and one number cannot stand for both.
+            {
+                let _j = rustudio_core::bench::scope("sv_joints");
+                self.joints.gather_studio(&self.bodies);
+            }
             // SLEEP §2: postContactStepSleepStage (contact wakes, decisions, transitions).
             let _post = rustudio_core::bench::scope("sv_sleep_post");
             if decide {

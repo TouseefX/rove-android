@@ -49,6 +49,31 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
     if !live {
         return;
     }
+    // Every instance this batch created, for the sound pass below. Taken from
+    // `changes` rather than collected inside the closure: `with_live_client`
+    // borrows `game` for the closure's whole body, so anything that touches
+    // `game` has to happen before or after it.
+    let created: Vec<Ref> = changes
+        .iter()
+        .filter_map(|c| match *c {
+            LiveChange::Created { child, .. } => Some(child),
+            _ => None,
+        })
+        .collect();
+    // Which of those, and of the property writes, land on a `Sound`. Looked up
+    // here because the replay closure holds `game` immutably: asking the
+    // document a question from inside it is a second borrow of the same
+    // `&mut self`.
+    let sounds: std::collections::HashSet<Ref> = changes
+        .iter()
+        .filter_map(|c| match *c {
+            LiveChange::Created { child, .. } | LiveChange::Property { instance: child, .. } => {
+                Some(child)
+            }
+            _ => None,
+        })
+        .filter(|r| game.doc.class_of(*r).is_some_and(|c| c == "Sound"))
+        .collect();
     // A create followed by removal in this batch is no longer in the tree.
     // Do not copy it or synthesize an arrival against its final detached state.
     let mut departing = std::collections::HashSet::new();
@@ -139,6 +164,18 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                     }
                 }
                 LiveChange::Property { instance, name } => {
+                    // Count ordinary Sound property writes before filtering.
+                    // Playback can also arrive as a separate server event;
+                    // lack of a Playing property write does not rule that out.
+                    if sounds.contains(&instance)
+                        && (name.as_str() == "Playing" || name.as_str() == "SoundId")
+                    {
+                        log::info!(
+                            "audio: replicated {} write arrived (in the runtime: {})",
+                            name.as_str(),
+                            rt.has(instance),
+                        );
+                    }
                     // Character lifecycle is delivered separately by player
                     // binding, but the replicated property change must not
                     // wait for a Humanoid (or disappear for non-local players).
@@ -186,4 +223,13 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
         rustudio_engine::anim_replicate::sync_live(&rt.lua, animation_slots);
         rt.dispatch();
     });
+    // A Sound that is already `Playing = true` when it replicates reports no
+    // `Playing` change, so nothing starts it: the world's music and ambience
+    // stayed silent. Asked after the runtime is released (starting a sound
+    // touches the audio, not this runtime).
+    for child in created {
+        if game.doc.exists(child) && !departing.contains(&child) {
+            game.note_live_sound(child);
+        }
+    }
 }

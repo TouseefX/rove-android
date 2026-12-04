@@ -626,16 +626,62 @@ impl Editor {
                 "p1_streamed_scan", "p1_streamed_incremental", "p1_streamed_claim", "p1_physics_sync", "ps_marks", "ps_build",
                 "p2_character", "p3_physics_step", "p3_physics_publish", "physics_solve", "physics_join_wall", "physics_solve_worker",
                 "ph_joints", "ph_movers", "ph_ropes_springs", "ph_humanoid_forces", "ph_world_step",
+                // ph_joints' three parts: applying the joints, pruning ropes and the
+                // solver's connector sync (physics_joints.rs). Without them a
+                // streaming map's 14 ms ph_joints says nothing about which.
+                "pj_apply_joints", "pj_prune_ropes", "pj_studio_constraints",
+                // Why pj_studio_constraints re-read every constraint this window
+                // (a streaming client adds bodies, and that alone is a full read),
+                // and how many joints and dirty reads it took. Counts, not ms.
+                "sj_full_reads", "sj_full_new", "sj_full_bodies", "sj_full_refs", "sj_joints", "sj_dirty",
                 "sv_collide", "sv_gather", "sv_islands", "sv_solve", "sv_integrate", "sv_body_gather", "sv_sleep_pre", "sv_contact_gather", "sv_sleep_post",
+                // The joint gather inside a tick (per tick, unlike the per-frame
+                // pj_studio_constraints): the part of ph_joints the report could not see.
+                "sv_joints",
                 "physics_frame_ticks", "p6_client_lua", "p6a_prep", "p6b_lua", "p6b_mirror", "p6b_layout_changes",
                 "p6b_input_events", "p6b_touch_humanoid", "p6b_gamepad_keys", "p6b_heartbeat_fire", "p6b_render_fire", "p6b_render_dispatch",
                 "p6b_rt_step", "rt_domains_step", "rt_dispatch1", "rt_timers", "rt_dispatch2",
+                // rt_dispatch1's and rt_dispatch2's rounds: starting threads,
+                // running deferred ones, firing signals (runtime.rs `dispatch`).
+                "dis_start", "dis_immediate", "dis_deferred", "dis_events",
+                // Every `dispatch` call in the frame and their total: a frame makes
+                // three (inside the step, after the render events, and at its end),
+                // so the `dis_*` accumulates are shared and belong to none of them.
+                "dis_all", "dis_calls",
+                // Handlers other threads made run at once, inside a step (not
+                // only inside dispatch): a live frame's Changed/attribute fires.
+                // sig_fires: how many fires the flush queued (a count; the ms
+                // over it is the per-fire cost of the loop).
+                "sig_flush", "sig_fires",
+                // sig_flush's own guest work: the `\0` frame hooks the runtime
+                // queues (domains::anim::run_hook) run inside the flush, are not
+                // fires, and so are not in sig_fires. A 20-34 ms sig_flush with
+                // sig_fires=0 is one of these, and without the names the report
+                // could only say "the flush" — the largest single item in a live
+                // frame was unattributed.
+                "animate_step", "tween_step",
+                // animate_step's parts, and the track stepper's: how much of the
+                // 20-34 ms flush is the collector's bookkeeping, how much is
+                // posing (and whether any of the posing even reached the worker
+                // pool — anim_keyframes_parallel only opens when it does).
+                "animator", "anim_tracks_advance", "anim_tracks_pose", "anim_keyframes_parallel",
                 "dstep_pages", "dstep_web_social", "dstep_avatar", "dstep_data", "dstep_anim", "dstep_world",
-                "dstep_geometry", "dstep_gui_input", "dstep_media", "dstep_services", "dstep_players_chat", "pc_ensure_ui", "pc_core_active", "pc_tcs_enabled", "pc_service_validate", "pc_service_rescan", "pc_version_validate", "pc_other_chat", "pc_suppress", "pc_default_enum", "pc_ui_step", "pc_chat_scan", "dstep_assets_cloud", "dstep_testing",
+                // (every domain `domains::step` runs, and what the chat step spends
+                // its time on: a second capture's fastest frames lost 18-19 ms of
+                // rt_domains_step to dstep_gui_input's StyleRules/prompts and 11-17 ms
+                // to dstep_players_chat, which without these names is invisible.)
+                "dstep_geometry", "dstep_gui_input", "dstep_media", "dstep_services", "dstep_players_chat",
+                "pc_ensure_ui", "pc_core_active", "pc_tcs_enabled", "pc_service_validate", "pc_service_rescan",
+                "pc_version_validate", "pc_other_chat", "pc_suppress", "pc_default_enum", "pc_ui_step", "pc_chat_scan",
+                "dstep_assets_cloud", "dstep_testing",
                 // These are sums of KiB and decline indicators, not durations.
                 "pc_heap_before_kib", "pc_heap_after_kib", "pc_heap_decrease",
                 // Sums of per-sync candidate counts, not milliseconds.
-                "ss_full_parts", "ss_moved_parts", "ss_restyled_parts", "sd_resolve_parts", "ss_dep_physics_skipped",
+                "ss_full_parts", "ss_moved_parts", "ss_restyled_parts", "sd_resolve_parts", "ss_dep_physics_skipped", "ss_dep_pose_skipped", "skin_rig_full_scans",
+                // What the journal marks were, and so why those counts are what
+                // they are: typed marks by result, tree marks, and how many parts
+                // each kind re-read (scene.rs `apply`).
+                "ss_marks_typed", "ss_marks_trees", "ss_marks_moved", "ss_marks_styled", "ss_marks_full", "ss_marks_other",
                 "input_step_client", "input_prune", "input_styles", "input_styles_rules",
                 "input_styles_index", "input_styles_match", "input_styles_apply", "input_style_watch_reset",
                 "input_prompts", "input_prompt_start", "input_prompt_holds", "input_prompt_context",
@@ -646,9 +692,16 @@ impl Editor {
                 "input_pages", "input_drags", "input_adorns", "input_touch_buttons",
                 "p6c_requests", "p6d_client_joints", "p6e_client_physics",
                 "scene_sync", "ss_marks", "ss_part_draw", "gui_draw", "viewport", "vp_input", "vp_scene_sync",
-                "vp_pick", "vp_prepare", "vp_sync_draws", "lighting", "env_probe", "vp_render",
+                "vp_pick", "vp_prepare", "vp_sync_draws", "sd_live_mesh", "sd_restyle", "sd_mesh_get", "sd_skin", "skin_lookup", "sd_texture", "sd_rest", "lighting", "env_probe", "vp_render",
                 "render_static_rebuild", "r_occlusion", "r_static_cull", "r_per_frame_cull", "r_sort_upload",
                 "r_scene_encode", "r_submit",
+                // `r_finish` was scoped but never listed, so the frame report
+                // could not say what `CommandEncoder::finish` costs here — the
+                // half upstream's render thread exists to take off the main
+                // thread. `render_thread_perform` is that thread's own time once
+                // the hand-over is wired: without both names a split that does
+                // nothing and a split that works look the same.
+                "r_finish", "render_thread_perform", "render_thread_wait",
             ];
             let timing = &mut self.join_win.live_frame_timing;
             if timing.sections.is_none() {
@@ -725,17 +778,38 @@ impl Editor {
                     let mut heap = Vec::new();
                     let mut parts = Vec::new();
                     let mut counts = Vec::new();
+                    // This window's per-frame ms, by scope: the coverage line
+                    // below is about the same interval as the list above.
+                    let mut window: Vec<(&'static str, f64)> = Vec::with_capacity(previous.len());
                     for (name, old) in previous {
                         let total = rustudio_core::bench::section_total(name).0;
                         // A benchmark may have drained the shared totals. Heap
                         // sums are samples, not timings, so report separately.
                         if total >= old && frames != 0 {
-                            let entry = format!("{name}={:.1}", (total - old) / frames as f64);
+                            let per = (total - old) / frames as f64;
+                            window.push((name, per));
+                            let entry = format!("{name}={per:.1}");
                             if name.starts_with("pc_heap_") {
                                 heap.push(entry);
-                            } else if name == "physics_frame_ticks" {
+                            } else if name == "physics_frame_ticks"
+                                || name.starts_with("sj_")
+                                || name == "sig_fires"
+                                || name == "dis_calls"
+                                || name == "physics_clip_streak"
+                                // Fire-path counts: whether a world's per-frame
+                                // fires are landing on instances nobody listens
+                                // to, or on events nobody listens to.
+                                || name == "fire_unlistened"
+                                || name == "fire_listened_instance"
+                                || name == "p1_streamed_roots"
+                            {
                                 counts.push(entry);
-                            } else if matches!(name, "ss_full_parts" | "ss_moved_parts" | "ss_restyled_parts" | "sd_resolve_parts" | "ss_dep_physics_skipped") {
+                            } else if matches!(name, "ss_full_parts" | "ss_moved_parts" | "ss_restyled_parts" | "sd_resolve_parts" | "ss_dep_physics_skipped" | "ss_dep_pose_skipped" | "skin_rig_full_scans")
+                                || name.starts_with("ss_marks_")
+                                // dstep_players_chat's parts: the chat step's own ms and
+                                // its heap samples read as parts otherwise.
+                                || name.starts_with("pc_") && name != "physics_frame_ticks"
+                            {
                                 parts.push(entry);
                             } else {
                                 report.push(entry);
@@ -745,9 +819,49 @@ impl Editor {
                     }
                     timing.sections = Some(now);
                     log::info!("Live: section wall ms/frame (nested, may include worker, not GPU): {}", report.join(" "));
+                    // **Where a frame's time actually is.** These scopes nest, so
+                    // the same milliseconds show up under one name and then
+                    // another: a bigger number appearing in the list above is
+                    // usually a parent being split, not a cost from nowhere.
+                    // A parent's share of the frame, and how much of it its
+                    // parts explain (over 115% means nested or overlapping
+                    // scopes: the parts are a split, not a subtraction).
+                    let share = |name: &str, children: &[&str]| -> String {
+                        let per = |n: &str| window.iter().find(|(s, _)| *s == n).map_or(0.0, |(_, ms)| *ms);
+                        let p = per(name);
+                        if p <= 0.0 {
+                            return format!("{name}=0%");
+                        }
+                        let c: f64 = children.iter().map(|n| per(n)).sum();
+                        format!("{name}={:.0}% of frame, parts {:.0}%", p / per("frame").max(1e-9) * 100.0, c / p * 100.0)
+                    };
+                    log::info!(
+                        "Live: scope coverage (nested: a part over 115% of its parent is that parent split by instrumentation, not new work): {} | {} | {}",
+                        share("p6b_rt_step", &["rt_domains_step", "rt_dispatch1", "rt_timers", "rt_dispatch2"]),
+                        // (dis_immediate / sig_flush are accumulated under every
+                        // dispatch call in the frame, not only this one, so they are
+                        // not listed here: against one caller they read over 100%.
+                        // dis_all is the frame-wide total they nest inside.)
+                        share("rt_dispatch1", &["dis_start", "dis_deferred", "dis_events"]),
+                        share("rt_domains_step", &["dstep_pages", "dstep_web_social", "dstep_avatar", "dstep_data", "dstep_anim", "dstep_world", "dstep_geometry", "dstep_gui_input", "dstep_media", "dstep_services", "dstep_players_chat", "dstep_assets_cloud", "dstep_testing"]),
+                    );
+                    log::info!(
+                        "Live: scope coverage (guest code runs inside these; above 100% of the parent means it nests in the caller): {} | {} | {}",
+                        share("p6b_lua", &["p6b_rt_step", "p6b_input_events", "p6b_layout_changes"]),
+                        share("play_tick", &["p3_physics_step", "p6_client_lua", "p3_physics_publish"]),
+                        // The player's half of play_tick, and its two real children
+                        // (physics is the other half, on the worker).
+                        share("p6_client_lua", &["p6b_lua"]),
+                    );
+                    log::info!(
+                        "Live: dispatch/coverage (dis_* accumulate under every dispatch call; sig_flush nests inside dis_immediate inside dis_all): {} | {} | {}",
+                        format_args!("{:.1} dispatches/frame", window.iter().find(|(s, _)| *s == "dis_calls").map_or(0.0, |(_, ms)| *ms)),
+                        share("dis_all", &["dis_immediate", "sig_flush", "dis_start", "dis_deferred", "dis_events"]),
+                        share("frame", &["play_tick", "viewport", "scene_sync"]),
+                    );
                     log::info!("Live: chat heap samples per frame (KiB before/after, decrease fraction; not proof of GC time): {}", heap.join(" "));
                     log::info!("Live: scene candidate parts/frame (incremental scene sets overlap; includes viewport frames; resolve includes rebuilds): {}", parts.join(" "));
-                    log::info!("Live: physics frame counts (world ticks, excludes environment catch-up; not milliseconds): {}", counts.join(" "));
+                    log::info!("Live: per-frame counts (not milliseconds: world ticks excluding environment catch-up; sj_* = the joint sync's full re-reads, joints and dirty descriptions; sig_fires = immediate fires the flush queued): {}", counts.join(" "));
                 }
             }
         } else {
