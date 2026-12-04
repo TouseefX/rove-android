@@ -389,7 +389,8 @@ unsafe fn native_get(l: *mut ffi::lua_State, meta: &TypeMeta) -> Option<c_int> {
                     ("Color3", "B" | "b") => 2,
                     _ => return None,
                 };
-                let lua = Lua::get_or_init_from_ptr(l);
+                let lua_owned = unsafe { Lua::get_or_init_from_ptr(l) };
+        let lua = &lua_owned;
                 let v = if meta.name == "Color3" {
                     lua.peek_userdata_copy::<crate::ltypes::LColor3>(l, 1)?.0[i]
                 } else {
@@ -748,7 +749,8 @@ unsafe fn cf_op_fast(l: *mut ffi::lua_State, op: ffi::lua_Integer) -> Option<c_i
 unsafe fn v2_op_fast(l: *mut ffi::lua_State, op: ffi::lua_Integer) -> Option<c_int> {
     use crate::ltypes::LVector2;
     unsafe {
-        let lua = Lua::get_or_init_from_ptr(l);
+        let lua_owned = unsafe { Lua::get_or_init_from_ptr(l) };
+        let lua = &lua_owned;
         let v = |i: c_int| lua.peek_userdata_copy::<LVector2>(l, i).map(|v| v.0);
         let k = |i: c_int| (ffi::lua_type(l, i) == ffi::LUA_TNUMBER).then(|| ffi::lua_tonumber(l, i));
         let out = match op {
@@ -1277,6 +1279,23 @@ impl<T: mlua::FromLua + 'static> mlua::UserDataMethods<T> for NativeReg {
 
 /// `self_mt`: the metatable self must have, or `true` for native vectors.
 pub fn install_on(lua: &Lua, mt: &mlua::Table, meta: &'static TypeMeta, self_mt: Value) -> mlua::Result<()> {
+    if lua.backend() == mlua::Backend::Luaur {
+        // luaur-rt stashes the resolved userdata parts on the metatable
+        // (its `__index` / `__newindex` are C closures, not mlua's Lua ones).
+        let index_table: Value = mt.raw_get("__luaur_index_table")?;
+        let parts = if !matches!(index_table, Value::Nil) {
+            index_parts(lua, &index_table)?
+        } else {
+            Parts {
+                getters: mt.raw_get("__luaur_getters")?,
+                methods: mt.raw_get("__luaur_methods")?,
+                fallback: mt.raw_get("__luaur_user_index")?,
+            }
+        };
+        let setters: Value = mt.raw_get("__luaur_setters")?;
+        let newfallback: Value = mt.raw_get("__luaur_user_newindex")?;
+        return install_parts(lua, mt, meta, self_mt, parts, setters, newfallback);
+    }
     let parts = index_parts(lua, &mt.raw_get("__index")?)?;
     let (setters, newfallback) = newindex_parts(lua, &mt.raw_get("__newindex")?)?;
     install_parts(lua, mt, meta, self_mt, parts, setters, newfallback)
@@ -1807,7 +1826,8 @@ unsafe extern "C-unwind" fn ctor_fn(l: *mut ffi::lua_State) -> c_int {
             // implementation. Anything else takes the path below.
             if n == 3 {
                 if let (Some(r), Some(g), Some(b)) = (num_at(l, 1), num_at(l, 2), num_at(l, 3)) {
-                    let lua = Lua::get_or_init_from_ptr(l);
+                    let lua_owned = unsafe { Lua::get_or_init_from_ptr(l) };
+        let lua = &lua_owned;
                     if ffi::lua_checkstack(l, 3) != 0
                         && matches!(lua.push_userdata_unref(l, crate::ltypes::LColor3([r, g, b])), Ok(true))
                     {
@@ -1895,7 +1915,8 @@ unsafe fn small_ctor_fast(l: *mut ffi::lua_State, id: ffi::lua_Integer, n: c_int
                 d[i as usize] = ffi::lua_tonumber(l, i + 1);
             }
         }
-        let lua = Lua::get_or_init_from_ptr(l);
+        let lua_owned = unsafe { Lua::get_or_init_from_ptr(l) };
+        let lua = &lua_owned;
         let pushed = match id {
             5 => lua.push_userdata_unref(l, LColor3([a[0] / 255.0, a[1] / 255.0, a[2] / 255.0])),
             6 => lua.push_userdata_unref(

@@ -156,7 +156,7 @@ impl Chunk {
                 env_idx,
             );
             if env_idx != 0 {
-                lua_remove(state, env_idx);
+                luaur_vm::functions::lua_remove::lua_remove(state, env_idx);
             }
             if rc != 0 {
                 let err = self.lua.pop_error(rc);

@@ -351,9 +351,9 @@ unsafe extern "C-unwind" fn namecall_fn(l: *mut ffi::lua_State) -> c_int {
             // scheduled for reentry instead of running nested, breaking
             // the stack (the anim curve tests). The dispatcher path runs
             // in an mlua callback's frame, which never counts.
-            lua_hostcall(l, 1);
+            ffi::lua_hostcall(l, 1);
             let results = fast(l, name, atom, n);
-            lua_hostcall(l, -1);
+            ffi::lua_hostcall(l, -1);
             if results > 0 {
                 return results;
             }
@@ -392,12 +392,6 @@ unsafe extern "C-unwind" fn namecall_fn(l: *mut ffi::lua_State) -> c_int {
             _ => ffi::lua_gettop(l) - first,
         }
     }
-}
-
-unsafe extern "C-unwind" {
-    /// vendor/luau0-src (rustudio): enter (1) / leave (-1) a stretch of
-    /// host code in which Lua calls are never yieldable.
-    fn lua_hostcall(l: *mut ffi::lua_State, delta: c_int);
 }
 
 /// The dispatcher run directly for a method name with an atom. Arguments

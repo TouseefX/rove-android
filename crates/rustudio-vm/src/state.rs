@@ -67,7 +67,13 @@ pub fn default_backend() -> Backend {
 /// Overrides the process-wide default backend for VMs created afterwards.
 /// Existing `Lua` instances keep the backend they were created with.
 pub fn set_default_backend(backend: Backend) {
-    let lock = DEFAULT_BACKEND.get_or_init(|| Mutex::new(default_backend()));
+    let lock = DEFAULT_BACKEND.get_or_init(|| {
+        let b = std::env::var("RUSTUDIO_VM")
+            .ok()
+            .and_then(|v| Backend::parse(&v))
+            .unwrap_or(COMPILE_TIME_DEFAULT);
+        Mutex::new(b)
+    });
     *lock.lock().unwrap_or_else(|e| e.into_inner()) = backend;
 }
 
@@ -90,9 +96,9 @@ pub(crate) fn active_backend() -> Backend {
     ACTIVE_BACKEND.with(Cell::get)
 }
 
-pub(crate) struct BackendGuard(Backend);
+pub struct BackendGuard(Backend);
 impl BackendGuard {
-    pub(crate) fn enter(backend: Backend) -> Self {
+    pub fn enter(backend: Backend) -> Self {
         let prev = ACTIVE_BACKEND.with(|c| c.replace(backend));
         BackendGuard(prev)
     }
@@ -180,7 +186,7 @@ impl Lua {
     }
 
     #[inline]
-    pub(crate) fn enter(&self) -> BackendGuard {
+    pub fn enter(&self) -> BackendGuard {
         BackendGuard::enter(self.backend())
     }
 
@@ -599,6 +605,39 @@ impl Lua {
             m.compile_native(f);
         }
     }
+    /// Recovers the owning facade [`Lua`] from any live thread state of this VM.
+    /// Must be called from within a callback/raw C entry of that VM.
+    ///
+    /// # Safety
+    /// `state` must be a live `lua_State` of a VM created on this OS thread.
+    pub unsafe fn get_or_init_from_ptr(state: *mut ffi::lua_State) -> Lua {
+        if unsafe { ffi::backend_of(state) } == Backend::Luaur {
+            let l = unsafe { luaur_rt::lua_from_state(state.cast()) }
+                .expect("luaur VM already destroyed");
+            Lua::Luaur(l)
+        } else {
+            let m = unsafe { mlua_c::Lua::get_or_init_from_ptr(state) };
+            Lua::Mlua(m.clone())
+        }
+    }
+
+    /// Runs `f` on `th`'s raw state with both the active backend and the VM's
+    /// current thread set to `th` (for host-side inspection of a coroutine).
+    pub fn with_thread_state<R>(&self, th: &Thread, f: impl FnOnce(*mut ffi::lua_State) -> R) -> R {
+        let _g = self.enter();
+        let state = th.state();
+        unsafe { self.with_current_state(state, || f(state)) }
+    }
+
+    /// Takes the currently installed VM interrupt proc out of its slot.
+    pub fn take_interrupt_proc(&self) -> Option<InterruptProc> {
+        let slot = self.interrupt_slot_ptr();
+        if slot.is_null() {
+            return None;
+        }
+        unsafe { (*slot).take() }
+    }
+
     /// Runs `f` directly on the current thread's raw state without a protected
     /// call (matches `mlua::Lua::exec_raw_lua` on mlua).
     pub fn with_raw_state<R>(&self, f: impl FnOnce(*mut ffi::lua_State) -> Result<R>) -> Result<R> {
@@ -638,13 +677,13 @@ impl Lua {
     /// Reads Luau's per-thread host pointer (`lua_getthreaddata`).
     pub fn thread_data(&self, th: &Thread) -> *mut std::ffi::c_void {
         let _g = self.enter();
-        unsafe { ffi::lua_getthreaddata(th.to_pointer() as *mut ffi::lua_State) }
+        unsafe { ffi::lua_getthreaddata(th.state()) }
     }
 
     /// Writes Luau's per-thread host pointer (`lua_setthreaddata`).
     pub fn set_thread_data(&self, th: &Thread, data: *mut std::ffi::c_void) {
         let _g = self.enter();
-        unsafe { ffi::lua_setthreaddata(th.to_pointer() as *mut ffi::lua_State, data) }
+        unsafe { ffi::lua_setthreaddata(th.state(), data) }
     }
 
     /// Type of VM interrupt callbacks (identical ABI on both backends).
@@ -812,7 +851,12 @@ impl Lua {
     pub unsafe fn userdata_type_at(&self, state: *mut ffi::lua_State, idx: std::os::raw::c_int) -> Option<TypeId> {
         match self {
             Lua::Mlua(m) => m.userdata_type_at(state, idx).map(unbridged_type_id),
-            Lua::Luaur(_) => None,
+            Lua::Luaur(l) => l.with_current_state(state.cast(), || {
+                match luaur_rt::value_from_stack(l, idx) {
+                    Ok(luaur_rt::Value::UserData(u)) => u.type_id().map(unbridged_type_id),
+                    _ => None,
+                }
+            }),
         }
     }
 
@@ -829,7 +873,16 @@ impl Lua {
                 .userdata_copy_of::<Ud<T>>(state, idx)
                 .map(|u| u.0)
                 .or_else(|| m.userdata_copy_of::<T>(state, idx)),
-            Lua::Luaur(_) => None,
+            Lua::Luaur(l) => l.with_current_state(state.cast(), || {
+                let Ok(luaur_rt::Value::UserData(u)) = luaur_rt::value_from_stack(l, idx) else {
+                    return None;
+                };
+                if u.is::<Ud<T>>() {
+                    u.borrow::<Ud<T>>().ok().map(|r| r.0)
+                } else {
+                    u.borrow::<T>().ok().map(|r| *r)
+                }
+            }),
         }
     }
 
@@ -846,7 +899,7 @@ impl Lua {
                 .peek_userdata_copy::<Ud<T>>(state, idx)
                 .map(|u| u.0)
                 .or_else(|| m.peek_userdata_copy::<T>(state, idx)),
-            Lua::Luaur(_) => None,
+            Lua::Luaur(l) => unsafe { self.userdata_copy_of::<T>(state, idx) },
         }
     }
 }

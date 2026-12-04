@@ -316,7 +316,7 @@ pub fn member_write_secured(class: &str, name: &str) -> bool {
 // ------------------------------------------------------- thread identity
 
 fn state_of(th: &Thread) -> *mut ffi::lua_State {
-    th.to_pointer() as *mut ffi::lua_State
+    th.state()
 }
 
 unsafe fn ident_of(l: *mut ffi::lua_State) -> u8 {
@@ -336,17 +336,13 @@ unsafe extern "C-unwind" fn userthread(parent: *mut ffi::lua_State, child: *mut 
         unsafe { ffi::lua_setthreaddata(child, ffi::lua_getthreaddata(parent)) }
     } else {
         // Destroyed: drop it from the per-script thread map.
-        crate::runtime::domains::assets_cloud::scene::thread_died(unsafe { ffi::lua_callbacks(child) } as usize, child as usize);
+        crate::runtime::domains::assets_cloud::scene::thread_died(unsafe { ffi::interrupt_slot_of(child) } as usize, child as usize);
     }
 }
 
 /// Installs the inheritance callback (once per VM, before any script runs).
 pub fn install_thread_hook(lua: &Lua) -> mlua::Result<()> {
-    unsafe {
-        lua.exec_raw::<()>((), |state| {
-            (*ffi::lua_callbacks(state)).userthread = Some(userthread);
-        })
-    }
+    lua.set_userthread_hook(userthread)
 }
 
 /// The running thread's identity.

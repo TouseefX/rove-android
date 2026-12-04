@@ -112,6 +112,14 @@ impl Thread {
         }
     }
 
+    /// Raw coroutine `lua_State` pointer (matches `mlua::Thread::state`).
+    pub fn state(&self) -> *mut crate::ffi::lua_State {
+        match self {
+            Thread::Mlua(t) => t.state(),
+            Thread::Luaur(t) => t.state().cast(),
+        }
+    }
+
     pub fn to_pointer(&self) -> *const std::ffi::c_void {
         match self {
             Thread::Mlua(t) => t.to_pointer(),

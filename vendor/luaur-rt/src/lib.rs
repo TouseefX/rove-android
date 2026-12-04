@@ -137,7 +137,7 @@ pub use multi::{MultiValue, Variadic};
 pub use options::{LuaOptions, StdLib};
 pub use registry::RegistryKey;
 pub use scope::Scope;
-pub use state::{enter_raw_state, Lua, WeakLua};
+pub use state::{enter_raw_state, is_luaur_state, lua_from_state, Lua, WeakLua};
 pub use string::LuaString;
 pub use sync::{MaybeSend, MaybeSync};
 pub use table::{Table, TablePairs, TableSequence};

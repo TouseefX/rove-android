@@ -73,7 +73,7 @@ impl Buffer {
         unsafe {
             self.reference.push();
             other.push_to_stack();
-            let eq = lua_rawequal(state, -1, -2) != 0;
+            let eq = luaur_vm::functions::lua_rawequal::lua_rawequal(state, -1, -2) != 0;
             lua_pop(state, 2);
             Ok(eq)
         }
@@ -133,18 +133,6 @@ impl Buffer {
     /// Mirrors `mlua::Buffer::cursor`.
     pub fn cursor(self) -> impl io::Read + io::Write + io::Seek {
         BufferCursor(self, 0)
-    }
-
-    /// A raw pointer identifying this buffer (for identity comparison).
-    /// Mirrors `Value::Buffer(_).to_pointer()`.
-    pub(crate) fn to_pointer(&self) -> *const std::ffi::c_void {
-        let state = self.reference.state();
-        unsafe {
-            self.reference.push();
-            let p = lua_topointer(state, -1);
-            lua_pop(state, 1);
-            p
-        }
     }
 
     /// Borrow the buffer's bytes directly (no copy).

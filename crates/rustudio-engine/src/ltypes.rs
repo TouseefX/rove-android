@@ -379,26 +379,39 @@ pub unsafe fn cframe_ready(l: *mut mlua::ffi::lua_State) -> bool {
 /// data); checked on a real CFrame when the metatable is installed
 /// (`probe_cframe_header`). 0 unchecked, 1 holds, 2 doesn't (read through
 /// the stack instead).
-static CF_HEADER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static CF_HEADER: [std::sync::atomic::AtomicU8; 2] = [
+    std::sync::atomic::AtomicU8::new(0),
+    std::sync::atomic::AtomicU8::new(0),
+];
+
+#[inline]
+fn backend_slot(b: mlua::Backend) -> usize {
+    match b {
+        mlua::Backend::Mlua => 0,
+        mlua::Backend::Luaur => 1,
+    }
+}
 
 /// Checks the header layout on the CFrame at the top of `l`.
 pub(crate) unsafe fn probe_cframe_header(l: *mut mlua::ffi::lua_State) {
     use std::sync::atomic::Ordering;
     unsafe {
+        let slot = backend_slot(mlua::ffi::backend_of(l));
         let p = mlua::ffi::lua_touserdata(l, -1) as *const u8;
         let ok = !p.is_null()
             && *p.sub(13) == CFRAME_TAG as u8
             && (p.sub(12) as *const i32).read_unaligned() == CFRAME_LEN as i32
             && mlua::ffi::lua_userdatatag(l, -1) == CFRAME_TAG
             && mlua::ffi::lua_objlen(l, -1) as usize == CFRAME_LEN;
-        let _ = CF_HEADER.compare_exchange(0, if ok { 1 } else { 2 }, Ordering::Relaxed, Ordering::Relaxed);
+        let _ = CF_HEADER[slot].compare_exchange(0, if ok { 1 } else { 2 }, Ordering::Relaxed, Ordering::Relaxed);
     }
 }
 
 /// The CFrame in an mlua userdata value, if it is one.
 pub fn cframe_of(u: &mlua::AnyUserData) -> Option<Xform> {
     use std::sync::atomic::Ordering;
-    if CF_HEADER.load(Ordering::Relaxed) == 1 {
+    let lua = u.weak_lua().upgrade();
+    if CF_HEADER[backend_slot(lua.backend())].load(Ordering::Relaxed) == 1 {
         let p = u.to_pointer() as *const u8;
         if p.is_null() {
             return None;
@@ -414,7 +427,7 @@ pub fn cframe_of(u: &mlua::AnyUserData) -> Option<Xform> {
     let found = std::cell::Cell::new(None);
     // SAFETY: the value is pushed and read on the same stack.
     unsafe {
-        let _ = u.weak_lua().upgrade().exec_raw::<()>(u, |l| {
+        let _ = lua.exec_raw::<()>(u, |l| {
             found.set(cframe_at(l, -1));
             mlua::ffi::lua_settop(l, 0);
         });
@@ -446,25 +459,14 @@ impl FromLua for LCFrame {
             .map(LCFrame)
             .ok_or_else(|| rt_err(format!("CFrame expected, got {}", v.type_name())))
     }
-
-    unsafe fn from_stack(idx: std::ffi::c_int, lua: &mlua::state::RawLua) -> LResult<Self> {
-        unsafe {
-            if let Some(x) = cframe_at(lua.state(), idx) {
-                return Ok(LCFrame(x));
-            }
-            Self::from_lua(lua.rs_stack_value(idx)?, lua.rs_lua())
-        }
-    }
 }
 
 impl IntoLua for LCFrame {
     fn into_lua(self, lua: &Lua) -> LResult<Value> {
-        // (Unprotected, as mlua's create_userdata when memory errors are
-        // unlikely: exec_raw's protected call costs more than the rest.)
-        // SAFETY: the value is pushed, taken as a reference and popped.
+        // SAFETY: the value is pushed on this VM's current thread, read as a
+        // registry-backed Value, and popped.
         let push = || unsafe {
-            lua.exec_raw_lua(|raw| {
-                let l = raw.state();
+            lua.with_raw_state(|l| {
                 if mlua::ffi::lua_checkstack(l, 2) == 0 {
                     return Err(rt_err("stack overflow"));
                 }
@@ -472,7 +474,7 @@ impl IntoLua for LCFrame {
                     return Ok(None);
                 }
                 cframe_push(l, self.0);
-                let v = raw.rs_stack_value(-1);
+                let v = lua.raw_stack_value(l, -1);
                 mlua::ffi::lua_pop(l, 1);
                 v.map(Some)
             })
@@ -483,18 +485,6 @@ impl IntoLua for LCFrame {
                 crate::dtmeta::install_cframe(lua)?;
                 push()?.ok_or_else(|| rt_err("CFrame type missing"))
             }
-        }
-    }
-
-    unsafe fn push_into_stack(self, lua: &mlua::state::RawLua) -> LResult<()> {
-        unsafe {
-            let l = lua.state();
-            if mlua::ffi::lua_checkstack(l, 2) == 0 || !cframe_ready(l) {
-                let v = self.into_lua(lua.rs_lua())?;
-                return lua.push_value(&v);
-            }
-            cframe_push(l, self.0);
-            Ok(())
         }
     }
 }

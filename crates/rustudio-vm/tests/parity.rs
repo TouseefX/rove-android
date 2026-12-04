@@ -1,0 +1,257 @@
+//! Backend-parity tests: run once normally (`RUSTUDIO_VM=mlua`) and once with
+//! `RUSTUDIO_VM=luaur` (see `.github/workflows/agent-check.yml`).
+
+use std::ffi::{c_char, c_int};
+
+use rustudio_vm as mlua;
+use mlua::{
+    ffi, AnyUserData, Backend, ChunkMode, Compiler, FromLua, Function, IntoLua, Lua, MultiValue,
+    Result, Table, Thread, UserData, UserDataFields, UserDataMethods, Value, Variadic,
+};
+
+#[test]
+fn selected_backend_runs_source_and_compiler_roundtrip() {
+    let lua = Lua::new();
+    assert_eq!(lua.backend(), mlua::default_backend());
+
+    let v: i64 = lua.load("local s = 0 for i = 1, 10 do s += i end return s").eval().unwrap();
+    assert_eq!(v, 55);
+
+    lua.set_compiler(
+        Compiler::for_backend(lua.backend())
+            .set_optimization_level(1)
+            .set_debug_level(1)
+            .set_vector_ctor("Vector3.new")
+            .set_vector_type("Vector3")
+            .set_mutable_globals(["game", "workspace"]),
+    );
+    let bytes = Compiler::for_backend(lua.backend())
+        .set_optimization_level(1)
+        .set_debug_level(1)
+        .compile("local a, b = ... return a * 2 + b, `sum={a + b}`")
+        .unwrap();
+    assert_ne!(bytes.first(), Some(&0));
+    let f: Function = lua
+        .load(&bytes[..])
+        .set_mode(ChunkMode::Binary)
+        .set_name("=parity_bin")
+        .into_function()
+        .unwrap();
+    let (n, s): (i64, String) = f.call((21, 5)).unwrap();
+    assert_eq!(n, 47);
+    assert_eq!(s, "sum=26");
+}
+
+#[test]
+fn callbacks_tables_and_errors_match() {
+    let lua = Lua::new();
+    let add = lua
+        .create_function(|_, (a, b): (f64, f64)| Ok(a + b))
+        .unwrap();
+    lua.globals().set("add", add).unwrap();
+    let out: f64 = lua.load("return add(2.5, 4)").eval().unwrap();
+    assert_eq!(out, 6.5);
+
+    let t = lua.create_table().unwrap();
+    t.raw_set("k", 7).unwrap();
+    t.raw_push("a").unwrap();
+    t.raw_push("b").unwrap();
+    assert_eq!(t.raw_len(), 2);
+    assert_eq!(t.raw_get::<i64>("k").unwrap(), 7);
+    let seq: Vec<String> = t.sequence_values::<String>().collect::<Result<_>>().unwrap();
+    assert_eq!(seq, ["a", "b"]);
+
+    let variadic = lua
+        .create_function(|_, vs: Variadic<Value>| Ok(vs.len()))
+        .unwrap();
+    let n: usize = variadic.call((1, "x", true, Value::Nil)).unwrap();
+    assert_eq!(n, 4);
+
+    let err = lua.load("error('boom')").exec().unwrap_err();
+    assert!(err.to_string().contains("boom"), "{err}");
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pair([f32; 2]);
+
+impl UserData for Pair {
+    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        fields.add_field_method_get("x", |_, p| Ok(p.0[0]));
+        fields.add_field_method_get("y", |_, p| Ok(p.0[1]));
+        fields.add_field_method_set("x", |_, p, v: f32| {
+            p.0[0] = v;
+            Ok(())
+        });
+    }
+
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("sum", |_, p, k: f32| Ok(p.0[0] + p.0[1] + k));
+        methods.add_meta_method(mlua::MetaMethod::ToString, |_, p, ()| {
+            Ok(format!("Pair({}, {})", p.0[0], p.0[1]))
+        });
+    }
+}
+
+#[test]
+fn userdata_parts_raw_peek_and_get_or_init_from_ptr() {
+    let lua = Lua::new();
+    let ud: AnyUserData = lua.create_userdata(Pair([3.0, 4.0])).unwrap();
+    lua.globals().set("p", ud.clone()).unwrap();
+    let (x, y, s, text): (f32, f32, f32, String) = lua
+        .load("p.x = 10 return p.x, p.y, p:sum(1), tostring(p)")
+        .eval()
+        .unwrap();
+    assert_eq!((x, y, s), (10.0, 4.0, 15.0));
+    assert_eq!(text, "Pair(10, 4)");
+
+    let mt = ud.metatable().unwrap();
+    if lua.backend() == Backend::Luaur {
+        let getters: Value = mt.raw_get("__luaur_getters").unwrap();
+        let methods: Value = mt.raw_get("__luaur_methods").unwrap();
+        assert!(matches!(getters, Value::Table(_)));
+        assert!(matches!(methods, Value::Table(_)));
+    }
+
+    // Raw C closure: recover &Lua from `l`, peek a Copy userdata, push one back.
+    unsafe extern "C-unwind" fn raw_swap(l: *mut ffi::lua_State) -> c_int {
+        unsafe {
+            let _hook = ffi::enter_raw_hook(l);
+            let owned = Lua::get_or_init_from_ptr(l);
+            let lua = &owned;
+            let Some(p) = lua.peek_userdata_copy::<Pair>(l, 1) else {
+                return 0;
+            };
+            match lua.push_userdata_unref(l, Pair([p.0[1], p.0[0]])) {
+                Ok(true) => 1,
+                _ => 0,
+            }
+        }
+    }
+    let swap: Function = unsafe {
+        lua.exec_raw::<Function>((), |l| {
+            ffi::lua_pushcclosurek(l, raw_swap, c"swap".as_ptr(), 0, None);
+        })
+        .unwrap()
+    };
+    lua.globals().set("swap", swap).unwrap();
+    let text: String = lua.load("return tostring(swap(p))").eval().unwrap();
+    assert_eq!(text, "Pair(4, 10)");
+}
+
+#[test]
+fn tagged_userdata_header_matches_luau() {
+    const TAG: c_int = 70;
+    let lua = Lua::new();
+    let mt = lua.create_table().unwrap();
+    mt.raw_set("__type", "TagProbe").unwrap();
+    unsafe {
+        lua.exec_raw::<()>(&mt, |l| ffi::lua_setuserdatametatable(l, TAG)).unwrap();
+        let ok = lua
+            .with_raw_state(|l| {
+                let data = ffi::lua_newuserdatataggedwithmetatable(l, 48, TAG) as *mut u8;
+                for i in 0..48 {
+                    data.add(i).write(i as u8);
+                }
+                let p = data as *const u8;
+                let header_ok = *p.sub(13) == TAG as u8
+                    && (p.sub(12) as *const i32).read_unaligned() == 48
+                    && ffi::lua_userdatatag(l, -1) == TAG
+                    && ffi::lua_objlen(l, -1) == 48;
+                let back = ffi::lua_touserdatatagged(l, -1, TAG) as *const u8;
+                let read_ok = back == p && *back.add(47) == 47;
+                ffi::lua_settop(l, 0);
+                Ok(header_ok && read_ok)
+            })
+            .unwrap();
+        assert!(ok, "Udata header layout differs on {:?}", lua.backend());
+    }
+}
+
+#[test]
+fn yieldable_c_continuation_matches() {
+    // Mirrors cmeta::call_lua / call_cont: a C closure with a continuation calls
+    // a Lua function that yields; resuming runs `call_cont` on both backends.
+    unsafe extern "C-unwind" fn cont(l: *mut ffi::lua_State, status: c_int) -> c_int {
+        unsafe {
+            if status != ffi::LUA_OK {
+                ffi::lua_error(l);
+            }
+            ffi::lua_gettop(l)
+        }
+    }
+    unsafe extern "C-unwind" fn call_yieldable(l: *mut ffi::lua_State) -> c_int {
+        unsafe {
+            let n = ffi::lua_gettop(l);
+            ffi::lua_hostcall(l, 1);
+            ffi::lua_pushvalue(l, 1);
+            ffi::lua_hostcall(l, -1);
+            ffi::lua_insert(l, 1);
+            ffi::lua_pcallyieldable(l, n - 1, ffi::LUA_MULTRET, 0)
+        }
+    }
+
+    let lua = Lua::new();
+    let f: Function = unsafe {
+        lua.exec_raw((), |l| {
+            ffi::lua_pushcclosurek(l, call_yieldable, c"call_yieldable".as_ptr(), 0, Some(cont));
+        })
+        .unwrap()
+    };
+    lua.globals().set("call_yieldable", f).unwrap();
+    let co: Thread = lua
+        .load(
+            "return coroutine.create(function()
+                local a, b = call_yieldable(function() local x = coroutine.yield(10, 20) return x + 1, 99 end)
+                return a, b
+            end)",
+        )
+        .eval()
+        .unwrap();
+    let yielded: MultiValue = co.resume(()).unwrap();
+    let ys: Vec<i64> = yielded.into_iter().map(|v| i64::from_lua(v, &lua).unwrap()).collect();
+    assert_eq!(ys, [10, 20]);
+    let done: MultiValue = co.resume(41).unwrap();
+    let ds: Vec<i64> = done.into_iter().map(|v| i64::from_lua(v, &lua).unwrap()).collect();
+    assert_eq!(ds, [42, 99]);
+    assert_eq!(co.status(), mlua::thread::ThreadStatus::Finished);
+}
+
+#[test]
+fn thread_state_thread_data_and_interrupt_slot() {
+    let lua = Lua::new();
+    assert!(!lua.interrupt_slot_ptr().is_null());
+    assert!(lua.take_interrupt_proc().is_none());
+
+    lua.set_interrupt(|_| Ok(mlua::VmState::Continue));
+    assert!(lua.take_interrupt_proc().is_some());
+
+    let co: Thread = lua.load("return coroutine.create(function() coroutine.yield(1) return 2 end)").eval().unwrap();
+    let state = co.state();
+    assert!(!state.is_null());
+    if lua.backend() == Backend::Luaur {
+        // `Thread::to_pointer` is lua_topointer on luaur; `state()` is the lua_State*.
+        assert_ne!(co.to_pointer() as usize, state as usize);
+    }
+    lua.set_thread_data(&co, 0x1234usize as *mut std::ffi::c_void);
+    assert_eq!(lua.thread_data(&co) as usize, 0x1234);
+    lua.with_thread_state(&co, |l| unsafe {
+        assert_eq!(ffi::lua_getthreaddata(l) as usize, 0x1234);
+        assert_eq!(ffi::interrupt_slot_of(l), lua.interrupt_slot_ptr());
+    });
+
+    let one: i64 = co.resume(()).unwrap();
+    assert_eq!(one, 1);
+    let two: i64 = co.resume(()).unwrap();
+    assert_eq!(two, 2);
+}
+
+#[test]
+fn inspect_stack_and_debug_info_work() {
+    let lua = Lua::new();
+    let f: Function = lua.load("return function(a) return a + 1 end").eval().unwrap();
+    let info = f.info();
+    assert_eq!(info.what, "Lua");
+    let r: i64 = f.call(9).unwrap();
+    assert_eq!(r, 10);
+    let _t: Table = lua.create_table().unwrap();
+}

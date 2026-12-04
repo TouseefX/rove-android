@@ -54,14 +54,13 @@ pub fn script_thread(lua:&Lua,thread:&mlua::Thread,r:Ref)->mlua::Result<()>{
     // (Straight on the thread's state: neither call can raise a Lua error,
     // so no protected call is needed; one per signal delivery was ~2% of the
     // gameplay worker on a test place.)
-    let thread=thread.state();
+    let state=thread.state();
     if let Some(mut memory)=lua.app_data_mut::<Memory>(){
-        memory.active.insert(thread as usize,category);
-        // SAFETY: `thread` is a live Luau thread owned by `lua`; lua_callbacks only reads its global state.
-        if memory.vm==0{memory.vm=unsafe{mlua::ffi::lua_callbacks(thread)}as usize;}
+        memory.active.insert(state as usize,category);
+        if memory.vm==0{memory.vm=lua.interrupt_slot_ptr() as usize;}
     }
     // SAFETY: as above; lua_setmemcat only stores the category on the thread.
-    unsafe{mlua::ffi::lua_setmemcat(thread,category as i32)};
+    lua.with_thread_state(thread,|l|unsafe{mlua::ffi::lua_setmemcat(l,category as i32)});
     Ok(())
 }
 /// The interned "script" key, kept per VM (pushing the &str re-hashed and

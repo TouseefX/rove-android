@@ -710,30 +710,32 @@ impl Drop for Runtime {
 /// thread; Roblox arms its script timeout the same way.
 mod interrupt_watchdog {
     use std::sync::Mutex;
-    use mlua::ffi;
-    type Proc = unsafe extern "C-unwind" fn(*mut ffi::lua_State, std::ffi::c_int);
+    type Slot = *mut Option<mlua::InterruptProc>;
     const WATCHDOG_MS: u64 = 100;
+    // (slot address doubles as the per-VM key; proc as usize is Send)
     static VMS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
     static STARTED: std::sync::Once = std::sync::Once::new();
 
-    /// Takes the installed interrupt off `cb` and arms it periodically.
-    pub fn register(cb: *mut ffi::lua_Callbacks) {
-        let proc = unsafe { (*cb).interrupt.take() };
+    /// Takes the installed interrupt off `slot` and arms it periodically.
+    pub fn register(slot: Slot) {
+        if slot.is_null() {
+            return;
+        }
+        let proc = unsafe { (*slot).take() };
         let Some(proc) = proc else { return };
-        VMS.lock().unwrap().push((cb as usize, proc as usize));
+        VMS.lock().unwrap().push((slot as usize, proc as usize));
         STARTED.call_once(|| {
             std::thread::Builder::new()
                 .name("lua-watchdog".into())
                 .spawn(|| loop {
                     std::thread::sleep(std::time::Duration::from_millis(WATCHDOG_MS));
-                    for &(cb, proc) in VMS.lock().unwrap().iter() {
-                        let cb = cb as *mut ffi::lua_Callbacks;
+                    for &(slot, proc) in VMS.lock().unwrap().iter() {
                         // SAFETY: registered VMs are alive until unregister,
                         // which takes this lock first.
                         unsafe {
                             std::ptr::write_volatile(
-                                &mut (*cb).interrupt,
-                                Some(std::mem::transmute::<usize, Proc>(proc)),
+                                slot as Slot,
+                                Some(std::mem::transmute::<usize, mlua::InterruptProc>(proc)),
                             )
                         };
                     }
@@ -742,24 +744,27 @@ mod interrupt_watchdog {
         });
     }
 
-    pub fn disarm(cb: usize) {
-        if cb != 0 {
-            let cb = cb as *mut ffi::lua_Callbacks;
-            unsafe { std::ptr::write_volatile(&mut (*cb).interrupt, None) };
+    pub fn disarm(slot: usize) {
+        if slot != 0 {
+            unsafe { std::ptr::write_volatile(slot as Slot, None) };
         }
     }
 
-    /// Arms `cb`'s interrupt now (a timed-out resume: every edge checks).
-    pub fn rearm(cb: usize) {
+    /// Arms `slot`'s interrupt now (a timed-out resume: every edge checks).
+    pub fn rearm(slot: usize) {
         let vms = VMS.lock().unwrap();
-        if let Some(&(c, proc)) = vms.iter().find(|e| e.0 == cb) {
-            let c = c as *mut ffi::lua_Callbacks;
-            unsafe { std::ptr::write_volatile(&mut (*c).interrupt, Some(std::mem::transmute::<usize, Proc>(proc))) };
+        if let Some(&(_, proc)) = vms.iter().find(|e| e.0 == slot) {
+            unsafe {
+                std::ptr::write_volatile(
+                    slot as Slot,
+                    Some(std::mem::transmute::<usize, mlua::InterruptProc>(proc)),
+                )
+            };
         }
     }
 
-    pub fn unregister(cb: usize) {
-        VMS.lock().unwrap().retain(|e| e.0 != cb);
+    pub fn unregister(slot: usize) {
+        VMS.lock().unwrap().retain(|e| e.0 != slot);
     }
 }
 
@@ -6473,7 +6478,7 @@ impl Runtime {
         // no call into the engine for `Vector3.new(x, y, z)` with numbers),
         // and these globals stay mutable (not cached as imports).
         // (bytecode_cache::compiler: the same settings for its cached scripts)
-        lua.set_compiler(crate::bytecode_cache::compiler());
+        lua.set_compiler(crate::bytecode_cache::compiler_for(lua.backend()));
         lua.set_app_data(Sched::default());
         lua.set_app_data(Signals::default());
         lua.set_app_data(signal_timing::Reentry::default());
@@ -6493,13 +6498,7 @@ impl Runtime {
         lua.set_app_data(ChildIndex::default());
         lua.set_app_data(ProfileDepth::default());
         security::install_thread_hook(&lua).map_err(|e| e.to_string())?;
-        let mut callbacks = 0usize;
-        unsafe {
-            lua.exec_raw::<()>((), |state| {
-                callbacks = mlua::ffi::lua_callbacks(state) as usize;
-            })
-        }
-        .map_err(|e| e.to_string())?;
+        let callbacks = lua.interrupt_slot_ptr() as usize;
         lua.set_interrupt(move |lua| {
             // A resume that timed out stays interrupted at every edge.
             if lua.app_data_ref::<Budget>().is_some_and(|b| b.timed_out && b.start.is_some()) {
@@ -6553,8 +6552,8 @@ impl Runtime {
             Ok(mlua::VmState::Continue)
         });
         let shared = lua.create_table().map_err(|e| e.to_string())?;
-        crate::script_profiler::attach(&lua, callbacks as *mut mlua::ffi::lua_Callbacks);
-        interrupt_watchdog::register(callbacks as *mut mlua::ffi::lua_Callbacks);
+        crate::script_profiler::attach(&lua, lua.interrupt_slot_ptr());
+        interrupt_watchdog::register(lua.interrupt_slot_ptr());
         let rt = Runtime { lua, shared, callbacks };
         rustudio_core::load_trace::mark("runtime: hooks");
         rt.install().map_err(|e| describe_error(&e))?;
@@ -8453,7 +8452,8 @@ fn unstarted_label(th: &Thread) -> Option<String> {
     // SAFETY: a Thread's pointer is its lua_State, alive while `th` is; the
     // index stays within its stack and getinfo only reads.
     unsafe {
-        let l = th.to_pointer() as *mut mlua::ffi::lua_State;
+        let l = th.state();
+        let _guard = mlua::ffi::enter_raw_hook(l);
         let n = mlua::ffi::lua_gettop(l);
         if n < 1 {
             return None;
@@ -8947,6 +8947,9 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
     // A module from Studio's data model patch (CorePackages, RobloxGui's
     // Modules): Roblox's own bytecode.
     if let Some(b) = core {
+        if lua.backend() == mlua::Backend::Luaur {
+            return Err(rt_err(format!("{name}: precompiled Roblox CoreScripts require the C++ Luau VM (RUSTUDIO_VM=mlua)")));
+        }
         return lua.load(&b[..]).set_mode(mlua::chunk::ChunkMode::Binary)
             .set_name(place_chunk_name(&name))
             .set_environment(env)
@@ -8965,6 +8968,9 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
             match text {
                 Some(text) => source = text.to_owned(),
                 None => {
+                    if lua.backend() == mlua::Backend::Luaur {
+                        return Err(rt_err(format!("{name}: replicated Roblox bytecode requires the C++ Luau VM (RUSTUDIO_VM=mlua)")));
+                    }
                     let bytes = cached_verified_live_script(&raw, session_code).map_err(|failure| {
                         note_live_script_rejection(lua, &failure);
                         rt_err(format!("{name}: replicated bytecode rejected ({})", failure.reason))
@@ -8981,7 +8987,7 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
     // Big sources compile once (the other side of Play, the next run):
     // bytecode_cache.rs.
     let t0 = std::time::Instant::now();
-    let cached = crate::bytecode_cache::get(&source);
+    let cached = crate::bytecode_cache::get(&source, lua.backend());
     let (bytes, was_cached, native) = (source.len(), cached.is_some(), native_marked(&source));
     // (NativeQueue: a --!native script loads interpreted and is built in
     // the frames after)

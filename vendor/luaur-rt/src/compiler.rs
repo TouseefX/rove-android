@@ -186,11 +186,12 @@ impl Compiler {
         let mut scratch: Vec<*const core::ffi::c_char> = Vec::new();
         let options = self.to_options(&mut scratch);
         let owned = String::from_utf8_lossy(source.as_ref()).into_owned();
+        let mut enc = NoopEncoder;
         let blob = compiler_compile(
             &owned,
             &options,
             &ParseOptions::default(),
-            &mut NoopEncoder as *mut dyn BytecodeEncoder,
+            &mut enc as *mut dyn BytecodeEncoder,
         );
         let bytes = blob.into_bytes();
         if bytes.first() == Some(&0u8) {

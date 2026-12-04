@@ -1,6 +1,7 @@
 //! The [`Table`] handle. Mirrors `mlua::Table`.
 
 use crate::error::Result;
+use crate::function::Function;
 use crate::state::{Lua, LuaRef};
 use crate::sync::{NotSync, XRc, NOT_SYNC};
 use crate::sys::*;

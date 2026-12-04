@@ -1159,13 +1159,24 @@ fn install_index_dispatcher(
     has_methods: bool,
 ) -> Result<()> {
     let user_index: Value = metatable.raw_get("__index")?;
+    // rustudio: expose the resolved parts so hosts replacing `__index` with a
+    // C fast path (rustudio-engine dtmeta) don't depend on closure upvalue layout.
+    if has_fields {
+        metatable.raw_set("__luaur_getters", getters.clone())?;
+    }
+    metatable.raw_set("__luaur_user_index", user_index.clone())?;
     if !has_fields && !has_methods {
         if user_index == Value::Nil {
+            metatable.raw_set("__luaur_index_table", method_table.clone())?;
             metatable.raw_set("__index", method_table)?;
         }
     } else if !has_fields && user_index == Value::Nil {
+        metatable.raw_set("__luaur_index_table", method_table.clone())?;
         metatable.raw_set("__index", method_table)?;
     } else {
+        if has_methods {
+            metatable.raw_set("__luaur_methods", method_table.clone())?;
+        }
         let index_fn = lua.create_function(move |_, (ud, key): (Value, Value)| {
             if has_fields {
                 let getter: Value = getters.raw_get(key.clone())?;
@@ -1192,6 +1203,8 @@ fn install_index_dispatcher(
 
     if has_fields {
         let user_newindex: Value = metatable.raw_get("__newindex")?;
+        metatable.raw_set("__luaur_setters", setters.clone())?;
+        metatable.raw_set("__luaur_user_newindex", user_newindex.clone())?;
         let newindex_fn = lua.create_function(move |_, (ud, key, val): (Value, Value, Value)| {
             let setter: Value = setters.raw_get(key.clone())?;
             if let Value::Function(f) = setter {

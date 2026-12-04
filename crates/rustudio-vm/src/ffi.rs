@@ -23,6 +23,24 @@ pub use mlua_c::ffi::{
     LUA_TNUMBER, LUA_TSTRING, LUA_TTABLE, LUA_TTHREAD, LUA_TUSERDATA, LUA_TVECTOR,
 };
 
+/// Backend owning `L`, checked against live `luaur` states on this thread
+/// (exact even when both backends are live in one process).
+#[inline]
+pub unsafe fn backend_of(L: *mut lua_State) -> Backend {
+    if active_backend() == Backend::Luaur || unsafe { luaur_rt::is_luaur_state(L.cast()) } {
+        Backend::Luaur
+    } else {
+        Backend::Mlua
+    }
+}
+
+/// Enters the backend of a raw `lua_State` at a VM-invoked hook boundary
+/// (e.g. a raw interrupt proc installed straight into `lua_Callbacks`).
+pub fn enter_raw_hook(L: *mut lua_State) -> crate::BackendGuard {
+    let b = unsafe { backend_of(L) };
+    crate::BackendGuard::enter(b)
+}
+
 #[inline(always)]
 unsafe fn ls(l: *mut lua_State) -> *mut LuaurState {
     l.cast()
@@ -374,11 +392,21 @@ unsafe fn c_shim<const N: c_int>(l: *mut LuaurState) -> c_int {
     let _sg = unsafe { luaur_rt::enter_raw_state(l) };
     let up = lua_upvalueindex(N + 1);
     let p = unsafe { l_touserdata(l, up) };
-    let f: lua_CFunction = unsafe { std::mem::transmute(p) };
+    let f: lua_CFunction = unsafe { std::mem::transmute::<*mut c_void, lua_CFunction>(p) };
     unsafe { f(l.cast()) }
 }
 
+unsafe fn cont_shim<const N: c_int>(l: *mut LuaurState, status: c_int) -> c_int {
+    let _bg = crate::state::BackendGuard::enter(Backend::Luaur);
+    let _sg = unsafe { luaur_rt::enter_raw_state(l) };
+    let up = lua_upvalueindex(N + 2);
+    let p = unsafe { l_touserdata(l, up) };
+    let f: lua_Continuation = unsafe { std::mem::transmute::<*mut c_void, lua_Continuation>(p) };
+    unsafe { f(l.cast(), status) }
+}
+
 type LuaurCFunction = luaur_vm::type_aliases::lua_c_function::lua_CFunction;
+type LuaurContinuation = luaur_vm::type_aliases::lua_continuation::lua_Continuation;
 
 static C_SHIMS: [LuaurCFunction; 17] = [
     Some(c_shim::<0>),
@@ -400,6 +428,26 @@ static C_SHIMS: [LuaurCFunction; 17] = [
     Some(c_shim::<16>),
 ];
 
+static CONT_SHIMS: [LuaurContinuation; 17] = [
+    Some(cont_shim::<0>),
+    Some(cont_shim::<1>),
+    Some(cont_shim::<2>),
+    Some(cont_shim::<3>),
+    Some(cont_shim::<4>),
+    Some(cont_shim::<5>),
+    Some(cont_shim::<6>),
+    Some(cont_shim::<7>),
+    Some(cont_shim::<8>),
+    Some(cont_shim::<9>),
+    Some(cont_shim::<10>),
+    Some(cont_shim::<11>),
+    Some(cont_shim::<12>),
+    Some(cont_shim::<13>),
+    Some(cont_shim::<14>),
+    Some(cont_shim::<15>),
+    Some(cont_shim::<16>),
+];
+
 pub unsafe fn lua_pushcclosurek(
     L: *mut lua_State,
     f: lua_CFunction,
@@ -410,17 +458,23 @@ pub unsafe fn lua_pushcclosurek(
     if active_backend() == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_pushcclosurek(L, f, debugname, nup, cont) }
     } else {
-        assert!(cont.is_none(), "luaur continuations are not bridged");
         let idx = usize::try_from(nup).expect("negative upvalue count");
         assert!(idx < C_SHIMS.len(), "upvalue count exceeds bridged maximum");
         unsafe {
-            l_pushlightud(ls(L), f as *mut c_void, 0);
+            // Extra trailing upvalues (nup + 1 = target fn, nup + 2 = target
+            // continuation) leave user upvalues 1..=nup at their indices.
+            l_pushlightud(ls(L), f.map_or(std::ptr::null_mut(), |f| f as *mut c_void), 0);
+            l_pushlightud(
+                ls(L),
+                cont.map_or(std::ptr::null_mut(), |c| c as *mut c_void),
+                0,
+            );
             luaur_vm::functions::lua_pushcclosurek::lua_pushcclosurek(
                 ls(L),
                 C_SHIMS[idx],
                 debugname,
-                nup + 1,
-                None,
+                nup + 2,
+                if cont.is_some() { CONT_SHIMS[idx] } else { None },
             );
         }
     }
@@ -451,7 +505,55 @@ pub unsafe fn lua_pcallyieldable(
     if active_backend() == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_pcallyieldable(L, nargs, nresults, errfunc) }
     } else {
-        unsafe { l_pcall(ls(L), nargs, nresults, errfunc) }
+        if errfunc != 0 {
+            return unsafe { l_pcall(ls(L), nargs, nresults, errfunc) };
+        }
+        unsafe {
+            use luaur_vm::functions::lua_d_callint::lua_d_callint;
+            use luaur_vm::functions::lua_d_pcall::luaD_pcall;
+            use luaur_vm::functions::lua_isyieldable::lua_isyieldable;
+            use luaur_vm::macros::c_call_yield::C_CALL_YIELD;
+            use luaur_vm::macros::isyielded::isyielded;
+            use luaur_vm::macros::lua_callinfo_handle::LUA_CALLINFO_HANDLE;
+            use luaur_vm::records::closure::CClosure;
+            use luaur_vm::type_aliases::stk_id::StkId;
+
+            struct Ctx {
+                func: StkId,
+                nresults: c_int,
+            }
+            unsafe fn run(l: *mut LuaurState, ud: *mut c_void) {
+                let ctx = &*(ud as *const Ctx);
+                let prep = lua_isyieldable(l) != 0;
+                lua_d_callint(l, ctx.func, ctx.nresults, prep);
+            }
+
+            let l = ls(L);
+            let cl = luaur_vm::clvalue!((*(*l).ci).func);
+            let c = core::ptr::addr_of!((*cl).inner.c).cast::<CClosure>();
+            let Some(cont) = (*c).cont else {
+                return l_pcall(l, nargs, nresults, errfunc);
+            };
+            (*(*l).ci).flags |= LUA_CALLINFO_HANDLE as u32;
+            let mut ctx = Ctx {
+                func: (*l).top.sub((nargs + 1) as usize),
+                nresults,
+            };
+            let savedfunc = luaur_vm::savestack!(l, ctx.func);
+            let status = luaD_pcall(
+                l,
+                Some(run),
+                (&mut ctx as *mut Ctx).cast(),
+                savedfunc,
+                0,
+            );
+            luaur_vm::expandstacklimit!(l, (*l).top);
+            if status == 0 && isyielded(l) {
+                return C_CALL_YIELD;
+            }
+            (*(*l).ci).flags &= !(LUA_CALLINFO_HANDLE as u32);
+            cont(l, status)
+        }
     }
 }
 
@@ -553,5 +655,40 @@ pub unsafe fn luaL_traceback(
         unsafe { mlua_c::ffi::luaL_traceback(L, L1, msg, level) }
     } else {
         unsafe { luaL_traceback_(L, L1, msg, level) }
+    }
+}
+
+/// Pointer to the VM's `lua_Callbacks.interrupt` slot (also a VM-unique key
+/// while the VM is alive) on whichever backend owns `L`.
+#[inline(always)]
+pub unsafe fn interrupt_slot_of(L: *mut lua_State) -> *mut Option<crate::InterruptProc> {
+    if active_backend() == Backend::Mlua {
+        unsafe { std::ptr::addr_of_mut!((*mlua_c::ffi::lua_callbacks(L)).interrupt) }
+    } else {
+        unsafe {
+            std::ptr::addr_of_mut!(
+                (*luaur_vm::functions::lua_callbacks::lua_callbacks(ls(L))).interrupt
+            )
+            .cast()
+        }
+    }
+}
+
+unsafe extern "C-unwind" {
+    #[link_name = "lua_hostcall"]
+    fn mlua_lua_hostcall(l: *mut lua_State, delta: c_int);
+}
+
+/// rustudio's C-call-depth adjustment (see vendor/luau0-src PATCHES.md):
+/// +1 on entering host code inside a continuation-bearing C closure, -1 on exit.
+#[inline(always)]
+pub unsafe fn lua_hostcall(L: *mut lua_State, delta: c_int) {
+    if active_backend() == Backend::Mlua {
+        unsafe { mlua_lua_hostcall(L, delta) }
+    } else {
+        unsafe {
+            let l = ls(L);
+            (*l).nCcalls = (*l).nCcalls.wrapping_add(delta as u16);
+        }
     }
 }

@@ -131,6 +131,8 @@ fn export_env() {
             }
         }
     }
+    // RUSTUDIO_VM=luaur|mlua from debug.rustudio.env selects the game VM.
+    mlua::refresh_default_backend_from_env();
 }
 
 /// An Android system property (`adb shell getprop`), or "".

@@ -22,7 +22,7 @@ bytemuck = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 pollster = "0.4"
-mlua = { version = "0.12", features = ["luau"] }
+mlua = { package = "rustudio-vm", path = "../rustudio-vm", features = ["luau"] }
 rapier3d = { version = "0.36", features = ["parallel", "profiler"] }
 rustc-hash = "2"
 chrono = { version = "0.4.35", default-features = false, features = ["clock"] }

@@ -418,7 +418,7 @@ pub(crate) struct VmProf {
     thread_names: HashMap<usize, Option<Name>>,
 }
 
-type Proc = unsafe extern "C-unwind" fn(*mut ffi::lua_State, std::ffi::c_int);
+type Proc = mlua::InterruptProc;
 
 fn slots() -> std::sync::MutexGuard<'static, Vec<Arc<VmSlot>>> {
     static S: Mutex<Vec<Arc<VmSlot>>> = Mutex::new(Vec::new());
@@ -427,13 +427,13 @@ fn slots() -> std::sync::MutexGuard<'static, Vec<Arc<VmSlot>>> {
 
 /// Registers a VM (before the watchdog takes its interrupt proc off
 /// `callbacks`).
-pub(crate) fn attach(lua: &mlua::Lua, callbacks: *mut ffi::lua_Callbacks) {
-    let proc = unsafe { (*callbacks).interrupt }.map(|p| p as usize).unwrap_or(0);
+pub(crate) fn attach(lua: &mlua::Lua, interrupt_slot: *mut Option<Proc>) {
+    let proc = unsafe { *interrupt_slot }.map(|p| p as usize).unwrap_or(0);
     let slot = Arc::new(VmSlot {
         kind: AtomicU8::new(0),
         executing: AtomicU32::new(0),
         current: AtomicU32::new(0),
-        callbacks: callbacks as usize,
+        callbacks: interrupt_slot as usize,
         mlua_proc: proc,
         armed_at: AtomicU64::new(0),
         last_heap: Mutex::new(None),
@@ -814,10 +814,14 @@ mod sampler {
                             continue;
                         }
                         slot.armed_at.store(now, Relaxed);
-                        let cb = slot.callbacks as *mut ffi::lua_Callbacks;
                         // SAFETY: registered VMs live until detach, which
                         // takes the slots lock first (held here).
-                        unsafe { std::ptr::write_volatile(&mut (*cb).interrupt, Some(sample_proc as Proc)) };
+                        unsafe {
+                            std::ptr::write_volatile(
+                                slot.callbacks as *mut Option<Proc>,
+                                Some(sample_proc as Proc),
+                            )
+                        };
                     }
                 }
                 RUNNING.store(false, Relaxed);
@@ -852,18 +856,19 @@ mod sampler {
     /// thread's stack, then runs mlua's interrupt (script timeout check,
     /// disarm).
     pub(super) unsafe extern "C-unwind" fn sample_proc(l: *mut ffi::lua_State, gc: std::ffi::c_int) {
-        let cb = ffi::lua_callbacks(l);
-        let slot = slots().iter().find(|s| s.callbacks == cb as usize).cloned();
+        let _guard = mlua::ffi::enter_raw_hook(l);
+        let interrupt_slot = ffi::interrupt_slot_of(l);
+        let slot = slots().iter().find(|s| s.callbacks == interrupt_slot as usize).cloned();
         let Some(slot) = slot else {
-            (*cb).interrupt = None;
+            *interrupt_slot = None;
             return;
         };
         if gc >= 0 {
             // A GC step: stay armed for the next Lua safepoint.
             return;
         }
-        // Back to mlua's proc for the watchdog's check (it disarms itself).
-        (*cb).interrupt = std::mem::transmute::<usize, Option<Proc>>(slot.mlua_proc);
+        // Back to the VM's own interrupt for the watchdog's check (it disarms itself).
+        *interrupt_slot = std::mem::transmute::<usize, Option<Proc>>(slot.mlua_proc);
         let armed = slot.armed_at.swap(0, Relaxed);
         if armed != 0 && recording() {
             take_sample(l, &slot);
@@ -1029,14 +1034,18 @@ pub(crate) mod exact {
     pub(super) static EPOCH: AtomicU64 = AtomicU64::new(0);
 
     pub fn install() {
-        // The VM reads it only in single-step mode, turned on after this.
-        unsafe { ffi::lua_rs_setcallhook(Some(hook)) };
+        // Single-step call-site names are a patched C++ Luau extension.
+        if mlua::default_backend() == mlua::Backend::Mlua {
+            // The VM reads it only in single-step mode, turned on after this.
+            let _g = mlua::BackendGuard::enter(mlua::Backend::Mlua);
+            unsafe { ffi::lua_rs_setcallhook(Some(hook)) };
+        }
     }
 
     pub fn set_singlestep(th: &mlua::Thread, on: bool) {
-        // A thread's pointer is its lua_State.
-        let l = th.to_pointer() as *mut ffi::lua_State;
-        if !l.is_null() {
+        let l = th.state();
+        if !l.is_null() && unsafe { ffi::backend_of(l) } == mlua::Backend::Mlua {
+            let _g = mlua::BackendGuard::enter(mlua::Backend::Mlua);
             unsafe { ffi::lua_singlestep(l, on as c_int) };
         }
     }

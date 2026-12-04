@@ -118,15 +118,17 @@ jobs:
               || fail "rustudio --features $FEATURES did not check" /tmp/check-root.log
             tail -5 /tmp/check-root.log
           fi
-      # These are opt-in partial host bindings, not a selectable game VM.
-      - name: Experimental luaur host checks
+      - name: Dual-backend VM facade checks
         run: |
-          cargo check --locked -p rustudio-engine --features experimental-luaur --lib > /tmp/luaur-check.log 2>&1 \
-            || { python3 /tmp/report_failure.py "experimental-luaur engine check" /tmp/luaur-check.log; exit 1; }
+          cargo test --locked -p rustudio-vm > /tmp/vm-mlua-test.log 2>&1 \
+            || { python3 /tmp/report_failure.py "rustudio-vm facade tests (mlua)" /tmp/vm-mlua-test.log; exit 1; }
+          tail -5 /tmp/vm-mlua-test.log
+          RUSTUDIO_VM=luaur cargo test --locked -p rustudio-vm > /tmp/vm-luaur-test.log 2>&1 \
+            || { python3 /tmp/report_failure.py "rustudio-vm facade tests (luaur)" /tmp/vm-luaur-test.log; exit 1; }
+          tail -5 /tmp/vm-luaur-test.log
+          cargo check --locked -p rustudio-engine --features default-luaur --lib > /tmp/luaur-check.log 2>&1 \
+            || { python3 /tmp/report_failure.py "default-luaur engine check" /tmp/luaur-check.log; exit 1; }
           tail -5 /tmp/luaur-check.log
-          cargo test --locked -p rustudio-join --features experimental-luaur --lib luaur_experimental:: > /tmp/luaur-test.log 2>&1 \
-            || { python3 /tmp/report_failure.py "experimental-luaur join tests" /tmp/luaur-test.log; exit 1; }
-          tail -10 /tmp/luaur-test.log
       - name: Ordered server sound event regression
         run: |
           cargo test --locked -p rustudio --features live --lib live_sound_server_boolean_events_are_ordered_and_validated > /tmp/sound-test.log 2>&1 \

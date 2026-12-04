@@ -37,6 +37,8 @@ default = []
 # (`--features live` in .github/workflows/android.yml); a desktop build without
 # it is unchanged.
 live = ["rustudio-join/live"]
+# Make pure-Rust luaur the default game VM when RUSTUDIO_VM is unset.
+default-luaur = ["mlua/default-luaur", "rustudio-engine/default-luaur"]
 
 [dependencies]
 log = "0.4"
@@ -73,7 +75,7 @@ flate2 = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 pollster = "0.4"
-mlua = { version = "0.12", features = ["luau"] }
+mlua = { package = "rustudio-vm", path = "crates/rustudio-vm", features = ["luau"] }
 rapier3d = { version = "0.36", features = ["parallel", "profiler"] }
 draco-core = { version = "2.3", default-features = false, features = ["decoder", "edgebreaker_valence_decode", "legacy_bitstream_decode"] }
 rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "mp4", "wav", "flac"] }

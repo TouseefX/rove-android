@@ -90,6 +90,32 @@ impl Drop for RawStateGuard {
     }
 }
 
+/// Whether `state` belongs to a live `luaur-rt` VM created on this thread.
+///
+/// # Safety
+/// `state` must be null or a valid `lua_State` pointer (not dereferenced past
+/// its header's `global` field, which both Luau implementations share).
+pub unsafe fn is_luaur_state(state: *mut lua_State) -> bool {
+    if state.is_null() {
+        return false;
+    }
+    let key = unsafe { (*state).global as *mut core::ffi::c_void };
+    OWNERS.with(|m| m.borrow().get(&key).is_some_and(|w| w.strong_count() > 0))
+}
+
+/// Owning [`Lua`] handle for any thread `state` of a live `luaur-rt` VM.
+///
+/// # Safety
+/// `state` must be null or a valid `lua_State` of a `luaur-rt` VM on this thread.
+pub unsafe fn lua_from_state(state: *mut lua_State) -> Option<Lua> {
+    if state.is_null() {
+        return None;
+    }
+    let key = unsafe { (*state).global as *mut core::ffi::c_void };
+    let inner = OWNERS.with(|m| m.borrow().get(&key).and_then(|w| w.upgrade()))?;
+    Some(Lua { inner, _not_sync: NOT_SYNC })
+}
+
 /// Points the VM that owns `state` at `state` as its current thread until the
 /// returned guard drops (used by raw C-closure shims).
 ///
