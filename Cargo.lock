@@ -2776,7 +2776,15 @@ name = "luaur-ast"
 version = "0.1.8"
 source = "git+https://github.com/TouseefX/luaur.git?rev=3bbb6119edc0d95c7a4df709b2beea93c84c0638#3bbb6119edc0d95c7a4df709b2beea93c84c0638"
 dependencies = [
- "luaur-common",
+ "luaur-common 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=3bbb6119edc0d95c7a4df709b2beea93c84c0638)",
+]
+
+[[package]]
+name = "luaur-ast"
+version = "0.1.8"
+source = "git+https://github.com/TouseefX/luaur.git?rev=8bb78731f3dbcbe3252ce6eb8a774f8df95f984d#8bb78731f3dbcbe3252ce6eb8a774f8df95f984d"
+dependencies = [
+ "luaur-common 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=8bb78731f3dbcbe3252ce6eb8a774f8df95f984d)",
 ]
 
 [[package]]
@@ -2784,7 +2792,15 @@ name = "luaur-bytecode"
 version = "0.1.8"
 source = "git+https://github.com/TouseefX/luaur.git?rev=3bbb6119edc0d95c7a4df709b2beea93c84c0638#3bbb6119edc0d95c7a4df709b2beea93c84c0638"
 dependencies = [
- "luaur-common",
+ "luaur-common 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=3bbb6119edc0d95c7a4df709b2beea93c84c0638)",
+]
+
+[[package]]
+name = "luaur-bytecode"
+version = "0.1.8"
+source = "git+https://github.com/TouseefX/luaur.git?rev=8bb78731f3dbcbe3252ce6eb8a774f8df95f984d#8bb78731f3dbcbe3252ce6eb8a774f8df95f984d"
+dependencies = [
+ "luaur-common 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=8bb78731f3dbcbe3252ce6eb8a774f8df95f984d)",
 ]
 
 [[package]]
@@ -2797,13 +2813,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "luaur-common"
+version = "0.1.8"
+source = "git+https://github.com/TouseefX/luaur.git?rev=8bb78731f3dbcbe3252ce6eb8a774f8df95f984d#8bb78731f3dbcbe3252ce6eb8a774f8df95f984d"
+dependencies = [
+ "libc",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
 name = "luaur-compiler"
 version = "0.1.8"
 source = "git+https://github.com/TouseefX/luaur.git?rev=3bbb6119edc0d95c7a4df709b2beea93c84c0638#3bbb6119edc0d95c7a4df709b2beea93c84c0638"
 dependencies = [
- "luaur-ast",
- "luaur-bytecode",
- "luaur-common",
+ "luaur-ast 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=3bbb6119edc0d95c7a4df709b2beea93c84c0638)",
+ "luaur-bytecode 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=3bbb6119edc0d95c7a4df709b2beea93c84c0638)",
+ "luaur-common 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=3bbb6119edc0d95c7a4df709b2beea93c84c0638)",
+]
+
+[[package]]
+name = "luaur-compiler"
+version = "0.1.8"
+source = "git+https://github.com/TouseefX/luaur.git?rev=8bb78731f3dbcbe3252ce6eb8a774f8df95f984d#8bb78731f3dbcbe3252ce6eb8a774f8df95f984d"
+dependencies = [
+ "luaur-ast 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=8bb78731f3dbcbe3252ce6eb8a774f8df95f984d)",
+ "luaur-bytecode 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=8bb78731f3dbcbe3252ce6eb8a774f8df95f984d)",
+ "luaur-common 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=8bb78731f3dbcbe3252ce6eb8a774f8df95f984d)",
+]
+
+[[package]]
+name = "luaur-rt"
+version = "0.1.8"
+dependencies = [
+ "futures-util",
+ "luaur-ast 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=8bb78731f3dbcbe3252ce6eb8a774f8df95f984d)",
+ "luaur-bytecode 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=8bb78731f3dbcbe3252ce6eb8a774f8df95f984d)",
+ "luaur-common 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=8bb78731f3dbcbe3252ce6eb8a774f8df95f984d)",
+ "luaur-compiler 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=8bb78731f3dbcbe3252ce6eb8a774f8df95f984d)",
+ "luaur-vm 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=8bb78731f3dbcbe3252ce6eb8a774f8df95f984d)",
+ "serde",
 ]
 
 [[package]]
@@ -2811,11 +2859,11 @@ name = "luaur-rt"
 version = "0.1.8"
 source = "git+https://github.com/TouseefX/luaur.git?rev=3bbb6119edc0d95c7a4df709b2beea93c84c0638#3bbb6119edc0d95c7a4df709b2beea93c84c0638"
 dependencies = [
- "luaur-ast",
- "luaur-bytecode",
- "luaur-common",
- "luaur-compiler",
- "luaur-vm",
+ "luaur-ast 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=3bbb6119edc0d95c7a4df709b2beea93c84c0638)",
+ "luaur-bytecode 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=3bbb6119edc0d95c7a4df709b2beea93c84c0638)",
+ "luaur-common 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=3bbb6119edc0d95c7a4df709b2beea93c84c0638)",
+ "luaur-compiler 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=3bbb6119edc0d95c7a4df709b2beea93c84c0638)",
+ "luaur-vm 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=3bbb6119edc0d95c7a4df709b2beea93c84c0638)",
 ]
 
 [[package]]
@@ -2823,7 +2871,15 @@ name = "luaur-vm"
 version = "0.1.8"
 source = "git+https://github.com/TouseefX/luaur.git?rev=3bbb6119edc0d95c7a4df709b2beea93c84c0638#3bbb6119edc0d95c7a4df709b2beea93c84c0638"
 dependencies = [
- "luaur-common",
+ "luaur-common 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=3bbb6119edc0d95c7a4df709b2beea93c84c0638)",
+]
+
+[[package]]
+name = "luaur-vm"
+version = "0.1.8"
+source = "git+https://github.com/TouseefX/luaur.git?rev=8bb78731f3dbcbe3252ce6eb8a774f8df95f984d#8bb78731f3dbcbe3252ce6eb8a774f8df95f984d"
+dependencies = [
+ "luaur-common 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=8bb78731f3dbcbe3252ce6eb8a774f8df95f984d)",
 ]
 
 [[package]]
@@ -4791,8 +4847,8 @@ dependencies = [
  "image",
  "libc",
  "log",
- "luaur-rt",
- "luaur-vm",
+ "luaur-rt 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=3bbb6119edc0d95c7a4df709b2beea93c84c0638)",
+ "luaur-vm 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=3bbb6119edc0d95c7a4df709b2beea93c84c0638)",
  "md-5",
  "mlua",
  "rapier3d",
@@ -4827,8 +4883,8 @@ dependencies = [
  "blake3",
  "glam 0.30.10",
  "log",
- "luaur-rt",
- "luaur-vm",
+ "luaur-rt 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=3bbb6119edc0d95c7a4df709b2beea93c84c0638)",
+ "luaur-vm 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=3bbb6119edc0d95c7a4df709b2beea93c84c0638)",
  "mlua",
  "rbx_dom_weak",
  "rove-client-core",
@@ -4953,6 +5009,17 @@ dependencies = [
  "rustudio-core",
  "serde_json",
  "zstd",
+]
+
+[[package]]
+name = "rustudio-vm"
+version = "0.5.2"
+dependencies = [
+ "either",
+ "luaur-common 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=8bb78731f3dbcbe3252ce6eb8a774f8df95f984d)",
+ "luaur-rt 0.1.8",
+ "luaur-vm 0.1.8 (git+https://github.com/TouseefX/luaur.git?rev=8bb78731f3dbcbe3252ce6eb8a774f8df95f984d)",
+ "mlua",
 ]
 
 [[package]]
