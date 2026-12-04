@@ -11,6 +11,7 @@
 
 pub mod chunk;
 pub mod ffi;
+mod fflags;
 mod buffer;
 mod error;
 pub mod function;

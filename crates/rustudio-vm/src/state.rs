@@ -605,6 +605,15 @@ impl Lua {
             m.compile_native(f);
         }
     }
+    /// Sets a Luau fast-flag by name on both backends (see `runtime::luau_flags`).
+    pub fn set_fflag(name: &str, enabled: bool) -> std::result::Result<(), ()> {
+        // C++ Luau's flag table is global for the process; set it whenever the
+        // C++ library is linked in, and mirror it onto luaur's own FFlag table.
+        let m = mlua_c::Lua::set_fflag(name, enabled);
+        let l = crate::fflags::set_luaur_fflag(name, enabled);
+        if m.is_ok() || l.is_ok() { Ok(()) } else { Err(()) }
+    }
+
     /// Recovers the owning facade [`Lua`] from any live thread state of this VM.
     /// Must be called from within a callback/raw C entry of that VM.
     ///
