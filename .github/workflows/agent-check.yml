@@ -93,6 +93,8 @@ jobs:
           set -o pipefail
           cargo check --locked -p rustudio-engine --features experimental-luaur --lib 2>&1 | tee /tmp/luaur-check.log | tail -40
           cargo test --locked -p rustudio-join --features experimental-luaur --lib luaur_experimental:: 2>&1 | tee /tmp/luaur-test.log | tail -40
+      - name: Audio output meter regression
+        run: cargo test --locked -p rustudio-engine --lib audio_final_mix_meter_survives_idle_and_reports_samples
       - name: Unit tests
         if: ${{ env.TEST_PACKAGE != '' }}
         run: |

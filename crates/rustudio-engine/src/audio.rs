@@ -447,6 +447,55 @@ fn out_gain() -> f32 {
     }
 }
 
+// Meter the final mix before it is handed to the device, not playback bookkeeping.
+// Accumulate locally on the audio thread and publish once per 1024 stereo frames.
+#[derive(Default)]
+struct OutputMeter {
+    blocks: AtomicU64,
+    peak: AtomicU32,
+}
+
+struct MeteredMix<S> {
+    inner: S,
+    meter: Arc<OutputMeter>,
+    samples: u32,
+    peak: f32,
+}
+
+impl<S: Source> Iterator for MeteredMix<S> {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        // A mixer without inputs returns None; keep the device source alive so
+        // sounds added later are not disconnected after the first quiet period.
+        let sample = self.inner.next().unwrap_or(0.0);
+        if sample.is_finite() {
+            self.peak = self.peak.max(sample.abs());
+        }
+        self.samples += 1;
+        if self.samples == 2048 {
+            self.meter.peak.fetch_max(self.peak.to_bits(), Ordering::Relaxed);
+            self.meter.blocks.fetch_add(1, Ordering::Relaxed);
+            self.samples = 0;
+            self.peak = 0.0;
+        }
+        Some(sample)
+    }
+}
+
+impl<S: Source> Source for MeteredMix<S> {
+    fn current_span_len(&self) -> Option<usize> { None }
+    fn channels(&self) -> ChannelCount { self.inner.channels() }
+    fn sample_rate(&self) -> SampleRate { self.inner.sample_rate() }
+    fn total_duration(&self) -> Option<Duration> { None }
+}
+
+fn metered_mixer(meter: Arc<OutputMeter>) -> (Mixer, impl Source<Item = f32> + Send) {
+    let (mixer, source) = rodio::mixer::mixer(
+        ChannelCount::new(2).unwrap(), SampleRate::new(dsp::RATE).unwrap(),
+    );
+    (mixer, MeteredMix { inner: source, meter, samples: 0, peak: 0.0 })
+}
+
 pub struct Audio {
     sounds: HashMap<u64, Sound>,
     out: Output,
@@ -457,6 +506,8 @@ pub struct Audio {
     capture_thread: Option<std::thread::JoinHandle<()>>,
     routes: HashMap<u64, (u64, Control)>,
     buses: HashMap<u64, (Mixer, Control)>,
+    meter: Arc<OutputMeter>,
+    meter_last: Instant,
 }
 
 impl Drop for Audio {
@@ -508,6 +559,8 @@ impl Audio {
             capture_thread: None,
             routes: HashMap::new(),
             buses: HashMap::new(),
+            meter: Arc::new(OutputMeter::default()),
+            meter_last: Instant::now(),
         }
     }
 
@@ -535,13 +588,16 @@ impl Audio {
     fn spawn_open(&mut self) -> Output {
         let (tx, rx) = mpsc::channel();
         let (hold_tx, hold_rx) = mpsc::channel::<()>();
+        let meter = self.meter.clone();
         let spawned = std::thread::Builder::new()
             .name("rustudio-audio".into())
             .spawn(move || {
                 match rodio::DeviceSinkBuilder::open_default_sink() {
                     Ok(mut sink) => {
                         sink.log_on_drop(false);
-                        if tx.send(Ok(sink.mixer().clone())).is_ok() {
+                        let (mixer, source) = metered_mixer(meter);
+                        sink.mixer().add(source);
+                        if tx.send(Ok(mixer)).is_ok() {
                             let _ = hold_rx.recv(); // returns when `Audio` is dropped
                         }
                     }
@@ -924,6 +980,13 @@ impl Audio {
     /// Keys of sounds that reached their end (not looped) since the last call, for
     /// Sound.Ended. Finished sounds are dropped, so they read as stopped afterwards.
     pub fn poll_finished(&mut self) -> Vec<u64> {
+        if matches!(self.out, Output::Ready(_)) && self.meter_last.elapsed() >= Duration::from_secs(10) {
+            let blocks = self.meter.blocks.swap(0, Ordering::Relaxed);
+            let peak = f32::from_bits(self.meter.peak.swap(0, Ordering::Relaxed));
+            log::info!("audio: device mix last {:.1}s: {} mix frames pulled, peak {:.6} (before device output)",
+                self.meter_last.elapsed().as_secs_f32(), blocks * 1024, peak);
+            self.meter_last = Instant::now();
+        }
         let now = rustudio_core::sim_clock::now();
         let mut done: Vec<u64> = self
             .sounds
@@ -1254,6 +1317,21 @@ mod tests {
             assert!(out.next().unwrap().abs() < 1e-6);
         }
         assert!(left > 0.001);
+    }
+
+    #[test]
+    fn audio_final_mix_meter_survives_idle_and_reports_samples() {
+        let meter = Arc::new(OutputMeter::default());
+        let (mixer, mut out) = metered_mixer(meter.clone());
+        // The device is already pulling silence before a sound starts.
+        for _ in 0..2048 { assert_eq!(out.next(), Some(0.0)); }
+        assert_eq!(meter.blocks.load(Ordering::Relaxed), 1);
+        assert_eq!(meter.peak.load(Ordering::Relaxed), 0);
+        let mut a = Audio::with_mixer(mixer);
+        a.play(1, wav(1., dsp::RATE), 1., 1., false, 0., Region::default()).unwrap();
+        for _ in 0..4096 { out.next(); }
+        assert!(f32::from_bits(meter.peak.load(Ordering::Relaxed)) > 0.01);
+        assert_eq!(meter.blocks.load(Ordering::Relaxed), 3);
     }
 
     #[test]
