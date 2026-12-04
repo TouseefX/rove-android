@@ -97,11 +97,21 @@ jobs:
           if not blocks:
               tail = lines[-30:]
               if tail: blocks = [tail]
-          # GitHub caps annotations per step; keep first 4 + last 4 error blocks.
-          shown = blocks if len(blocks) <= 8 else blocks[:4] + blocks[-4:]
-          for i, block in enumerate(shown, 1):
-              msg = esc("\n".join(block))
-              print(f"::error title=detail {i}::{msg}", flush=True)
+          # GitHub keeps 10 annotations per step (1 is the step-failed header).
+          # Pack every error block into the remaining 9 (~3500 chars each), so
+          # a large error list is visible in one CI run instead of first/last 4.
+          groups, cur, size = [], [], 0
+          for block in blocks:
+              text = "\n".join(block)
+              if cur and size + len(text) + 2 > 3500 and len(groups) < 8:
+                  groups.append(cur); cur, size = [], 0
+              cur.append(text); size += len(text) + 2
+          if cur: groups.append(cur)
+          if len(groups) > 9:
+              groups = groups[:8] + [["\n\n".join("\n".join(g) for g in groups[8:])]]
+          for i, group in enumerate(groups[:9], 1):
+              msg = esc("\n\n".join(group))
+              print(f"::error title=detail {i}/{len(groups)}::{msg}", flush=True)
           PY
       - name: Check
         run: |

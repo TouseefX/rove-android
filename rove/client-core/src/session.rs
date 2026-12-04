@@ -38,31 +38,7 @@ impl From<Value> for SessionDelta {
     }
 }
 
-/// Index compact bindings once per normalization instead of scanning every
-/// binding for every action in a large create/shared-property packet. Tiny or
-/// empty binding lists stay allocation-free.
-pub(crate) struct SessionDeltaActions<'a> {
-    delta: &'a SessionDelta,
-    creates: Option<std::collections::HashMap<usize, &'a crate::packed_properties::CompactCreatedProperties>>,
-    shared: Option<std::collections::HashMap<usize, Vec<&'a crate::packed_properties::CompactSharedProperty>>>,
-}
-
 impl SessionDelta {
-    pub(crate) fn indexed_actions(&self) -> SessionDeltaActions<'_> {
-        const INDEX_THRESHOLD: usize = 8;
-        let creates = (self.creates.len() > INDEX_THRESHOLD).then(|| {
-            let mut index = std::collections::HashMap::with_capacity(self.creates.len());
-            for binding in &self.creates { index.entry(binding.action_index).or_insert(binding); }
-            index
-        });
-        let shared = (self.shared.len() > INDEX_THRESHOLD).then(|| {
-            let mut index: std::collections::HashMap<usize, Vec<_>> = std::collections::HashMap::new();
-            for binding in &self.shared { index.entry(binding.action_index).or_default().push(binding); }
-            index
-        });
-        SessionDeltaActions { delta: self, creates, shared }
-    }
-
     pub(crate) fn compact(&self) -> &Value {
         &self.compact
     }
@@ -124,58 +100,28 @@ impl SessionDelta {
     }
 
     fn estimated_bytes(&self) -> usize {
-        // Reserve for eager readers too, without expanding all values at once.
-        self.shared
-            .iter()
-            .fold(estimate_value(&self.compact).saturating_add(self.creates.iter().map(|binding| binding.eager_bytes.saturating_add(binding.properties.stored_bytes())).sum::<usize>()), |bytes, binding| {
+        // Bindings share their payload `Arc`s (one per distinct shared string,
+        // also held by the decoder's session table), so charge each distinct
+        // payload's retained bytes once. Charging every binding for the payload
+        // plus a twice-logical-size eager reserve made one Blox Fruits record
+        // "need" 380 MB when the packet itself was at most 16 MiB.
+        let base = estimate_value(&self.compact).saturating_add(
+            self.creates
+                .iter()
+                .map(|binding| binding.eager_bytes.saturating_add(binding.properties.stored_bytes()))
+                .sum::<usize>(),
+        );
+        let mut seen = std::collections::HashSet::with_capacity(self.shared.len());
+        self.shared.iter().fold(base, |bytes, binding| {
+            let bytes = bytes
+                .saturating_add(size_of::<crate::packed_properties::CompactSharedProperty>())
+                .saturating_add(binding.property.len());
+            if seen.insert(Arc::as_ptr(&binding.payload)) {
+                bytes.saturating_add(binding.payload.stored_bytes())
+            } else {
                 bytes
-                    .saturating_add(size_of::<crate::packed_properties::CompactSharedProperty>())
-                    .saturating_add(binding.property.len())
-                    .saturating_add(binding.payload.stored_bytes())
-                    .saturating_add(binding.payload.len().saturating_mul(2))
-                    .saturating_add(128)
-            })
-    }
-}
-
-impl SessionDeltaActions<'_> {
-    pub(crate) fn has_shared_field(&self, index: usize, key: &str) -> bool {
-        match &self.shared {
-            Some(bindings) => bindings.get(&index).is_some_and(|items| items.iter().any(|b| b.property == key)),
-            None => self.delta.shared.iter().any(|b| b.action_index == index && b.property == key),
-        }
-    }
-
-    pub(crate) fn action_owned(&self, index: usize) -> Result<Value, String> {
-        let mut action = self.delta.compact.get("actions").and_then(Value::as_array)
-            .and_then(|actions| actions.get(index)).ok_or("journal action missing")?.clone();
-        let create = match &self.creates {
-            Some(bindings) => bindings.get(&index).copied(),
-            None => self.delta.creates.iter().find(|b| b.action_index == index),
-        };
-        if let Some(binding) = create {
-            crate::replication::materialize_created_properties(&mut action, binding)
-                .map_err(|error| error.to_string())?;
-        }
-        let mut materialize = |binding: &crate::packed_properties::CompactSharedProperty| -> Result<(), String> {
-            if !crate::lightweight::omitted(&binding.property) {
-                crate::replication::materialize_shared_property(&mut action, binding)
-                    .map_err(|error| error.to_string())?;
             }
-            Ok(())
-        };
-        match &self.shared {
-            Some(bindings) => {
-                if let Some(items) = bindings.get(&index) {
-                    for binding in items { materialize(binding)?; }
-                }
-            }
-            None => {
-                for binding in self.delta.shared.iter().filter(|b| b.action_index == index) { materialize(binding)?; }
-            }
-        }
-        crate::lightweight::filter_action(&mut action);
-        Ok(action)
+        })
     }
 }
 
@@ -306,6 +252,7 @@ impl From<JournalError> for SessionError {
 pub struct SessionCore {
     decoder: Option<ReplicationDecoder>,
     instance_state: crate::instance_state::Receiver,
+    legacy_pv: bool,
     world: Option<WorldStore>,
     journal: ReplayJournal<SessionRecord>,
     max_records: usize,
@@ -346,6 +293,7 @@ impl SessionCore {
         Ok(Self {
             decoder: None,
             instance_state: {
+                let mut receiver = crate::instance_state::Receiver::default();
                 // Upstream reads this at construction from `ROVE_LENIENT_ISR` /
                 // `ROVE_LIVE_SESSION`. Here it is a property of how the session
                 // was made instead: a network ingress sets it in its constructor
@@ -353,12 +301,12 @@ impl SessionCore {
                 // environment variable would make a test's decoding depend on
                 // the machine it ran on, which is the one thing a replay is for
                 // ruling out.
-                let mut receiver = crate::instance_state::Receiver::default();
                 if live {
                     receiver.set_lenient(true);
                 }
                 receiver
             },
+            legacy_pv: false,
             world: None,
             journal: ReplayJournal::with_limits(max_records, max_bytes)?,
             max_records,
@@ -389,6 +337,7 @@ impl SessionCore {
         let journal = ReplayJournal::with_limits(self.max_records, self.max_bytes)?;
         if let Some(decoder) = self.decoder.as_mut() {
             decoder.reset_state();
+            decoder.set_adaptive_pv(!self.legacy_pv);
         }
         self.world = None;
         self.instance_state.reset();
@@ -413,7 +362,9 @@ impl SessionCore {
         max_bytes: usize,
     ) -> Result<Self, JournalError> {
         let mut session = Self::with_limits(max_records, max_bytes)?;
-        session.decoder = Some(ReplicationDecoder::new(schema));
+        let mut decoder = ReplicationDecoder::new(schema);
+        decoder.set_adaptive_pv(!session.legacy_pv);
+        session.decoder = Some(decoder);
         Ok(session)
     }
 
@@ -444,7 +395,9 @@ impl SessionCore {
             .map_err(|error| SessionError::InvalidSchema(error.to_string()))?;
         let classes = schema.classes.len();
         let properties = schema.properties.len();
-        self.decoder = Some(ReplicationDecoder::new(schema));
+        let mut decoder = ReplicationDecoder::new(schema);
+        decoder.set_adaptive_pv(!self.legacy_pv);
+        self.decoder = Some(decoder);
         Ok(IngestOutcome::SchemaInstalled {
             classes,
             properties,
@@ -509,7 +462,11 @@ impl SessionCore {
     }
 
     pub fn set_instance_state_legacy_pv(&mut self, enabled: bool) {
+        self.legacy_pv = enabled;
         self.instance_state.configure(enabled);
+        if let Some(decoder) = self.decoder.as_mut() {
+            decoder.set_adaptive_pv(!enabled);
+        }
     }
 
     pub fn instance_state_report(&self) -> Value {
@@ -839,45 +796,6 @@ pub(crate) fn estimate_value(value: &Value) -> usize {
 mod tests {
     use super::*;
     use crate::schema::{ClassDesc, EnumDesc, EventDesc, PropertyDesc};
-
-    #[test]
-    fn indexed_action_bindings_match_eager_for_small_and_large_packets() {
-        use crate::packed_properties::{CompactCreatedProperties, CompactSharedProperty, PackedProperties};
-        use crate::shared_payload::SharedPayload;
-        for count in [3, 24] {
-            let actions: Vec<Value> = (0..count).map(|i| json!({"kind":"create","sequence":i+1,
-                "id":format!("item-{i}"), "node":{"id":format!("item-{i}"),"class_name":"Part",
-                "properties":{"SharedA":null,"SharedB":null}}})).collect();
-            let mut creates = Vec::new();
-            let mut shared = Vec::new();
-            for i in (0..count).rev() {
-                let properties = json!({"Field":i,"SharedA":null,"SharedB":null});
-                creates.push(CompactCreatedProperties { action_index: i,
-                    properties: Arc::new(PackedProperties::new(properties.as_object().unwrap()).unwrap()), eager_bytes: 0 });
-                for name in ["SharedA", "SharedB"] {
-                    shared.push(CompactSharedProperty { action_index:i, property:name.into(),
-                        payload:SharedPayload::from_raw(format!("{name}-{i}").into_bytes()), force_bytes:false });
-                }
-            }
-            let delta = SessionDelta { compact: json!({"version":1,"delta":true,"sequence":count,"actions":actions}),
-                shared, creates, eager:OnceLock::new() };
-            let index = delta.indexed_actions();
-            assert_eq!(index.creates.is_some(), count > 8);
-            assert_eq!(index.shared.is_some(), count > 8);
-            let actual: Vec<_> = (0..count).map(|i| {
-                assert!(index.has_shared_field(i, "SharedA"));
-                assert!(!index.has_shared_field(i, "absent"));
-                index.action_owned(i).unwrap()
-            }).collect();
-            assert!(index.action_owned(count).is_err());
-            assert!(delta.eager.get().is_none(), "indexing must not eagerly expand the record");
-            let expected: Vec<_> = delta.deref()["actions"].as_array().unwrap().iter().cloned().map(|mut action| {
-                crate::lightweight::filter_action(&mut action);
-                action
-            }).collect();
-            assert_eq!(actual, expected);
-        }
-    }
 
     fn test_schema(with_event: bool) -> Schema {
         Schema {
@@ -1386,5 +1304,119 @@ mod tests {
         session.reset().unwrap();
         assert!(!session.schema_installed());
         assert_eq!(session.committed_packets(), 0);
+    }
+
+    fn adaptive_pv_schema_packet() -> Vec<u8> {
+        let mut expanded = Vec::new();
+        append_varuint(3, &mut expanded); // version
+        expanded.extend_from_slice(&0u64.to_le_bytes()); // flags
+        append_varuint(0, &mut expanded); // enums
+        append_varuint(1, &mut expanded); // class_count
+        append_varuint(1, &mut expanded); // expected_properties
+        append_varuint(0, &mut expanded); // expected_events
+        append_varuint(4, &mut expanded);
+        expanded.extend_from_slice(b"Part");
+        append_varuint(1, &mut expanded); // properties on Part
+        append_varuint(13, &mut expanded);
+        expanded.extend_from_slice(b"ReplicationPV");
+        expanded.push(57); // PropertyType 57 = ReplicationPV
+        expanded.extend_from_slice(&0u16.to_le_bytes()); // unknown_u16
+        append_varuint(0, &mut expanded); // events on Part
+
+        let compressed = zstd::encode_all(expanded.as_slice(), 0).unwrap();
+        let mut packet = vec![PACKET_SCHEMA];
+        packet.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        packet.extend_from_slice(&(expanded.len() as u32).to_le_bytes());
+        packet.extend_from_slice(&compressed);
+        packet
+    }
+
+    fn adaptive_pv_create_packet(peer_id: u32) -> Vec<u8> {
+        let mut bytes = vec![131, 2, 1];
+        bytes.extend_from_slice(&peer_id.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // Part
+        bytes.push(0); // ReplicationPV
+        bytes.push(0x61); // 1-byte AdaptivePV frame
+        bytes.extend_from_slice(&[255, 255, 0, 0]);
+        bytes
+    }
+
+    #[test]
+    fn adaptive_pv_in_replication_data_respects_legacy_pv_across_schema_and_reset() {
+        let schema_pkt = adaptive_pv_schema_packet();
+        let adaptive_pkt = adaptive_pv_create_packet(7);
+
+        // 1. Default SessionCore matches Receiver::default() (legacy_pv = false -> adaptive_pv = true).
+        let mut default_session = SessionCore::with_limits(16, 4 * 1024 * 1024).unwrap();
+        default_session.ingest(&schema_pkt).unwrap();
+        assert!(default_session.decoder.as_ref().unwrap().adaptive_pv);
+        default_session.ingest(&empty_globals()).unwrap();
+        default_session.ingest(&adaptive_pkt).unwrap();
+        let pv = default_session
+            .world_view()
+            .unwrap()
+            .read_only_node("1:7")
+            .unwrap()
+            .property("ReplicationPV")
+            .unwrap();
+        assert_eq!(pv["wire_format"], "adaptive_pv");
+
+        // 2. Calling set_instance_state_legacy_pv(false) before ingest(schema) enables AdaptivePV.
+        let mut configured_before_schema =
+            SessionCore::with_limits(16, 4 * 1024 * 1024).unwrap();
+        configured_before_schema.set_instance_state_legacy_pv(false);
+        configured_before_schema.ingest(&schema_pkt).unwrap();
+        assert!(configured_before_schema.decoder.as_ref().unwrap().adaptive_pv);
+        configured_before_schema.ingest(&empty_globals()).unwrap();
+        configured_before_schema.ingest(&adaptive_pkt).unwrap();
+
+        // 3. Toggling set_instance_state_legacy_pv after ingest(schema) updates the live decoder.
+        configured_before_schema.set_instance_state_legacy_pv(true);
+        assert!(!configured_before_schema.decoder.as_ref().unwrap().adaptive_pv);
+        assert!(
+            configured_before_schema
+                .ingest(&adaptive_pv_create_packet(8))
+                .is_err(),
+            "1-byte AdaptivePV payload must not decode as LegacyPV"
+        );
+        configured_before_schema.set_instance_state_legacy_pv(false);
+        assert!(configured_before_schema.decoder.as_ref().unwrap().adaptive_pv);
+        configured_before_schema
+            .ingest(&adaptive_pv_create_packet(8))
+            .unwrap();
+
+        // 4. reset_world() preserves !legacy_pv on the decoder.
+        configured_before_schema.reset_world().unwrap();
+        assert!(configured_before_schema.decoder.as_ref().unwrap().adaptive_pv);
+        configured_before_schema.ingest(&empty_globals()).unwrap();
+        configured_before_schema.ingest(&adaptive_pkt).unwrap();
+
+        // 5. reset() preserves legacy_pv so re-ingesting schema restores the configured PV mode.
+        configured_before_schema.set_instance_state_legacy_pv(true);
+        configured_before_schema.reset().unwrap();
+        configured_before_schema.ingest(&schema_pkt).unwrap();
+        assert!(!configured_before_schema.decoder.as_ref().unwrap().adaptive_pv);
+
+        // 6. SessionCore::with_schema propagates !legacy_pv and supports set_instance_state_legacy_pv(false).
+        let parsed_schema = parse_schema(&schema_pkt).unwrap();
+        let mut with_schema_session =
+            SessionCore::with_schema(parsed_schema, 16, 4 * 1024 * 1024).unwrap();
+        assert!(with_schema_session.decoder.as_ref().unwrap().adaptive_pv);
+        with_schema_session.set_instance_state_legacy_pv(true);
+        assert!(!with_schema_session.decoder.as_ref().unwrap().adaptive_pv);
+        with_schema_session.set_instance_state_legacy_pv(false);
+        assert!(with_schema_session.decoder.as_ref().unwrap().adaptive_pv);
+        with_schema_session.ingest(&empty_globals()).unwrap();
+        with_schema_session.ingest(&adaptive_pkt).unwrap();
+        assert_eq!(
+            with_schema_session
+                .world_view()
+                .unwrap()
+                .read_only_node("1:7")
+                .unwrap()
+                .property("ReplicationPV")
+                .unwrap()["wire_format"],
+            "adaptive_pv"
+        );
     }
 }

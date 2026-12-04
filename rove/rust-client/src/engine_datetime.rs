@@ -1,6 +1,10 @@
 //! Pure Rust DateTime formatting behind a bounded C ABI. Luau userdata and
 //! errors stay in the native binding; this module only converts values and bytes.
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(not(feature = "rust-host"))]
 use std::sync::Once;
 
@@ -57,8 +61,18 @@ pub fn format_datetime(
     if format.len() > MAX_FORMAT_BYTES {
         return Err(DateTimeFormatError::InvalidFormat);
     }
-    if locale.len() > MAX_LOCALE_BYTES || !english_locale(locale) {
+    let Some(locale) = (locale.len() <= MAX_LOCALE_BYTES)
+        .then(|| english_locale(locale))
+        .flatten()
+    else {
         return Err(DateTimeFormatError::UnsupportedLocale);
+    };
+    // Roblox's own format strings ("YYYY-MM-DD", "LL LTS") have no '%'. The
+    // strftime tokens below are kept for the callers that already use them.
+    if !format.contains(&b'%') {
+        let mut out = Vec::with_capacity(format.len().min(256) + 16);
+        append_roblox_format(&mut out, format, parts, &LocaleConfig::builtin(locale), 0)?;
+        return Ok(out);
     }
     let days = days_from_civil(parts.year, parts.month, parts.day);
     let weekday = (days + 4).rem_euclid(7) as usize;
@@ -89,10 +103,361 @@ pub fn format_datetime(
     Ok(out)
 }
 
-fn english_locale(locale: &[u8]) -> bool {
-    locale.eq_ignore_ascii_case(b"en")
-        || locale.eq_ignore_ascii_case(b"en-us")
-        || locale.eq_ignore_ascii_case(b"en_us")
+/// `DateTime:FormatUniversalTime` / `FormatLocalTime`: Roblox's tokens only
+/// ('%' is plain text), with Roblox's locale configs (see `roblox_locale`).
+pub fn format_roblox(
+    parts: DateTimeParts,
+    format: &[u8],
+    locale: &[u8],
+) -> Result<Vec<u8>, DateTimeFormatError> {
+    if !parts.valid() {
+        return Err(DateTimeFormatError::InvalidDateTime);
+    }
+    if format.len() > MAX_FORMAT_BYTES {
+        return Err(DateTimeFormatError::InvalidFormat);
+    }
+    let locale = roblox_locale(locale);
+    let mut out = Vec::with_capacity(format.len().min(256) + 16);
+    append_roblox_format(&mut out, format, parts, &locale, 0)?;
+    Ok(out)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Locale {
+    /// "January 2, 2020 1:25 PM"
+    EnUs,
+    /// "2 January 2020 13:25"
+    EnGb,
+}
+
+fn english_locale(locale: &[u8]) -> Option<Locale> {
+    let is = |name: &[u8]| locale.eq_ignore_ascii_case(name);
+    if is(b"en") || is(b"en-us") || is(b"en_us") {
+        Some(Locale::EnUs)
+    } else if is(b"en-gb") || is(b"en_gb") {
+        Some(Locale::EnGb)
+    } else {
+        None
+    }
+}
+
+const WEEKDAY_NAMES: [&str; 7] = [
+    "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+];
+const MONTH_NAMES: [&str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September",
+    "October", "November", "December",
+];
+
+/// The tokens of `DateTime:FormatUniversalTime` and `FormatLocalTime`, longest
+/// first so that "MMMM" is not read as "MM" twice.
+const ROBLOX_TOKENS: [&str; 37] = [
+    "YYYY", "MMMM", "DDDD", "dddd", "LLLL", "llll", "MMM", "DDD", "ddd", "SSS", "LTS", "LLL",
+    "lll", "YY", "MM", "DD", "dd", "HH", "hh", "mm", "ss", "SS", "LT", "LL", "ll", "M", "D", "d",
+    "H", "h", "m", "s", "S", "A", "a", "L", "l",
+];
+
+/// The long-format tokens a locale config defines.
+const LONG_FORMAT_TOKENS: [&str; 10] = ["LT", "LTS", "L", "LL", "LLL", "LLLL", "l", "ll", "lll", "llll"];
+
+/// A locale's names and formats: Roblox's
+/// `configs/DateTimeLocaleConfigs/<locale>.json` (moment.js style).
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocaleConfig {
+    months: [String; 12],
+    months_short: [String; 12],
+    weekdays: [String; 7],
+    weekdays_short: [String; 7],
+    weekdays_min: [String; 7],
+    long_date_format: HashMap<String, String>,
+    meridiem: Vec<Meridiem>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Meridiem {
+    /// Time of day as hhmm from which this marker applies.
+    start_from: u32,
+    lower_case: String,
+    upper_case: String,
+}
+
+impl LocaleConfig {
+    /// Rove's own en-us/en-gb tables, used when no Roblox content is installed.
+    fn builtin(locale: Locale) -> Arc<Self> {
+        static EN_US: OnceLock<Arc<LocaleConfig>> = OnceLock::new();
+        static EN_GB: OnceLock<Arc<LocaleConfig>> = OnceLock::new();
+        let formats: [&str; 10] = match locale {
+            Locale::EnUs => [
+                "h:mm A",
+                "h:mm:ss A",
+                "MM/DD/YYYY",
+                "MMMM D, YYYY",
+                "MMMM D, YYYY h:mm A",
+                "dddd, MMMM D, YYYY h:mm A",
+                "M/D/YYYY",
+                "MMM D, YYYY",
+                "MMM D, YYYY h:mm A",
+                "ddd, MMM D, YYYY h:mm A",
+            ],
+            Locale::EnGb => [
+                "HH:mm",
+                "HH:mm:ss",
+                "DD/MM/YYYY",
+                "D MMMM YYYY",
+                "D MMMM YYYY HH:mm",
+                "dddd, D MMMM YYYY HH:mm",
+                "D/M/YYYY",
+                "D MMM YYYY",
+                "D MMM YYYY HH:mm",
+                "ddd, D MMM YYYY HH:mm",
+            ],
+        };
+        let build = || {
+            let marker = |start_from, text: &str| Meridiem {
+                start_from,
+                lower_case: text.to_ascii_lowercase(),
+                upper_case: text.to_owned(),
+            };
+            Arc::new(LocaleConfig {
+                months: MONTH_NAMES.map(str::to_owned),
+                months_short: MONTH_NAMES.map(|name| name[..3].to_owned()),
+                weekdays: WEEKDAY_NAMES.map(str::to_owned),
+                weekdays_short: WEEKDAY_NAMES.map(|name| name[..3].to_owned()),
+                weekdays_min: WEEKDAY_NAMES.map(|name| name[..2].to_owned()),
+                long_date_format: LONG_FORMAT_TOKENS
+                    .iter()
+                    .zip(formats)
+                    .map(|(token, format)| ((*token).to_owned(), format.to_owned()))
+                    .collect(),
+                meridiem: vec![marker(0, "AM"), marker(1200, "PM")],
+            })
+        };
+        match locale {
+            Locale::EnUs => EN_US.get_or_init(build),
+            Locale::EnGb => EN_GB.get_or_init(build),
+        }
+        .clone()
+    }
+
+    fn meridiem(&self, hour: u32, minute: u32) -> &Meridiem {
+        let time = hour * 100 + minute;
+        self.meridiem
+            .iter()
+            .rev()
+            .find(|marker| marker.start_from <= time)
+            .unwrap_or(&self.meridiem[0])
+    }
+}
+
+/// Roblox's locale configs under the content root, parsed on first use.
+struct ContentLocales {
+    dir: PathBuf,
+    /// File stems present in the directory, so unknown names cost nothing.
+    available: HashSet<String>,
+    loaded: Mutex<HashMap<String, Option<Arc<LocaleConfig>>>>,
+}
+
+const MAX_LOCALE_CONFIG_BYTES: u64 = 64 * 1024;
+
+impl ContentLocales {
+    fn get() -> Option<&'static Self> {
+        static CONTENT: OnceLock<Option<ContentLocales>> = OnceLock::new();
+        CONTENT
+            .get_or_init(|| {
+                let root = crate::engine_services::local_text::default_content_root()?;
+                Self::open(root.join("configs/DateTimeLocaleConfigs"))
+            })
+            .as_ref()
+    }
+
+    fn open(dir: PathBuf) -> Option<Self> {
+        let available = std::fs::read_dir(&dir)
+            .ok()?
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                Some(name.strip_suffix(".json")?.to_owned())
+            })
+            .collect();
+        Some(Self {
+            dir,
+            available,
+            loaded: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn config(&self, name: &str) -> Option<Arc<LocaleConfig>> {
+        if !self.available.contains(name) {
+            return None;
+        }
+        let mut loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        loaded
+            .entry(name.to_owned())
+            .or_insert_with(|| {
+                let mut bytes = Vec::new();
+                std::fs::File::open(self.dir.join(format!("{name}.json")))
+                    .ok()?
+                    .take(MAX_LOCALE_CONFIG_BYTES)
+                    .read_to_end(&mut bytes)
+                    .ok()?;
+                let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+                let config: LocaleConfig = serde_json::from_slice(bytes).ok()?;
+                (!config.meridiem.is_empty()).then(|| Arc::new(config))
+            })
+            .clone()
+    }
+}
+
+/// The configs Roblox ships in `content/configs/DateTimeLocaleConfigs`, used
+/// to tell which names load when the content folder is not installed.
+const ROBLOX_LOCALE_NAMES: [&str; 25] = [
+    "ar-001", "de-de", "en-150", "en-au", "en-ca", "en-gb", "en-nz", "en-us", "es-es", "es-mx",
+    "fr-ca", "fr-fr", "it-it", "ja-jp", "ko-kr", "nl-nl", "pt-br", "pt-pt", "ru-ru", "zh-cjv",
+    "zh-cn", "zh-hans", "zh-hant", "zh-hk", "zh-tw",
+];
+
+/// When `locale` (already cut at NUL) has no config, the name Roblox puts in
+/// its "Error in loading DateTimeLocaleConfig file of <name>" log line: the
+/// bytes with ASCII letters lowercased and '_' read as '-' (checked on a
+/// Roblox server: "QQ_qq" is "qq-qq", "" and " " are reported as they are).
+/// `None` when the locale loads.
+pub fn missing_locale_name(locale: &[u8]) -> Option<Vec<u8>> {
+    let name: Vec<u8> = locale
+        .iter()
+        .map(|&byte| match byte.to_ascii_lowercase() {
+            b'_' => b'-',
+            byte => byte,
+        })
+        .collect();
+    let loads = std::str::from_utf8(&name)
+        .ok()
+        .filter(|name| {
+            name.len() <= MAX_LOCALE_BYTES
+                && name.bytes().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+        })
+        .is_some_and(|name| match ContentLocales::get() {
+            Some(content) => content.available.contains(name),
+            None => ROBLOX_LOCALE_NAMES.contains(&name),
+        });
+    (!loads).then_some(name)
+}
+
+/// The config `FormatUniversalTime`/`FormatLocalTime` use for `locale`: Roblox
+/// lowercases the name, reads '_' as '-' and loads
+/// `configs/DateTimeLocaleConfigs/<name>.json`; a name without a config
+/// ("de", "xx", "") formats as en-us. Without Roblox content, Rove's own en-us
+/// and en-gb tables stand in.
+fn roblox_locale(locale: &[u8]) -> Arc<LocaleConfig> {
+    let name: Option<String> = (locale.len() <= MAX_LOCALE_BYTES)
+        .then(|| {
+            locale
+                .iter()
+                .map(|&byte| match byte.to_ascii_lowercase() {
+                    b'_' => Some('-'),
+                    byte @ (b'a'..=b'z' | b'0'..=b'9' | b'-') => Some(char::from(byte)),
+                    _ => None,
+                })
+                .collect()
+        })
+        .flatten();
+    if let Some(content) = ContentLocales::get() {
+        if let Some(config) = name
+            .and_then(|name| content.config(&name))
+            .or_else(|| content.config("en-us"))
+        {
+            return config;
+        }
+    }
+    LocaleConfig::builtin(english_locale(locale).unwrap_or(Locale::EnUs))
+}
+
+fn append_roblox_format(
+    out: &mut Vec<u8>,
+    format: &[u8],
+    parts: DateTimeParts,
+    locale: &LocaleConfig,
+    depth: u8,
+) -> Result<(), DateTimeFormatError> {
+    let days = days_from_civil(parts.year, parts.month, parts.day);
+    let weekday = (days + 4).rem_euclid(7) as usize;
+    let year_day = days - days_from_civil(parts.year, 1, 1) + 1;
+    let month = parts.month as usize - 1;
+    let hour12 = match parts.hour % 12 {
+        0 => 12,
+        value => value,
+    };
+    let mut at = 0;
+    while at < format.len() {
+        if out.len() > MAX_OUTPUT_BYTES {
+            return Err(DateTimeFormatError::OutputTooLarge);
+        }
+        // "[text]" is copied as it is; an unclosed "[" makes the rest of
+        // the format plain text.
+        if format[at] == b'[' {
+            if let Some(end) = format[at + 1..].iter().position(|&byte| byte == b']') {
+                out.extend_from_slice(&format[at + 1..at + 1 + end]);
+                at += end + 2;
+                continue;
+            }
+            out.extend_from_slice(&format[at + 1..]);
+            break;
+        }
+        let rest = &format[at..];
+        let Some(token) = ROBLOX_TOKENS
+            .iter()
+            .copied()
+            .find(|token| rest.starts_with(token.as_bytes()))
+        else {
+            out.push(format[at]);
+            at += 1;
+            continue;
+        };
+        at += token.len();
+        if LONG_FORMAT_TOKENS.contains(&token) {
+            // Expansions hold only plain tokens, so one level is all there is.
+            if let (0, Some(expansion)) = (depth, locale.long_date_format.get(token)) {
+                append_roblox_format(out, expansion.as_bytes(), parts, locale, 1)?;
+            }
+            continue;
+        }
+        let text = match token {
+            "YYYY" => format!("{:04}", parts.year),
+            "YY" => format!("{:02}", parts.year.rem_euclid(100)),
+            "MMMM" => locale.months[month].clone(),
+            "MMM" => locale.months_short[month].clone(),
+            "MM" => format!("{:02}", parts.month),
+            "M" => parts.month.to_string(),
+            "DDDD" => format!("{year_day:03}"),
+            "DDD" => year_day.to_string(),
+            "DD" => format!("{:02}", parts.day),
+            "D" => parts.day.to_string(),
+            "dddd" => locale.weekdays[weekday].clone(),
+            "ddd" => locale.weekdays_short[weekday].clone(),
+            "dd" => locale.weekdays_min[weekday].clone(),
+            "d" => weekday.to_string(),
+            "HH" => format!("{:02}", parts.hour),
+            "H" => parts.hour.to_string(),
+            "hh" => format!("{hour12:02}"),
+            "h" => hour12.to_string(),
+            "mm" => format!("{:02}", parts.minute),
+            "m" => parts.minute.to_string(),
+            "ss" => format!("{:02}", parts.second),
+            "s" => parts.second.to_string(),
+            "SSS" => format!("{:03}", parts.millisecond),
+            "SS" => format!("{:02}", parts.millisecond / 10),
+            "S" => (parts.millisecond / 100).to_string(),
+            "A" => locale.meridiem(parts.hour, parts.minute).upper_case.clone(),
+            "a" => locale.meridiem(parts.hour, parts.minute).lower_case.clone(),
+            _ => unreachable!("every token is formatted or expanded"),
+        };
+        out.extend_from_slice(text.as_bytes());
+    }
+    if out.len() > MAX_OUTPUT_BYTES {
+        return Err(DateTimeFormatError::OutputTooLarge);
+    }
+    Ok(())
 }
 
 fn days_in_month(year: i64, month: u32) -> u32 {
@@ -447,6 +812,50 @@ mod tests {
         assert_eq!(format_datetime(local, b"%z", b"en").unwrap(), b"+0545");
     }
     #[test]
+    fn formats_with_a_roblox_locale_config() {
+        // A made-up config in Roblox's DateTimeLocaleConfigs shape; the
+        // meridiem markers apply from their hhmm onward (checked on Roblox
+        // with zh-cn, whose 中午 runs from 11:30 to 12:29).
+        let dir = std::env::temp_dir().join(format!("rove-dt-locale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = |prefix: &str, count: usize| {
+            serde_json::to_string(&(1..=count).map(|i| format!("{prefix}{i}")).collect::<Vec<_>>()).unwrap()
+        };
+        let config = format!(
+            r#"{{"months":{},"monthsShort":{},"weekdays":{},"weekdaysShort":{},"weekdaysMin":{},
+            "longDateFormat":{{"LT":"HH.mm","LTS":"HH.mm.ss","L":"DD.MM.YYYY","LL":"D [de] MMMM","LLL":"LL","LLLL":"dddd A","l":"D","ll":"MMM","lll":"ddd","llll":"dd a"}},
+            "meridiem":[{{"startFrom":0,"lowerCase":"n","upperCase":"N"}},{{"startFrom":1130,"lowerCase":"m","upperCase":"M"}},{{"startFrom":1230,"lowerCase":"p","upperCase":"P"}}],
+            "week":{{"dow":1,"doy":4}}}}"#,
+            names("mon", 12),
+            names("mo", 12),
+            names("day", 7),
+            names("da", 7),
+            names("d", 7)
+        );
+        std::fs::write(dir.join("xx-yy.json"), config).unwrap();
+        std::fs::write(dir.join("broken.json"), "{").unwrap();
+        let content = ContentLocales::open(dir.clone()).unwrap();
+        assert!(content.config("broken").is_none());
+        assert!(content.config("zz-zz").is_none());
+        let locale = content.config("xx-yy").unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let format = |hour, minute, text: &str| {
+            let mut out = Vec::new();
+            let parts = DateTimeParts { hour, minute, ..parts() };
+            append_roblox_format(&mut out, text.as_bytes(), parts, &locale, 0).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(
+            format(15, 4, "MMMM MMM dddd ddd dd LT LTS L LL LLL"),
+            "mon1 mo1 day5 da5 d5 15.04 15.04.05 02.01.2020 2 de mon1 "
+        );
+        assert_eq!(format(11, 29, "A a"), "N n");
+        assert_eq!(format(11, 30, "A LLLL"), "M day5 M");
+        assert_eq!(format(12, 29, "llll"), "d5 m");
+        assert_eq!(format(12, 30, "A a"), "P p");
+    }
+
+    #[test]
     fn rejects_invalid_inputs_and_bounds_output() {
         assert_eq!(
             format_datetime(parts(), b"%Q", b"en"),
@@ -467,5 +876,16 @@ mod tests {
         );
         let long = format!("{:4096}", "x");
         assert!(format_datetime(parts(), long.as_bytes(), b"en").is_ok());
+    }
+
+    #[test]
+    fn missing_locale_names_follow_roblox_normalisation() {
+        // Roblox (checked): lowercased, '_' read as '-', other bytes kept.
+        assert_eq!(missing_locale_name(b"en-US"), None);
+        assert_eq!(missing_locale_name(b"de_DE"), None);
+        assert_eq!(missing_locale_name(b"QQ_qq").as_deref(), Some(&b"qq-qq"[..]));
+        assert_eq!(missing_locale_name(b"de").as_deref(), Some(&b"de"[..]));
+        assert_eq!(missing_locale_name(b"").as_deref(), Some(&b""[..]));
+        assert_eq!(missing_locale_name(b"A b/../x").as_deref(), Some(&b"a b/../x"[..]));
     }
 }

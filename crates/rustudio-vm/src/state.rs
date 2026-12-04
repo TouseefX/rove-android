@@ -221,10 +221,10 @@ impl Lua {
     }
 
     pub fn load(&self, source: impl AsRef<[u8]>) -> Chunk {
-        let src = source.as_ref();
+        let src: std::sync::Arc<[u8]> = std::sync::Arc::from(source.as_ref());
         match self {
-            Lua::Mlua(m) => Chunk::new_mlua(self.clone(), m.load(src)),
-            Lua::Luaur(l) => Chunk::new_luaur(self.clone(), l.load(src)),
+            Lua::Mlua(m) => Chunk::new_mlua(self.clone(), src, |bytes| m.load(bytes)),
+            Lua::Luaur(l) => Chunk::new_luaur(self.clone(), l.load(&src[..])),
         }
     }
 

@@ -233,3 +233,8 @@ codegen-units = 256
 
 [build-dependencies]
 winresource = "0.1.34"
+
+[patch."https://github.com/TouseefX/luaur.git"]
+# engine/join `experimental-luaur` must share rustudio-vm's patched runtime
+# (userdata dispatch, safe-import env, JIT teardown), not upstream git luaur-rt.
+luaur-rt = { path = "vendor/luaur-rt" }

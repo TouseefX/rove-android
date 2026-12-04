@@ -148,6 +148,33 @@ impl Chunk {
             } else {
                 0
             };
+            // rustudio safe-import parity (vendor/luau0-src lvmload.cpp:176):
+            // `luaur`'s `resolve_import_safe` checks `(*L).gt.safeenv` and its
+            // `ResolveImport::run` resolves against `(*L).gt`, ignoring the
+            // `env` argument passed to `luau_load`. mlua loads every chunk on
+            // the main thread (whose globals are not `safeenv`) with an explicit
+            // per-script env, so without pointing `gt` at `envt` for the duration
+            // of `luau_load`, every `math.sin` / `CFrame.new` import resolves to
+            // nil on luaur. `luau_load` cannot yield; restore `gt` right after.
+            struct GtGuard {
+                l: *mut lua_State,
+                saved: *mut luaur_vm::records::lua_table::LuaTable,
+            }
+            impl Drop for GtGuard {
+                fn drop(&mut self) {
+                    unsafe { (*self.l).gt = self.saved };
+                }
+            }
+            let mut gt_guard = None;
+            if env_idx != 0 {
+                use luaur_vm::{hvalue, ttistable};
+                let env_obj = luaur_vm::functions::index_2_addr::index2addr(state, env_idx);
+                if ttistable!(env_obj) {
+                    let saved = (*state).gt;
+                    (*state).gt = hvalue!(env_obj);
+                    gt_guard = Some(GtGuard { l: state, saved });
+                }
+            }
             let rc = luau_load(
                 state,
                 chunkname.as_ptr(),
@@ -155,13 +182,77 @@ impl Chunk {
                 bytecode.len(),
                 env_idx,
             );
+            drop(gt_guard);
             if env_idx != 0 {
                 luaur_vm::functions::lua_remove::lua_remove(state, env_idx);
             }
-            if rc != 0 {
-                let err = self.lua.pop_error(rc);
+            // rustudio load-error parity (vendor/luau0-src lvmload.cpp:913):
+            // `luaur`'s `luau_load` catches a non-OOM `luaD_throw` from
+            // `LoadContext::run` (e.g. "table index is nil" in a constant table)
+            // and still returns `ctx.result == 0` with a non-function on the
+            // stack. Treat any non-function result as a load failure with
+            // `chunkid: message`, never handing a non-closure to JIT/ref.
+            let ok = rc == 0
+                && lua_gettop(state) == base + 1
+                && luaur_vm::functions::lua_type::lua_type(state, -1)
+                    == luaur_vm::enums::lua_type::lua_Type::LUA_TFUNCTION as i32;
+            if !ok {
+                let what = if rc == 0 {
+                    "malformed bytecode".to_owned()
+                } else if lua_gettop(state) > base {
+                    let mut len = 0usize;
+                    let s = luaur_vm::functions::lua_tolstring::lua_tolstring(state, -1, &mut len);
+                    if s.is_null() {
+                        "malformed bytecode".to_owned()
+                    } else {
+                        String::from_utf8_lossy(core::slice::from_raw_parts(
+                            s as *const u8,
+                            len,
+                        ))
+                        .into_owned()
+                    }
+                } else {
+                    "malformed bytecode".to_owned()
+                };
                 lua_settop(state, base);
-                return Err(err);
+                let mut chunkbuf = [0i8; 60]; // LUA_IDSIZE
+                let name_ptr = chunkname.as_ptr();
+                let name_len = chunkname.as_bytes().len();
+                let chunkid = luaur_vm::functions::lua_o_chunkid::lua_o_chunkid(
+                    chunkbuf.as_mut_ptr(),
+                    chunkbuf.len(),
+                    name_ptr,
+                    name_len,
+                );
+                let chunkid = if chunkid.is_null() {
+                    self.name.clone()
+                } else {
+                    std::ffi::CStr::from_ptr(chunkid).to_string_lossy().into_owned()
+                };
+                let msg = format!("{chunkid}: {what}");
+                return Err(if what == "not enough memory" {
+                    Error::MemoryError(msg)
+                } else {
+                    Error::RuntimeError(msg)
+                });
+            }
+            if luaur_code_gen::functions::luau_codegen_supported::luau_codegen_supported() != 0 {
+                // Same policy as mlua `luau-jit` (`Chunk::into_function`): only
+                // `--!native` modules / `@native` functions are AOT-compiled;
+                // everything else runs on the interpreter first.
+                use luaur_code_gen::enums::code_gen_flags::CodeGenFlags;
+                use luaur_code_gen::records::compilation_options::CompilationOptions;
+                let opts = CompilationOptions {
+                    flags: CodeGenFlags::CodeGen_OnlyNativeModules as u32,
+                    ..CompilationOptions::default()
+                };
+                let _ = luaur_code_gen::functions::compile_internal::compile_internal(
+                    &None,
+                    state,
+                    -1,
+                    &opts,
+                    core::ptr::null_mut(),
+                );
             }
             let func = Function::from_ref(self.lua.pop_ref());
             lua_settop(state, base);

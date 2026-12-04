@@ -255,3 +255,63 @@ fn inspect_stack_and_debug_info_work() {
     assert_eq!(r, 10);
     let _t: Table = lua.create_table().unwrap();
 }
+
+#[test]
+fn custom_env_safe_imports_and_setfenv_match() {
+    let lua = Lua::new();
+    let env = lua.create_table().unwrap();
+    env.set("answer", 42).unwrap();
+    let mt = lua.create_table().unwrap();
+    mt.set("__index", lua.globals()).unwrap();
+    env.set_metatable(Some(mt)).unwrap();
+
+    // On a main thread whose globals are NOT safeenv, `math.sqrt` / `string.len`
+    // inside a custom environment only resolve if `luau_load` sees `env` as the
+    // current global table for safe-import resolution (lvmload.cpp:176).
+    let f: Function = lua
+        .load("local old = getfenv(0) setfenv(0, ... ) return math.sqrt(81) + answer, getfenv(0) == old")
+        .into_function()
+        .unwrap();
+    let (sum, leaked): (f64, bool) = f.call(env.clone()).unwrap();
+    assert_eq!(sum, 51.0);
+    assert!(!leaked);
+
+    let f2: Function = lua
+        .load("return math.floor(3.7), string.len('abcd')")
+        .set_environment(env)
+        .into_function()
+        .unwrap();
+    let (fl, len): (i64, i64) = f2.call(()).unwrap();
+    assert_eq!((fl, len), (3, 4));
+}
+
+#[test]
+fn c_function_debug_name_and_malformed_bytecode_match() {
+    let lua = Lua::new();
+    let f = lua.create_function(|_, ()| Ok(1)).unwrap();
+    let f: Function = unsafe {
+        lua.exec_raw(f, |l| {
+            ffi::lua_setcfunctionname(l, -1, c"parity_named".as_ptr());
+        })
+        .unwrap()
+    };
+    let info = f.info();
+    assert_eq!(info.what, "C");
+    assert_eq!(info.name.as_deref(), Some("parity_named"));
+
+    // Out-of-range bytecode version (max is 14): `loadsafe` rejects this
+    // before reading any protos. (Do NOT feed truncated protos to luaur:
+    // its `read<T>` does not bounds-check against `size`.)
+    let bad = [99u8, 0u8];
+    let err = lua
+        .load(&bad[..])
+        .set_mode(ChunkMode::Binary)
+        .set_name("@bad_chunk.luau")
+        .into_function()
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("bad_chunk"),
+        "load error should carry chunk name, got: {msg}"
+    );
+}

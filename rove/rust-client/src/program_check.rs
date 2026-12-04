@@ -57,7 +57,7 @@ impl<'a> ProgramCheck<'a> {
         trust: &PublicTrust,
         observer: Option<&SessionIntegrityObserver>,
     ) -> Result<VerifiedProgram> {
-        let original = unpack_container_observed(self.program, observer)?;
+        let original = unpack_container_observed(self.program, observer, MAX_PROGRAM)?;
         trust.verify(&original)?;
         Ok(VerifiedProgram {
             original,
@@ -89,7 +89,15 @@ pub struct PublicTrust {
     coefficients: Box<[u128]>,
 }
 impl PublicTrust {
+    /// Load the public trust table from these files. When neither file is
+    /// there (an installed app on another machine: the paths point into the
+    /// source tree it was built from), use the copy compiled into this
+    /// binary. Both copies are pinned to the same hashes, so a present but
+    /// modified file is still rejected.
     pub fn from_files(table_path: &Path, provenance_path: &Path) -> Result<Self> {
+        if !table_path.exists() && !provenance_path.exists() {
+            return Self::bundled();
+        }
         let info =
             fs::metadata(table_path).map_err(|_| ProgramError("public-trust-asset-unavailable"))?;
         let provenance_info = fs::metadata(provenance_path)
@@ -117,6 +125,14 @@ impl PublicTrust {
         let provenance: Value = serde_json::from_slice(&bounded_read(provenance_path, 65536)?)
             .map_err(|_| ProgramError("public-trust-provenance-mismatch"))?;
         Self::from_pinned_bytes(&raw, &provenance)
+    }
+    /// The trust table compiled into this binary.
+    pub fn bundled() -> Result<Self> {
+        static TABLE: &[u8] = include_bytes!("../../inputs/bytecode-signature-v1-public.bin");
+        static PROVENANCE: &[u8] = include_bytes!("../../inputs/bytecode-signature-v1-public.json");
+        let provenance: Value = serde_json::from_slice(PROVENANCE)
+            .map_err(|_| ProgramError("public-trust-provenance-mismatch"))?;
+        Self::from_pinned_bytes(TABLE, &provenance)
     }
     fn from_pinned_bytes(raw: &[u8], provenance: &Value) -> Result<Self> {
         if raw.len() != COEFFICIENTS * 12
@@ -302,15 +318,18 @@ fn evaluate_public_map(signature: &[u8], coefficients: &[u128]) -> Result<[u8; 1
         .expect("fixed public result"))
 }
 
+/// Unpack a received script's RSB1 container. Game scripts can exceed the
+/// ProgramCheck bound, so they use the script limit instead.
 pub fn unpack_container(blob: &[u8]) -> Result<Vec<u8>> {
-    unpack_container_observed(blob, None)
+    unpack_container_observed(blob, None, crate::bytecode_format::MAX_BYTES)
 }
 
 fn unpack_container_observed(
     blob: &[u8],
     observer: Option<&SessionIntegrityObserver>,
+    limit: usize,
 ) -> Result<Vec<u8>> {
-    if !(9..=MAX_PROGRAM).contains(&blob.len()) {
+    if !(9..=limit).contains(&blob.len()) {
         return Err(ProgramError("invalid-bytecode-container-size"));
     }
     let key: Vec<u8> = (0..4)
@@ -335,10 +354,10 @@ fn unpack_container_observed(
     if expanded == 0 {
         return Ok(raw[8..].to_vec());
     }
-    if expanded > MAX_PROGRAM {
+    if expanded > limit {
         return Err(ProgramError("bytecode-container-expansion-exceeds-limit"));
     }
-    decompress_bytes(&raw[8..], expanded, MAX_PROGRAM)
+    decompress_bytes(&raw[8..], expanded, limit)
         .map_err(|_| ProgramError("invalid-compressed-bytecode-frame"))
 }
 
@@ -415,15 +434,15 @@ mod tests {
             .map(|(i, b)| b ^ key[i % 4].wrapping_add((i * 41) as u8))
             .collect();
         let observer = SessionIntegrityObserver::new();
-        assert!(unpack_container_observed(&blob, Some(&observer)).is_ok());
+        assert!(unpack_container_observed(&blob, Some(&observer), MAX_PROGRAM).is_ok());
         assert_eq!(observer.report()["checksum_comparisons"], 1);
         assert_eq!(observer.report()["observed_failure_flags"], 0);
         *blob.last_mut().unwrap() ^= 1;
-        assert!(unpack_container_observed(&blob, Some(&observer)).is_err());
+        assert!(unpack_container_observed(&blob, Some(&observer), MAX_PROGRAM).is_err());
         assert_eq!(observer.report()["checksum_comparisons"], 2);
         assert_eq!(observer.report()["checksum_failures"], 1);
         assert_eq!(observer.report()["observed_failure_flags"], 0x40);
-        assert!(unpack_container_observed(&[1, 2], Some(&observer)).is_err());
+        assert!(unpack_container_observed(&[1, 2], Some(&observer), MAX_PROGRAM).is_err());
         assert_eq!(observer.report()["checksum_comparisons"], 2);
     }
     #[test]
@@ -459,5 +478,26 @@ mod tests {
             trust.verify(&original).unwrap_err().0,
             "signature-verification-failed"
         );
+    }
+}
+
+#[cfg(test)]
+mod bundled_trust_tests {
+    use super::*;
+
+    #[test]
+    fn bundled_trust_matches_the_files_and_is_used_when_they_are_missing() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let from_files = PublicTrust::from_files(
+            &root.join("inputs/bytecode-signature-v1-public.bin"),
+            &root.join("inputs/bytecode-signature-v1-public.json"),
+        )
+        .unwrap();
+        let bundled = PublicTrust::bundled().unwrap();
+        assert_eq!(from_files.coefficients, bundled.coefficients);
+        let missing = PublicTrust::from_files(Path::new("/nonexistent/a.bin"), Path::new("/nonexistent/a.json")).unwrap();
+        assert_eq!(missing.coefficients, bundled.coefficients);
+        // Only one file present is still an incomplete install.
+        assert!(PublicTrust::from_files(&root.join("inputs/bytecode-signature-v1-public.bin"), Path::new("/nonexistent/a.json")).is_err());
     }
 }

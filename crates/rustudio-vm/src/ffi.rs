@@ -86,11 +86,13 @@ use luaur_vm::functions::{
     lua_getuserdatametatable::lua_getuserdatametatable as l_getuserdatametatable,
     lua_insert::lua_insert as l_insert,
     lua_iscfunction::lua_iscfunction as l_iscfunction,
+    lua_isnumber::lua_isnumber as l_isnumber,
     lua_l_checklstring::lua_l_checklstring as l_checklstring,
     lua_l_typename::lua_l_typename as l_ltypename,
     lua_l_where::lua_l_where as l_lwhere,
     lua_mainthread::lua_mainthread as l_mainthread,
     lua_namecallatom::lua_namecallatom as l_namecallatom,
+    lua_next::lua_next as l_next,
     lua_newuserdatataggedwithmetatable::lua_newuserdatataggedwithmetatable as l_newud_mt,
     lua_objlen::lua_objlen as l_objlen,
     lua_pcall::lua_pcall as l_pcall,
@@ -101,6 +103,7 @@ use luaur_vm::functions::{
     lua_pushnil::lua_pushnil as l_pushnil,
     lua_pushnumber::lua_pushnumber as l_pushnumber,
     lua_pushstring::lua_pushstring as l_pushstring_,
+    lua_pushthread::lua_pushthread as l_pushthread,
     lua_pushvalue::lua_pushvalue as l_pushvalue,
     lua_pushvector_lapi::lua_pushvector_lua_state_f32_f32_f32_f32 as l_pushvector4,
     lua_rawcheckstack::lua_rawcheckstack as l_rawcheckstack,
@@ -111,6 +114,9 @@ use luaur_vm::functions::{
     lua_rawseti::lua_rawseti as l_rawseti,
     lua_remove::lua_remove as l_remove,
     lua_replace::lua_replace as l_replace,
+    lua_setfenv::lua_setfenv as l_setfenv,
+    lua_setfield::lua_setfield as l_setfield,
+    lua_setsafeenv::lua_setsafeenv as l_setsafeenv,
     lua_setmemcat::lua_setmemcat as l_setmemcat,
     lua_setthreaddata::lua_setthreaddata as l_setthreaddata,
     lua_settop::lua_settop as l_settop,
@@ -140,6 +146,7 @@ api! {
     fn lua_error() -> ! => l_error;
     fn lua_gc(what: c_int, data: c_int) -> c_int => l_gc;
     fn lua_getfenv(idx: c_int) => l_getfenv;
+    fn lua_getfield(idx: c_int, k: *const c_char) -> c_int => l_getfield;
     fn lua_getmetatable(objindex: c_int) -> c_int => l_getmetatable;
     fn lua_getthreaddata() -> *mut c_void => l_getthreaddata;
     fn lua_gettop() -> c_int => l_gettop;
@@ -147,13 +154,16 @@ api! {
     fn lua_getuserdatametatable(tag: c_int) => l_getuserdatametatable;
     fn lua_insert(idx: c_int) => l_insert;
     fn lua_iscfunction(idx: c_int) -> c_int => l_iscfunction;
+    fn lua_isnumber(idx: c_int) -> c_int => l_isnumber;
     fn lua_mainthread() -> *mut lua_State => |l: *mut LuaurState| l_mainthread(l).cast();
     fn lua_namecallatom(atom: *mut c_int) -> *const c_char => l_namecallatom;
+    fn lua_next(idx: c_int) -> c_int => l_next;
     fn lua_newuserdatataggedwithmetatable(sz: usize, tag: c_int) -> *mut c_void => l_newud_mt;
     fn lua_pcall(nargs: c_int, nresults: c_int, errfunc: c_int) -> c_int => l_pcall;
     fn lua_pushboolean(b: c_int) => l_pushboolean;
     fn lua_pushnil() => l_pushnil;
     fn lua_pushnumber(n: lua_Number) => l_pushnumber;
+    fn lua_pushthread() -> c_int => l_pushthread;
     fn lua_pushvalue(idx: c_int) => l_pushvalue;
     fn lua_rawcheckstack(sz: c_int) => l_rawcheckstack;
     fn lua_rawequal(idx1: c_int, idx2: c_int) -> c_int => l_rawequal;
@@ -161,6 +171,9 @@ api! {
     fn lua_rawset(idx: c_int) => l_rawset;
     fn lua_remove(idx: c_int) => l_remove;
     fn lua_replace(idx: c_int) => l_replace;
+    fn lua_setfenv(idx: c_int) -> c_int => l_setfenv;
+    fn lua_setfield(idx: c_int, k: *const c_char) => l_setfield;
+    fn lua_setsafeenv(idx: c_int, enabled: c_int) => l_setsafeenv;
     fn lua_setmemcat(category: c_int) => l_setmemcat;
     fn lua_setthreaddata(data: *mut c_void) => l_setthreaddata;
     fn lua_settop(idx: c_int) => l_settop;
@@ -185,6 +198,21 @@ api! {
 #[inline(always)]
 pub unsafe fn lua_istable(L: *mut lua_State, idx: c_int) -> c_int {
     (lua_type(L, idx) == LUA_TTABLE) as c_int
+}
+
+#[inline(always)]
+pub unsafe fn lua_isfunction(L: *mut lua_State, idx: c_int) -> c_int {
+    (lua_type(L, idx) == LUA_TFUNCTION) as c_int
+}
+
+#[inline(always)]
+pub unsafe fn lua_isthread(L: *mut lua_State, idx: c_int) -> c_int {
+    (lua_type(L, idx) == LUA_TTHREAD) as c_int
+}
+
+#[inline(always)]
+pub unsafe fn lua_isnoneornil(L: *mut lua_State, idx: c_int) -> c_int {
+    (lua_type(L, idx) <= LUA_TNIL) as c_int
 }
 
 #[inline(always)]
@@ -229,6 +257,11 @@ pub unsafe fn lua_tointegerx(L: *mut lua_State, idx: c_int, isnum: *mut c_int) -
         }
         0
     }
+}
+
+#[inline(always)]
+pub unsafe fn lua_tointeger(L: *mut lua_State, idx: c_int) -> lua_Integer {
+    lua_tointegerx(L, idx, std::ptr::null_mut())
 }
 
 #[inline(always)]
@@ -350,6 +383,47 @@ pub unsafe fn luaL_typeerror(L: *mut lua_State, narg: c_int, tname: *const c_cha
     }
 }
 
+#[inline(always)]
+pub unsafe fn luaL_argerror(L: *mut lua_State, narg: c_int, extramsg: *const c_char) -> ! {
+    if active_backend() == Backend::Mlua {
+        unsafe { mlua_c::ffi::luaL_argerror(L, narg, extramsg) }
+    } else {
+        let s = if extramsg.is_null() {
+            std::borrow::Cow::Borrowed("")
+        } else {
+            unsafe { CStr::from_ptr(extramsg) }.to_string_lossy()
+        };
+        unsafe { luaur_vm::functions::lua_l_argerror_l::lua_l_argerror_l(ls(L), narg, &s) }
+    }
+}
+
+#[inline(always)]
+pub unsafe fn luaL_checktype(L: *mut lua_State, narg: c_int, ty: c_int) {
+    if active_backend() == Backend::Mlua {
+        unsafe { mlua_c::ffi::luaL_checktype(L, narg, ty) }
+    } else {
+        luaur_vm::functions::lua_l_checktype::lua_l_checktype(ls(L), narg, ty)
+    }
+}
+
+#[inline(always)]
+pub unsafe fn luaL_checkinteger_(L: *mut lua_State, narg: c_int) -> c_int {
+    if active_backend() == Backend::Mlua {
+        unsafe { mlua_c::ffi::luaL_checkinteger_(L, narg) }
+    } else {
+        luaur_vm::functions::lua_l_checkinteger::lua_l_checkinteger(ls(L), narg)
+    }
+}
+
+#[inline(always)]
+pub unsafe fn luaL_optinteger_(L: *mut lua_State, narg: c_int, def: c_int) -> c_int {
+    if active_backend() == Backend::Mlua {
+        unsafe { mlua_c::ffi::luaL_optinteger_(L, narg, def) }
+    } else {
+        luaur_vm::functions::lua_l_optinteger::lua_l_optinteger(ls(L), narg, def)
+    }
+}
+
 /// Copies `luaur-vm`'s `LuaDebug` (no `protoid`/`bytecodeid`) field-by-field into
 /// `mlua-sys`'s `lua_Debug`.
 pub unsafe fn lua_getinfo(
@@ -379,9 +453,50 @@ pub unsafe fn lua_getinfo(
                 (*ar).isvararg = lar.isvararg;
                 (*ar).userdata = lar.userdata;
                 (*ar).ssbuf = lar.ssbuf;
+                if !what.is_null()
+                    && unsafe { CStr::from_ptr(what) }.to_bytes().contains(&b'N')
+                {
+                    (*ar).userdata = unsafe { luaur_native_bit(ls(L), level) };
+                }
             }
         }
         rc
+    }
+}
+
+/// vendor/luau0-src ldebug.cpp 'N': `userdata = 1` when the frame's Proto has
+/// native code (`execdata`), 0 when interpreted (or a C function).
+unsafe fn luaur_native_bit(l: *mut LuaurState, level: c_int) -> *mut c_void {
+    use luaur_vm::{clvalue, ttisfunction};
+    unsafe {
+        let p = if level < 0 {
+            if (-level) as isize > (*l).top.offset_from((*l).base) {
+                return std::ptr::null_mut();
+            }
+            let func = (*l).top.offset(level as isize);
+            if !ttisfunction!(func) {
+                return std::ptr::null_mut();
+            }
+            let cl = clvalue!(func);
+            if (*cl).isC != 0 {
+                std::ptr::null_mut()
+            } else {
+                (*cl).inner.l.p
+            }
+        } else if (level as isize) < (*l).ci.offset_from((*l).base_ci) {
+            let ci = (*l).ci.offset(-(level as isize));
+            let cl = clvalue!((*ci).func);
+            if (*cl).isC != 0 {
+                std::ptr::null_mut()
+            } else if !(*ci).p.is_null() {
+                (*ci).p
+            } else {
+                (*cl).inner.l.p
+            }
+        } else {
+            std::ptr::null_mut()
+        };
+        (!p.is_null() && !(*p).execdata.is_null()) as usize as *mut c_void
     }
 }
 
@@ -448,6 +563,28 @@ static CONT_SHIMS: [LuaurContinuation; 17] = [
     Some(cont_shim::<16>),
 ];
 
+/// C++ Luau interns C closure debug names as `TString`s (`luaS_new`), so callers
+/// may pass a temporary buffer. `luaur` stores `CClosure.debugname` as a raw
+/// `*const c_char` it never frees; intern one leaked `CStr` per distinct name so
+/// temporary `CString`s (`named_c`, `name_function`) never dangle on `luaur`.
+unsafe fn intern_debug_name(name: *const c_char) -> *const c_char {
+    if name.is_null() || unsafe { *name } == 0 {
+        return name;
+    }
+    static NAMES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<&'static CStr>>,
+    > = std::sync::OnceLock::new();
+    let c = unsafe { CStr::from_ptr(name) };
+    let set = NAMES.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let mut set = set.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&existing) = set.get(c) {
+        return existing.as_ptr();
+    }
+    let owned: &'static CStr = Box::leak(c.to_owned().into_boxed_c_str());
+    set.insert(owned);
+    owned.as_ptr()
+}
+
 pub unsafe fn lua_pushcclosurek(
     L: *mut lua_State,
     f: lua_CFunction,
@@ -472,7 +609,7 @@ pub unsafe fn lua_pushcclosurek(
             luaur_vm::functions::lua_pushcclosurek::lua_pushcclosurek(
                 ls(L),
                 C_SHIMS[idx],
-                debugname,
+                intern_debug_name(debugname),
                 nup + 2,
                 if cont.is_some() { CONT_SHIMS[idx] } else { None },
             );
@@ -574,6 +711,57 @@ pub unsafe fn lua_totalbytes(L: *mut lua_State, category: c_int) -> usize {
 pub unsafe fn lua_setpointerencodekey(L: *mut lua_State, a: u64, b: u64, c: u64, d: u64) {
     if active_backend() == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_setpointerencodekey(L, a, b, c, d) }
+    } else {
+        unsafe { (*(*ls(L)).global).ptrenckey = [a, b, c, d] };
+    }
+}
+
+unsafe extern "C-unwind" {
+    #[link_name = "lua_setcfunctionname"]
+    fn mlua_lua_setcfunctionname(l: *mut lua_State, idx: c_int, name: *const c_char);
+}
+
+/// vendor/luau0-src lapi.cpp:1845: give the C closure at `idx` a debug name
+/// (`debug.info(f, "n")`, argument errors). No-op on Lua closures.
+#[inline(always)]
+pub unsafe fn lua_setcfunctionname(L: *mut lua_State, idx: c_int, name: *const c_char) {
+    if active_backend() == Backend::Mlua {
+        unsafe { mlua_lua_setcfunctionname(L, idx, name) }
+    } else if !name.is_null() {
+        use luaur_vm::{clvalue, ttisfunction};
+        unsafe {
+            let l = ls(L);
+            let o = luaur_vm::functions::index_2_addr::index2addr(l, idx);
+            if !ttisfunction!(o) {
+                return;
+            }
+            let cl = clvalue!(o);
+            if (*cl).isC == 0 {
+                return;
+            }
+            let cc_ptr = std::ptr::addr_of!((*cl).inner.c) as *mut luaur_vm::records::closure::CClosure;
+            (*cc_ptr).debugname = intern_debug_name(name);
+        }
+    }
+}
+
+/// Whether the table at `idx` is the VM's main thread globals (`mainthread->gt`),
+/// which `getfenv`/`setfenv` must never expose to game scripts. Luaur-only
+/// (Mlua implements `publicenv`/`threadenv` inside vendor/luau0-src lbaselib.cpp).
+#[inline(always)]
+pub unsafe fn lua_rs_ismainthreadenv(L: *mut lua_State, idx: c_int) -> c_int {
+    if active_backend() == Backend::Mlua {
+        return 0;
+    }
+    use luaur_vm::{hvalue, ttistable};
+    unsafe {
+        let l = ls(L);
+        let o = luaur_vm::functions::index_2_addr::index2addr(l, idx);
+        let mt = (*(*l).global).mainthread;
+        if mt.is_null() || !ttistable!(o) {
+            return 0;
+        }
+        (hvalue!(o) == (*mt).gt) as c_int
     }
 }
 
@@ -581,6 +769,8 @@ pub unsafe fn lua_setpointerencodekey(L: *mut lua_State, a: u64, b: u64, c: u64,
 pub unsafe fn lua_singlestep(L: *mut lua_State, enabled: c_int) {
     if active_backend() == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_singlestep(L, enabled) }
+    } else {
+        unsafe { luaur_vm::functions::lua_singlestep::lua_singlestep(ls(L), enabled) }
     }
 }
 
@@ -627,19 +817,19 @@ pub unsafe fn luaL_traceback_(
     if active_backend() == Backend::Mlua {
         unsafe { mlua_c::ffi::luaL_traceback_(L, L1, msg, level) }
     } else {
-        let _ = (L1, level);
+        let msg_str = if msg.is_null() {
+            None
+        } else {
+            Some(unsafe { CStr::from_ptr(msg) }.to_string_lossy())
+        };
+        let msg_ref = msg_str.as_deref();
         unsafe {
-            if !msg.is_null() {
-                l_pushstring_(ls(L), msg);
-            } else {
-                l_pushlstring_(ls(L), c"".as_ptr(), 0);
-            }
-            let tb = luaur_vm::functions::lua_debugtrace::lua_debugtrace(ls(L));
-            l_pushstring_(ls(L), c"\nstack traceback:".as_ptr());
-            if !tb.is_null() {
-                l_pushstring_(ls(L), tb);
-            }
-            l_concat(ls(L), if !tb.is_null() { 3 } else { 2 });
+            luaur_vm::functions::lua_l_traceback::lua_l_traceback(
+                ls(L),
+                ls(L1),
+                msg_ref,
+                level,
+            )
         }
     }
 }

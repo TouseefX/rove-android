@@ -1,36 +1,35 @@
 # `rove/`: rove, kept as the network reference
 
-The base upstream reference is **`alexkkork/rove` at `3c375c274696`**. Selected
-later changes were reviewed from `d778554143ce27d4379bf4427401d9701abd6ff1`:
-the packed-property representation, received attributes and tags decoders,
-received-store key sharing, property-byte backing (including rotation after
-reaching the backing-file limit), the journal test cleanup, manual test-clock
-update, and world-storage optimizations merged with our parent index and
-identity tracking. This is not a complete update to that revision; upstream's
-newer replication, session, runtime and desktop code still differ. This is a
-selective mirror, not a complete copy: the removals below and workspace-specific
-adaptations are deliberate. Many retained source files originated at the base revision;
-exceptions include `client-core/Cargo.toml`, `client-core/src/session.rs`,
-`client-core/src/instance_state.rs` and its tests, `client-core/src/wire.rs`,
-`client-core/src/runtime_delta.rs` and `client-core/src/replication.rs`,
-`rust-client/src/lib.rs`, `rust-client/src/live_session.rs`
-and the reference-only `rust-client/Cargo.lock`. The reference-only files
-`rust-client/src/asset_crypto.rs`, `live_physics.rs` and `live_runtime.rs` also
-contain local safety fixes described below. `wire.rs` omits upstream's opt-in
-raw packet-tail dump, which could expose network data.
+The base upstream reference was **`alexkkork/rove` at `3c375c274696`**, with
+selected `d778554143ce27d4379bf4427401d9701abd6ff1` changes, and is now
+synchronized through **`0b908876475772dac5665ad7ad227d4c7899d052`** (including
+the Roblox **0.749** `BuildKeys` / packet-144 / packet-146 / ticket-checksum
+login fix for server close code 280, `Roblox-Place-Id` on asset delivery,
+`default_names` / `client_properties`, `created_sequence` receipt identity,
+`partition_point` shared-binding lookups, and 18 additional class constructor
+defaults). This remains a selective mirror, not a complete copy: the removals
+below and workspace-specific adaptations are deliberate.
 
-It was first based on `70b24c3b7d94`; selected files were then updated to
-`3c375c27`, and later divergent retained reference files were synchronized.
-Some changes represented by that upstream revision:
+Local adaptations retained on top of `0b9088764`:
 
-| file | the change |
-|---|---|
-| `client-core/src/instance_state.rs`, `session.rs` | **lenient ISR decoding**: a record that fails part-way is dropped instead of the whole packet (upstream measured 99.6% acceptance on a live server). This is *the* fix for "logged in, receiving nothing". |
-| `client-core/src/property_storage.rs` | 16 KiB pages instead of 64 KiB: a cold read maps only what it needs |
-| `client-core/src/replication.rs`, `runtime_delta.rs` | `pub(crate)` visibility for helpers the delta path shares; unknown delta payloads keep their kind |
-| `rust-client/src/allocation.rs` | the `User-Agent` names a **live** client version (`client_version.rs`), `Accept-Language` and `Roblox-Browser-Asset-Request`; a status-12 refusal refetches the version once |
-| `rust-client/src/live_session.rs` | `RandomSeed1/2` seeding the asset keys, character-resolved evidence, owned-part uploads |
-| `rust-client/src/client_version.rs`, `asset_crypto*.rs` | new: the version fetch and the asset-key registry |
+- `client-core/src/session.rs`: `SessionCore::with_limits_live` selects lenient
+  ISR decoding by constructor instead of `ROVE_LENIENT_ISR` / `ROVE_LIVE_SESSION`.
+- `client-core/src/packed_properties.rs`: `PropertyShape::sorted` guards binary
+  search because this workspace unifies `serde_json/preserve_order`.
+- `client-core/src/rpc.rs`: `prepare_server_call`, `fail_prepared_server_call`,
+  `fail_all_prepared_calls`, `encode_client_reply_once`, destroyed-remote
+  correlation cleanup, and outbound-queue unwedging used by `rustudio-join`.
+- `client-core/src/property_acknowledgments.rs`: `changes_received`,
+  `changes_skipped_ineligible`, and `observe_errors` counters read by
+  `rustudio-join` diagnostics (identity pruning uses upstream `created_sequence`).
+- `client-core/src/replication.rs`: provisional `PlayerGui.InputBindingMappingsRaw`
+  raw fallback and content-free preceding-property error context on top of
+  upstream's type-8 `BinaryString` fix.
+- `client-core/src/instance_state.rs`: `DateTime` range check
+  (`-17_987_443_200_000..=253_402_300_799_999` ms).
+- `rust-client/src/lib.rs` omits removed host modules; `live_runtime.rs` keeps
+  caller-supplied input capabilities with the Android/iOS platform fallback;
+  `live_session.rs` does not set `ROVE_LENIENT_ISR`.
 
 The env-var switches upstream added (`ROVE_LENIENT_ISR`, `ROVE_LIVE_SESSION`)
 are **not** used. This copy of `client-core/src/session.rs` takes the policy as

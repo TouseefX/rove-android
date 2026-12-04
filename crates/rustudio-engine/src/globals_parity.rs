@@ -25,11 +25,6 @@ use std::os::raw::{c_char, c_int};
 pub const VERSION: &str = rustudio_core::studio_target::VERSION;
 pub const LOCKED: &str = "The metatable is locked";
 
-unsafe extern "C-unwind" {
-    // vendor/luau0-src lapi.cpp (rustudio patch)
-    fn lua_setcfunctionname(l: *mut ffi::lua_State, idx: c_int, name: *const c_char);
-}
-
 /// Per-VM pointer-encoding key. Studio's addresses are 16 lowercase hex
 /// digits, stable for a live object, different between its server and
 /// client VMs and between runs; a freed object's address can come back
@@ -113,7 +108,7 @@ fn name_function(lua: &Lua, f: &Function, name: &str) {
                 && CStr::from_ptr(ar.what).to_bytes() == b"C"
                 && (ar.name.is_null() || *ar.name == 0)
             {
-                lua_setcfunctionname(l, -1, cname.as_ptr());
+                ffi::lua_setcfunctionname(l, -1, cname.as_ptr());
             }
         });
     }
@@ -136,6 +131,22 @@ fn forwarder(lua: &Lua, name: &str, inner: Function) -> mlua::Result<Function> {
     unsafe {
         lua.exec_raw::<Function>(inner, |l| {
             ffi::lua_pushcclosurek(l, forward, name.as_ptr(), 1, None);
+        })
+    }
+}
+
+/// `forwarder` with a caller-supplied C trampoline that can fall back to
+/// `forward(l)` (upvalue 1 = original function).
+fn forwarder_with(
+    lua: &Lua,
+    name: &str,
+    inner: Function,
+    trampoline: ffi::lua_CFunction,
+) -> mlua::Result<Function> {
+    let name = std::ffi::CString::new(name).unwrap();
+    unsafe {
+        lua.exec_raw::<Function>(inner, |l| {
+            ffi::lua_pushcclosurek(l, trampoline, name.as_ptr(), 1, None);
         })
     }
 }
@@ -208,7 +219,7 @@ unsafe extern "C-unwind" fn caller_script(l: *mut ffi::lua_State) -> c_int {
             let lua_fn = !ar.what.is_null()
                 && CStr::from_ptr(ar.what).to_bytes() != b"C"
                 && !ar.source.is_null()
-                && !CStr::from_ptr(ar.source).to_bytes().starts_with(b"=rustudio.");
+                && !is_engine_source(CStr::from_ptr(ar.source).to_bytes());
             if lua_fn {
                 ffi::lua_getfenv(l, -1);
                 if ffi::lua_istable(l, -1) != 0 {
@@ -249,6 +260,332 @@ fn extends(c: char) -> bool {
         | 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF
         | 0x200C | 0x200D | 0x20D0..=0x20FF | 0xFE00..=0xFE0F | 0xFE20..=0xFE2F
         | 0x1F3FB..=0x1F3FF | 0xE0020..=0xE007F | 0xE0100..=0xE01EF)
+}
+
+
+// ---------------------------------------------------------------------------
+// `luaur` custom-VM parity (vendor/luau0-src lbaselib.cpp + ldebug.cpp).
+//
+// C++ Luau carries rustudio patches for `luaG_isengine`, `threadenv`/`publicenv`
+// in `getfenv`/`setfenv`, and `lua_getinfoscript` masquerading in `debug.info` /
+// `luaL_traceback`. `luaur` is stock Luau here, so on the `luaur` backend we
+// install the exact same semantics as script-visible builtins over `ffi::lua_*`
+// (`ffi::lua_getinfo` deliberately returns real sources so `security.rs`'s
+// `caller_is_internal` still sees engine chunks).
+
+#[inline]
+fn is_engine_source(src: &[u8]) -> bool {
+    crate::runtime::security::internal_chunk(src)
+}
+
+#[inline]
+unsafe fn ar_is_engine(ar: &ffi::lua_Debug) -> bool {
+    let is_c = !ar.what.is_null() && unsafe { CStr::from_ptr(ar.what) }.to_bytes() == b"C";
+    !is_c
+        && !ar.source.is_null()
+        && is_engine_source(unsafe { CStr::from_ptr(ar.source) }.to_bytes())
+}
+
+/// Whether the function at stack `idx` is an engine Lua closure. Uses a
+/// temporary copy at `-1` (`lua_getinfo` with a negative level reads stack
+/// slots without pushing when `'f'` is absent).
+unsafe fn is_engine_at(l: *mut ffi::lua_State, idx: c_int) -> bool {
+    unsafe {
+        ffi::lua_pushvalue(l, idx);
+        let mut ar: ffi::lua_Debug = std::mem::zeroed();
+        let engine = ffi::lua_getinfo(l, -1, c"s".as_ptr(), &mut ar) != 0 && ar_is_engine(&ar);
+        ffi::lua_pop(l, 1);
+        engine
+    }
+}
+
+/// Stock `lbaselib.cpp:getfunc` (`opt = true` defaults a missing/nil level to 1).
+unsafe fn getfunc(l: *mut ffi::lua_State, opt: bool) {
+    unsafe {
+        if ffi::lua_isfunction(l, 1) != 0 {
+            ffi::lua_pushvalue(l, 1);
+            return;
+        }
+        let mut ar: ffi::lua_Debug = std::mem::zeroed();
+        let level = if opt && ffi::lua_isnoneornil(l, 1) != 0 {
+            1
+        } else {
+            ffi::luaL_checkinteger_(l, 1)
+        };
+        if level < 0 {
+            ffi::luaL_argerror(l, 1, c"level must be non-negative".as_ptr());
+        }
+        if ffi::lua_getinfo(l, level, c"f".as_ptr(), &mut ar) == 0 {
+            ffi::luaL_argerror(l, 1, c"invalid level".as_ptr());
+        }
+        if ffi::lua_type(l, -1) == ffi::LUA_TNIL {
+            let msg = format!("no function environment for tail call at level {level}");
+            ffi::lua_pushlstring(l, msg.as_ptr() as *const c_char, msg.len());
+            ffi::lua_error(l);
+        }
+    }
+}
+
+/// `lbaselib.cpp:threadenv` — env of the outermost non-engine script frame
+/// above the innermost engine frame (e.g. a ModuleScript inside `require`).
+unsafe fn luaur_threadenv(l: *mut ffi::lua_State) -> bool {
+    unsafe {
+        let mut found: c_int = -1;
+        let mut level: c_int = 1; // level 0 is this C function
+        let mut ar: ffi::lua_Debug = std::mem::zeroed();
+        while ffi::lua_getinfo(l, level, c"sf".as_ptr(), &mut ar) != 0 {
+            // [.., cl]
+            if ffi::lua_iscfunction(l, -1) != 0 {
+                ffi::lua_pop(l, 1);
+                level += 1;
+                continue;
+            }
+            let engine = ar_is_engine(&ar);
+            ffi::lua_getfenv(l, -1);
+            ffi::lua_remove(l, -2);
+            // [.., env]
+            let own = ffi::lua_istable(l, -1) != 0 && ffi::lua_rs_ismainthreadenv(l, -1) == 0;
+            ffi::lua_pop(l, 1);
+            if engine {
+                if found >= 0 {
+                    break;
+                }
+            } else if own {
+                found = level;
+            }
+            level += 1;
+        }
+        if found < 0 {
+            return false;
+        }
+        if ffi::lua_getinfo(l, found, c"f".as_ptr(), &mut ar) == 0 {
+            return false;
+        }
+        ffi::lua_getfenv(l, -1);
+        ffi::lua_remove(l, -2);
+        true
+    }
+}
+
+/// `lbaselib.cpp:publicenv` — candidate env is at `-1`; never hand out the
+/// host's main-thread globals: substitute the nearest script frame's env, else
+/// registry `rs_public_env`.
+unsafe fn luaur_publicenv(l: *mut ffi::lua_State) {
+    unsafe {
+        if ffi::lua_istable(l, -1) == 0 || ffi::lua_rs_ismainthreadenv(l, -1) == 0 {
+            return;
+        }
+        let mut level: c_int = 1;
+        let mut ar: ffi::lua_Debug = std::mem::zeroed();
+        while ffi::lua_getinfo(l, level, c"sf".as_ptr(), &mut ar) != 0 {
+            // [.., cand, cl]
+            if ffi::lua_iscfunction(l, -1) != 0 {
+                ffi::lua_pop(l, 1);
+                level += 1;
+                continue;
+            }
+            let engine = ar_is_engine(&ar);
+            ffi::lua_getfenv(l, -1);
+            ffi::lua_remove(l, -2);
+            // [.., cand, env]
+            if !engine && ffi::lua_istable(l, -1) != 0 && ffi::lua_rs_ismainthreadenv(l, -1) == 0 {
+                ffi::lua_replace(l, -2);
+                return;
+            }
+            ffi::lua_pop(l, 1);
+            level += 1;
+        }
+        ffi::lua_getfield(l, ffi::LUA_REGISTRYINDEX, c"rs_public_env".as_ptr());
+        if ffi::lua_istable(l, -1) != 0 {
+            ffi::lua_replace(l, -2);
+        } else {
+            ffi::lua_pop(l, 1);
+        }
+    }
+}
+
+unsafe extern "C-unwind" fn luaur_getfenv(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        if ffi::lua_isnumber(l, 1) != 0 && ffi::lua_tonumber(l, 1) == 0.0 && luaur_threadenv(l) {
+            ffi::lua_setsafeenv(l, -1, 0);
+            return 1;
+        }
+        getfunc(l, true);
+        // [.., cl]
+        if ffi::lua_iscfunction(l, -1) != 0 || is_engine_at(l, -1) {
+            ffi::lua_pop(l, 1);
+            ffi::lua_pushvalue(l, ffi::LUA_GLOBALSINDEX);
+        } else {
+            ffi::lua_getfenv(l, -1);
+            ffi::lua_remove(l, -2);
+        }
+        if ffi::lua_istable(l, -1) != 0 {
+            luaur_publicenv(l);
+        }
+        ffi::lua_setsafeenv(l, -1, 0);
+        1
+    }
+}
+
+unsafe extern "C-unwind" fn luaur_setfenv(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        ffi::luaL_checktype(l, 2, ffi::LUA_TTABLE);
+        getfunc(l, false);
+        // [arg1, env, cl]
+        ffi::lua_pushvalue(l, 2);
+        // [arg1, env, cl, env']
+        ffi::lua_setsafeenv(l, -1, 0);
+        if ffi::lua_isnumber(l, 1) != 0 && ffi::lua_tonumber(l, 1) == 0.0 {
+            // Change the running thread's environment ([.., cl, env'] ->
+            // [.., cl, thread, env'] -> setfenv(thread)).
+            ffi::lua_pushthread(l);
+            ffi::lua_insert(l, -2);
+            ffi::lua_setfenv(l, -2);
+            return 0;
+        }
+        if ffi::lua_iscfunction(l, -2) != 0
+            || is_engine_at(l, -2)
+            || ffi::lua_setfenv(l, -2) == 0
+        {
+            ffi::lua_pushstring(
+                l,
+                c"'setfenv' cannot change environment of given object".as_ptr(),
+            );
+            ffi::lua_error(l);
+        }
+        1
+    }
+}
+
+unsafe extern "C-unwind" fn luaur_debug_info(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        if ffi::lua_isthread(l, 1) != 0 {
+            // Cross-thread query: no active engine call frames on a suspended
+            // script thread; forward `(thread, target, options, ...)` unchanged.
+            return forward(l);
+        }
+        let level: c_int = if ffi::lua_isnumber(l, 1) != 0 {
+            let lvl = ffi::lua_tointeger(l, 1) as c_int;
+            if lvl < 0 {
+                ffi::luaL_argerror(l, 1, c"level can't be negative".as_ptr());
+            }
+            lvl
+        } else if ffi::lua_isfunction(l, 1) != 0 {
+            // Stock `db_info`: convert absolute stack index 1 to relative.
+            -ffi::lua_gettop(l)
+        } else {
+            ffi::luaL_argerror(l, 1, c"function or level expected".as_ptr());
+        };
+        let mut opt_len = 0usize;
+        let opt_ptr = ffi::luaL_checklstring(l, 2, &mut opt_len);
+        let options = std::slice::from_raw_parts(opt_ptr as *const u8, opt_len);
+        let mut ar: ffi::lua_Debug = std::mem::zeroed();
+        // `'f'` leaves the closure right before any results we push.
+        if ffi::lua_getinfo(l, level, c"slnf".as_ptr(), &mut ar) == 0 {
+            return 0;
+        }
+        let as_c = (!ar.what.is_null() && CStr::from_ptr(ar.what).to_bytes() == b"C")
+            || ar_is_engine(&ar);
+        let mut occurs = [false; 26];
+        let mut results: c_int = 0;
+        for &b in options {
+            if b.is_ascii_lowercase() {
+                let slot = &mut occurs[(b - b'a') as usize];
+                if *slot {
+                    ffi::luaL_argerror(l, 2, c"duplicate option".as_ptr());
+                }
+                *slot = true;
+            }
+            match b {
+                b's' => {
+                    if as_c {
+                        ffi::lua_pushlstring(l, c"[C]".as_ptr(), 3);
+                    } else if ar.short_src.is_null() {
+                        ffi::lua_pushlstring(l, c"".as_ptr(), 0);
+                    } else {
+                        ffi::lua_pushstring(l, ar.short_src);
+                    }
+                    results += 1;
+                }
+                b'l' => {
+                    let line = if as_c { -1 } else { ar.currentline };
+                    ffi::lua_pushinteger(l, line as ffi::lua_Integer);
+                    results += 1;
+                }
+                b'n' => {
+                    if ar.name.is_null() {
+                        ffi::lua_pushlstring(l, c"".as_ptr(), 0);
+                    } else {
+                        ffi::lua_pushstring(l, ar.name);
+                    }
+                    results += 1;
+                }
+                b'f' => {
+                    ffi::lua_pushvalue(l, -1 - results);
+                    results += 1;
+                }
+                b'a' => {
+                    ffi::lua_pushinteger(l, ar.nparams as ffi::lua_Integer);
+                    ffi::lua_pushboolean(l, ar.isvararg as c_int);
+                    results += 2;
+                }
+                _ => {
+                    ffi::luaL_argerror(l, 2, c"invalid option".as_ptr());
+                }
+            }
+        }
+        results
+    }
+}
+
+unsafe extern "C-unwind" fn luaur_debug_traceback(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let (l1, arg) = if ffi::lua_isthread(l, 1) != 0 {
+            (ffi::lua_tothread(l, 1), 1)
+        } else {
+            (l, 0)
+        };
+        let msg = if ffi::lua_isnoneornil(l, arg + 1) != 0 {
+            std::ptr::null()
+        } else {
+            ffi::luaL_checklstring(l, arg + 1, std::ptr::null_mut())
+        };
+        let default_level = if l == l1 { 1 } else { 0 };
+        let level = ffi::luaL_optinteger_(l, arg + 2, default_level);
+        if level < 0 {
+            ffi::luaL_argerror(l, arg + 2, c"level can't be negative".as_ptr());
+        }
+        let mut out = Vec::new();
+        if !msg.is_null() {
+            out.extend_from_slice(CStr::from_ptr(msg).to_bytes());
+            out.push(b'\n');
+        }
+        let mut ar: ffi::lua_Debug = std::mem::zeroed();
+        let mut i = level;
+        while ffi::lua_getinfo(l1, i, c"sln".as_ptr(), &mut ar) != 0 {
+            i += 1;
+            let is_c = !ar.what.is_null() && CStr::from_ptr(ar.what).to_bytes() == b"C";
+            // `luaL_traceback` omits C frames — which on Mlua includes engine
+            // chunks via `lua_getinfoscript`.
+            if is_c || ar_is_engine(&ar) {
+                continue;
+            }
+            if !ar.source.is_null() && !ar.short_src.is_null() {
+                out.extend_from_slice(CStr::from_ptr(ar.short_src).to_bytes());
+            }
+            if ar.currentline > 0 {
+                out.push(b':');
+                out.extend_from_slice(ar.currentline.to_string().as_bytes());
+            }
+            if !ar.name.is_null() {
+                out.extend_from_slice(b" function ");
+                out.extend_from_slice(CStr::from_ptr(ar.name).to_bytes());
+            }
+            out.push(b'\n');
+        }
+        ffi::lua_pushlstring(l, out.as_ptr() as *const c_char, out.len());
+        1
+    }
 }
 
 /// Installs the script-visible globals. `public` is the table script
@@ -303,6 +640,16 @@ pub fn install(lua: &Lua, public: &Table) -> mlua::Result<()> {
 
     // Studio's debug and utf8 extras.
     let debug: Table = g.raw_get("debug")?;
+    if lua.backend() == mlua::Backend::Luaur {
+        g.raw_set("getfenv", named_c(lua, "getfenv", luaur_getfenv)?)?;
+        g.raw_set("setfenv", named_c(lua, "setfenv", luaur_setfenv)?)?;
+        let orig_info: Function = debug.raw_get("info")?;
+        debug.raw_set(
+            "info",
+            forwarder_with(lua, "info", orig_info, luaur_debug_info)?,
+        )?;
+        debug.raw_set("traceback", named_c(lua, "traceback", luaur_debug_traceback)?)?;
+    }
     for n in ["dumpcodesize", "dumpheap", "dumprefs", "loadmodule", "tracerefs"] {
         if debug.raw_get::<Value>(n)?.is_nil() {
             debug.raw_set(n, named_c(lua, n, noop)?)?;

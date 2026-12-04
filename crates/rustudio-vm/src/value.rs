@@ -127,8 +127,12 @@ impl PartialEq for Value {
             (Value::Boolean(a), Value::Boolean(b)) => a == b,
             (Value::Integer(a), Value::Integer(b)) => a == b,
             (Value::Number(a), Value::Number(b)) => a == b,
-            (Value::Integer(a), Value::Number(b)) => (*a as f64) == *b,
-            (Value::Number(a), Value::Integer(b)) => *a == (*b as f64),
+            (Value::Integer(a), Value::Number(b)) | (Value::Number(b), Value::Integer(a)) => {
+                (*a as f64) == *b
+                    && *b >= -9_223_372_036_854_775_808.0
+                    && *b < 9_223_372_036_854_775_808.0
+                    && (*b as i64) == *a
+            }
             (Value::Vector(a), Value::Vector(b)) => a == b,
             (Value::LightUserData(a), Value::LightUserData(b)) => a.0 == b.0,
             (Value::String(a), Value::String(b)) => a == b,
@@ -137,8 +141,8 @@ impl PartialEq for Value {
             (Value::Thread(a), Value::Thread(b)) => a == b,
             (Value::UserData(a), Value::UserData(b)) => a == b,
             (Value::Buffer(a), Value::Buffer(b)) => a == b,
-            (Value::Error(a), Value::Error(b)) => a == b,
-            (Value::Other, Value::Other) => true,
+            // Matches mlua: Error/Other handles never compare equal here.
+            (Value::Error(_), Value::Error(_)) | (Value::Other, Value::Other) => false,
             _ => false,
         }
     }

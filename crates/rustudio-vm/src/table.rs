@@ -242,6 +242,22 @@ impl Table {
         self.metatable()
     }
 
+    /// Sets Luau's `safeenv` import-caching flag on this table (`()` in mlua 0.12).
+    pub fn set_safeenv(&self, enabled: bool) {
+        match self {
+            Table::Mlua(t) => t.set_safeenv(enabled),
+            Table::Luaur(t) => {
+                let _g = self.lua().enter();
+                let l = t.lua();
+                unsafe {
+                    let _ = l.exec_raw::<()>(t.clone(), |s| {
+                        luaur_vm::functions::lua_setsafeenv::lua_setsafeenv(s, -1, enabled as i32);
+                    });
+                }
+            }
+        }
+    }
+
     pub fn set_metatable(&self, metatable: Option<Table>) -> Result<()> {
         match self {
             Table::Mlua(t) => {

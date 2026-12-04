@@ -21,8 +21,8 @@ log = "0.4"
 # those, as Roblox; RUSTUDIO_NO_NATIVE=1 turns it off).
 mlua = { package = "rustudio-vm", path = "../rustudio-vm", features = ["luau", "luau-jit"] }
 # A partial host-binding port, not a selectable game VM yet.
-luaur-rt = { git = "https://github.com/TouseefX/luaur.git", rev = "8bb78731f3dbcbe3252ce6eb8a774f8df95f984d", optional = true }
-luaur-vm = { git = "https://github.com/TouseefX/luaur.git", rev = "8bb78731f3dbcbe3252ce6eb8a774f8df95f984d", optional = true }
+luaur-rt = { git = "https://github.com/TouseefX/luaur.git", rev = "a74ad6a723f37b5927d13dc3702d6e91bfaa1fef", optional = true }
+luaur-vm = { git = "https://github.com/TouseefX/luaur.git", rev = "a74ad6a723f37b5927d13dc3702d6e91bfaa1fef", optional = true }
 # theme.rs's dock_style and gui.rs's paint callback take egui's (and the dock's)
 # types; gui.rs hands the renderer egui_wgpu's RenderState.
 egui = "0.36"

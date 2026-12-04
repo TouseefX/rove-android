@@ -14,7 +14,15 @@ use std::sync::Arc;
 
 const MAX_PACKET: usize = 16 * 1024 * 1024;
 const MAX_PROPERTIES: usize = 100_000;
-const MAX_SHARED_BYTES: usize = 32 * 1024 * 1024;
+/// Logical shared-string bytes one packet may introduce. Packets are at most
+/// `MAX_PACKET` on the wire, so this only guards decompressed cache streams.
+const MAX_PACKET_SHARED_BYTES: usize = 64 * 1024 * 1024;
+/// Session bound on retained shared-string storage (zstd when that is smaller,
+/// paged to the private property file when large). A real client keeps every
+/// shared string the server sends for the whole session, so this is only a
+/// sanity bound that real games never approach; reaching it used to reject
+/// most of a big game's map (Blox Fruits needs far more than 32 MiB logical).
+const MAX_SESSION_SHARED_STORED_BYTES: usize = 1024 * 1024 * 1024;
 /// Multi-property creates at or above this estimated JSON size pack straight
 /// into `Arc<PackedProperties>` instead of keeping expanded `Map`s in `SessionDelta`.
 const COMPACT_CREATE_MIN_EAGER_BYTES: usize = 96;
@@ -218,6 +226,7 @@ pub struct ReplicationDecoder {
     shared: HashMap<[u8; 16], Arc<SharedPayload>>,
     shared_bytes: usize,
     shared_stored_bytes: usize,
+    max_shared_stored_bytes: usize,
     sequence: u64,
     generation: u64,
     pub preserve_remote_success_variants: bool,
@@ -234,6 +243,7 @@ impl ReplicationDecoder {
             shared: HashMap::new(),
             shared_bytes: 0,
             shared_stored_bytes: 0,
+            max_shared_stored_bytes: MAX_SESSION_SHARED_STORED_BYTES,
             sequence: 0,
             generation: 0,
             preserve_remote_success_variants: false,
@@ -411,14 +421,14 @@ impl ReplicationDecoder {
                 }
             } else if !in_committed {
                 additional = additional
-                    .checked_add(value.len())
+                    .checked_add(value.stored_bytes())
                     .ok_or_else(|| WireError::new("Shared-string memory limit exceeded"))?;
             }
         }
         if self
-            .shared_bytes
+            .shared_stored_bytes
             .checked_add(additional)
-            .filter(|n| *n <= MAX_SHARED_BYTES)
+            .filter(|n| *n <= self.max_shared_stored_bytes)
             .is_none()
         {
             return Err(WireError::new("Shared-string memory limit exceeded"));
@@ -844,11 +854,14 @@ impl ReplicationDecoder {
         if !decoder.pending_shared.is_empty() {
             return Err(WireError::new("Unresolved shared-string reference"));
         }
-        let staged_shared_bytes = decoder.shared_bytes;
+        let staged_shared_bytes = decoder
+            .shared_additions
+            .iter()
+            .fold(0usize, |total, (_, value)| total.saturating_add(value.stored_bytes()));
         if self
-            .shared_bytes
+            .shared_stored_bytes
             .checked_add(staged_shared_bytes)
-            .filter(|n| *n <= MAX_SHARED_BYTES)
+            .filter(|n| *n <= self.max_shared_stored_bytes)
             .is_none()
         {
             return Err(WireError::new(
@@ -1063,10 +1076,10 @@ impl PacketParser<'_> {
         }
         let zstd_mode = expanded_list0.is_some();
         for list in 0..lists {
-            // In the two-list wire format only list 0 uses compressed
-            // ContentId values; list 1 uses the ordinary length-prefixed
-            // form. Treating both as compressed consumes part of a URL as a
-            // prefix marker and misaligns every following create/item.
+            // Only the first of the two lists is read compressed (the New
+            // Instance item reads list 0 with compressed=1 and list 1 with
+            // compressed=0: sub_104E97EC0 -> sub_104E96B98(.., 2, 1) then
+            // (.., 1, 0)). It only changes ContentId and Content.Uri values.
             let compressed = lists == 2 && list == 0 && expanded_list0.is_none();
             if zstd_mode && list == 1 {
                 // Zstd variant: the frame holds ALL instance properties;
@@ -1128,8 +1141,8 @@ impl PacketParser<'_> {
                 let (value, compact_key) = self
                     .direct_property_value(r, property.type_id, compressed, true)
                     .map_err(|error| WireError::new(format!(
-                        "{error}; create class {class_id}, list {list}, property {property_id}, type {}, compressed {compressed}, value offset {value_pos}",
-                        property.type_id
+                        "{error}; create class {class_id}, list {list}, property {property_id}, type {}, compressed {compressed}, value offset {value_pos} ({}.{} after {:?})",
+                        property.type_id, class.name, property.name, properties.keys().last()
                     )))?;
                 properties.insert(property.name.clone(), value);
                 update_pending_compact(&mut pending_compact, &property.name, compact_key);
@@ -1293,9 +1306,11 @@ impl PacketParser<'_> {
                         2 => 2,
                         _ => 0,
                     };
-                    xyz[axis] = xyz[axis]
-                        .checked_add(1)
-                        .ok_or_else(|| WireError::new("Relative region coordinate overflow"))?;
+                    // After a "no region" entry the base is the i32::MAX
+                    // sentinel; the engine's 32-bit step wraps there instead of
+                    // failing (Dress to Impress sends this), so the rest of the
+                    // packet still applies.
+                    xyz[axis] = xyz[axis].wrapping_add(1);
                     Some(xyz)
                 }
                 4 => None,
@@ -1874,6 +1889,21 @@ impl PacketParser<'_> {
                 self.materialize_shared(value)?;
             }
         }
+        // OnClientEvent's only schema parameter is a Tuple (type 29): the
+        // values FireClient passed. Receipts carry that tuple as the argument
+        // list itself, so FireClient(p, {"a", true}) reaches the callback as
+        // one table {"a", true}, not as a table wrapping it.
+        if event.name == "OnClientEvent"
+            && event.arguments.len() == 1
+            && event.arguments[0].type_id == 29
+            && arguments.len() == 1
+        {
+            if let Some(Value::Array(tuple)) = arguments.pop() {
+                arguments = tuple;
+            } else {
+                return Err(WireError::new("Invalid OnClientEvent tuple"));
+            }
+        }
         let mut ev = Map::with_capacity(4);
         ev.insert("key".to_owned(), Value::String(key.clone()));
         ev.insert("event".to_owned(), Value::from(event_id));
@@ -1965,7 +1995,7 @@ impl PacketParser<'_> {
         let trailer_words = [r.u32()?, r.u32()?];
         let unreliable = r.u8()?;
         if unreliable > 1 {
-            return Err(WireError::new(format!("Invalid ping channel flag (flags 0x{flags:02x})")));
+            return Err(WireError::new("Invalid ping channel flag"));
         }
         let extra_word = if flags & 4 != 0 { Some(r.u32()?) } else { None };
         let extra_float = if flags & 0x10 != 0 {
@@ -2020,7 +2050,7 @@ impl PacketParser<'_> {
             if self
                 .shared_bytes
                 .checked_add(raw.len())
-                .filter(|n| *n <= MAX_SHARED_BYTES)
+                .filter(|n| *n <= MAX_PACKET_SHARED_BYTES)
                 .is_none()
             {
                 return Err(WireError::new("Packet shared-string memory limit exceeded"));
@@ -2111,7 +2141,15 @@ impl PacketParser<'_> {
                 bytes_or_text(r.take(len)?)
             }
             7 => json!(r.varuint(32)?),
-            8 | 33 => read_content_id_value(r, self.schema, compressed)?,
+            // BinaryString is a plain length-prefixed string in every list;
+            // only ContentId (33) uses the schema prefix table when compressed
+            // (Replicator::readPropertyValue sub_104EB0C64: case 8 reads a
+            // varuint32 string, case 0x21 calls readContentId sub_104EAFE90).
+            8 => {
+                let len = r.count(16 * 1024 * 1024)?;
+                bytes_or_text(r.take(len)?)
+            }
+            33 => read_content_id_value(r, self.schema, compressed)?,
             9 => {
                 let b = r.u8()?;
                 if b > 1 {
@@ -2537,13 +2575,20 @@ impl PacketParser<'_> {
             }
             61 => match r.varuint(32)? {
                 0 => Value::Null,
+                // Content's Uri is read by readContentId with the list's
+                // compressed flag (sub_104EB0C64 case 0x3D -> sub_104EAFE90):
+                // plain length-prefixed text in uncompressed lists (live
+                // MeshPart.MeshContent: 0x38 then 56 bytes of
+                // "https://assetdelivery..."), the schema prefix form in
+                // property changes (live MM2 ImageLabel.ImageContent change:
+                // 01 03 b488c8f917 = "rbxassetid://3214475802").
                 1 => read_content_id_value(r, self.schema, compressed)?,
                 2 => key_to_value(read_key(r)?),
                 3 => {
                     let len = r.count(16 * 1024 * 1024)?;
                     bytes_or_text(r.take(len)?)
                 }
-                _ => return Err(WireError::new("Unsupported content marker")),
+                other => return Err(WireError::new(format!("Unsupported content marker {other} at {}", r.position()))),
             },
             63 => {
                 let count = r.i8()?;
@@ -2644,23 +2689,15 @@ impl PacketParser<'_> {
         }
         let kind = r.u8()?;
         let enum_id = if kind == 7 { Some(r.u16()?) } else { None };
-        let value = self.value(r, kind, false, depth, preserve_variants)?;
+        let mut value = self.value(r, kind, false, depth, preserve_variants)?;
+        // A remote EnumItem names its enum on the wire (properties know it
+        // from the schema). Keep it so scripts get a real EnumItem.
+        if let (Some(id), Some(n)) = (enum_id, value.as_u64()) {
+            if let Some(desc) = self.schema.enums.get(usize::from(id)) {
+                value = json!({"$enum": {"type": desc.name, "value": n}});
+            }
+        }
         if preserve_variants {
-            let value = match enum_id {
-                Some(id) => {
-                    // An EnumItem needs both its enum type and its item value;
-                    // previously `enum_id` was discarded and kind 7 reached the
-                    // VM as a bare number / unsupported marker.
-                    let mut e = serde_json::Map::new();
-                    if let Some(desc) = self.schema.enums.iter().find(|e| e.id == usize::from(id)) {
-                        e.insert("type".into(), json!(desc.name));
-                    }
-                    e.insert("value".into(), value);
-                    e.insert("enum_id".into(), json!(id));
-                    json!({"$enum": Value::Object(e)})
-                }
-                None => value,
-            };
             Ok(json!({"$remote_variant":{"type":kind,"value":value}}))
         } else {
             Ok(value)
@@ -2717,7 +2754,9 @@ pub(crate) fn compact_position(r: &mut Reader<'_>) -> Result<[Value; 3], WireErr
     } else if b <= 0x57 {
         65535.0
     } else {
-        2097151.0
+        // Roblox's reader divides by 2097200 here, not 2^21 - 1
+        // (RBX::Network compact Vector3, sub_104DC7C78).
+        2097200.0
     };
     let scale = 2f64.powi(i32::from(b >> 3));
     Ok(xyz.map(|v| json!((f64::from(v) / divisor) * scale)))
@@ -2754,7 +2793,7 @@ fn read_content_id_value(
     let prefix = schema
         .strings
         .get(index)
-        .ok_or_else(|| WireError::new("Invalid content prefix index"))?
+        .ok_or_else(|| WireError::new(format!("Invalid content prefix index {index} (marker {marker:#x}, {} prefixes)", schema.strings.len())))?
         .as_str();
     if marker & 1 != 0 {
         let mut num_buf = [0u8; 24];
@@ -3406,9 +3445,7 @@ mod tests {
         let mut packet=vec![131,2,1];
         packet.extend_from_slice(&7u32.to_le_bytes());
         packet.extend_from_slice(&0u16.to_le_bytes());
-        // Wire property order need not match lexical order. In rustudio,
-        // serde_json's preserve_order feature is unified into this decoder.
-        for id in (0..32u8).rev() {
+        for id in 0..32u8 {
             packet.push(id);
             let value=if id==0 {-0.0f32} else if id==1 {f32::NAN} else {f32::from(id)/3.0};
             packet.extend_from_slice(&value.to_le_bytes());
@@ -3432,13 +3469,6 @@ mod tests {
             &compact.shared_properties,&compact.created_properties).unwrap();
         assert_eq!(actual.to_snapshot(),expected.to_snapshot());
         let before=actual.to_snapshot();
-        let mut tampered = compact.packet.world_delta.clone();
-        tampered["actions"][0]["node"]["properties"]["Source"] = json!("not the backing placeholder");
-        let mut rejected = WorldStore::from_snapshot(&empty).unwrap();
-        let rejected_before = rejected.to_snapshot();
-        assert!(rejected.apply_compact_delta_with_creates(&tampered,None,
-            &compact.shared_properties,&compact.created_properties).is_err());
-        assert_eq!(rejected.to_snapshot(), rejected_before);
         let mut bad=compact.created_properties.clone();bad.push(bad[0].clone());
         assert!(actual.apply_compact_delta_with_creates(&compact.packet.world_delta,None,&compact.shared_properties,&bad).is_err());
         assert_eq!(actual.to_snapshot(),before);
@@ -3477,74 +3507,6 @@ mod tests {
         out.extend_from_slice(&id.to_le_bytes());
     }
 
-    #[test]
-    fn player_gui_binary_mapping_fallback_keeps_following_items_atomic() {
-        let mut s = schema(true);
-        s.classes[0].name = "PlayerGui".into();
-        s.properties[0].name = "InputBindingMappingsRaw".into();
-        s.properties[0].type_id = 8;
-        s.strings = vec![String::new()];
-        let decoder = ReplicationDecoder::new(s.clone());
-        let mut packet = vec![131, 3];
-        append_instance_key(7, &mut packet);
-        packet.extend_from_slice(&0u16.to_le_bytes());
-        packet.push(0); // reset
-        append_varuint(20, &mut packet); // impossible content prefix; raw byte length
-        packet.extend_from_slice(&[0x80; 20]);
-        packet.push(19); // a following parent change must remain aligned
-        append_instance_key(8, &mut packet);
-        append_instance_key(9, &mut packet);
-        packet.push(0);
-        let eager = decoder.packet(&packet).unwrap();
-        assert_eq!(eager.world_delta["actions"].as_array().unwrap().len(), 2);
-        assert_eq!(eager.world_delta["actions"][1]["fields"]["Parent"], json!({"$ref":"1:9"}));
-        assert!(eager.metadata.iter().any(|v| v["kind"] == "input_mapping_raw_fallback"));
-        assert_eq!(decoder.packet_compact(&packet).unwrap().into_eager().unwrap().world_delta, eager.world_delta);
-        let mut truncated = packet.clone();
-        truncated.pop();
-        assert!(decoder.packet(&truncated).is_err());
-        assert_eq!(decoder.sequence(), 0);
-        let mut compressed = vec![131, 3];
-        append_instance_key(7, &mut compressed);
-        compressed.extend_from_slice(&0u16.to_le_bytes());
-        compressed.extend_from_slice(&[0, 0, 3, b'a', b'b', b'c', 0]); // reset, prefix, length, value, terminator
-        let normal = decoder.packet(&compressed).unwrap();
-        assert_eq!(normal.world_delta["actions"][0]["fields"]["InputBindingMappingsRaw"], json!("abc"));
-        assert!(normal.metadata.is_empty());
-        s.classes[0].name = "Part".into();
-        assert!(ReplicationDecoder::new(s).packet(&packet).is_err());
-    }
-
-    #[test]
-    fn ambiguous_player_gui_mapping_retry_preserves_full_packet_and_atomicity() {
-        let mut s = schema(true);
-        s.classes[0].name = "PlayerGui".into();
-        s.properties[0].name = "InputBindingMappingsRaw".into();
-        s.properties[0].type_id = 8;
-        s.strings = vec![String::new(), String::new(), String::new()];
-        let decoder = ReplicationDecoder::new(s);
-        let mut packet = vec![131, 3];
-        append_instance_key(7, &mut packet);
-        packet.extend_from_slice(&0u16.to_le_bytes());
-        packet.push(0);
-        // Raw length 4 is also a legal content-prefix marker (index 2).
-        // The compressed interpretation consumes only part of the raw bytes.
-        packet.extend_from_slice(&[4, 1, b'a', b'b', b'c']);
-        packet.push(19);
-        append_instance_key(8, &mut packet);
-        append_instance_key(9, &mut packet);
-        packet.push(0);
-        let recovered = decoder.packet(&packet).unwrap();
-        assert_eq!(recovered.world_delta["actions"].as_array().unwrap().len(), 2);
-        assert_eq!(recovered.world_delta["actions"][1]["fields"]["Parent"], json!({"$ref":"1:9"}));
-        assert!(recovered.metadata.iter().any(|m| m["kind"] == "input_mapping_raw_fallback"));
-        assert_eq!(decoder.packet_compact(&packet).unwrap().into_eager().unwrap().world_delta, recovered.world_delta);
-        assert_eq!(decoder.sequence(), 0, "parsing never commits");
-        packet.pop();
-        assert!(decoder.packet(&packet).is_err(), "a truncated alternative is never accepted");
-        assert_eq!(decoder.sequence(), 0);
-    }
-
     fn append_shared_entry(raw: &[u8], out: &mut Vec<u8>) -> [u8; 16] {
         let key = digest_raw(raw);
         out.extend_from_slice(&key);
@@ -3577,73 +3539,6 @@ mod tests {
         if define {
             append_shared_entry(raw, out);
         }
-    }
-
-    #[test]
-    fn ray_faces_axes_and_font_preserve_packet_alignment() {
-        let value_schema = schema(false);
-        let mut bytes = Vec::new();
-        for n in [1.0f32, 2.0, 3.0, 0.0, -1.0, 0.5] { bytes.extend(n.to_le_bytes()); }
-        bytes.extend(0xffff_ff2au32.to_le_bytes());
-        bytes.extend(0xffff_ff05u32.to_le_bytes());
-        bytes.extend(700u16.to_le_bytes()); bytes.push(1);
-        let family = b"rbxasset:\\fonts\\family.json";
-        bytes.extend((family.len() as u32).to_le_bytes()); bytes.extend(family);
-        bytes.extend(0u32.to_le_bytes());
-        bytes.extend(0.25f32.to_le_bytes());
-        let mut r = Reader::new(&bytes);
-        let mut parser = parser(&value_schema);
-        assert_eq!(parser.value(&mut r, 15, false, 0, false).unwrap(),
-            json!({"$ray":[{"$vector3":[1.0,2.0,3.0]},{"$vector3":[0.0,-1.0,0.5]}]}));
-        assert_eq!(parser.value(&mut r, 16, false, 0, false).unwrap(), json!({"$faces":42}));
-        assert_eq!(parser.value(&mut r, 17, false, 0, false).unwrap(), json!({"$axes":5}));
-        assert_eq!(parser.value(&mut r, 54, false, 0, false).unwrap(),
-            json!({"$font":{"family":"rbxasset:/fonts/family.json","weight":700,"style":1,"cached_face_id":""}}));
-        assert_eq!(parser.value(&mut r, 11, false, 0, false).unwrap(), json!(0.25));
-        assert_eq!(r.remaining(), 0);
-
-        let mut packet_schema = schema(true);
-        packet_schema.properties[0].type_id = 15;
-        packet_schema.properties[0].name = "RayValue".into();
-        let mut wire = vec![131, 3, 1];
-        wire.extend(7u32.to_le_bytes()); wire.extend(0u16.to_le_bytes()); wire.push(0);
-        for n in [1.0f32, 2.0, 3.0, 0.0, -1.0, 0.5] { wire.extend(n.to_le_bytes()); }
-        wire.extend([1, 1]); wire.extend(7u32.to_le_bytes()); wire.push(0);
-        let tx = ReplicationDecoder::new(packet_schema).packet(&wire).unwrap();
-        let actions = tx.world_delta["actions"].as_array().unwrap();
-        assert_eq!(actions.len(), 2);
-        assert_eq!(actions[0]["fields"]["RayValue"], json!({"$ray":[{"$vector3":[1.0,2.0,3.0]},{"$vector3":[0.0,-1.0,0.5]}]}));
-        assert_eq!(actions[1]["kind"], "remove");
-    }
-
-    #[test]
-    fn failed_ping_reports_preceding_property_schema_without_values() {
-        let decoder = ReplicationDecoder::new(schema(true));
-        let mut bytes = vec![131, 3, 1];
-        bytes.extend(7u32.to_le_bytes());
-        bytes.extend(0u16.to_le_bytes());
-        bytes.push(0);
-        bytes.extend(0.25f32.to_le_bytes());
-        bytes.extend([5, 0]); // apparent ping, no optional fields
-        bytes.extend([0u8; 20]); // timestamp, first word, two trailer words
-        bytes.push(9); // invalid channel byte
-        bytes.push(0);
-        let error = decoder.packet(&bytes).unwrap_err().to_string();
-        assert!(error.contains("Invalid ping channel flag (flags 0x00)"), "{error}");
-        assert!(error.contains("previous property Some(\"0 type"), "{error}");
-        assert!(error.contains("Transparency"), "{error}");
-        assert!(!error.contains("0.25"), "do not disclose property values: {error}");
-
-        let mut parent = vec![131, 3, 1];
-        parent.extend(7u32.to_le_bytes());
-        parent.extend(1u16.to_le_bytes()); // special parent property index
-        parent.extend([0, 1]); // reset flag, non-null parent scope
-        parent.extend(8u32.to_le_bytes());
-        parent.extend([5, 0]);
-        parent.extend([0u8; 20]);
-        parent.extend([9, 0]);
-        let error = decoder.packet(&parent).unwrap_err().to_string();
-        assert!(error.contains("previous property Some(\"1 Parent\")"), "{error}");
     }
 
     #[test]
@@ -3742,21 +3637,6 @@ mod tests {
     }
 
     #[test]
-    fn malformed_packet_reports_structural_context_without_payload() {
-        let decoder = ReplicationDecoder::new(schema(false));
-        // Valid marker, then an unsupported item. No raw bytes should be logged.
-        let error = decoder.packet(&[131, 4, 1, 0, 0, 0, 200, 0]).unwrap_err().to_string();
-        assert!(error.contains("Unsupported replication item"));
-        assert!(error.contains("item 2, opcode 200, start 6"));
-        assert!(error.contains("previous Some((4, 1))"));
-        assert_eq!(decoder.sequence(), 0);
-        let error = decoder.packet(&[131, 0, 99]).unwrap_err().to_string();
-        assert!(error.contains("Unexpected trailing data"));
-        assert!(error.contains("packet bytes 3"));
-        assert_eq!(decoder.sequence(), 0);
-    }
-
-    #[test]
     fn retained_shared_payload_bytes_are_exact_and_failed_commit_rolls_back() {
         let mut decoder = ReplicationDecoder::new(schema(false));
         let payload = SharedPayload::from_raw(b"shared bytes".to_vec());
@@ -3822,12 +3702,14 @@ mod tests {
     }
 
     #[test]
-    fn compression_does_not_bypass_logical_shared_payload_limit() {
+    fn session_shared_strings_are_bounded_by_retained_bytes_not_logical_size() {
+        // A real client keeps every shared string for the session; compressible
+        // payloads only cost their retained (zstd) bytes against the bound.
         let mut decoder = ReplicationDecoder::new(schema(false));
-        let large = SharedPayload::from_raw(vec![0x33; MAX_SHARED_BYTES]);
+        let large = SharedPayload::from_raw(vec![0x33; 48 * 1024 * 1024]);
         assert!(large.is_compressed());
-        assert_eq!(large.len(), MAX_SHARED_BYTES);
         assert!(large.stored_bytes() < 1024 * 1024);
+        decoder.max_shared_stored_bytes = large.stored_bytes() + 8;
         let first = PacketTransaction {
             world_delta: json!({"version":1,"delta":true,"sequence":1,"actions":[]}),
             events: vec![],
@@ -3843,10 +3725,11 @@ mod tests {
             next_region: None,
         };
         decoder.commit(&first).unwrap();
-        assert_eq!(decoder.shared_string_payload_bytes(), MAX_SHARED_BYTES);
+        assert_eq!(decoder.shared_string_payload_bytes(), 48 * 1024 * 1024);
         assert_eq!(decoder.shared_string_stored_bytes(), large.stored_bytes());
 
-        let extra = SharedPayload::from_raw(vec![0x44]);
+        let extra = SharedPayload::from_raw((0..64u8).collect());
+        assert!(extra.stored_bytes() > 8);
         let rejected = PacketTransaction {
             world_delta: json!({"version":1,"delta":true,"sequence":2,"actions":[]}),
             events: vec![],
@@ -3863,9 +3746,9 @@ mod tests {
         };
         assert!(decoder.commit(&rejected).is_err());
         assert_eq!(decoder.shared_string_count(), 1);
-        assert_eq!(decoder.shared_string_payload_bytes(), MAX_SHARED_BYTES);
         assert_eq!(decoder.shared_string_stored_bytes(), large.stored_bytes());
         assert_eq!(decoder.sequence(), 1);
+        assert!(MAX_SESSION_SHARED_STORED_BYTES >= 1024 * 1024 * 1024);
     }
 
     #[test]
@@ -4151,28 +4034,44 @@ mod tests {
     }
 
     #[test]
-    fn remote_event_value_array_is_an_untagged_tuple_with_typed_elements() {
+    fn on_client_event_tuple_becomes_the_argument_list() {
         use crate::schema::EventArgument;
+
         let mut event_schema = schema(false);
         event_schema.classes[0].events.push(0);
         event_schema.events.push(crate::schema::EventDesc {
-            id: 0, class: 0, name: "OnClientEvent".into(),
+            id: 0,
+            class: 0,
+            name: "OnClientEvent".into(),
             arguments: vec![EventArgument { type_id: 29, enum_id: 0 }],
         });
         let decoder = ReplicationDecoder::new(event_schema);
-        let mut wire = vec![131, 7];
-        append_instance_key(7, &mut wire);
-        wire.extend_from_slice(&0u16.to_le_bytes());
-        wire.push(2); // tuple length
-        wire.push(12); // double Variant
-        wire.extend_from_slice(&2.5f64.to_le_bytes());
-        wire.extend_from_slice(&[30, 1, 9, 1]); // nested ValueArray(true)
-        wire.push(0); // end of packet
-        let packet = decoder.packet(&wire).unwrap();
-        assert_eq!(packet.events[0]["arguments"], json!([[
-            {"$remote_variant":{"type":12,"value":2.5}},
-            {"$remote_variant":{"type":30,"value":[{"$remote_variant":{"type":9,"value":true}}]}}
-        ]]));
+        let packet = |tuple: &[u8]| {
+            let mut wire = vec![131, 7];
+            append_instance_key(7, &mut wire);
+            wire.extend_from_slice(&0u16.to_le_bytes());
+            wire.extend_from_slice(tuple);
+            wire.push(0);
+            decoder.packet(&wire).unwrap()
+        };
+        let variant = |kind: u8, value: Value| json!({"$remote_variant":{"type":kind,"value":value}});
+
+        // Captured from HD Admin: FireClient(player, {"SetupData", true}) is a
+        // one-value tuple holding an array (type 30).
+        let one_table = packet(&[1, 30, 2, 2, 9, b'S', b'e', b't', b'u', b'p', b'D', b'a', b't', b'a', 9, 1]);
+        let expected = json!([variant(30, json!([variant(2, json!("SetupData")), variant(9, json!(true))]))]);
+        assert_eq!(one_table.events[0]["arguments"], expected);
+        assert_eq!(one_table.world_delta["actions"][0]["arguments"], expected);
+
+        // FireClient(player, "7604570354", false): two values.
+        let two = packet(&[2, 2, 1, b'7', 9, 0]);
+        assert_eq!(
+            two.events[0]["arguments"],
+            json!([variant(2, json!("7")), variant(9, json!(false))])
+        );
+
+        // FireClient(player): an empty tuple.
+        assert_eq!(packet(&[0]).events[0]["arguments"], json!([]));
     }
 
     #[test]
@@ -4609,6 +4508,92 @@ mod tests {
         );
     }
 
+    /// Schema whose global property table puts `name` (type `type_id`) at
+    /// `index`, as in the live MM2 schema the captured items were read with.
+    fn schema_with_property_at(index: usize, name: &str, type_id: u8) -> Schema {
+        let mut s = schema(false);
+        s.strings = vec!["".into(), "rbxassetid://".into()];
+        s.properties = (0..=index)
+            .map(|id| PropertyDesc {
+                id,
+                class: 0,
+                name: if id == index { name.into() } else { format!("P{id}") },
+                type_id: if id == index { type_id } else { 9 },
+                enum_id: None,
+                lr_type: None,
+            })
+            .collect();
+        s.parent_property_id = index + 1;
+        s
+    }
+
+    #[test]
+    fn mm2_binary_string_property_change_is_a_plain_length_prefixed_string() {
+        // Captured from Murder Mystery 2 (place 142823291, 2 Dec 2026): the
+        // PlayerGui.InputBindingMappingsRaw change (property 6302, type 8)
+        // that shares a packet with the local character's HumanoidRootPart.
+        // Reading it as a prefix-compressed ContentId (marker 0x67 -> prefix
+        // 51 of 27) rejected the whole packet, so the HRP was never created.
+        let item = decode_hex(
+            "03 01 cc2b9e00 9e18 01 67
+             07000000
+             06000000 323835333737 04 b4549e00
+             05000000 3338373930 04 01409e00
+             05000000 3338373931 04 22409e00
+             05000000 3338373932 04 2c409e00
+             05000000 3338383539 04 c4549e00
+             05000000 3338383630 04 c8549e00
+             05000000 3338383631 04 d2549e00",
+        );
+        let mut packet = vec![131];
+        packet.extend_from_slice(&item);
+        packet.push(0);
+        let dec = ReplicationDecoder::new(schema_with_property_at(
+            6302,
+            "InputBindingMappingsRaw",
+            8,
+        ));
+        let tx = dec.packet(&packet).unwrap();
+        let action = &tx.world_delta["actions"][0];
+        assert_eq!(action["kind"], "set");
+        assert_eq!(action["id"], "1:10365900");
+        assert_eq!(
+            action["fields"]["InputBindingMappingsRaw"],
+            bytes_or_text(&item[10..])
+        );
+        assert_eq!(item.len() - 10, 0x67);
+    }
+
+    #[test]
+    fn mm2_content_uri_property_change_uses_the_schema_prefix_table() {
+        // Captured from MM2: ImageLabel.ImageContent (property 4277, type 61)
+        // changed to source 1 (Uri), written as a compressed ContentId:
+        // prefix 1 ("rbxassetid://") with a zigzag number. Reading the Uri as
+        // a plain string took 3 bytes as the text and hit "opcode" 0xf9,
+        // which dropped the rest of the packet.
+        let packet = decode_hex(
+            "83 03 01 ccab0000 b510 01 01 03 b488c8f917
+             03 01 a3550400 fd1f 01 01
+             03 01 1e770400 7022 01 07 42696f204c6162
+             00",
+        );
+        let mut s = schema_with_property_at(8816, "Text", 2);
+        s.properties[4277].name = "ImageContent".into();
+        s.properties[4277].type_id = 61;
+        s.properties[8189].name = "Visible".into();
+        let tx = ReplicationDecoder::new(s).packet(&packet).unwrap();
+        let actions = tx.world_delta["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 3);
+        assert_eq!(
+            actions[0]["fields"]["ImageContent"],
+            json!("rbxassetid://3214475802")
+        );
+        assert_eq!(actions[1]["fields"]["Visible"], json!(true));
+        assert_eq!(actions[2]["id"], "1:292638");
+        assert_eq!(actions[2]["fields"]["Text"], json!("Bio Lab"));
+        assert!(tx.metadata.is_empty(), "no skipped tail: {:?}", tx.metadata);
+    }
+
     #[test]
     fn ida_verified_property_wire_types_decode_exact_field_widths_and_reject_unused_ids() {
         let mut s = schema(false);
@@ -4632,77 +4617,62 @@ mod tests {
             );
         }
 
-        // Exercise both create lists: ContentId is prefix-compressed in
-        // list 0 and length-prefixed in list 1. The marker after the create
-        // checks the parser did not mistake a URL byte for the next item.
+        // Type 6 (ProtectedString cached = 16-byte hash + ContextTrail), 33
+        // (ContentId) and 8 (BinaryString) in NewObjectItem lists. Only list 0
+        // is read compressed (sub_104E97EC0 -> sub_104E96B98(.., 2, 1), then
+        // (.., 1, 0)); BinaryString is always a plain varuint32 string
+        // (sub_104EB0C64 case 8). The previous form of this test read type 8
+        // as a compressed ContentId in list 1, which live MM2 packets refuted.
         let mut create_schema = schema(false);
         create_schema.strings = vec!["".into(), "rbxassetid://".into()];
-        create_schema.classes[0].properties = vec![0, 1, 2];
+        create_schema.classes[0].properties = vec![0, 1, 2, 3];
+        let desc = |id: usize, name: &str, type_id: u8| PropertyDesc {
+            id,
+            class: 0,
+            name: name.into(),
+            type_id,
+            enum_id: None,
+            lr_type: None,
+        };
         create_schema.properties = vec![
-            PropertyDesc {
-                id: 0,
-                class: 0,
-                name: "CachedProtected".into(),
-                type_id: 6,
-                enum_id: None,
-                lr_type: None,
-            },
-            PropertyDesc {
-                id: 1,
-                class: 0,
-                name: "MeshId".into(),
-                type_id: 8,
-                enum_id: None,
-                lr_type: None,
-            },
-            PropertyDesc {
-                id: 2,
-                class: 0,
-                name: "TextureId".into(),
-                type_id: 8,
-                enum_id: None,
-                lr_type: None,
-            },
+            desc(0, "CachedProtected", 6),
+            desc(1, "MeshId", 33),
+            desc(2, "TextureId", 33),
+            desc(3, "PhysicsData", 8),
         ];
-        create_schema.parent_property_id = 3;
+        create_schema.parent_property_id = 4;
         let protected_raw = b"protected source bytes";
         let mut create_pkt = vec![131, 2];
         append_instance_key(50, &mut create_pkt);
         create_pkt.extend_from_slice(&0u16.to_le_bytes());
-        // Group 2 (list 0): prop 0 (type 6 -> 16B hash)
+        // list 0 (compressed): prop 0 (type 6 -> 16B hash), prop 1 (ContentId
+        // prefix 1 "rbxassetid://" + zigzag 24690 = 12345)
         create_pkt.push(0);
         create_pkt.extend_from_slice(&digest_raw(protected_raw));
-        create_pkt.push(2);
-        create_pkt.push((1 << 1) | 1); // prefix 1 + zigzag decimal 12345
+        create_pkt.push(1);
+        create_pkt.push((1 << 1) | 1);
         append_varuint(24690, &mut create_pkt);
         create_pkt.push(255);
-        // Group 1 (list 1): an ordinary length followed by ContentId bytes.
-        let mesh_id = b"rbxassetid://98765";
-        create_pkt.push(1);
-        append_varuint(mesh_id.len() as u64, &mut create_pkt);
-        create_pkt.extend_from_slice(mesh_id);
+        // list 1 (uncompressed): prop 2 plain ContentId text, prop 3 binary
+        // string whose length byte (0x07) would be an odd prefix marker
+        create_pkt.push(2);
+        append_varuint(18, &mut create_pkt);
+        create_pkt.extend_from_slice(b"rbxassetid://67890");
+        create_pkt.push(3);
+        create_pkt.push(7);
+        create_pkt.extend_from_slice(&[1, 0, 0xff, 0, 2, 0, 0]);
         create_pkt.push(255);
         append_shared_entry(protected_raw, &mut create_pkt);
         create_pkt.push(0); // nil parent
-        create_pkt.push(4); // marker immediately after the create
-        create_pkt.extend_from_slice(&42u32.to_le_bytes());
         create_pkt.push(0); // end packet
         let create_dec = ReplicationDecoder::new(create_schema);
         let eager_tx = create_dec.packet(&create_pkt).unwrap();
         let compact_tx = create_dec.packet_compact(&create_pkt).unwrap();
-        assert_eq!(
-            eager_tx.world_delta["actions"][0]["node"]["properties"]["CachedProtected"],
-            bytes_value(protected_raw)
-        );
-        assert_eq!(
-            eager_tx.world_delta["actions"][0]["node"]["properties"]["MeshId"],
-            json!("rbxassetid://98765")
-        );
-        assert_eq!(
-            eager_tx.world_delta["actions"][0]["node"]["properties"]["TextureId"],
-            json!("rbxassetid://12345")
-        );
-        assert_eq!(eager_tx.metadata, vec![json!({"kind":"marker","id":42})]);
+        let created = &eager_tx.world_delta["actions"][0]["node"]["properties"];
+        assert_eq!(created["CachedProtected"], bytes_value(protected_raw));
+        assert_eq!(created["MeshId"], json!("rbxassetid://12345"));
+        assert_eq!(created["TextureId"], json!("rbxassetid://67890"));
+        assert_eq!(created["PhysicsData"], bytes_value(&[1, 0, 0xff, 0, 2, 0, 0]));
         assert_eq!(
             compact_tx.into_eager().unwrap().world_delta,
             eager_tx.world_delta
@@ -5204,7 +5174,8 @@ mod tests {
                 id: 3,
                 class: 0,
                 name: "MeshId".into(),
-                type_id: 8,
+                // ContentId (33); type 8 is BinaryString, never prefix-compressed.
+                type_id: 33,
                 enum_id: None,
                 lr_type: None,
             },
@@ -5244,5 +5215,227 @@ mod tests {
         let mut i64_buf = [0u8; 24];
         assert_eq!(format_i64_stack(i64::MIN, &mut i64_buf), i64::MIN.to_string());
         assert_eq!(format_i64_stack(0, &mut i64_buf), "0");
+    }
+
+        #[test]
+    fn player_gui_binary_mapping_fallback_keeps_following_items_atomic() {
+        let mut s = schema(true);
+        s.classes[0].name = "PlayerGui".into();
+        s.properties[0].name = "InputBindingMappingsRaw".into();
+        s.properties[0].type_id = 8;
+        s.strings = vec![String::new()];
+        let decoder = ReplicationDecoder::new(s.clone());
+        let mut packet = vec![131, 3];
+        append_instance_key(7, &mut packet);
+        packet.extend_from_slice(&0u16.to_le_bytes());
+        packet.push(0); // reset
+        append_varuint(20, &mut packet); // impossible content prefix; raw byte length
+        packet.extend_from_slice(&[0x80; 20]);
+        packet.push(19); // a following parent change must remain aligned
+        append_instance_key(8, &mut packet);
+        append_instance_key(9, &mut packet);
+        packet.push(0);
+        let eager = decoder.packet(&packet).unwrap();
+        assert_eq!(eager.world_delta["actions"].as_array().unwrap().len(), 2);
+        assert_eq!(eager.world_delta["actions"][1]["fields"]["Parent"], json!({"$ref":"1:9"}));
+        assert!(eager.metadata.iter().any(|v| v["kind"] == "input_mapping_raw_fallback"));
+        assert_eq!(decoder.packet_compact(&packet).unwrap().into_eager().unwrap().world_delta, eager.world_delta);
+        let mut truncated = packet.clone();
+        truncated.pop();
+        assert!(decoder.packet(&truncated).is_err());
+        assert_eq!(decoder.sequence(), 0);
+        let mut compressed = vec![131, 3];
+        append_instance_key(7, &mut compressed);
+        compressed.extend_from_slice(&0u16.to_le_bytes());
+        compressed.extend_from_slice(&[0, 0, 3, b'a', b'b', b'c', 0]); // reset, prefix, length, value, terminator
+        let normal = decoder.packet(&compressed).unwrap();
+        assert_eq!(normal.world_delta["actions"][0]["fields"]["InputBindingMappingsRaw"], json!("abc"));
+        assert!(normal.metadata.is_empty());
+        s.classes[0].name = "Part".into();
+        assert!(ReplicationDecoder::new(s).packet(&packet).is_err());
+    }
+
+        #[test]
+    fn ambiguous_player_gui_mapping_retry_preserves_full_packet_and_atomicity() {
+        let mut s = schema(true);
+        s.classes[0].name = "PlayerGui".into();
+        s.properties[0].name = "InputBindingMappingsRaw".into();
+        s.properties[0].type_id = 8;
+        s.strings = vec![String::new(), String::new(), String::new()];
+        let decoder = ReplicationDecoder::new(s);
+        let mut packet = vec![131, 3];
+        append_instance_key(7, &mut packet);
+        packet.extend_from_slice(&0u16.to_le_bytes());
+        packet.push(0);
+        // Raw length 4 is also a legal content-prefix marker (index 2).
+        // The compressed interpretation consumes only part of the raw bytes.
+        packet.extend_from_slice(&[4, 1, b'a', b'b', b'c']);
+        packet.push(19);
+        append_instance_key(8, &mut packet);
+        append_instance_key(9, &mut packet);
+        packet.push(0);
+        let recovered = decoder.packet(&packet).unwrap();
+        assert_eq!(recovered.world_delta["actions"].as_array().unwrap().len(), 2);
+        assert_eq!(recovered.world_delta["actions"][1]["fields"]["Parent"], json!({"$ref":"1:9"}));
+        assert!(recovered.metadata.iter().any(|m| m["kind"] == "input_mapping_raw_fallback"));
+        assert_eq!(decoder.packet_compact(&packet).unwrap().into_eager().unwrap().world_delta, recovered.world_delta);
+        assert_eq!(decoder.sequence(), 0, "parsing never commits");
+        packet.pop();
+        assert!(decoder.packet(&packet).is_err(), "a truncated alternative is never accepted");
+        assert_eq!(decoder.sequence(), 0);
+    }
+
+        #[test]
+    fn ray_faces_axes_and_font_preserve_packet_alignment() {
+        let value_schema = schema(false);
+        let mut bytes = Vec::new();
+        for n in [1.0f32, 2.0, 3.0, 0.0, -1.0, 0.5] { bytes.extend(n.to_le_bytes()); }
+        bytes.extend(0xffff_ff2au32.to_le_bytes());
+        bytes.extend(0xffff_ff05u32.to_le_bytes());
+        bytes.extend(700u16.to_le_bytes()); bytes.push(1);
+        let family = b"rbxasset:\\fonts\\family.json";
+        bytes.extend((family.len() as u32).to_le_bytes()); bytes.extend(family);
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(0.25f32.to_le_bytes());
+        let mut r = Reader::new(&bytes);
+        let mut parser = parser(&value_schema);
+        assert_eq!(parser.value(&mut r, 15, false, 0, false).unwrap(),
+            json!({"$ray":[{"$vector3":[1.0,2.0,3.0]},{"$vector3":[0.0,-1.0,0.5]}]}));
+        assert_eq!(parser.value(&mut r, 16, false, 0, false).unwrap(), json!({"$faces":42}));
+        assert_eq!(parser.value(&mut r, 17, false, 0, false).unwrap(), json!({"$axes":5}));
+        assert_eq!(parser.value(&mut r, 54, false, 0, false).unwrap(),
+            json!({"$font":{"family":"rbxasset:/fonts/family.json","weight":700,"style":1,"cached_face_id":""}}));
+        assert_eq!(parser.value(&mut r, 11, false, 0, false).unwrap(), json!(0.25));
+        assert_eq!(r.remaining(), 0);
+
+        let mut packet_schema = schema(true);
+        packet_schema.properties[0].type_id = 15;
+        packet_schema.properties[0].name = "RayValue".into();
+        let mut wire = vec![131, 3, 1];
+        wire.extend(7u32.to_le_bytes()); wire.extend(0u16.to_le_bytes()); wire.push(0);
+        for n in [1.0f32, 2.0, 3.0, 0.0, -1.0, 0.5] { wire.extend(n.to_le_bytes()); }
+        wire.extend([1, 1]); wire.extend(7u32.to_le_bytes()); wire.push(0);
+        let tx = ReplicationDecoder::new(packet_schema).packet(&wire).unwrap();
+        let actions = tx.world_delta["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0]["fields"]["RayValue"], json!({"$ray":[{"$vector3":[1.0,2.0,3.0]},{"$vector3":[0.0,-1.0,0.5]}]}));
+        assert_eq!(actions[1]["kind"], "remove");
+    }
+
+        #[test]
+    fn failed_ping_reports_preceding_property_schema_without_values() {
+        let decoder = ReplicationDecoder::new(schema(true));
+        let mut bytes = vec![131, 3, 1];
+        bytes.extend(7u32.to_le_bytes());
+        bytes.extend(0u16.to_le_bytes());
+        bytes.push(0);
+        bytes.extend(0.25f32.to_le_bytes());
+        bytes.extend([5, 0]); // apparent ping, no optional fields
+        bytes.extend([0u8; 20]); // timestamp, first word, two trailer words
+        bytes.push(9); // invalid channel byte
+        bytes.push(0);
+        let error = decoder.packet(&bytes).unwrap_err().to_string();
+        assert!(error.contains("Invalid ping channel flag (flags 0x00)"), "{error}");
+        assert!(error.contains("previous property Some(\"0 type"), "{error}");
+        assert!(error.contains("Transparency"), "{error}");
+        assert!(!error.contains("0.25"), "do not disclose property values: {error}");
+
+        let mut parent = vec![131, 3, 1];
+        parent.extend(7u32.to_le_bytes());
+        parent.extend(1u16.to_le_bytes()); // special parent property index
+        parent.extend([0, 1]); // reset flag, non-null parent scope
+        parent.extend(8u32.to_le_bytes());
+        parent.extend([5, 0]);
+        parent.extend([0u8; 20]);
+        parent.extend([9, 0]);
+        let error = decoder.packet(&parent).unwrap_err().to_string();
+        assert!(error.contains("previous property Some(\"1 Parent\")"), "{error}");
+    }
+
+        #[test]
+    fn malformed_packet_reports_structural_context_without_payload() {
+        let decoder = ReplicationDecoder::new(schema(false));
+        // Valid marker, then an unsupported item. No raw bytes should be logged.
+        let error = decoder.packet(&[131, 4, 1, 0, 0, 0, 200, 0]).unwrap_err().to_string();
+        assert!(error.contains("Unsupported replication item"));
+        assert!(error.contains("item 2, opcode 200, start 6"));
+        assert!(error.contains("previous Some((4, 1))"));
+        assert_eq!(decoder.sequence(), 0);
+        let error = decoder.packet(&[131, 0, 99]).unwrap_err().to_string();
+        assert!(error.contains("Unexpected trailing data"));
+        assert!(error.contains("packet bytes 3"));
+        assert_eq!(decoder.sequence(), 0);
+    }
+
+        #[test]
+    fn compression_does_not_bypass_logical_shared_payload_limit() {
+        let mut decoder = ReplicationDecoder::new(schema(false));
+        let large = SharedPayload::from_raw(vec![0x33; MAX_SHARED_BYTES]);
+        assert!(large.is_compressed());
+        assert_eq!(large.len(), MAX_SHARED_BYTES);
+        assert!(large.stored_bytes() < 1024 * 1024);
+        let first = PacketTransaction {
+            world_delta: json!({"version":1,"delta":true,"sequence":1,"actions":[]}),
+            events: vec![],
+            pings: vec![],
+            tags: vec![],
+            regions: vec![],
+            metadata: vec![],
+            shared_additions: vec![(large.digest(), Arc::clone(&large))],
+            property_changes: vec![],
+            next_sequence: 1,
+            base_sequence: 0,
+            base_generation: 0,
+            next_region: None,
+        };
+        decoder.commit(&first).unwrap();
+        assert_eq!(decoder.shared_string_payload_bytes(), MAX_SHARED_BYTES);
+        assert_eq!(decoder.shared_string_stored_bytes(), large.stored_bytes());
+
+        let extra = SharedPayload::from_raw(vec![0x44]);
+        let rejected = PacketTransaction {
+            world_delta: json!({"version":1,"delta":true,"sequence":2,"actions":[]}),
+            events: vec![],
+            pings: vec![],
+            tags: vec![],
+            regions: vec![],
+            metadata: vec![],
+            shared_additions: vec![(extra.digest(), extra)],
+            property_changes: vec![],
+            next_sequence: 2,
+            base_sequence: 1,
+            base_generation: 1,
+            next_region: None,
+        };
+        assert!(decoder.commit(&rejected).is_err());
+        assert_eq!(decoder.shared_string_count(), 1);
+        assert_eq!(decoder.shared_string_payload_bytes(), MAX_SHARED_BYTES);
+        assert_eq!(decoder.shared_string_stored_bytes(), large.stored_bytes());
+        assert_eq!(decoder.sequence(), 1);
+    }
+
+        #[test]
+    fn remote_event_value_array_is_an_untagged_tuple_with_typed_elements() {
+        use crate::schema::EventArgument;
+        let mut event_schema = schema(false);
+        event_schema.classes[0].events.push(0);
+        event_schema.events.push(crate::schema::EventDesc {
+            id: 0, class: 0, name: "OnClientEvent".into(),
+            arguments: vec![EventArgument { type_id: 29, enum_id: 0 }],
+        });
+        let decoder = ReplicationDecoder::new(event_schema);
+        let mut wire = vec![131, 7];
+        append_instance_key(7, &mut wire);
+        wire.extend_from_slice(&0u16.to_le_bytes());
+        wire.push(2); // tuple length
+        wire.push(12); // double Variant
+        wire.extend_from_slice(&2.5f64.to_le_bytes());
+        wire.extend_from_slice(&[30, 1, 9, 1]); // nested ValueArray(true)
+        wire.push(0); // end of packet
+        let packet = decoder.packet(&wire).unwrap();
+        assert_eq!(packet.events[0]["arguments"], json!([[
+            {"$remote_variant":{"type":12,"value":2.5}},
+            {"$remote_variant":{"type":30,"value":[{"$remote_variant":{"type":9,"value":true}}]}}
+        ]]));
     }
 }

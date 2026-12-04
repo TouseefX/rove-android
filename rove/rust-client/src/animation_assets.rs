@@ -11,6 +11,30 @@ use std::{
 };
 
 pub const MAX_CLIP_BYTES: usize = 8 * 1024 * 1024;
+/// Field of a loaded clip: its encoded length as plain JSON. Loaded clips keep
+/// their pose rows packed (`animation_codec::packed`); every clip size limit
+/// still counts the plain JSON.
+pub(crate) const PLAIN_LEN: &str = "plain_json_len";
+
+/// The encoded length of `clip` as plain JSON. `loaded`: it came from this
+/// runtime's loader, so a recorded plain length is its own.
+pub(crate) fn plain_json_len(clip: &Value, loaded: bool) -> usize {
+    match clip.get(PLAIN_LEN).and_then(Value::as_u64).filter(|_| loaded) {
+        Some(len) => len as usize,
+        None => crate::json_bounds::encoded_len(clip),
+    }
+}
+
+/// Sets a field of a clip that has fields, keeping `len` its encoded length.
+fn set_counted(clip: &mut Value, len: &mut usize, key: &str, value: Value) {
+    use crate::json_bounds::encoded_len;
+    match clip.get(key) {
+        Some(old) => *len = *len - encoded_len(old) + encoded_len(&value),
+        // `,"key":value`
+        None => *len += 1 + encoded_len(&Value::from(key)) + 1 + encoded_len(&value),
+    }
+    clip[key] = value;
+}
 const MAX_BYTES: usize = animation_codec::MAX_INPUT;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,7 +74,7 @@ impl AssetError {
                     "malformed" => "animation_asset_payload_malformed",
                     _ => "animation_asset_decrypt_failed",
                 },
-                Self::Http(_) | Self::DecodeFailed(_) | Self::DecryptFailed(_) => unreachable!(),
+                Self::Http(_) | Self::DecodeFailed(_) => unreachable!(),
             }
             .into(),
         }
@@ -176,21 +200,65 @@ impl AnimationAssetBackend {
         read_bounded(file)
     }
     fn remote_bytes(&self, id: u64) -> Result<Vec<u8>, AssetError> {
+        // Assets don't change under an id: a cached copy (plain Roblox file)
+        // spares the rate-limited delivery service, as Roblox's client does.
+        if let Some(bytes) = cache_read(id) {
+            return Ok(bytes);
+        }
+        let bytes = self.download(id)?;
+        if bytes.starts_with(b"<roblox") {
+            cache_write(id, &bytes);
+        }
+        Ok(bytes)
+    }
+    /// Raw bytes of a Roblox image asset, for the UI preview. A Decal id is
+    /// resolved once to the image it wraps, as Roblox's own client does.
+    pub fn image_bytes(&self, id: u64) -> Result<Vec<u8>, AssetError> {
+        let bytes = self.download(id)?;
+        if !bytes.starts_with(b"<roblox") {
+            return Ok(bytes);
+        }
+        match decal_texture_id(&bytes) {
+            Some(texture) if texture != id => {
+                let bytes = self.download(texture)?;
+                if bytes.starts_with(b"<roblox") {
+                    return Err(AssetError::DecodeFailed("image"));
+                }
+                Ok(bytes)
+            }
+            _ => Err(AssetError::DecodeFailed("image")),
+        }
+    }
+    fn download(&self, id: u64) -> Result<Vec<u8>, AssetError> {
         let account = self
             .account
             .as_ref()
             .ok_or(AssetError::AuthenticationRequired)?;
-        let response = account
-            .lock()
-            .map_err(|_| AssetError::DeliveryFailed)?
-            .request(
-                "assetdelivery.roblox.com",
-                &format!("/v2/assetId/{id}"),
-                "GET",
-                None,
-                false,
-            )
-            .map_err(|_| AssetError::DeliveryFailed)?;
+        // Delivery answers 429 (and occasionally 5xx) when many assets are
+        // asked for at once, e.g. a character's dozen animations on spawn:
+        // back off and retry instead of failing the animation for good.
+        let mut wait = Duration::from_millis(500);
+        let mut attempt = 0;
+        let response = loop {
+            let response = account
+                .lock()
+                .map_err(|_| AssetError::DeliveryFailed)?
+                .request(
+                    "assetdelivery.roblox.com",
+                    &format!("/v2/assetId/{id}"),
+                    "GET",
+                    None,
+                    false,
+                )
+                .map_err(|_| AssetError::DeliveryFailed)?;
+            let retry = response.http_status == 429 || (500..600).contains(&response.http_status);
+            if !retry || attempt >= 5 {
+                break response;
+            }
+            attempt += 1;
+            std::thread::sleep(wait);
+            wait = (wait * 2).min(Duration::from_secs(8));
+        };
         if response.challenge_present {
             return Err(AssetError::Challenge);
         }
@@ -240,7 +308,53 @@ impl AnimationAssetBackend {
         Err(AssetError::InvalidRedirect)
     }
 }
+/// The image id inside an XML Decal/Texture model (`<Content name="Texture"><url>…id=N</url>`).
+fn decal_texture_id(xml: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(&xml[..xml.len().min(64 * 1024)]).ok()?;
+    let at = text.find("name=\"Texture\"")?;
+    let rest = &text[at..];
+    let url = &rest[rest.find("<url>")? + 5..];
+    let url = &url[..url.find("</url>")?];
+    let digits = url
+        .rsplit(|c: char| c == '=' || c == '/')
+        .next()?
+        .trim();
+    digits.parse().ok().filter(|id| *id > 0)
+}
 /// Decrypt a downloaded payload when its asset id is registered.
+/// Directory for downloaded animation assets: ROVE_ASSET_CACHE, else
+/// $XDG_CACHE_HOME/rove/assets or ~/.cache/rove/assets.
+fn cache_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("ROVE_ASSET_CACHE") {
+        return Some(PathBuf::from(dir));
+    }
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?;
+    Some(base.join("rove").join("assets"))
+}
+
+fn cache_read(id: u64) -> Option<Vec<u8>> {
+    let path = cache_dir()?.join(format!("{id}.rbxm"));
+    let file = File::open(path).ok()?;
+    if file.metadata().ok()?.len() > MAX_BYTES as u64 {
+        return None;
+    }
+    read_bounded(file).ok().filter(|bytes| bytes.starts_with(b"<roblox"))
+}
+
+fn cache_write(id: u64, bytes: &[u8]) {
+    let Some(dir) = cache_dir() else { return };
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join(format!("{id}.rbxm"));
+    let temp = dir.join(format!("{id}.rbxm.{}.tmp", std::process::id()));
+    if fs::write(&temp, bytes).is_ok() {
+        let _ = fs::rename(&temp, &path);
+    }
+}
+
 fn decrypt_registered(id: u64, raw: Vec<u8>) -> Result<Vec<u8>, AssetError> {
     match crate::asset_crypto::decrypt_asset(id, raw) {
         Ok((bytes, decrypted)) => {
@@ -313,18 +427,17 @@ impl AnimationBackend for AnimationAssetBackend {
             Reference::Local(path) => self.local_bytes(path)?,
             Reference::Roblox(id) => self.remote_bytes(*id)?,
         };
-        let mut clip = animation_codec::decode(&raw).map_err(AssetError::DecodeFailed)?;
-        clip["source_sha256"] = json!(format!("{:x}", Sha256::digest(&raw)));
+        // Packed as it decodes: a large clip held as JSON rows was tens of
+        // megabytes until the VM compiled it.
+        let (mut clip, mut len) = animation_codec::decode_packed(&raw).map_err(AssetError::DecodeFailed)?;
+        set_counted(&mut clip, &mut len, "source_sha256", json!(format!("{:x}", Sha256::digest(&raw))));
         if let Reference::Roblox(id) = parsed {
-            clip["asset_id"] = json!(id.to_string());
+            set_counted(&mut clip, &mut len, "asset_id", json!(id.to_string()));
         }
-        if serde_json::to_vec(&clip)
-            .map_err(|_| AssetError::DecodeFailed("serialization_failed"))?
-            .len()
-            > MAX_CLIP_BYTES
-        {
+        if len > MAX_CLIP_BYTES {
             return Err(AssetError::TooLarge);
         }
+        clip[PLAIN_LEN] = json!(len);
         Ok(clip)
     }
 }

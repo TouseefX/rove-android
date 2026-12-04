@@ -12,9 +12,8 @@
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, AesGcm};
-use aes_gcm::aead::consts::U12;
 
-type Aes192Gcm = AesGcm<aes::Aes192, U12>;
+type Aes192Gcm = AesGcm<aes::Aes192, aes_gcm::aead::consts::U12>;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 
@@ -205,7 +204,7 @@ fn open(key: &[u8], nonce: &[u8], body: &[u8]) -> Option<Vec<u8>> {
             cipher.decrypt(nonce.into(), body).ok()
         }};
     }
-    // AES-192 has a different key schedule from zero-padded AES-256.
+
     match key.len() {
         16 => attempt!(Aes128Gcm),
         24 => attempt!(Aes192Gcm),
@@ -256,19 +255,42 @@ pub fn decrypt_with_key(key: &[u8], payload: &[u8]) -> Result<Vec<u8>, DecryptEr
 /// not evidence that every downloaded asset is ciphertext. Do not silently
 /// fall back to plaintext when an explicitly registered asset fails its tag.
 pub fn decrypt_asset(asset_id: u64, payload: Vec<u8>) -> Result<(Vec<u8>, bool), DecryptError> {
-    let key = registered_key(&lock(), asset_id);
-    decrypt_registered_key(key.as_deref(), payload)
-}
-
-fn registered_key(state: &Registry, asset_id: u64) -> Option<Vec<u8>> {
-    state.by_asset.get(&asset_id).cloned()
-}
-
-fn decrypt_registered_key(key: Option<&[u8]>, payload: Vec<u8>) -> Result<(Vec<u8>, bool), DecryptError> {
-    match key {
-        Some(key) => decrypt_with_key(key, &payload).map(|plain| (plain, true)),
-        None => Ok((payload, false)),
+    let (key, own_key) = {
+        let state = lock();
+        match state.by_asset.get(&asset_id) {
+            Some(key) => (Some(key.clone()), true),
+            None => (state.default_key.clone(), false),
+        }
+    };
+    let Some(key) = key else {
+        return Ok((payload, false));
+    };
+    // The session's default key covers assets the server encrypted; public
+    // assets (the default character animations ...) still arrive in plain
+    // Roblox format and must load as they are.
+    if !own_key && is_plain_roblox_asset(&payload) {
+        return Ok((payload, false));
     }
+    match decrypt_with_key(&key, &payload) {
+        Ok(plain) => Ok((plain, true)),
+        Err(DecryptError::TagMismatch) if !own_key => Ok((payload, false)),
+        Err(error) => Err(error),
+    }
+}
+
+/// A Roblox model/asset file in binary (`<roblox!`) or XML (`<roblox `) form.
+fn is_plain_roblox_asset(payload: &[u8]) -> bool {
+    let start = payload.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(payload.len());
+    payload[start..].starts_with(b"<roblox")
+}
+
+#[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    TEST_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
 }
 
 #[cfg(test)]
@@ -332,6 +354,27 @@ mod tests {
     }
 
     #[test]
+    fn decrypts_aes128_aes192_and_aes256_keys() {
+        let nonce = [5u8; 12];
+        let body = b"multi-key-size payload";
+
+        let key128 = [0x11u8; 16];
+        let mut p128 = nonce.to_vec();
+        p128.extend(Aes128Gcm::new_from_slice(&key128).unwrap().encrypt((&nonce).into(), body.as_ref()).unwrap());
+        assert_eq!(decrypt_with_key(&key128, &p128).unwrap(), body);
+
+        let key192 = [0x22u8; 24];
+        let mut p192 = nonce.to_vec();
+        p192.extend(Aes192Gcm::new_from_slice(&key192).unwrap().encrypt((&nonce).into(), body.as_ref()).unwrap());
+        assert_eq!(decrypt_with_key(&key192, &p192).unwrap(), body);
+
+        let key256 = [0x33u8; 32];
+        let mut p256 = nonce.to_vec();
+        p256.extend(seal(&key256, &nonce, body));
+        assert_eq!(decrypt_with_key(&key256, &p256).unwrap(), body);
+    }
+
+    #[test]
     fn wrong_key_reports_tag_mismatch() {
         let nonce = [1u8; 12];
         let mut payload = nonce.to_vec();
@@ -344,14 +387,17 @@ mod tests {
 
     #[test]
     fn unregistered_asset_passes_through() {
+        let _guard = test_lock();
         reset();
         let (bytes, decrypted) = decrypt_asset(42, b"plain".to_vec()).unwrap();
         assert_eq!(bytes, b"plain");
         assert!(!decrypted);
+        reset();
     }
 
     #[test]
     fn registration_is_per_asset_with_default_fallback() {
+        let _guard = test_lock();
         reset();
         register_asset(1, &"aa".repeat(32)).unwrap();
         assert!(key_for(1).is_some());
@@ -365,6 +411,7 @@ mod tests {
         assert!(key_for(1).is_none());
         assert!(encrypted_assets().is_empty());
         assert!(!has_any_key());
+        reset();
     }
 }
 

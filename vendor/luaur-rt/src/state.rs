@@ -158,6 +158,12 @@ impl Drop for LuaInner {
             // capture the key now, while the state is still valid.
             let mem_key = unsafe { crate::memory::memory_key(self.state) };
             unsafe {
+                // `luaur-vm`'s `lua_close` does not free `global.ecb` (native
+                // code pages + context); C++ `StandaloneCodeGenContext` hooks
+                // `onCloseState`. Destroy it before closing the state.
+                luaur_code_gen::functions::luau_codegen_create::luau_codegen_destroy(
+                    self.state,
+                );
                 // Reset the active memory category to 0 ("main") before closing.
                 // `Lua::set_memory_category` may have left a non-main category
                 // active; allocations made during teardown would otherwise be
@@ -283,6 +289,15 @@ impl Lua {
     }
 
     fn from_owned_state(state: *mut lua_State) -> Lua {
+        if !state.is_null()
+            && luaur_code_gen::functions::luau_codegen_supported::luau_codegen_supported() != 0
+        {
+            // Match mlua's `luau-jit` (`RawLua::new`): one codegen context per
+            // VM; chunks opt in per load via `CodeGen_OnlyNativeModules`.
+            // `is_supported()` is false on Android (`is_unwind_supported`), so
+            // Android stays on the interpreter unless luaur enables unwind there.
+            luaur_code_gen::functions::luau_codegen_create::luau_codegen_create(state);
+        }
         let inner = XRc::new(LuaInner::new(state, true));
         if !state.is_null() {
             let key = unsafe { (*state).global as *mut core::ffi::c_void };

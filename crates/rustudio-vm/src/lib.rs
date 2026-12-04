@@ -79,7 +79,7 @@ pub use either::Either;
 
 /// Formats a Luau number the way Luau's `tostring` does (up to 14 significant
 /// digits, no trailing `.0` for whole numbers).
-pub fn format_luau_number(n: f64) -> String {
+pub fn format_luau_number(n: f64) -> std::string::String {
     if n.is_nan() {
         return "nan".to_owned();
     }

@@ -91,7 +91,7 @@ impl Compiler {
 }
 
 enum ChunkInner {
-    Mlua(mlua_c::Chunk),
+    Mlua(mlua_c::chunk::Chunk<'static>),
     Luaur(luaur_rt::Chunk),
 }
 
@@ -99,15 +99,25 @@ enum ChunkInner {
 pub struct Chunk {
     lua: crate::Lua,
     inner: ChunkInner,
+    /// Owns the source bytes `mlua`'s `Chunk<'static>` borrows until the chunk
+    /// is compiled/executed. Declared after `inner` so `inner` drops first.
+    _source: Option<std::sync::Arc<[u8]>>,
     binary: bool,
 }
 
 impl Chunk {
-    pub(crate) fn new_mlua(lua: crate::Lua, c: mlua_c::Chunk) -> Self {
-        Chunk { lua, inner: ChunkInner::Mlua(c), binary: false }
+    pub(crate) fn new_mlua(
+        lua: crate::Lua,
+        source: std::sync::Arc<[u8]>,
+        f: impl FnOnce(&'static [u8]) -> mlua_c::chunk::Chunk<'_>,
+    ) -> Self {
+        // SAFETY: `_source` keeps `source` alive for at least as long as `inner`,
+        // and dropping `mlua::chunk::Chunk` never reads the borrowed slice.
+        let static_src: &'static [u8] = unsafe { std::mem::transmute::<&[u8], &'static [u8]>(&source[..]) };
+        Chunk { lua, _source: Some(source), inner: ChunkInner::Mlua(f(static_src)), binary: false }
     }
     pub(crate) fn new_luaur(lua: crate::Lua, c: luaur_rt::Chunk) -> Self {
-        Chunk { lua, inner: ChunkInner::Luaur(c), binary: false }
+        Chunk { lua, _source: None, inner: ChunkInner::Luaur(c), binary: false }
     }
 
     pub fn set_name(mut self, name: impl Into<String>) -> Self {
@@ -132,8 +142,8 @@ impl Chunk {
         self.binary = mode == ChunkMode::Binary;
         self.inner = match self.inner {
             ChunkInner::Mlua(c) => ChunkInner::Mlua(c.set_mode(match mode {
-                ChunkMode::Text => mlua_c::ChunkMode::Text,
-                ChunkMode::Binary => mlua_c::ChunkMode::Binary,
+                ChunkMode::Text => mlua_c::chunk::ChunkMode::Text,
+                ChunkMode::Binary => mlua_c::chunk::ChunkMode::Binary,
             })),
             ChunkInner::Luaur(c) => ChunkInner::Luaur(c.set_mode(match mode {
                 ChunkMode::Text => luaur_rt::ChunkMode::Text,

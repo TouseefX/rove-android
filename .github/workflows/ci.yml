@@ -187,11 +187,13 @@ jobs:
               echo "--- the failure"
               sed -n '/panicked at/,$p' "$plain" | head -6 | sed 's/^/::error::log: /'
             fi
-            echo "--- first lines"
-            head -4 "$plain" | sed 's/^/::error::log: /' || true
-            echo "--- last lines"
-            tail -4 "$plain" | sed 's/^/::error::log: /' || true
             rm -f "$plain"
+            if [ "$log" = "$RUNNER_TEMP/check.log" ]; then
+              python3 tools/ci/annotate.py "$log" || true
+            else
+              echo "--- last lines"
+              tail -4 "$log" | sed 's/^/::notice::log: /' || true
+            fi
             true
           done
 

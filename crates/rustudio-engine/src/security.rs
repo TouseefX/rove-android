@@ -394,7 +394,7 @@ pub fn with_main_identity<R>(lua: &Lua, id: u8, f: impl FnOnce() -> R) -> R {
 /// rustudio's own chunks (`=rustudio.*` and a few other engine names).
 /// Place scripts compile as `@` + their full name (runtime::place_chunk_name)
 /// and never match: instance names are place-controlled.
-fn internal_chunk(src: &[u8]) -> bool {
+pub(crate) fn internal_chunk(src: &[u8]) -> bool {
     if src.starts_with(b"@") {
         return false;
     }
