@@ -3555,7 +3555,7 @@ impl Game {
                 // not lost when the server's Player replaces the provisional
                 // one (`Live::create` then binds the server's PlayerGui into
                 // this same unmapped instance).
-                for class in ["PlayerGui", "Backpack", "StarterGear"] {
+                for class in ["PlayerGui", "Backpack", "StarterGear", "PlayerScripts"] {
                     let has = doc.dom.get_by_ref(next).is_some_and(|i| {
                         i.children().iter().any(|&c| doc.class_of(c).as_deref() == Some(class))
                     });
@@ -3567,7 +3567,7 @@ impl Game {
                         }
                     }
                 }
-                doc.dom.remove(prev);
+                doc.dom.destroy(prev);
             }
         }
         let Some(player) = me else {
@@ -3789,7 +3789,9 @@ impl Game {
             // Play Solo server-side player. Character binding and the live
             // signal bridge both use this ref.
             s.player = player_ref.expect("successful bind has a Player");
-            s.live_templates = live_templates;
+            if live_templates.is_some() || s.live_templates.is_none() {
+                s.live_templates = live_templates;
+            }
         }
         self.sync_view_size();
         // Start them on the client side. `start_collected` is idempotent per
