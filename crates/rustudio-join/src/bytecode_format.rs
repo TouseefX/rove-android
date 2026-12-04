@@ -567,6 +567,32 @@ pub fn normalize(data: &[u8], requested: Option<u8>) -> Result<Normalized> {
     normalize_module(data, requested, parse(data)?)
 }
 
+/// Additional compatibility checks for the pinned experimental luaur VM.
+/// Like `normalize`, this is neither authentication nor a full VM verifier.
+/// `FASTPCALL` is rejected only when present, not merely because of the
+/// bytecode version. The pinned luaur loader also lacks the double-vector
+/// constant reader even though its tag enum declares that constant.
+#[cfg(feature = "experimental-luaur")]
+pub(crate) fn normalize_for_luaur(data: &[u8]) -> Result<Normalized> {
+    let normalized = normalize(data, None)?;
+    let module = parse(&normalized.bytes)?;
+    require(
+        module.prototypes.iter().all(|p| p.constants.iter().all(|c| c.tag != 11)),
+        "unsupported-luaur-vector-constant",
+    )?;
+    let first_unsupported = catalogue().iter().position(|op| op.name == "FASTPCALL")
+        .expect("pinned Luau 745 opcode catalogue");
+    // luaur cd667b6c defines executable opcodes 0..=88. Refuse to use
+    // this policy if the vendored C++ catalogue ever changes its ordering.
+    require(first_unsupported == 89, "luaur-opcode-catalogue-mismatch")?;
+    let instructions = decode(&module, 1)?;
+    require(
+        instructions.iter().all(|&(_, op)| usize::from(op) < first_unsupported),
+        "unsupported-luaur-opcode",
+    )?;
+    Ok(normalized)
+}
+
 /// For authenticated replicated scripts, still subject to a finite size bound.
 /// This does not perform authentication; the caller must do so before loading.
 pub fn normalize_live_script(data: &[u8], requested: Option<u8>) -> Result<Normalized> {

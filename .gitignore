@@ -28,3 +28,15 @@ crates/rustudio-android/libs/**/*.so
 /.cache/rove-bulk/
 /.cache/rove-toolchain/
 /.cache/rove-npm-packages/
+/.cache/rove-verified/
+/local-crate-archives/
+
+# Temporary inspection checkout (not part of this repository)
+/.cache/luaur-inspect/
+
+# Pinned experimental VM probe sources and build output
+/.cache/luaur-current/
+/.cache/luaur-cd667b6c.tar.gz
+/.cache/luaur-probe-target/
+
+/.cache/luaur-engine-probe/

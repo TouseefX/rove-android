@@ -432,13 +432,18 @@ pub fn set_studio_main(v: f32) {
     STUDIO_MAIN.store(v.to_bits(), Ordering::Relaxed);
 }
 
+/// Studio's separate main-volume multiplier (also affects live playback).
+pub fn studio_main_volume() -> f32 {
+    f32::from_bits(STUDIO_MAIN.load(Ordering::Relaxed))
+}
+
 /// What every sound's own volume is multiplied by: 0 when muted, else the
 /// master volume times Studio's Main Volume.
 fn out_gain() -> f32 {
     if muted() {
         0.0
     } else {
-        master_volume() * f32::from_bits(STUDIO_MAIN.load(Ordering::Relaxed))
+        master_volume() * studio_main_volume()
     }
 }
 
@@ -580,7 +585,7 @@ impl Audio {
                     };
                     match got {
                         Ok(m) => {
-                            log::info!("audio: output device opened (muted={}, master={:.2})", muted(), master_volume());
+                            log::info!("audio: output device opened (muted={}, master={:.2}, studio_main={:.2})", muted(), master_volume(), studio_main_volume());
                             Output::Ready(m)
                         },
                         Err(e) => {

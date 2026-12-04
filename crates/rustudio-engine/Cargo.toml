@@ -20,6 +20,9 @@ log = "0.4"
 # luau-jit: Luau's code generator for --!native scripts (vendor mlua: only
 # those, as Roblox; RUSTUDIO_NO_NATIVE=1 turns it off).
 mlua = { version = "0.12", features = ["luau", "luau-jit"] }
+# A partial host-binding port, not a selectable game VM yet.
+luaur-rt = { git = "https://github.com/TouseefX/luaur.git", rev = "cd667b6cf1bce8a03e82dfbaadc555ba804ada04", optional = true }
+luaur-vm = { git = "https://github.com/TouseefX/luaur.git", rev = "cd667b6cf1bce8a03e82dfbaadc555ba804ada04", optional = true }
 # theme.rs's dock_style and gui.rs's paint callback take egui's (and the dock's)
 # types; gui.rs hands the renderer egui_wgpu's RenderState.
 egui = "0.36"
@@ -53,6 +56,10 @@ rodio = { version = "0.23", default-features = false, features = ["playback", "v
 libc = "0.2"
 # geometry_ops' convex hull (rapier's parry).
 rapier3d = { version = "0.36", features = ["parallel", "profiler"] }
+
+[features]
+# Compiles partial luaur bindings alongside mlua; it does not switch the VM.
+experimental-luaur = ["dep:luaur-rt", "dep:luaur-vm"]
 
 [dev-dependencies]
 rove-client-core = { path = "../../rove/client-core" }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Recreate the experimental local Rust toolchain and bulk crate directory.
+"""Recreate the local Rust toolchain and crate directory source.
 
 Run from any directory: python3 tools/bootstrap-local-rust.py
 Use --rebuild-vendor to fetch pinned GitHub snapshots even if the local bundle
@@ -29,12 +29,15 @@ BUNDLE = STATE / 'bulk-vendor-319.tar.gz'
 BUNDLE_SHA256 = 'a74862079e2ad92b7efa56b1940ec92482ad9c848a0235ad6ae133df5631f4c5'
 TOOLCHAIN = ROOT / '.cache' / 'rove-toolchain'
 NPM_CACHE = ROOT / '.cache' / 'rove-npm-packages'
-NPM_VERSION = '0.92.20250925'
-# Independently pinned npm SHA-512 integrity values, not obtained at install time.
+# Pinned npm registry integrity values protect against accidental changes to
+# these third-party repackaged binaries, not against a malicious publisher.
 NPM = {
-    'rustc': '5xmxVbYey+G0NntypLfycMqf1Kqvah17PEO0xLIUuxEFcRo43JZbQJmUFknfn4G6p5sQIcNQqedv1SGgTI1DYg==',
-    'cargo': 'o1ESTLh3ESiTGm7nYe2JTUx+2oXzkvWC1Lle0DNkAIN5KNHuzTQOaZ9d2xqlNOIdsuo7i5mUQxRnGj8Ensh9xg==',
-    'rust-std': 'WoPTC8z0E6pR7MehL446Qb8jALdaKvnI0Qnoc7sCsTQxVv5PNesteFxN0g7eFoQhxM6uf6OApZu5ibQ/foZdLA==',
+    'rustc': ('rustc-1.99.0-x86_64-unknown-linux-gnu', '1.99.0',
+              'ZmUWNQcmcITx7tK3KnQNYOzNAyVf0I3QV57Vh+4+Co0KJZkuQSEq4FbrMoBPIyZ09ZBRo7q1ePs6huVEdz0dgA=='),
+    'cargo': ('cargo-1.99.0-x86_64-unknown-linux-gnu', '0.100.0',
+              '5PTTWFPchz2LsA6rcOPgEYqjiQfH2KM205hZEgVuvDrudkiaXADTxMyU13UWSyb/JY5xrZmj54WW94k8c3strw=='),
+    'rust-std': ('rust-std-1.99.0-x86_64-unknown-linux-gnu', '1.99.0-1',
+                 '3Q8hK1a6Hbp8Q1uCIcrsdOkKBowItWGVopPUdMPc22ilzrSGyMjK+Tm6gmsemz2R2CVWQB5/yHc8VpKGU26qWw=='),
 }
 SOURCES = (
     ('mozilla-firefox/firefox', '650b3680e36f60000916857e80be330c2b6b4e81', 'third_party/rust'),
@@ -96,13 +99,14 @@ def restore_bundle(bundle, destination):
                 extract_regular(tf, member, target)
 
 
-def download_npm(name, expected):
+def download_npm(name, package):
+    package_name, version, expected = package
     NPM_CACHE.mkdir(parents=True, exist_ok=True)
-    dest = NPM_CACHE / f'{name}-{NPM_VERSION}.tgz'
+    dest = NPM_CACHE / f'toolchain-bin-{name}-{version}.tgz'
     wanted = base64.b64decode(expected, validate=True)
     if dest.exists() and digest(dest, 'sha512') == wanted:
         return dest
-    url = f'https://registry.npmjs.org/@rusttonpm/{name}-linux-x64/-/{name}-linux-x64-{NPM_VERSION}.tgz'
+    url = f'https://registry.npmjs.org/@toolchain-bin/{package_name}/-/{package_name}-{version}.tgz'
     tmp = dest.with_suffix('.part')
     try:
         with urllib.request.urlopen(url, timeout=120) as response, tmp.open('wb') as out:
@@ -117,15 +121,16 @@ def download_npm(name, expected):
 
 def npm_tool_path(name, path):
     s = path.as_posix()
-    prefix = {'cargo': 'package/vendor/cargo/', 'rustc': 'package/vendor/rustc/',
-              'rust-std': 'package/vendor/rust-std-x86_64-unknown-linux-gnu/'}[name]
+    prefix = {'cargo': 'package/cargo/', 'rustc': 'package/rustc/',
+              'rust-std': 'package/rust-std-x86_64-unknown-linux-gnu/'}[name]
     if not s.startswith(prefix):
         return None
     relative = s[len(prefix):]
     if name == 'cargo' and relative == 'bin/cargo':
         return relative
     if name == 'rustc' and (relative == 'bin/rustc' or
-            (relative.startswith('lib/') and '/' not in relative[4:] and '.so' in relative)):
+            (relative.startswith('lib/') and '/' not in relative[4:] and '.so' in relative) or
+            relative.startswith('lib/rustlib/x86_64-unknown-linux-gnu/bin/')):
         return relative
     if name == 'rust-std' and relative.startswith('lib/rustlib/x86_64-unknown-linux-gnu/lib/'):
         return relative
@@ -141,9 +146,10 @@ def install_toolchain():
     try:
         cargo = subprocess.run([str(TOOLCHAIN / 'bin/cargo'), '--version'], env=env, capture_output=True, text=True, check=True)
         rustc = subprocess.run([str(TOOLCHAIN / 'bin/rustc'), '--version'], env=env, capture_output=True, text=True, check=True)
-        if (cargo.stdout.startswith('cargo 1.92.0-nightly (966f94733 2025-09-16)') and
-                rustc.stdout.startswith('rustc 1.92.0-nightly (caccb4d03 2025-09-24)') and
-                list((TOOLCHAIN / 'lib/rustlib/x86_64-unknown-linux-gnu/lib').glob('libstd-*.rlib'))):
+        if (cargo.stdout.startswith('cargo 1.99.0 (5f94df478 2026-08-27)') and
+                rustc.stdout.startswith('rustc 1.99.0 (b940084d7 2026-09-28)') and
+                list((TOOLCHAIN / 'lib/rustlib/x86_64-unknown-linux-gnu/lib').glob('libstd-*.rlib')) and
+                (TOOLCHAIN / 'lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld').is_file()):
             print(f'toolchain already installed: {TOOLCHAIN}', flush=True)
             return
     except (OSError, subprocess.CalledProcessError):
@@ -164,14 +170,20 @@ def install_toolchain():
                     path = checked_tar_name(member.name)
                     output = npm_tool_path(name, path)
                     if output and not member.isdir():
-                        extract_regular(tf, member, install / output)
+                        target = install / output
+                        extract_regular(tf, member, target)
+                        # npm strips executable modes from this publisher's tarballs.
+                        if output.startswith('bin/') or output.startswith('lib/rustlib/x86_64-unknown-linux-gnu/bin/'):
+                            target.chmod(target.stat().st_mode | 0o111)
         env = {**os.environ, 'PATH': str(install / 'bin') + os.pathsep + os.environ.get('PATH', ''),
                'LD_LIBRARY_PATH': str(install / 'lib') + os.pathsep + os.environ.get('LD_LIBRARY_PATH', '')}
         subprocess.run([str(install / 'bin/cargo'), '--version'], env=env, check=True)
         subprocess.run([str(install / 'bin/rustc'), '--version'], env=env, check=True)
         source = Path(tmp) / 'smoke.rs'
-        source.write_text('pub fn smoke() -> u32 { 42 }\n')
-        subprocess.run([str(install / 'bin/rustc'), '--crate-type=lib', str(source), '-o', str(Path(tmp) / 'smoke.rlib')], env=env, check=True)
+        source.write_text('fn main() { assert_eq!(6 * 7, 42); }\n')
+        binary = Path(tmp) / 'smoke'
+        subprocess.run([str(install / 'bin/rustc'), str(source), '-o', str(binary)], env=env, check=True)
+        subprocess.run([str(binary)], env=env, check=True)
         if TOOLCHAIN.exists():
             shutil.rmtree(TOOLCHAIN)
         install.rename(TOOLCHAIN)
@@ -295,26 +307,66 @@ def report():
     return missing
 
 
+def prefetch_locked_git_sources(vendor_directory):
+    """Populate Cargo's Git cache; try offline first, then fetch pinned revisions.
+
+    Cargo resolves optional Git dependencies even for default builds. Registry
+    packages still come from the already-verified directory, not the network.
+    """
+    env = {**os.environ, 'PATH': str(TOOLCHAIN / 'bin') + os.pathsep + os.environ.get('PATH', ''),
+           'LD_LIBRARY_PATH': str(TOOLCHAIN / 'lib') + os.pathsep + os.environ.get('LD_LIBRARY_PATH', ''),
+           'CARGO_NET_GIT_FETCH_WITH_CLI': 'true'}
+    args = [str(TOOLCHAIN / 'bin/cargo'), '--locked',
+            '--config', 'source.crates-io.replace-with="verified"',
+            '--config', 'source.verified.directory=' + json.dumps(str(vendor_directory)), 'fetch']
+    offline = subprocess.run([args[0], '--offline', *args[1:]], cwd=ROOT, env=env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if offline.returncode == 0:
+        print('Locked Git dependencies already available offline.', flush=True)
+        return
+    print('Fetching Cargo.lock Git dependencies from their pinned revisions.', flush=True)
+    subprocess.run(args, cwd=ROOT, env=env, check=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('--vendor-only', action='store_true')
+    modes = ap.add_mutually_exclusive_group()
+    modes.add_argument('--vendor-only', action='store_true')
+    modes.add_argument('--toolchain-only', action='store_true')
     ap.add_argument('--rebuild-vendor', action='store_true')
     ap.add_argument('--allow-incomplete', action='store_true', help='exit successfully even if lockfile crates are missing')
     args = ap.parse_args()
     if not args.vendor_only:
         install_toolchain()
+    if args.toolchain_only:
+        print(f'export PATH="{TOOLCHAIN / "bin"}:$PATH"')
+        print(f'export LD_LIBRARY_PATH="{TOOLCHAIN / "lib"}:${{LD_LIBRARY_PATH:-}}"')
+        return 0
+    archives = ROOT / 'local-crate-archives'
     failures = []
-    if args.rebuild_vendor:
-        failures = rebuild_vendor()
-    elif not (CACHE / 'vendor').is_dir():
-        if BUNDLE.is_file():
-            print('Restoring cached vendor bundle (verified SHA-256).', flush=True)
-            restore_bundle(BUNDLE, CACHE)
-        else:
-            print('No local bundle; rebuilding from pinned GitHub snapshots.', flush=True)
+    if archives.is_dir() and any(p.is_file() for p in archives.iterdir()):
+        # Always verify the original archives against the current lockfile.
+        # The imported output is separate from the experimental GitHub copies.
+        print('Original crate archives found; verifying and importing them.', flush=True)
+        subprocess.run([sys.executable, str(ROOT / 'tools/import-crate-zips.py'),
+                        '--zip-dir', str(archives)], check=True)
+        missing = []
+        vendor_directory = ROOT / '.cache/rove-verified/vendor'
+    else:
+        if args.rebuild_vendor:
             failures = rebuild_vendor()
-    missing = report()
-    print(f'vendor directory: {CACHE / "vendor"}')
+        elif not (CACHE / 'vendor').is_dir():
+            if BUNDLE.is_file():
+                print('Restoring cached vendor bundle (verified SHA-256).', flush=True)
+                restore_bundle(BUNDLE, CACHE)
+            else:
+                print('No local bundle; rebuilding from pinned GitHub snapshots.', flush=True)
+                failures = rebuild_vendor()
+        missing = report()
+        vendor_directory = CACHE / 'vendor'
+    print(f'vendor directory: {vendor_directory}')
+    if not args.vendor_only and not missing:
+        prefetch_locked_git_sources(vendor_directory)
     if not args.vendor_only:
         print(f'export PATH="{TOOLCHAIN / "bin"}:$PATH"')
         print(f'export LD_LIBRARY_PATH="{TOOLCHAIN / "lib"}:${{LD_LIBRARY_PATH:-}}"')

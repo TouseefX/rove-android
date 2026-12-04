@@ -677,7 +677,7 @@ impl Editor {
                 // These are sums of KiB and decline indicators, not durations.
                 "pc_heap_before_kib", "pc_heap_after_kib", "pc_heap_decrease",
                 // Sums of per-sync candidate counts, not milliseconds.
-                "ss_full_parts", "ss_moved_parts", "ss_restyled_parts", "sd_resolve_parts", "ss_dep_physics_skipped",
+                "ss_full_parts", "ss_moved_parts", "ss_restyled_parts", "sd_resolve_parts", "ss_dep_physics_skipped", "ss_dep_pose_skipped", "skin_rig_full_scans",
                 // What the journal marks were, and so why those counts are what
                 // they are: typed marks by result, tree marks, and how many parts
                 // each kind re-read (scene.rs `apply`).
@@ -692,7 +692,7 @@ impl Editor {
                 "input_pages", "input_drags", "input_adorns", "input_touch_buttons",
                 "p6c_requests", "p6d_client_joints", "p6e_client_physics",
                 "scene_sync", "ss_marks", "ss_part_draw", "gui_draw", "viewport", "vp_input", "vp_scene_sync",
-                "vp_pick", "vp_prepare", "vp_sync_draws", "lighting", "env_probe", "vp_render",
+                "vp_pick", "vp_prepare", "vp_sync_draws", "sd_live_mesh", "sd_restyle", "sd_mesh_get", "sd_skin", "skin_lookup", "sd_texture", "sd_rest", "lighting", "env_probe", "vp_render",
                 "render_static_rebuild", "r_occlusion", "r_static_cull", "r_per_frame_cull", "r_sort_upload",
                 "r_scene_encode", "r_submit",
                 // `r_finish` was scoped but never listed, so the frame report
@@ -804,7 +804,7 @@ impl Editor {
                                 || name == "p1_streamed_roots"
                             {
                                 counts.push(entry);
-                            } else if matches!(name, "ss_full_parts" | "ss_moved_parts" | "ss_restyled_parts" | "sd_resolve_parts" | "ss_dep_physics_skipped")
+                            } else if matches!(name, "ss_full_parts" | "ss_moved_parts" | "ss_restyled_parts" | "sd_resolve_parts" | "ss_dep_physics_skipped" | "ss_dep_pose_skipped" | "skin_rig_full_scans")
                                 || name.starts_with("ss_marks_")
                                 // dstep_players_chat's parts: the chat step's own ms and
                                 // its heap samples read as parts otherwise.

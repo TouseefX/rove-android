@@ -22,6 +22,10 @@ sha2 = "0.10"
 # loaded as a binary chunk. The same VM a place's CoreScripts run in, so a
 # verified challenge needs no C++ host of its own.
 mlua = { version = "0.12", features = ["luau"] }
+# Experimental, opt-in binary-loader integration. This is not the game VM or
+# an app selector. Keep the revision fixed while compatibility is established.
+luaur-rt = { git = "https://github.com/TouseefX/luaur.git", rev = "cd667b6cf1bce8a03e82dfbaadc555ba804ada04", optional = true }
+luaur-vm = { git = "https://github.com/TouseefX/luaur.git", rev = "cd667b6cf1bce8a03e82dfbaadc555ba804ada04", optional = true }
 # The decoder this session feeds, and (behind `transport`) rove's own
 # WebTransport client: the same connect, pins and RUPP envelope a live session
 # uses, so this does not grow a second, subtly different one.
@@ -42,6 +46,9 @@ optional = true
 
 [features]
 default = []
+# Compile the isolated luaur adapter and its compatibility tests. The default
+# join and game runtimes continue to use mlua; this is not a runtime selector.
+experimental-luaur = ["dep:luaur-rt", "dep:luaur-vm"]
 # Bounded Player bytecode parsing/signature verification. Production callers
 # must authenticate the pinned complete Player model before using this API;
 # never use its larger limits for replicated/place bytecode.

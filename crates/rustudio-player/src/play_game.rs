@@ -2054,11 +2054,16 @@ impl Game {
                 });
                 let len = Audio::length(&bytes);
                 let Some(s) = self.play.as_mut() else { return };
+                // The first eight starts can all be distant footsteps: keep one
+                // set of parameters per asset instead, including client sounds.
+                let first_for_asset = !s.game.audio_starts_by_id.contains_key(&id);
                 let audio = s.game.audio.get_or_insert_with(Audio::new);
                 if let Some((groups, settings)) = graph {
-                    static LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-                    if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
-                        log::info!("audio: start parameters volume={volume:.3} spatial_gain={:.3} groups={} speed={speed:.3}", settings.gain, groups.len());
+                    static PARAMETER_LOGS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                    if first_for_asset && PARAMETER_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                        log::info!("audio: {id} parameters volume={volume:.3} spatial_gain={:.3} pan={:?} groups={} speed={speed:.3} looped={looped} muted={} master={:.2} studio_main={:.2}",
+                            settings.gain, settings.pan, groups.len(), rustudio_engine::audio::muted(),
+                            rustudio_engine::audio::master_volume(), rustudio_engine::audio::studio_main_volume());
                     }
                     audio.configure(key, groups, settings);
                 }
@@ -2511,22 +2516,23 @@ impl Game {
     /// playing when it replicates fires no `Playing` change, so this is the
     /// only chance to notice it (`autoplay_asked` keeps it to once a Sound).
     pub fn note_live_sound(&mut self, r: Ref) {
-        // Counted before the class filter: whether a replicated create ever
-        // reaches this at all is exactly what the last capture could not say
-        // (it fired zero times while the world's own sounds stayed silent, and
-        // was that a filter or a plumbing bug? One number answers it).
+        // The bridge passes all created instances; only a Sound can autoplay.
+        // Filtering first avoids logging and probing every streamed object.
         let class = self.doc.class_of(r);
-        log::info!(
-            "audio: replicated create reached the autoplay pass: {class:?}, SoundId={:?}, Playing={:?}, in world={}, in SoundService={}",
-            self.doc.prop(r, "SoundId"),
-            self.doc.prop(r, "Playing"),
-            self.doc.workspace().is_some_and(|ws| self.doc.is_ancestor(ws, r)),
-            self.doc
-                .find_child(self.doc.dom.root_ref(), "SoundService")
-                .is_some_and(|s| self.doc.is_ancestor(s, r)),
-        );
         if class.as_deref() != Some("Sound") {
             return;
+        }
+        static CREATE_LOGS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if CREATE_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            log::info!(
+                "audio: replicated create reached the autoplay pass: {class:?}, SoundId={:?}, Playing={:?}, in world={}, in SoundService={}",
+                self.doc.prop(r, "SoundId"),
+                self.doc.prop(r, "Playing"),
+                self.doc.workspace().is_some_and(|ws| self.doc.is_ancestor(ws, r)),
+                self.doc
+                    .find_child(self.doc.dom.root_ref(), "SoundService")
+                    .is_some_and(|s| self.doc.is_ancestor(s, r)),
+            );
         }
         let asked = self.play.as_ref().is_some_and(|s| s.game.autoplay_asked.contains(&r));
         if asked || !matches!(self.doc.prop(r, "Playing"), Some(Variant::Bool(true))) {

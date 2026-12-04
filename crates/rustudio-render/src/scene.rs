@@ -61,6 +61,9 @@ pub struct ScenePart {
     /// Children / siblings whose changes alter this part's look (meshes,
     /// decals, clothing).
     pub deps: Vec<Ref>,
+    /// Dependencies whose BasePart pose affects this draw (skin / garments).
+    /// R15 atlas colour dependencies are in `deps` but not necessarily here.
+    pub pose_deps: Vec<Ref>,
     /// A MeshPart with Bones / FaceControls (deps from skin.rs): redone
     /// when the rig changes.
     pub skinned: bool,
@@ -749,6 +752,7 @@ impl Scene {
         // skinned parts look their Bones up again and are redrawn.
         let mut rig = false;
         let mut skipped_dependencies = 0usize;
+        let mut skipped_pose_dependencies = 0usize;
         // What the marks were, which says why the frame re-read what it did:
         // a live map streams mostly geometry and physics metadata, and a
         // full re-read of one part is ~13x the cost of a move. Reported as
@@ -811,6 +815,17 @@ impl Scene {
                             && doc.class_of(r).is_some_and(|c| doc::is_a(c.as_str(), "BasePart"));
                         if physics_only {
                             skipped_dependencies += o.len();
+                        } else if name == cframe && doc.class_of(r).is_some_and(|c| doc::is_a(c.as_str(), "BasePart")) {
+                            // Other R15 limbs are dependencies of the clothing atlas
+                            // for their colours, not their positions. Their pose only
+                            // affects this draw when skinning or a garment uses it.
+                            for owner in o.iter().copied() {
+                                if self.get(owner).is_some_and(|p| p.pose_deps.contains(&r)) {
+                                    full.insert(owner);
+                                } else {
+                                    skipped_pose_dependencies += 1;
+                                }
+                            }
                         } else if name.as_str() == "Color" && doc.class_of(r).is_some_and(|c| c == "SurfaceAppearance") {
                             // SurfaceAppearance tint is instance data, not a mesh change.
                             retinted.extend(o.iter().copied());
@@ -862,6 +877,7 @@ impl Scene {
         }
         drop(marks_scope);
         rustudio_core::bench::add("ss_dep_physics_skipped", skipped_dependencies as f64, 1);
+        rustudio_core::bench::add("ss_dep_pose_skipped", skipped_pose_dependencies as f64, 1);
         if rig {
             crate::skin::rig_changed();
             for p in &self.parts {
@@ -989,6 +1005,9 @@ impl Scene {
         let p = &mut self.parts[i];
         p.skinned = true;
         for d in skin_deps {
+            if !p.pose_deps.contains(&d) {
+                p.pose_deps.push(d);
+            }
             if !p.deps.contains(&d) {
                 p.deps.push(d);
             }
@@ -1506,6 +1525,20 @@ fn part_draw_with_ctx(doc: &Document, inst: &Instance, ctx: &mut MaterialSyncCtx
     };
     let skin_deps = (class == "MeshPart")
         .then(|| crate::skin::deps_of(doc, r, mesh_asset.as_ref().map(|a| a.id.as_str())));
+    // The same part may be an atlas colour dependency and a skin/garment
+    // pose dependency. Record both roles so moving a colour-only sibling
+    // doesn't force a full mesh, material and clothing rebuild.
+    let mut pose_deps = skin_deps.clone().unwrap_or_default();
+    if class == "MeshPart" && crate::wrap::draws_garment(doc, inst.parent(), r) {
+        if let Some(m) = doc.dom.get_by_ref(inst.parent()) {
+            for c in m.children() {
+                if *c != r && doc.dom.get_by_ref(*c).is_some_and(|i| i.children().iter().any(|k| doc.class_of(*k).is_some_and(|x| x == "WrapTarget"))) {
+                    pose_deps.push(*c);
+                }
+            }
+        }
+    }
+    deps.extend(pose_deps.iter().copied());
     Some(ScenePart {
         layer: None,
         r,
@@ -1525,24 +1558,8 @@ fn part_draw_with_ctx(doc: &Document, inst: &Instance, ctx: &mut MaterialSyncCtx
         decal_offset: if legacy_shape { draw_offset } else { Vec3::ZERO },
         // A skinned MeshPart redraws when a Bone or its FaceControls changes (skin.rs).
         skinned: skin_deps.as_ref().is_some_and(|d| !d.is_empty()),
-        deps: if class == "MeshPart" {
-            let mut deps = deps;
-            deps.extend(skin_deps.unwrap_or_default());
-            // The body part that draws a fitted garment redraws when the
-            // other body parts move (the garment is skinned to them, wrap.rs).
-            if crate::wrap::draws_garment(doc, inst.parent(), r) {
-                if let Some(m) = doc.dom.get_by_ref(inst.parent()) {
-                    for c in m.children() {
-                        if *c != r && doc.dom.get_by_ref(*c).is_some_and(|i| i.children().iter().any(|k| doc.class_of(*k).is_some_and(|x| x == "WrapTarget"))) {
-                            deps.push(*c);
-                        }
-                    }
-                }
-            }
-            deps
-        } else {
-            deps
-        },
+        deps,
+        pose_deps,
         draw_offset,
         draw_rot,
         light,
@@ -1980,6 +1997,7 @@ mod tests {
         scene.take_changes();
         let mut part = scene.get(dependent).unwrap().clone();
         part.deps.push(source);
+        part.pose_deps.push(source);
         scene.insert(part.clone());
         let marks: Vec<_> = ["Velocity", "RotVelocity", "AssemblyLinearVelocity", "AssemblyAngularVelocity",
             "NetworkOwnerV3", "ReceiveAge"]
@@ -2008,6 +2026,77 @@ mod tests {
         scene.take_changes();
         scene.apply(&doc, &[doc::Mark::Prop(folder, ustr("Velocity"))]);
         assert!(scene.take_changes().changed.contains(&dependent));
+    }
+
+    #[test]
+    fn r15_colour_dependencies_do_not_redraw_on_sibling_motion() {
+        use rbx_dom_weak::{types::ContentId, ustr};
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Character"));
+        let source = doc.dom.insert(model, InstanceBuilder::new("MeshPart").with_name("UpperTorso"));
+        let dependent = doc.dom.insert(model, InstanceBuilder::new("MeshPart").with_name("LeftUpperArm"));
+        let pose_dependent = doc.dom.insert(model, InstanceBuilder::new("MeshPart").with_name("RightUpperArm"));
+        doc.dom.insert(model, InstanceBuilder::new("Shirt")
+            .with_property("ShirtTemplate", ContentId::from("rbxassetid://123")));
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        scene.take_changes();
+        let plain = scene.get(dependent).unwrap();
+        assert!(plain.r15_look.is_some());
+        assert!(plain.deps.contains(&source), "the atlas reads sibling colours");
+        assert!(!plain.pose_deps.contains(&source));
+        // A dependent skinned to the same part must still follow its pose.
+        // This models a BasePart dependency returned by skin::deps_of.
+        let mut skinned = scene.get(pose_dependent).unwrap().clone();
+        assert!(skinned.deps.contains(&source));
+        skinned.pose_deps.push(source);
+        scene.insert(skinned);
+        scene.apply(&doc, &[doc::Mark::Prop(source, ustr("CFrame"))]);
+        let changes = scene.take_changes();
+        assert!(changes.moved.contains(&source));
+        assert!(!changes.changed.contains(&dependent), "colour-only sibling must not rebuild");
+        assert!(changes.changed.contains(&pose_dependent), "skin/garment pose must rebuild");
+
+        // The atlas still observes changes to the other limb's colour.
+        scene.apply(&doc, &[doc::Mark::Prop(source, ustr("Color"))]);
+        let changes = scene.take_changes();
+        assert!(changes.changed.contains(&dependent));
+        assert!(changes.changed.contains(&pose_dependent));
+        // Size, rename and tree changes also retain the conservative path.
+        scene.apply(&doc, &[doc::Mark::Prop(source, ustr("Size"))]);
+        assert!(scene.take_changes().changed.contains(&dependent));
+        scene.apply(&doc, &[doc::Mark::Tree(source)]);
+        assert!(scene.take_changes().changed.contains(&dependent));
+    }
+
+    #[test]
+    fn moving_r15_atlas_siblings_only_updates_their_transforms() {
+        use rbx_dom_weak::{types::ContentId, ustr};
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model"));
+        let names = ["UpperTorso", "LowerTorso", "LeftUpperArm", "LeftLowerArm", "LeftHand",
+            "RightUpperArm", "RightLowerArm", "RightHand", "LeftUpperLeg", "LeftLowerLeg",
+            "LeftFoot", "RightUpperLeg", "RightLowerLeg", "RightFoot"];
+        let parts: Vec<_> = names.iter().map(|name| doc.dom.insert(model,
+            InstanceBuilder::new("MeshPart").with_name(*name))).collect();
+        doc.dom.insert(model, InstanceBuilder::new("Shirt")
+            .with_property("ShirtTemplate", ContentId::from("rbxassetid://123")));
+        let marks: Vec<_> = parts.iter().map(|r| doc::Mark::Prop(*r, ustr("CFrame"))).collect();
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        scene.take_changes();
+        for r in &parts {
+            let p = scene.get(*r).unwrap();
+            assert!(p.r15_look.is_some());
+            assert!(p.pose_deps.is_empty());
+            assert!(p.deps.iter().filter(|d| parts.contains(d)).count() >= parts.len() - 1);
+        }
+        scene.apply(&doc, &marks);
+        let changes = scene.take_changes();
+        assert!(changes.changed.is_empty(), "moving colour-only siblings must not resolve draws");
+        assert_eq!(changes.moved.len(), parts.len());
     }
 
     #[test]

@@ -412,6 +412,9 @@ impl ModelRig {
 
 impl RigIndex {
     fn build(doc: &Document, gen: u64) -> Self {
+        // A rig invalidation can currently rebuild this index by scanning the
+        // document. Count those scans so live captures show whether it recurs.
+        rustudio_core::bench::add("skin_rig_full_scans", 1.0, 1);
         let mut index = RigIndex { gen, ..Default::default() };
         for i in doc.dom.descendants() {
             let set = match i.class.as_str() {

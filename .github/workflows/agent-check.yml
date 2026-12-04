@@ -87,6 +87,12 @@ jobs:
             cargo check --locked -p rustudio --features "$FEATURES" 2>&1 | tee /tmp/check-root.log | tail -40 \
               || fail "rustudio --features $FEATURES did not check" /tmp/check-root.log
           fi
+      # These are opt-in partial host bindings, not a selectable game VM.
+      - name: Experimental luaur host checks
+        run: |
+          set -o pipefail
+          cargo check --locked -p rustudio-engine --features experimental-luaur --lib 2>&1 | tee /tmp/luaur-check.log | tail -40
+          cargo test --locked -p rustudio-join --features experimental-luaur --lib luaur_experimental:: 2>&1 | tee /tmp/luaur-test.log | tail -40
       - name: Unit tests
         if: ${{ env.TEST_PACKAGE != '' }}
         run: |

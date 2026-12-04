@@ -800,3 +800,31 @@ Simulator + native StyleSheets + journal visitor + scene/physics, 1098-line
 `visit_marks_for` / `Walk::fullscreen_ext` / `rustudio_core::engine_flags`.
 Dropping them was not a judgement call — they cannot compile without the
 subsystems, and the subsystems are the bulk re-base.
+
+### 2026-12-03 R15 scene dependency fan-out
+
+The `15:31:36` Android capture reports `scene_sync=5.0 ms`,
+`vp_sync_draws=9.1 ms`, about 582 moved scene candidates and 138 full
+scene/draw-resolution candidates per frame. These timings are nested in the
+frame scopes: they are not newly discovered additive costs. The capture does
+not distinguish how many full redraws were caused by clothing-atlas sibling
+motion, so it cannot establish a device speedup for this change.
+
+`ScenePart::deps` included every other R15 atlas body part because its colour
+can affect a clothing composite. The old dependency fan-out also rebuilt the
+whole draw when any such sibling's **CFrame** changed, although the colour
+atlas does not depend on pose. Track pose dependencies separately for skin
+and fitted garments; a BasePart CFrame mark still rebuilds the owners that
+actually use its pose. Other changes, including colour, size, tree changes,
+and non-BasePart dependencies, keep the prior conservative invalidation.
+Updates remain driven by the existing document change journal, not a new
+full-world walk. A new `ss_dep_pose_skipped` count will show the actual
+avoided fan-out on device; `sd_*` and `skin_lookup` were already nested
+scopes, now included in the live timing report for attribution.
+
+A second potential problem predates this change: `skin::RigIndex::build`
+walks the entire document after a rig invalidation. The capture did not count
+such scans, so this may or may not be significant in that run. The new
+`skin_rig_full_scans` count exposes it; replacing it requires change-stream
+tracking of additions, removals and reparenting rather than another per-frame
+world walk.

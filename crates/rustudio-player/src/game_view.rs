@@ -856,7 +856,12 @@ impl Game {
                         });
                         {
                             if let Some(base) = base {
-                                if !sp.skinned && rustudio_render::skin::lookup(&self.doc, sp.r, &base).any {
+                                // Once a mesh base is parsed its lookup can reveal
+                                // BasePart pose dependencies that the earlier
+                                // Bone-only fallback did not know. Refresh even
+                                // for an already-skinned part when any is new.
+                                let lookup = rustudio_render::skin::lookup(&self.doc, sp.r, &base);
+                                if lookup.any && (!sp.skinned || lookup.deps.iter().any(|d| !sp.pose_deps.contains(d))) {
                                     refresh_skin_deps.push(sp.r);
                                 }
                                 skin_base = Some((asset.id.clone(), base.clone()));
