@@ -254,6 +254,13 @@ pub struct World {
     pub avatar_descs: HashSet<Ref>,
     /// Instances with at least one connection or waiter (fires on others are dropped early).
     pub listening: rustc_hash::FxHashSet<Ref>,
+    /// Event names ever connected to (or waited on) per instance, mirrored from
+    /// `Signals::note_name` as interned `Ustr`s so `World::fire` can drop an
+    /// unlistened *event* on a listened *instance* before copying its name or
+    /// queueing it. Kept after disconnect (a conservative superset of
+    /// `is_listened`, including retired `AncestryChanged` handlers); removed
+    /// with the instance in `collect`.
+    listened_events: rustc_hash::FxHashMap<Ref, Vec<rbx_dom_weak::Ustr>>,
     /// Instances something ever connected to (or waited on) for a touch event
     /// (`TOUCH_EVENTS`): Studio gives such a part a TouchTransmitter and only then
     /// tests its overlaps; a Humanoid here wants its limbs' touches (Humanoid.Touched).
@@ -329,6 +336,11 @@ pub struct World {
     // Indexed by owner so collecting an unrelated instance takes one lookup.
     prop_ref_edges: HashMap<Ref, Vec<(rbx_dom_weak::Ustr, Ref)>>,
     pub prop_ref_counts: HashMap<Ref, usize>,
+    /// Inverse of `prop_ref_edges`: target → the instances holding a Ref
+    /// property to it, so `collect` can tell an edge from the DataModel (or a
+    /// Lua-held template) apart from a cycle inside the unreachable subtree
+    /// itself (a detached rig's own RootJoint / RightGrip welds).
+    prop_ref_sources: HashMap<Ref, Vec<Ref>>,
     /// Roblox's CoreScripts and CorePackages put in this DataModel
     /// (`Runtime::start_core_scripts`): the modules' bytecode by instance
     /// and the CoreScripts by name.
@@ -844,6 +856,7 @@ impl World {
             avatar: None,
             avatar_descs: HashSet::new(),
             listening: Default::default(),
+            listened_events: Default::default(),
             touch_refs: Default::default(),
             touch_rev: 0,
             item_changed: false,
@@ -866,6 +879,7 @@ impl World {
             gc_cursor: 0,
             prop_ref_edges: HashMap::new(),
             prop_ref_counts: HashMap::new(),
+            prop_ref_sources: HashMap::new(),
             core_scripts: Default::default(),
             requests: Default::default(),
             input: Default::default(),
@@ -914,6 +928,30 @@ impl World {
         if TOUCH_EVENTS.contains(&name) && self.touch_refs.insert(r) {
             self.touch_rev += 1;
         }
+    }
+
+    /// Mirrors `Signals::note_name`: a connection or waiter attached to `(r, name)`.
+    pub(crate) fn note_event_name(&mut self, r: Ref, name: &str) {
+        let names = self.listened_events.entry(r).or_default();
+        if !names.iter().any(|n| n.as_str() == name) {
+            names.push(ustr(name));
+        }
+    }
+
+    /// Whether any connection or waiter ever attached to `(r, name)` on this
+    /// VM. Allocation-free (`Ustr::from_existing` + pointer equality).
+    pub fn hears(&self, r: Ref, name: &str) -> bool {
+        self.listened_events.get(&r).is_some_and(|names| {
+            rbx_dom_weak::Ustr::from_existing(name).is_some_and(|u| names.contains(&u))
+        })
+    }
+
+    /// `hears(r, "{prefix}{prop}")` without allocating the combined event name
+    /// (`Changed:Foo`, `AttributeChanged:Bar`, `TagAdded:Baz`).
+    pub(crate) fn hears_suffixed(&self, r: Ref, prefix: &str, prop: &str) -> bool {
+        self.listened_events.get(&r).is_some_and(|names| {
+            names.iter().any(|n| n.as_str().strip_prefix(prefix) == Some(prop))
+        })
     }
 
     fn note_listener(&mut self, r: Ref, seed_box: bool) {
@@ -970,14 +1008,16 @@ impl World {
             return;
         }
         // Connected to *something* is not connected to *this*: a place that
-        // listens to `Changed` on a part is in `listening`, and every Touched,
-        // ChildAdded and AttributeChanged fired on it past this point queued a
-        // fire no handler would ever run (a `Value` vector, an event name, a
-        // flush entry). Counted, not yet skipped: answering "is this *event*
-        // heard on this *instance*" needs the signal table, which lives behind
-        // the Lua in `Runtime::fire`, not here — so the number comes first and
-        // the fix lands where the table is already in hand.
-        rustudio_core::bench::add("fire_listened_instance", 1.0, 1);
+        // listens to `Changed` on a part is in `listening`, and its Touched,
+        // ChildAdded and AttributeChanged fires would each copy their name and
+        // queue a `Value` vector that `deliver_immediate` would then drop.
+        // `listened_events` is a conservative superset of `is_listened` (kept
+        // across disconnects and Destroy's retired `AncestryChanged` handlers),
+        // so a miss here could not have run a handler or waiter.
+        if !self.hears(r, name) {
+            rustudio_core::bench::add("fire_listened_instance", 1.0, 1);
+            return;
+        }
         // One `defers` call, not two: it reads the mode and inspects the args.
         let deferred = self.signal_mode.defers(name, &args);
         let (conn_seq, depth) = (self.conn_seq, self.defer_depth);
@@ -3743,19 +3783,7 @@ fn store_prop_in_world(
         Variant::Ref(target) if target.is_some() => Some(*target),
         _ => None,
     };
-    if let Some(edges) = w.prop_ref_edges.get_mut(&r) {
-        if let Some(index) = edges.iter().position(|(prop, _)| *prop == key) {
-            let (_, old_target) = edges.swap_remove(index);
-            if edges.is_empty() {
-                w.prop_ref_edges.remove(&r);
-            }
-            release_prop_ref(&mut w.prop_ref_counts, old_target);
-        }
-    }
-    if let Some(target) = target {
-        w.prop_ref_edges.entry(r).or_default().push((key, target));
-        *w.prop_ref_counts.entry(target).or_insert(0) += 1;
-    }
+    set_prop_ref_edge(w, r, key, target);
     // A property never set reads its default: writing that same value
     // changes nothing and fires nothing (Studio: Anchored = false on a new
     // Part fires no Changed, captures/misc2.txt).
@@ -3803,21 +3831,35 @@ fn store_prop_in_world(
         if !w.listening.contains(&r) && !w.item_changed && !rustudio_core::telemetry::on() {
             return Ok(());
         }
+        let want_suffixed = rustudio_core::telemetry::on() || w.hears_suffixed(r, "Changed:", name);
         // Changed's argument: the property name, or a ValueBase's new value.
         let value_changed = name == "Value" && class.is_some_and(|c| doc::is_a(&c, "ValueBase"));
+        let want_changed = w.item_changed || rustudio_core::telemetry::on() || w.hears(r, "Changed");
         drop(w);
-        let pname = if value_changed {
-            variant_to_lua(lua, &v, None)?
+        let pname = if want_changed {
+            if value_changed {
+                Some(variant_to_lua(lua, &v, None)?)
+            } else {
+                Some(Value::String(lua.create_string(name)?))
+            }
         } else {
-            Value::String(lua.create_string(name)?)
+            None
         };
         let mut w = world(lua)?;
-        w.fire(r, "Changed", vec![pname]);
-        w.fire(r, &format!("Changed:{name}"), vec![]);
+        if let Some(pname) = pname {
+            w.fire(r, "Changed", vec![pname]);
+        }
+        if want_suffixed {
+            w.fire(r, &format!("Changed:{name}"), vec![]);
+        }
         if mass_changed {
             for k in ["AssemblyMass", "Mass"] {
-                w.fire(r, "Changed", vec![Value::String(lua.create_string(k)?)]);
-                w.fire(r, &format!("Changed:{k}"), vec![]);
+                if want_changed {
+                    w.fire(r, "Changed", vec![Value::String(lua.create_string(k)?)]);
+                }
+                if rustudio_core::telemetry::on() || w.hears_suffixed(r, "Changed:", k) {
+                    w.fire(r, &format!("Changed:{k}"), vec![]);
+                }
             }
         }
     }
@@ -3828,16 +3870,28 @@ fn store_prop_in_world(
 /// (Position through CFrame), made only when something could hear them:
 /// a connection on `r`, game.ItemChanged, or telemetry.
 fn fire_changed(lua: &Lua, r: Ref, key: &str) -> mlua::Result<()> {
-    {
+    let (want_changed, want_suffixed) = {
         let w = world(lua)?;
         if !w.listening.contains(&r) && !w.item_changed && !rustudio_core::telemetry::on() {
             return Ok(());
         }
-    }
-    let pname = Value::String(lua.create_string(key)?);
+        (
+            w.item_changed || rustudio_core::telemetry::on() || w.hears(r, "Changed"),
+            rustudio_core::telemetry::on() || w.hears_suffixed(r, "Changed:", key),
+        )
+    };
+    let pname = if want_changed {
+        Some(Value::String(lua.create_string(key)?))
+    } else {
+        None
+    };
     let mut w = world(lua)?;
-    w.fire(r, "Changed", vec![pname]);
-    w.fire(r, &format!("Changed:{key}"), vec![]);
+    if let Some(pname) = pname {
+        w.fire(r, "Changed", vec![pname]);
+    }
+    if want_suffixed {
+        w.fire(r, &format!("Changed:{key}"), vec![]);
+    }
     Ok(())
 }
 
@@ -3973,11 +4027,21 @@ fn set_attr(lua: &Lua, r: Ref, name: &str, var: Option<Variant>) -> mlua::Result
     if !w.listening.contains(&r) && !rustudio_core::telemetry::on() {
         return Ok(());
     }
+    let want_attr = rustudio_core::telemetry::on() || w.hears(r, "AttributeChanged");
+    let want_suffixed = rustudio_core::telemetry::on() || w.hears_suffixed(r, "AttributeChanged:", name);
     drop(w);
-    let an = Value::String(lua.create_string(name)?);
+    let an = if want_attr {
+        Some(Value::String(lua.create_string(name)?))
+    } else {
+        None
+    };
     let mut w = world(lua)?;
-    w.fire(r, "AttributeChanged", vec![an]);
-    w.fire(r, &format!("AttributeChanged:{name}"), vec![]);
+    if let Some(an) = an {
+        w.fire(r, "AttributeChanged", vec![an]);
+    }
+    if want_suffixed {
+        w.fire(r, &format!("AttributeChanged:{name}"), vec![]);
+    }
     Ok(())
 }
 
@@ -6681,6 +6745,7 @@ impl Runtime {
                 if touch {
                     w.note_touch_interest(inst.0, "Touched");
                 }
+                w.note_event_name(inst.0, &name);
                 w.note_listener(inst.0, false);
                 if let Some(vals) = pending {
                     w.events.push((inst.0, name, vals, id, 0));
@@ -6784,6 +6849,7 @@ impl Runtime {
                     w.conn_seq = id;
                     w.item_changed |= name == "ItemChanged";
                     w.note_touch_interest(inst.0, &name);
+                    w.note_event_name(inst.0, &name);
                     w.note_listener(inst.0, true);
                     for vals in pending {
                         w.events.push((inst.0, name.clone(), vals, id, 0));
@@ -7875,14 +7941,17 @@ impl Runtime {
             // held subtree costs one lookup, not a walk of all of it. A
             // live Place A match keeps whole map pieces this way: walking them
             // every pass was 45-70 ms twice a second.
+            let lua_alive = |x: Ref| {
+                c.slots.get(&x).is_some_and(|slot| {
+                    // Slots contain only userdata or nil. Luau's
+                    // truth test avoids rooting each checked userdata.
+                    c.weak.as_ref().is_some_and(|t| t.raw_get::<bool>(*slot).unwrap_or(false))
+                })
+            };
             let held = |x: Ref| {
                 pinned(x)
-                    || w.prop_ref_counts.get(&x).is_some_and(|&n| n > 0)
-                    || c.slots.get(&x).is_some_and(|slot| {
-                        // Slots contain only userdata or nil. Luau's
-                        // truth test avoids rooting each checked userdata.
-                        c.weak.as_ref().is_some_and(|t| t.raw_get::<bool>(*slot).unwrap_or(false))
-                    })
+                    || lua_alive(x)
+                    || prop_ref_externally_held(&w, x, r, root, pinned, &lua_alive, 16)
             };
             looked += 1;
             if held(r) {
@@ -7928,6 +7997,7 @@ impl Runtime {
                 w.states_disabled.remove(x);
                 w.avatar_descs.remove(x);
                 w.listening.remove(x);
+                w.listened_events.remove(x);
                 w.forget_layout_listener(*x);
                 w.abs_seen.remove(x);
                 w.scroll_seen.remove(x);
@@ -7937,6 +8007,7 @@ impl Runtime {
                 if let Some(edges) = w.prop_ref_edges.remove(x) {
                     for (_, target) in edges {
                         release_prop_ref(&mut w.prop_ref_counts, target);
+                        remove_prop_source(&mut w.prop_ref_sources, target, *x);
                     }
                 }
                 w.input.sound_len.remove(x);
@@ -8504,6 +8575,94 @@ fn release_prop_ref(counts: &mut HashMap<Ref, usize>, target: Ref) {
             *count.get_mut() = count.get().saturating_sub(1);
         }
     }
+}
+
+fn remove_prop_source(sources: &mut HashMap<Ref, Vec<Ref>>, target: Ref, source: Ref) {
+    if let Some(list) = sources.get_mut(&target) {
+        if let Some(i) = list.iter().position(|&s| s == source) {
+            list.swap_remove(i);
+        }
+        if list.is_empty() {
+            sources.remove(&target);
+        }
+    }
+}
+
+/// Reconciles the tracked `Ref` edge `(r, key) -> target` (both Lua writes in
+/// `store_prop_key` and live replication writes in `notify_prop_in`).
+fn set_prop_ref_edge(w: &mut World, r: Ref, key: rbx_dom_weak::Ustr, target: Option<Ref>) {
+    if let Some(edges) = w.prop_ref_edges.get_mut(&r) {
+        if let Some(index) = edges.iter().position(|(prop, _)| *prop == key) {
+            if Some(edges[index].1) == target {
+                return;
+            }
+            let (_, old_target) = edges.swap_remove(index);
+            if edges.is_empty() {
+                w.prop_ref_edges.remove(&r);
+            }
+            release_prop_ref(&mut w.prop_ref_counts, old_target);
+            remove_prop_source(&mut w.prop_ref_sources, old_target, r);
+        }
+    }
+    if let Some(target) = target {
+        w.prop_ref_edges.entry(r).or_default().push((key, target));
+        *w.prop_ref_counts.entry(target).or_insert(0) += 1;
+        let sources = w.prop_ref_sources.entry(target).or_default();
+        if !sources.contains(&r) {
+            sources.push(r);
+        }
+    }
+}
+
+/// Whether `x` is held by a `Ref` property from *outside* the candidate
+/// orphan subtree `orphan_root`. A `Ref` from inside the subtree (its own
+/// Motor6D / Weld / ObjectValue) is a cycle Luau collects once nothing outside
+/// reaches it; counting it pinned every welded rig, tool and vehicle forever.
+/// Depth-capped conservatively: past the cap we keep rather than risk freeing
+/// a target still reachable through a long chain of detached holders.
+fn prop_ref_externally_held(
+    w: &World,
+    x: Ref,
+    orphan_root: Ref,
+    tree_root: Ref,
+    pinned: &dyn Fn(Ref) -> bool,
+    lua_alive: &dyn Fn(Ref) -> bool,
+    depth: u8,
+) -> bool {
+    if !w.prop_ref_counts.contains_key(&x) {
+        return false;
+    }
+    if depth == 0 {
+        return true;
+    }
+    let Some(sources) = w.prop_ref_sources.get(&x) else {
+        return true;
+    };
+    for &src in sources {
+        let mut cur = src;
+        loop {
+            if cur == orphan_root {
+                // Internal edge within the candidate subtree.
+                break;
+            }
+            if cur == tree_root || pinned(cur) || lua_alive(cur) {
+                return true;
+            }
+            let Some(inst) = w.d().dom.get_by_ref(cur) else { break };
+            match inst.parent() {
+                Some(p) if p.is_some() => cur = p,
+                _ => {
+                    // Another unparented subtree's root: holds `x` only if
+                    // something external holds that root in turn.
+                    if prop_ref_externally_held(w, cur, orphan_root, tree_root, pinned, lua_alive, depth - 1) {
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// A place script's chunk name: `@` + its full name. Instance names are
@@ -9518,6 +9677,31 @@ impl Runtime {
         notify_prop_in(&self.lua, r, name)
     }
 
+    /// Tracks initial `Variant::Ref` properties of a live-created instance
+    /// (the live bridge reports a create as a parent edge, without per-property
+    /// `notify_prop` calls for the fields it already converted).
+    pub fn notify_created_refs(&self, r: Ref) {
+        if let Ok(mut w) = world(&self.lua) {
+            let edges: Vec<(rbx_dom_weak::Ustr, Ref)> = w
+                .d()
+                .dom
+                .get_by_ref(r)
+                .map(|i| {
+                    i.properties
+                        .iter()
+                        .filter_map(|(&k, v)| match v {
+                            Variant::Ref(t) if t.is_some() => Some((k, *t)),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (k, t) in edges {
+                set_prop_ref_edge(&mut w, r, k, Some(t));
+            }
+        }
+    }
+
     /// Reconcile a replicated Sound state already written by the live bridge.
     /// Do not emit Played/Paused or rewrite the document: the ordinary bridge
     /// reports property signals and the player processes the queued command.
@@ -9583,10 +9767,19 @@ impl Runtime {
 
     /// Report an attribute already written by the live replication bridge.
     pub fn notify_attribute(&self, r: Ref, name: &str) {
-        if let (Ok(name_value), Ok(mut w)) = (self.lua.create_string(name), world(&self.lua)) {
-            if !w.d().exists(r) { return; }
-            w.fire(r, "AttributeChanged", vec![Value::String(name_value)]);
-            w.fire(r, &format!("AttributeChanged:{name}"), vec![]);
+        if let Ok(mut w) = world(&self.lua) {
+            if !w.d().exists(r) || !w.listening.contains(&r) { return; }
+            let want_attr = w.hears(r, "AttributeChanged");
+            let want_suffixed = w.hears_suffixed(r, "AttributeChanged:", name);
+            if !want_attr && !want_suffixed && !rustudio_core::telemetry::on() { return; }
+            if let Ok(name_value) = self.lua.create_string(name) {
+                if want_attr {
+                    w.fire(r, "AttributeChanged", vec![Value::String(name_value)]);
+                }
+                if want_suffixed {
+                    w.fire(r, &format!("AttributeChanged:{name}"), vec![]);
+                }
+            }
         }
     }
 
@@ -12803,6 +12996,18 @@ mod bridge_tests;
 /// the script's own write.
 pub fn notify_prop_in(lua: &Lua, r: Ref, name: &str) {
     let Ok(mut w) = world(lua) else { return };
+    // Live replication writes Ref properties directly into the Document:
+    // keep the collector's Ref edges in step before any listener early-out.
+    let key = ustr(name);
+    let new_target = match w.d().prop(r, name) {
+        Some(Variant::Ref(t)) if t.is_some() => Some(*t),
+        _ => None,
+    };
+    if new_target.is_some()
+        || w.prop_ref_edges.get(&r).is_some_and(|e| e.iter().any(|(k, _)| *k == key))
+    {
+        set_prop_ref_edge(&mut w, r, key, new_target);
+    }
     let root = w.d().dom.root_ref();
     if !w.listening.contains(&r) && !w.listening.contains(&root) {
         return;
@@ -12822,7 +13027,9 @@ pub fn notify_prop_in(lua: &Lua, r: Ref, name: &str) {
     };
     if let Ok(mut w) = world(lua) {
         w.fire(r, "Changed", vec![v]);
-        w.fire(r, &format!("Changed:{name}"), vec![]);
+        if rustudio_core::telemetry::on() || w.hears_suffixed(r, "Changed:", name) {
+            w.fire(r, &format!("Changed:{name}"), vec![]);
+        }
     }
 }
 
@@ -13769,6 +13976,123 @@ mod weld_offset_tests {
         };
         assert_eq!(names.len(), 50, "{names:?}");
         assert!(names.iter().all(|n| n == "Held"), "{names:?}");
+    }
+
+    /// A detached rig / tool holds Ref properties onto its own parts (Weld
+    /// Part0/Part1, ObjectValue.Value inside the model). Those internal edges
+    /// are a cycle, not an external root: once Lua lets go of the model, the
+    /// whole subtree collects. An attached holder's Ref still keeps it alive.
+    #[test]
+    fn collector_frees_detached_subtree_with_internal_ref_cycle() {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let s1 = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("S1").with_property(
+                "Source",
+                r#"
+                local model = Instance.new("Model")
+                model.Name = "Rig"
+                local torso = Instance.new("Part")
+                torso.Name = "Torso"
+                torso.Parent = model
+                local weld = Instance.new("Weld")
+                weld.Name = "Grip"
+                weld.Part0 = torso
+                weld.Part1 = torso
+                weld.Parent = torso
+                local holder = Instance.new("ObjectValue")
+                holder.Name = "Holder"
+                holder.Parent = workspace
+                _G.holder = holder
+                model.Parent = workspace
+                -- Internal cycle only: nothing outside Rig points at it.
+                model.Parent = nil
+                model, torso, weld = nil, nil, nil
+                "#.to_string(),
+            ),
+        );
+        let s2 = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("S2").with_property(
+                "Source",
+                r#"
+                local model = Instance.new("Model")
+                model.Name = "Rig2"
+                local torso = Instance.new("Part")
+                torso.Name = "Torso2"
+                torso.Parent = model
+                local obj = Instance.new("ObjectValue")
+                obj.Value = torso
+                obj.Parent = model
+                _G.holder.Value = torso
+                model, torso, obj = nil, nil, nil
+                "#.to_string(),
+            ),
+        );
+        let s3 = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("S3").with_property(
+                "Source",
+                "_G.holder.Value = nil".to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(s1);
+        rt.lua.gc_collect().unwrap();
+        rt.lua.gc_collect().unwrap();
+        let freed = rt.collect(&|_| false, 1000);
+        assert_eq!(freed.len(), 3, "internal Ref cycle kept the rig alive: {freed:?}");
+
+        // An attached ObjectValue in Workspace pointing into a second detached
+        // rig is an external root: it keeps the rig; clearing Value frees it.
+        rt.run_script(s2);
+        rt.lua.gc_collect().unwrap();
+        rt.lua.gc_collect().unwrap();
+        let freed_kept = rt.collect(&|_| false, 1000);
+        assert!(freed_kept.is_empty(), "external Ref from Workspace did not pin the target: {freed_kept:?}");
+        rt.run_script(s3);
+        rt.lua.gc_collect().unwrap();
+        rt.lua.gc_collect().unwrap();
+        let freed_after = rt.collect(&|_| false, 1000);
+        assert_eq!(freed_after.len(), 3, "clearing external Ref did not release the rig: {freed_after:?}");
+        let _ = rt.leave();
+    }
+
+    /// Live replication writes properties into the Document directly and calls
+    /// `notify_prop`: a Ref written that way pins its detached target, and a
+    /// later null / rebind releases it (even with no Changed listener).
+    #[test]
+    fn live_notify_prop_tracks_ref_edges_without_listeners() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let holder = d.dom.insert(ws, InstanceBuilder::new("ObjectValue").with_name("Holder"));
+        let target = d.dom.insert(Ref::none(), InstanceBuilder::new("Part").with_name("StreamedOut"));
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Client));
+        rt.bind_globals().unwrap();
+        {
+            let mut w = rt.world_mut().unwrap();
+            let dm = w.dm();
+            if let Some(i) = dm.dom.get_by_ref_mut(holder) {
+                i.properties.insert(ustr("Value"), Variant::Ref(target));
+            }
+        }
+        rt.notify_prop(holder, "Value");
+        rt.note_orphan(target);
+        assert!(rt.collect(&|_| false, 100).is_empty(), "live Ref write did not pin target");
+        {
+            let mut w = rt.world_mut().unwrap();
+            let dm = w.dm();
+            if let Some(i) = dm.dom.get_by_ref_mut(holder) {
+                i.properties.insert(ustr("Value"), Variant::Ref(Ref::none()));
+            }
+        }
+        rt.notify_prop(holder, "Value");
+        assert_eq!(rt.collect(&|_| false, 100), vec![target], "live Ref clear did not release target");
+        let _ = rt.leave();
     }
 
     #[test]

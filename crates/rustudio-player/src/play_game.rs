@@ -1687,9 +1687,9 @@ impl Game {
     /// whose limb poses come from the server rather than the local solve).
     pub(super) fn place_live_held_tools_now(&mut self) {
         if !self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client) { return; }
-        let Some(model) = self.character_model() else { return };;
+        let Some(model) = self.character_model() else { return };
         let Some(hand) = self.doc.find_named(model, "RightHand").or_else(|| self.doc.find_named(model, "Right Arm")) else { return };
-        let Some(hx) = rustudio_render::scene::xform_of(&self.doc, hand) else { return; }
+        let Some(hx) = rustudio_render::scene::xform_of(&self.doc, hand) else { return; };
         let body = [(hand, hx)];
         let server_tool = self.tool_pose(&body);
         let client_tool = self.client_tool_pose(&body);
@@ -2534,10 +2534,17 @@ impl Game {
                 inp.sound_paused.remove(&r);
                 inp.sound_pos.insert(r, 0.0);
             });
-            self.set_sound_doc(server, client, |i| {
-                i.properties.insert(ustr("Playing"), Variant::Bool(false));
-                i.properties.insert(ustr("TimePosition"), Variant::Float64(0.0));
-            });
+            // On a live client the server owns a replicated Sound's Playing:
+            // overwriting it to false here would make the server's next
+            // redundant Playing = true write look like a change and restart
+            // the sound. `sound_playing` / `sound_pos` above hold local end state.
+            let live_client = self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client);
+            if !live_client {
+                self.set_sound_doc(server, client, |i| {
+                    i.properties.insert(ustr("Playing"), Variant::Bool(false));
+                    i.properties.insert(ustr("TimePosition"), Variant::Float64(0.0));
+                });
+            }
             self.fire_sound_event(server, client, "Ended", &id, None);
         }
         for (k, count) in looped {

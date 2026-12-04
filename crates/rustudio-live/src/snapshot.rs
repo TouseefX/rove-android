@@ -331,6 +331,15 @@ impl ValueConverter {
                 return Ok(Variant::CFrame(frame));
             }
         }
+        // Members stubbed in `api_stubs.rs` (absent from `api-dump.json`, e.g.
+        // `LayerCollector.ResetOnSpawn` on PlayerGui / ScreenGui) have no
+        // place-file descriptor, so an untagged JSON boolean was refused and
+        // silently kept its default. A JSON bool on the wire is unambiguous
+        // (numbers, strings and tagged types were already handled above).
+        if let J::Bool(b) = v {
+            self.converted += 1;
+            return Ok(Variant::Bool(*b));
+        }
         via_place_value(class, property, v)
     }
 

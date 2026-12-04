@@ -140,6 +140,7 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                     // report, and `notify_parent` would name a ref the document
                     // no longer has.
                     if rt.has(child) && !departing.contains(&child) {
+                        rt.notify_created_refs(child);
                         rt.notify_live_sound(child, false);
                         rt.notify_parent(child, Ref::none(), parent, vec![child]);
                         // Every create has its own record, even if its parent

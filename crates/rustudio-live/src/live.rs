@@ -1367,14 +1367,10 @@ mod tests {
     fn bound_service_create_emits_property_changes_for_changed_initial_values() {
         use serde_json::json;
         let (mut doc, mut live) = empty_world();
+        // As a place / Play document has (world::build alone makes no services).
+        doc.ensure_services();
         let mut conv = ValueConverter::default();
-        live.apply(&mut doc, &[action(json!({"kind":"create","id":"2:0","node":{
-            "id":"2:0","class_name":"Workspace","parent":null,"properties":{"StreamingEnabled":false}}}))], &mut conv);
         let ws = doc.workspace().unwrap();
-        let terrain = doc.find_child(ws, "Terrain").unwrap();
-        live.apply(&mut doc, &[action(json!({"kind":"create","id":"2:2","node":{
-            "id":"2:2","class_name":"Terrain","parent":"2:0","properties":{}}}))], &mut conv);
-        assert_eq!(live.referent("2:2"), Some(terrain));
         let stats = live.apply(&mut doc, &[action(json!({"kind":"create","id":"2:1","node":{
             "id":"2:1","class_name":"Workspace","parent":null,"properties":{"StreamingEnabled":true}}}))], &mut conv);
         assert_eq!(live.referent("2:1"), Some(ws));

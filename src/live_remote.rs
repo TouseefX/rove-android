@@ -1388,19 +1388,20 @@ mod tests {
     fn enum_items_and_rays_round_trip_in_both_directions() {
         let live = rustudio_live::live::Live::new();
         let mut budget = MAX_ITEMS;
-        let item = LEnumItem::from_value("PartType", 1).expect("PartType.Cylinder in API dump");
+        // Roblox PartType: Ball = 0, Block = 1, Cylinder = 2.
+        let item = LEnumItem::from_value("PartType", 2).expect("PartType.Cylinder in API dump");
         let wire = outbound_value(&Xfer::EnumItem(item.clone()), &live, 0, &mut budget).unwrap();
-        assert_eq!(wire, json!({"$enum":{"type":"PartType","name":"Cylinder","value":1}}));
+        assert_eq!(wire, json!({"$enum":{"type":"PartType","name":"Cylinder","value":2}}));
         match convert(&wire, &|_| None, 0).unwrap() {
             Xfer::EnumItem(back) => assert_eq!(back, item),
             other => panic!("expected EnumItem, got {other:?}"),
         }
         // Inbound from replication's kind-7 variant wrapper.
-        let wrapped = json!({"$remote_variant":{"type":7,"value":{"$enum":{"type":"PartType","value":2,"enum_id":4}}}});
+        let wrapped = json!({"$remote_variant":{"type":7,"value":{"$enum":{"type":"PartType","value":0,"enum_id":4}}}});
         match convert(&wrapped, &|_| None, 0).unwrap() {
             Xfer::EnumItem(back) => {
                 assert_eq!(back.enum_type, "PartType");
-                assert_eq!(back.value, 2);
+                assert_eq!(back.value, 0);
                 assert_eq!(back.name, "Ball");
             }
             other => panic!("expected EnumItem, got {other:?}"),
@@ -1443,7 +1444,7 @@ mod tests {
         apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
             json!({"sequence":1,"kind":"event","id":"1:2","name":"RemoteOnInvokeClient","arguments":[
                 -37,
-                [{"$remote_variant":{"type":7,"value":{"$enum":{"type":"PartType","value":2}}}},
+                [{"$remote_variant":{"type":7,"value":{"$enum":{"type":"PartType","value":0}}}},
                  {"$remote_variant":{"type":28,"value":{"$ref":null}}}]
             ]}),
         ]);
