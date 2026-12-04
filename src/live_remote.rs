@@ -882,7 +882,7 @@ mod tests {
             let w = rustudio_engine::runtime::world(&rt.lua).unwrap();
             assert_eq!(w.requests.sounds, vec![(sound, SoundCmd::Play), (sound, SoundCmd::Pause), (sound, SoundCmd::Resume)]);
             assert!(w.input.sound_playing.contains(&sound));
-            assert!(matches!(w.d().prop(sound, "Playing"), Some(Variant::Bool(true))));
+            assert!(matches!(w.d().prop(sound, "Playing"), Some(rbx_dom_weak::types::Variant::Bool(true))));
         }).unwrap();
     }
 
@@ -1550,7 +1550,7 @@ mod tests {
         game.with_live_client(|rt| {
             let ev: Vec<String> = rt.lua.globals().get::<mlua::Table>("_G").unwrap()
                 .get::<mlua::Table>("events").unwrap()
-                .sequence_values::<String>().collect::<Result<_, _>>().unwrap();
+                .sequence_values::<String>().collect::<mlua::Result<Vec<_>>>().unwrap();
             assert!(ev.iter().any(|s| s == "equipped:true"), "{ev:?}");
             assert!(ev.iter().any(|s| s == "unequipped:true"), "{ev:?}");
         }).unwrap();
@@ -1576,7 +1576,7 @@ mod tests {
         game.with_live_client(|rt| {
             let ev: Vec<String> = rt.lua.globals().get::<mlua::Table>("_G").unwrap()
                 .get::<mlua::Table>("events").unwrap()
-                .sequence_values::<String>().collect::<Result<_, _>>().unwrap();
+                .sequence_values::<String>().collect::<mlua::Result<Vec<_>>>().unwrap();
             assert_eq!(ev.iter().filter(|s| s.as_str() == "equipped:true").count(), 2, "{ev:?}");
             assert_eq!(ev.iter().filter(|s| s.as_str() == "unequipped:true").count(), 2, "{ev:?}");
         }).unwrap();
