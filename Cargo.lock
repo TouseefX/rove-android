@@ -2794,7 +2794,6 @@ source = "git+https://github.com/TouseefX/luaur.git?rev=a74ad6a723f37b5927d13dc3
 dependencies = [
  "luaur-common",
  "luaur-vm",
- "wasm-bindgen",
  "windows-sys 0.52.0",
 ]
 
