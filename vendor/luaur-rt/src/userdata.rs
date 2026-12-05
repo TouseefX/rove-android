@@ -202,7 +202,7 @@ impl AnyUserData {
             luaur_vm::functions::lua_rawgeti::lua_rawgeti(
                 state,
                 luaur_vm::macros::lua_registryindex::LUA_REGISTRYINDEX,
-                self.reference.id.get(),
+                self.reference.id(),
             );
         }
         true

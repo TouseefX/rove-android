@@ -123,7 +123,7 @@ pub(crate) fn take_stashed_error(state: *mut lua_State, msg: &str) -> Option<Err
         let mut map = m.borrow_mut();
         let q = map.get_mut(&key)?;
         let idx = q.iter().rposition(|(text, _)| text == msg)?;
-        let (_, err) = q.remove(idx);
+        let (_, err) = q.remove(idx)?;
         if q.is_empty() {
             map.remove(&key);
         }
