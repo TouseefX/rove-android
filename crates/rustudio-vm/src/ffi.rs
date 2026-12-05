@@ -582,6 +582,11 @@ unsafe fn c_shim<const N: c_int>(l: *mut LuaurState) -> c_int {
 unsafe fn cont_shim<const N: c_int>(l: *mut LuaurState, status: c_int) -> c_int {
     let _bg = crate::state::BackendGuard::enter(Backend::Luaur);
     let _sg = unsafe { luaur_rt::enter_raw_state(l) };
+    // Must run BEFORE `l_touserdata`: `index2addr` resolves upvalueindex through
+    // `L->ci->func`, and luaur's `resume_handle` enters `cont` with `L->ci` still
+    // on the inner frame that raised (so the upvalue lookup hit a Lua closure's
+    // memory and jumped to null).
+    unsafe { lua_cont_frame_ready(l.cast()) };
     let up = lua_upvalueindex(N + 2);
     let p = unsafe { l_touserdata(l, l_idx(up)) };
     let f: lua_Continuation = unsafe { std::mem::transmute::<*mut c_void, lua_Continuation>(p) };
