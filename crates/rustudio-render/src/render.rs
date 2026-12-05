@@ -4167,7 +4167,7 @@ impl Renderer {
         );
         let uploaded = mips.len() + surface_mips.len() + mask.map_or(0, |(_, _, px)| px.len());
         self.pending_upload_bytes += uploaded;
-        if self.pending_upload_bytes >= 32 * 1024 * 1024 {
+        if self.pending_upload_bytes >= 32 * 1024 * 1024 && crate::gpu_health::lost().is_none() {
             queue.submit(std::iter::empty());
             let _ = device.poll(wgpu::PollType::wait_indefinitely());
             self.pending_upload_bytes = 0;

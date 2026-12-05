@@ -533,6 +533,10 @@ impl CloudsGpu {
 
     /// The sun cover read back (if it has arrived), smoothed by dt.
     fn update_cover(&mut self, device: &wgpu::Device, dt: f32) {
+        if crate::gpu_health::lost().is_some() {
+            self.readback = 0;
+            return;
+        }
         if self.readback == 2 {
             let _ = device.poll(wgpu::PollType::Poll);
             match self.mapped.load(Ordering::Acquire) {

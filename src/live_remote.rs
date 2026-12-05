@@ -558,11 +558,15 @@ impl Pending {
     }
 }
 
-/// Read the wire descriptor's one ValueArray argument. Its elements are the
-/// call's arguments; an array *inside* it remains one Lua table.
+/// Read an incoming remote's argument list. `replication.rs` unwraps
+/// `OnClientEvent`'s sole Tuple (type 29) parameter into the argument list
+/// itself (`[arg0, ...]`), so an array *inside* it (always a `$remote_array`
+/// object after normalization) remains one Lua table. The older `[[arg0, ...]]`
+/// wrapper is accepted too; a bare JSON array is never a single normalized
+/// table argument, so unwrapping `[ [...] ]` cannot shift arguments.
 pub(crate) fn arguments(value: &Value, resolve: &dyn Fn(&str) -> Option<Ref>) -> Result<Vec<Xfer>> {
-    let outer = value.as_array().filter(|a| a.len() == 1).ok_or("invalid remote tuple")?;
-    let tuple = outer[0].as_array().ok_or("invalid remote tuple")?;
+    let outer = value.as_array().ok_or("invalid remote tuple")?;
+    let tuple = if outer.len() == 1 { outer[0].as_array().unwrap_or(outer) } else { outer };
     if tuple.len() > MAX_ARGS { return Err("too many remote arguments"); }
     check_budget(value)?;
     tuple.iter().map(|v| convert(v, resolve, 0)).collect()
@@ -1108,12 +1112,14 @@ mod tests {
             .with_property("Source", r#"game.ReplicatedStorage.Wire.OnClientEvent:Connect(function(n, t, inst, ray)
                 print("REMOTE_RECEIVED", n, t[1], inst.Name, typeof(ray), ray.Origin.X, ray.Direction.Y)
             end)"#));
-        let event = Event::read(&json!({"kind":"event", "id":"1:2", "name":"OnClientEvent", "arguments":[[
-            {"$remote_variant":{"type":12,"value":2.5}},
-            {"$remote_variant":{"type":30,"value":[{"$remote_variant":{"type":2,"value":"nested"}}]}},
-            {"$remote_variant":{"type":28,"value":{"$ref":"1:2"}}},
-            {"$remote_variant":{"type":15,"value":{"$ray":[{"$vector3":[1,2,3]},{"$vector3":[0,-1,0]}]}}}
-        ]]}), &live, &doc).unwrap();
+        // The shape `replication.rs` + `runtime_delta.rs` actually emit:
+        // OnClientEvent's tuple unwrapped one level, variants normalized.
+        let event = Event::read(&json!({"kind":"event", "id":"1:2", "name":"OnClientEvent", "arguments":[
+            2.5,
+            {"$remote_array":["nested"]},
+            {"$ref":"1:2"},
+            {"$ray":[{"$vector3":[1,2,3]},{"$vector3":[0,-1,0]}]}
+        ]}), &live, &doc).unwrap();
         let rt = Runtime::new().unwrap();
         let mut world = World::new(doc, RunMode::Client);
         world.side = Side::Client;
@@ -1166,7 +1172,7 @@ mod tests {
             json!({"kind":"create", "id":"1:3", "node":{
                 "id":"1:3", "class_name":"RemoteEvent", "name":"Wire", "parent":"1:1", "properties":{}}}),
             json!({"kind":"set", "id":"1:2", "fields":{"Value":1.0}}),
-            json!({"kind":"event", "id":"1:3", "name":"OnClientEvent", "arguments":[[7]]}),
+            json!({"kind":"event", "id":"1:3", "name":"OnClientEvent", "arguments":[7]}),
             json!({"kind":"set", "id":"1:2", "fields":{"Value":2.0}}),
         ];
         apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &actions);
@@ -1351,6 +1357,20 @@ mod tests {
         assert_eq!(pending.queue.len(), 256);
         assert_eq!(pending.dropped, 1);
         assert_eq!(pending.bytes, 2560);
+    }
+
+    #[test]
+    fn flat_server_tuples_keep_zero_args_multiple_args_and_a_single_table() {
+        let resolve = |_: &str| None;
+        assert!(arguments(&json!([]), &resolve).unwrap().is_empty());
+        let multi = arguments(&json!(["Spectate", 2, true, null]), &resolve).unwrap();
+        assert_eq!(multi.len(), 4);
+        assert!(matches!(&multi[0], Xfer::Str(s) if s == b"Spectate"));
+        assert!(matches!(multi[1], Xfer::Num(n) if n == 2.0));
+        // One array table passed by the server is one argument, not spread.
+        let one_table = arguments(&json!([{"$remote_array":[10, 20]}]), &resolve).unwrap();
+        assert_eq!(one_table.len(), 1);
+        assert!(matches!(&one_table[0], Xfer::Table(t) if t.len() == 2));
     }
 
     #[test]

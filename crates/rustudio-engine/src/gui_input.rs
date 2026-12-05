@@ -697,7 +697,11 @@ impl Gui {
             // the driver allocates backing pages, even on the prewarm worker.
             // Prepare the starting atlas and its first doubling. Larger
             // allocations are made by the existing upload path if needed.
-            const MAX_PREWARM_TEXELS: usize = 16 * 1024 * 1024;
+            // On a phone GPU memory is system RAM: prewarming up to ~192 MB of
+            // speculative GUI atlases pushed a live MM2 session past 1.3 GB
+            // into Adreno device loss (2026-12-05). Small atlases still
+            // prewarm; larger ones go through the budgeted upload path.
+            const MAX_PREWARM_TEXELS: usize = if cfg!(target_os = "android") { 2 * 1024 * 1024 } else { 16 * 1024 * 1024 };
             let [width, height] = atlas;
             let texels = width * height;
             if texels > 0 && texels <= MAX_PREWARM_TEXELS {

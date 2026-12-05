@@ -143,6 +143,9 @@ jobs:
           cargo check --locked -p rustudio-engine --features default-luaur --lib > /tmp/luaur-check.log 2>&1 \
             || { python3 /tmp/report_failure.py "default-luaur engine check" /tmp/luaur-check.log; exit 1; }
           tail -5 /tmp/luaur-check.log
+          RUST_BACKTRACE=1 RUSTUDIO_VM=luaur timeout --signal=KILL 900 cargo test --locked -p rustudio-engine --features default-luaur --lib bridge_enums -- --nocapture --test-threads=1 > /tmp/luaur-engine-test.log 2>&1 \
+            || { python3 /tmp/report_failure.py "default-luaur engine bridge_enums" /tmp/luaur-engine-test.log; python3 -c 'print("::error title=luaur engine log tail::" + "%0A".join(open("/tmp/luaur-engine-test.log", errors="replace").read().splitlines()[-80:]))'; exit 1; }
+          tail -10 /tmp/luaur-engine-test.log
       - name: Ordered server sound event regression
         run: |
           cargo test --locked -p rustudio --features live --lib live_sound_server_boolean_events_are_ordered_and_validated > /tmp/sound-test.log 2>&1 \
