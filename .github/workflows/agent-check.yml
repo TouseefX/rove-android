@@ -81,7 +81,7 @@ jobs:
           text = open(path, errors="replace").read()
           text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
           lines = text.splitlines()
-          start = re.compile(r"LUAU_ASSERT failed|^(error(\[|:)|thread '.*' panicked|---- .* stdout ----|test .* FAILED)")
+          start = re.compile(r"Program received signal|LUAU_ASSERT failed|^(error(\[|:)|thread '.*' panicked|---- .* stdout ----|test .* FAILED)")
           stop = re.compile(r"^(For more information about (this|an) error|Some errors have detailed explanations|error: aborting|error: test failed|warning: .* generated|test result:)")
           blocks, cur = [], []
           for line in lines:
@@ -89,7 +89,7 @@ jobs:
                   if cur: blocks.append(cur)
                   cur = [line]
               elif cur:
-                  if stop.match(line) or len(cur) >= 30:
+                  if stop.match(line) or len(cur) >= 60:
                       blocks.append(cur); cur = []
                   else:
                       cur.append(line)
@@ -137,8 +137,17 @@ jobs:
           timeout --signal=KILL 600 cargo test --locked -p rustudio-vm -- --nocapture --test-threads=1 > /tmp/vm-mlua-test.log 2>&1 \
             || { python3 /tmp/report_failure.py "rustudio-vm facade tests (mlua)" /tmp/vm-mlua-test.log; exit 1; }
           tail -5 /tmp/vm-mlua-test.log
-          RUSTUDIO_VM=luaur timeout --signal=KILL 180 cargo test --locked -p rustudio-vm -- --nocapture --test-threads=1 > /tmp/vm-luaur-test.log 2>&1 \
-            || { python3 /tmp/report_failure.py "rustudio-vm facade tests (luaur)" /tmp/vm-luaur-test.log; exit 1; }
+          if ! RUSTUDIO_VM=luaur timeout --signal=KILL 600 cargo test --locked -p rustudio-vm -- --nocapture --test-threads=1 > /tmp/vm-luaur-test.log 2>&1; then
+            if grep -q "signal: 11" /tmp/vm-luaur-test.log; then
+              crashing=$(grep -oE '^test [a-z0-9_:]+ \.\.\.' /tmp/vm-luaur-test.log | tail -1 | awk '{print $2}')
+              sudo apt-get install -y --no-install-recommends gdb >/dev/null 2>&1 || true
+              bin=$(RUSTUDIO_VM=luaur cargo test --locked -p rustudio-vm --test parity --no-run --message-format=json 2>/dev/null | python3 -c 'import json,sys; [print(m["executable"]) for l in sys.stdin if (m:=json.loads(l)).get("executable")]')
+              RUSTUDIO_VM=luaur gdb -batch -ex "handle SIGTRAP nostop noprint" -ex run -ex "bt 40" --args "$bin" --exact "$crashing" --nocapture --test-threads=1 > /tmp/gdb.log 2>&1 || true
+              { echo "LUAU_ASSERT failed: gdb backtrace for $crashing"; cat /tmp/gdb.log; } >> /tmp/vm-luaur-test.log
+            fi
+            python3 /tmp/report_failure.py "rustudio-vm facade tests (luaur)" /tmp/vm-luaur-test.log
+            exit 1
+          fi
           tail -5 /tmp/vm-luaur-test.log
           cargo check --locked -p rustudio-engine --features default-luaur --lib > /tmp/luaur-check.log 2>&1 \
             || { python3 /tmp/report_failure.py "default-luaur engine check" /tmp/luaur-check.log; exit 1; }
