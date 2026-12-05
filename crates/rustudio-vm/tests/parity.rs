@@ -1041,6 +1041,203 @@ fn bad_argument_survives_lua_pcall_as_error_value() {
     );
 }
 
+
+fn op_name(op: u8) -> &'static str {
+    match op {
+        0 => "NOP",
+        1 => "BREAK",
+        2 => "LOADNIL",
+        3 => "LOADB",
+        4 => "LOADN",
+        5 => "LOADK",
+        6 => "MOVE",
+        7 => "GETGLOBAL",
+        8 => "SETGLOBAL",
+        9 => "GETUPVAL",
+        10 => "SETUPVAL",
+        11 => "CLOSEUPVALS",
+        12 => "GETIMPORT",
+        13 => "GETTABLE",
+        14 => "SETTABLE",
+        15 => "GETTABLEKS",
+        16 => "SETTABLEKS",
+        17 => "GETTABLEN",
+        18 => "SETTABLEN",
+        19 => "NEWCLOSURE",
+        20 => "NAMECALL",
+        21 => "CALL",
+        22 => "RETURN",
+        23 => "JUMP",
+        24 => "JUMPBACK",
+        25 => "JUMPIF",
+        26 => "JUMPIFNOT",
+        27 => "JUMPIFEQ",
+        28 => "JUMPIFLE",
+        29 => "JUMPIFLT",
+        30 => "JUMPIFNOTEQ",
+        31 => "JUMPIFNOTLE",
+        32 => "JUMPIFNOTLT",
+        33 => "ADD",
+        34 => "SUB",
+        35 => "MUL",
+        36 => "DIV",
+        37 => "MOD",
+        38 => "POW",
+        39 => "ADDK",
+        40 => "SUBK",
+        41 => "MULK",
+        42 => "DIVK",
+        43 => "MODK",
+        44 => "POWK",
+        45 => "AND",
+        46 => "OR",
+        47 => "ANDK",
+        48 => "ORK",
+        49 => "CONCAT",
+        50 => "NOT",
+        51 => "MINUS",
+        52 => "LENGTH",
+        53 => "NEWTABLE",
+        54 => "DUPTABLE",
+        55 => "SETLIST",
+        56 => "FORNPREP",
+        57 => "FORNLOOP",
+        58 => "FORGLOOP",
+        59 => "FORGPREP_INEXT",
+        60 => "FASTCALL3",
+        61 => "FORGPREP_NEXT",
+        62 => "NATIVECALL",
+        63 => "GETVARARGS",
+        64 => "DUPCLOSURE",
+        65 => "PREPVARARGS",
+        66 => "LOADKX",
+        67 => "JUMPX",
+        68 => "FASTCALL",
+        69 => "COVERAGE",
+        70 => "CAPTURE",
+        71 => "SUBRK",
+        72 => "DIVRK",
+        73 => "FASTCALL1",
+        74 => "FASTCALL2",
+        75 => "FASTCALL2K",
+        76 => "FORGPREP",
+        77 => "JUMPXEQKNIL",
+        78 => "JUMPXEQKB",
+        79 => "JUMPXEQKN",
+        80 => "JUMPXEQKS",
+        81 => "IDIV",
+        82 => "IDIVK",
+        83 => "GETUDATAKS",
+        84 => "SETUDATAKS",
+        85 => "NAMECALLUDATA",
+        86 => "NEWCLASSMEMBER",
+        87 => "CALLFB",
+        88 => "CMPPROTO",
+        89 => "FASTPCALL",
+        90 => "NEWCLASS",
+        91 => "CONSTRUCT",
+        92 => "FINCONSTRUCT",
+        93 => "GETPRIVATEFIELD",
+        94 => "SETPRIVATEFIELD",
+        95 => "_COUNT",
+        _ => "?",
+    }
+}
+
+fn dump_bytecode(bc: &[u8]) -> String {
+    let mut off = 0usize;
+    let u8r = |o: &mut usize| { let v = bc[*o]; *o += 1; v };
+    let u32r = |o: &mut usize| { let v = u32::from_le_bytes(bc[*o..*o + 4].try_into().unwrap()); *o += 4; v };
+    let varint = |o: &mut usize| -> usize {
+        let mut res = 0usize;
+        let mut shift = 0;
+        loop {
+            let b = bc[*o];
+            *o += 1;
+            res |= ((b & 127) as usize) << shift;
+            shift += 7;
+            if b & 128 == 0 { break; }
+        }
+        res
+    };
+    let version = u8r(&mut off);
+    let tv = if version >= 4 { u8r(&mut off) } else { 0 };
+    let scount = varint(&mut off);
+    let mut strings = Vec::new();
+    for _ in 0..scount {
+        let len = varint(&mut off);
+        strings.push(String::from_utf8_lossy(&bc[off..off + len]).into_owned());
+        off += len;
+    }
+    if tv == 3 {
+        loop {
+            let idx = u8r(&mut off);
+            if idx == 0 { break; }
+            let _ = varint(&mut off);
+        }
+    }
+    let pcount = varint(&mut off);
+    let mut out = format!("v={version} tv={tv} protos={pcount}\n");
+    for pi in 0..pcount {
+        if version >= 12 { let _ = varint(&mut off); }
+        off += 4; // maxstacksize, numparams, nups, is_vararg
+        if version >= 4 {
+            let _flags = u8r(&mut off);
+            if (1..=3).contains(&tv) {
+                let ts = varint(&mut off);
+                off += ts;
+            }
+        }
+        let sizecode = varint(&mut off);
+        let mut code = Vec::new();
+        for _ in 0..sizecode { code.push(u32r(&mut off)); }
+        let sizek = varint(&mut off);
+        out.push_str(&format!("== proto {pi} sizecode={sizecode} sizek={sizek}\n"));
+        for ki in 0..sizek {
+            let tag = u8r(&mut off);
+            let desc = match tag {
+                0 => "nil".to_string(),
+                1 => format!("bool {}", u8r(&mut off)),
+                2 => { let v = f64::from_le_bytes(bc[off..off + 8].try_into().unwrap()); off += 8; format!("num {v}") }
+                3 => { let id = varint(&mut off); format!("str {:?}", strings.get(id.wrapping_sub(1))) }
+                4 => { let iid = u32r(&mut off); format!("import {iid:#x} count={} id0={} id1={} id2={}", iid >> 30, (iid >> 20) & 1023, (iid >> 10) & 1023, iid & 1023) }
+                5 => { let keys = varint(&mut off); for _ in 0..keys { let _ = varint(&mut off); } format!("table {keys}") }
+                6 => format!("closure {}", varint(&mut off)),
+                7 => { off += 16; "vector".to_string() }
+                8 => { let keys = varint(&mut off); for _ in 0..keys { let _ = varint(&mut off); off += 4; } format!("table_const {keys}") }
+                9 => { off += 1; let _ = varint(&mut off); "int".to_string() }
+                11 => { off += 24; "vectord".to_string() }
+                _ => format!("tag{tag}"),
+            };
+            out.push_str(&format!("  k[{ki}] = {desc}\n"));
+            if tag == 10 { return out + "class_shape unhandled"; }
+        }
+        let mut pc = 0usize;
+        while pc < code.len() {
+            let insn = code[pc];
+            let op = (insn & 0xff) as u8;
+            let a = (insn >> 8) & 0xff;
+            let b = (insn >> 16) & 0xff;
+            let c = (insn >> 24) & 0xff;
+            let d = insn >> 16;
+            let name = op_name(op);
+            let aux_len = match op {
+                7 | 8 | 12 | 15 | 16 | 20 | 27..=32 | 53 | 55 | 58 | 60 | 66 | 74 | 75 | 77..=80 | 83..=88 => 1,
+                _ => 0,
+            };
+            if aux_len == 1 {
+                let aux = code.get(pc + 1).copied().unwrap_or(0);
+                out.push_str(&format!("  {pc:3}: {name}({op}) A={a} B={b} C={c} D={d} aux={aux:#x}\n"));
+                pc += 2;
+            } else {
+                out.push_str(&format!("  {pc:3}: {name}({op}) A={a} B={b} C={c} D={d}\n"));
+                pc += 1;
+            }
+        }
+        if pi == 1 { break; }
+    }
+    out
+}
 #[test]
 fn numeric_for_loop_math_sin_sum() {
     let lua = Lua::new();
@@ -1101,7 +1298,8 @@ fn numeric_for_loop_math_sin_sum() {
         let (s, v, fmt): (f64, mlua::Vector, String) = chunk.eval().unwrap();
         assert!(
             (s - 548.7278005382649).abs() < 1e-6,
-            "opt={opt} env={use_env}: s={s} fmt={fmt:?} v={v}"
+            "opt={opt} env={use_env}: s={s} fmt={fmt:?} v={v}\n{}",
+            if use_env { dump_bytecode(&Compiler::for_backend(lua.backend()).set_optimization_level(opt).set_debug_level(1).set_vector_ctor("Vector3.new").set_vector_type("Vector3").compile(src).unwrap()) } else { String::new() }
         );
         assert!(fmt.starts_with("548.727801 ["), "opt={opt} env={use_env}: {fmt}");
         assert_eq!((v.x(), v.y(), v.z()), (0.0, 2.0, 0.0), "opt={opt} env={use_env}");
