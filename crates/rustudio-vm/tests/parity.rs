@@ -1056,6 +1056,7 @@ fn numeric_for_loop_math_sin_sum() {
     public.set("Vector3", lua.globals().get::<Table>("Vector3").unwrap()).unwrap();
     public.set("math", lua.globals().get::<Table>("math").unwrap()).unwrap();
     public.set("string", lua.globals().get::<Table>("string").unwrap()).unwrap();
+    public.set("table", lua.globals().get::<Table>("table").unwrap()).unwrap();
     let pmt = lua.create_table().unwrap();
     let host = lua.globals();
     pmt.set(
@@ -1085,8 +1086,13 @@ fn numeric_for_loop_math_sin_sum() {
                 for i = 1, n do s += math.sin(i * 0.01) * (i % 7) v = v * 0.5 + Vector3.yAxis end
                 return s, v
             end
+            local probes = {}
+            for _, k in {1, 2, 100, 101, 1000} do
+                local sk = f(k)
+                table.insert(probes, k .. "=" .. string.format("%.6f", sk))
+            end
             local s, v = f(1000)
-            return s, v, string.format("%.6f", s)
+            return s, v, string.format("%.6f", s) .. " [" .. table.concat(probes, ", ") .. "] sin(0.01)=" .. tostring(math.sin(0.01))
         "#;
         let mut chunk = lua.load(src);
         if use_env {
@@ -1097,7 +1103,7 @@ fn numeric_for_loop_math_sin_sum() {
             (s - 548.7278005382649).abs() < 1e-6,
             "opt={opt} env={use_env}: s={s} fmt={fmt:?} v={v}"
         );
-        assert_eq!(fmt, "548.727801", "opt={opt} env={use_env}");
+        assert!(fmt.starts_with("548.727801 ["), "opt={opt} env={use_env}: {fmt}");
         assert_eq!((v.x(), v.y(), v.z()), (0.0, 2.0, 0.0), "opt={opt} env={use_env}");
     }
 }
