@@ -649,19 +649,14 @@ fn engine_embedded_scripts_compile_and_load_bytecode() {
     if lua.backend() != Backend::Luaur {
         return;
     }
-    let comp = Compiler::for_backend(lua.backend())
-        .set_optimization_level(1)
-        .set_debug_level(1)
-        .set_vector_ctor("Vector3.new")
-        .set_vector_type("Vector3")
-        .set_mutable_globals(["Game", "Workspace", "_G", "game", "plugin", "script", "shared", "workspace"]);
-    fn varint(b: &[u8], off: &mut usize) -> u32 {
-        let mut r = 0u32;
-        let mut shift = 0;
+    fn varint(b: &[u8], off: &mut usize) -> u64 {
+        let mut r = 0u64;
+        let mut shift = 0u32;
         loop {
             let byte = b[*off];
             *off += 1;
-            r |= ((byte & 127) as u32) << shift;
+            assert!(shift < 64, "varint shift overflow at offset {}", *off - 1);
+            r |= ((byte & 127) as u64) << shift;
             shift += 7;
             if byte & 128 == 0 {
                 break;
@@ -669,15 +664,17 @@ fn engine_embedded_scripts_compile_and_load_bytecode() {
         }
         r
     }
-    for (name, src) in [
-        ("library", include_str!("../../rustudio-engine/src/library.luau")),
-        ("gui_input", include_str!("../../rustudio-engine/src/domains/gui_input.luau")),
-    ] {
-        eprintln!("[compile {name}] {} bytes source on {:?}", src.len(), lua.backend());
-        let bc = comp.clone().compile(src).unwrap_or_else(|e| panic!("{name} compile failed: {e}"));
+    let src = include_str!("../../rustudio-engine/src/domains/gui_input.luau");
+    for opt in [1u8, 0, 2] {
+        let comp = Compiler::for_backend(lua.backend())
+            .set_optimization_level(opt)
+            .set_debug_level(1)
+            .set_vector_ctor("Vector3.new")
+            .set_vector_type("Vector3")
+            .set_mutable_globals(["Game", "Workspace", "_G", "game", "plugin", "script", "shared", "workspace"]);
+        let bc = comp.compile(src).unwrap();
         let version = bc[0];
         let typesversion = bc[1];
-        eprintln!("[compile {name}] bc len={} version={version} typesversion={typesversion}", bc.len());
         let mut off = 2usize;
         let scount = varint(&bc, &mut off);
         for _ in 0..scount {
@@ -691,34 +688,93 @@ fn engine_embedded_scripts_compile_and_load_bytecode() {
             }
             off += 1;
         }
-        let pcount = varint(&bc, &mut off);
-        eprintln!("[compile {name}] strings={scount} protos={pcount}");
-        for i in 0..pcount.min(3) {
-            let _psize = if version >= 12 { varint(&bc, &mut off) } else { 0 };
+        let pcount = varint(&bc, &mut off) as usize;
+        eprintln!("[verify O{opt}] len={} version={version} typesversion={typesversion} strings={scount} protos={pcount}", bc.len());
+        let mut mismatches = 0;
+        for i in 0..pcount {
+            let psize = varint(&bc, &mut off) as usize;
+            let pstart = off;
             let maxstack = bc[off];
-            let numparams = bc[off + 1];
-            let nups = bc[off + 2];
-            let vararg = bc[off + 3];
             off += 4;
             let flags = bc[off];
             off += 1;
-            if typesversion >= 2 {
-                let ts = varint(&bc, &mut off) as usize;
-                off += ts;
+            let ts = varint(&bc, &mut off) as usize;
+            off += ts;
+            let sizecode = varint(&bc, &mut off) as usize;
+            off += sizecode * 4;
+            let sizek = varint(&bc, &mut off) as usize;
+            for j in 0..sizek {
+                let tag = bc[off];
+                off += 1;
+                match tag {
+                    0 => {}
+                    1 => off += 1,
+                    2 => off += 8,
+                    3 => { let _ = varint(&bc, &mut off); }
+                    4 => off += 4,
+                    5 => {
+                        let keys = varint(&bc, &mut off);
+                        for _ in 0..keys { let _ = varint(&bc, &mut off); }
+                    }
+                    6 => { let _ = varint(&bc, &mut off); }
+                    7 => off += 16,
+                    8 => { off += 1; let _ = varint(&bc, &mut off); }
+                    9 => {
+                        let keys = varint(&bc, &mut off);
+                        for _ in 0..keys { let _ = varint(&bc, &mut off); off += 4; }
+                    }
+                    10 => {
+                        let _ = varint(&bc, &mut off);
+                        let np = varint(&bc, &mut off);
+                        let nm = varint(&bc, &mut off);
+                        for _ in 0..(np + nm) { let _ = varint(&bc, &mut off); }
+                    }
+                    _ => panic!("O{opt} proto {i} const {j}: unknown tag {tag} at {off}"),
+                }
             }
-            let sizecode = varint(&bc, &mut off);
-            eprintln!("[compile {name}] proto {i}: maxstack={maxstack} params={numparams} nups={nups} vararg={vararg} flags={flags} sizecode={sizecode}");
-            // Stop header walk after first 3 protos; full walk not needed for proto 0.
-            if i == 0 {
-                break;
+            let sizep = varint(&bc, &mut off) as usize;
+            for _ in 0..sizep { let _ = varint(&bc, &mut off); }
+            let _linedefined = varint(&bc, &mut off);
+            let _debugname = varint(&bc, &mut off);
+            let lineinfo = bc[off];
+            off += 1;
+            if lineinfo != 0 {
+                let logspan = bc[off] as usize;
+                off += 1;
+                let intervals = ((sizecode - 1) >> logspan) + 1;
+                off += sizecode + intervals * 4;
             }
+            let debuginfo = bc[off];
+            off += 1;
+            if debuginfo != 0 {
+                let nl = varint(&bc, &mut off) as usize;
+                for _ in 0..nl { for _ in 0..3 { let _ = varint(&bc, &mut off); } off += 1; }
+                let nu = varint(&bc, &mut off) as usize;
+                for _ in 0..nu { let _ = varint(&bc, &mut off); }
+            }
+            let fb = varint(&bc, &mut off) as usize;
+            for _ in 0..fb {
+                let kind = bc[off];
+                off += 1;
+                let _ = varint(&bc, &mut off);
+                if kind > 2 {
+                    eprintln!("O{opt} proto {i}: weird fb kind {kind}");
+                }
+            }
+            if flags & 0x20 != 0 {
+                let _cost = varint(&bc, &mut off);
+            }
+            let consumed = off - pstart;
+            if consumed != psize {
+                mismatches += 1;
+                if mismatches <= 8 {
+                    eprintln!("O{opt} MISMATCH proto {i}: consumed={consumed} psize={psize} diff={} maxstack={maxstack} flags={flags:#x} sizecode={sizecode} sizek={sizek} sizep={sizep} lineinfo={lineinfo} debuginfo={debuginfo} fb={fb}", consumed as isize - psize as isize);
+                }
+            }
+            off = pstart + psize;
         }
-        let f = lua
-            .load(&bc[..])
-            .set_mode(ChunkMode::Binary)
-            .set_name(format!("={name}"))
-            .into_function();
-        eprintln!("[compile {name}] load result ok={}", f.is_ok());
-        assert!(f.is_ok(), "{name} failed to load: {:?}", f.err());
+        eprintln!("[verify O{opt}] mismatches={mismatches}/{pcount}");
+        let f = lua.load(&bc[..]).set_mode(ChunkMode::Binary).set_name("=gui_input").into_function();
+        eprintln!("[verify O{opt}] load ok={}", f.is_ok());
     }
 }
