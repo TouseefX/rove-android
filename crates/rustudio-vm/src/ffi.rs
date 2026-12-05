@@ -252,7 +252,13 @@ pub unsafe fn lua_pushinteger(L: *mut lua_State, i: lua_Integer) {
     if active_backend() == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_pushinteger(L, i) }
     } else {
-        unsafe { l_pushinteger(ls(L), i as c_int) }
+        if let Ok(v) = c_int::try_from(i) {
+            unsafe { l_pushinteger(ls(L), v) }
+        } else {
+            // luaur's `lua_pushinteger` takes `c_int`; preserve 64-bit integers
+            // exactly as doubles outside the i32 range.
+            unsafe { l_pushnumber(ls(L), i as lua_Number) }
+        }
     }
 }
 
@@ -568,7 +574,7 @@ unsafe fn c_shim<const N: c_int>(l: *mut LuaurState) -> c_int {
     let _bg = crate::state::BackendGuard::enter(Backend::Luaur);
     let _sg = unsafe { luaur_rt::enter_raw_state(l) };
     let up = lua_upvalueindex(N + 1);
-    let p = unsafe { l_touserdata(l, up) };
+    let p = unsafe { l_touserdata(l, l_idx(up)) };
     let f: lua_CFunction = unsafe { std::mem::transmute::<*mut c_void, lua_CFunction>(p) };
     unsafe { f(l.cast()) }
 }
@@ -577,7 +583,7 @@ unsafe fn cont_shim<const N: c_int>(l: *mut LuaurState, status: c_int) -> c_int 
     let _bg = crate::state::BackendGuard::enter(Backend::Luaur);
     let _sg = unsafe { luaur_rt::enter_raw_state(l) };
     let up = lua_upvalueindex(N + 2);
-    let p = unsafe { l_touserdata(l, up) };
+    let p = unsafe { l_touserdata(l, l_idx(up)) };
     let f: lua_Continuation = unsafe { std::mem::transmute::<*mut c_void, lua_Continuation>(p) };
     unsafe { f(l.cast(), status) }
 }
