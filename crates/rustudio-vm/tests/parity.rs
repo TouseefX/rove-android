@@ -1209,7 +1209,7 @@ fn dump_bytecode(bc: &[u8]) -> String {
                 11 => { off += 24; "vectord".to_string() }
                 _ => format!("tag{tag}"),
             };
-            out.push_str(&format!("  k[{ki}] = {desc}\n"));
+            out.push_str(&format!(" k[{ki}]={desc};"));
             if tag == 10 { return out + "class_shape unhandled"; }
         }
         let mut pc = 0usize;
@@ -1227,10 +1227,10 @@ fn dump_bytecode(bc: &[u8]) -> String {
             };
             if aux_len == 1 {
                 let aux = code.get(pc + 1).copied().unwrap_or(0);
-                out.push_str(&format!("  {pc:3}: {name}({op}) A={a} B={b} C={c} D={d} aux={aux:#x}\n"));
+                out.push_str(&format!(" {pc}:{name}(A={a},B={b},C={c},aux={aux:#x});"));
                 pc += 2;
             } else {
-                out.push_str(&format!("  {pc:3}: {name}({op}) A={a} B={b} C={c} D={d}\n"));
+                out.push_str(&format!(" {pc}:{name}(A={a},B={b},C={c},D={d});"));
                 pc += 1;
             }
         }

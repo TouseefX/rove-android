@@ -135,7 +135,7 @@ jobs:
       - name: Dual-backend VM facade checks
         run: |
           timeout --signal=KILL 600 cargo test --locked -p rustudio-vm -- --nocapture --test-threads=1 > /tmp/vm-mlua-test.log 2>&1 \
-            || { python3 /tmp/report_failure.py "rustudio-vm facade tests (mlua)" /tmp/vm-mlua-test.log; python3 -c 'import re; ls = [re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", l) for l in open("/tmp/vm-mlua-test.log", errors="replace").read().splitlines()]; ix = next((i for i, l in enumerate(ls) if "LUAU_ASSERT" in l or "panicked" in l or "assertion" in l or "FAILED" in l or "engine_embedded" in l), max(0, len(ls) - 60)); sel = [l.replace("%", "%25").replace("\r", "%0D") for l in ls[max(0, ix - 30):ix + 20]]; print("::error title=mlua vm failure context::" + "%0A".join(sel))'; exit 1; }
+            || { python3 /tmp/report_failure.py "rustudio-vm facade tests (mlua)" /tmp/vm-mlua-test.log; python3 -c 'import re; ls = [re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", l) for l in open("/tmp/vm-mlua-test.log", errors="replace").read().splitlines()]; ix = next((i for i, l in enumerate(ls) if "LUAU_ASSERT" in l or "panicked" in l or "assertion" in l or "FAILED" in l or "engine_embedded" in l), max(0, len(ls) - 60)); sel = [l.replace("%", "%25").replace("\r", "%0D") for l in ls[max(0, ix - 30):ix + 80]]; print("::error title=mlua vm failure context::" + "%0A".join(sel))'; exit 1; }
           tail -5 /tmp/vm-mlua-test.log
           cat > /tmp/gdb_vm.py <<'PY'
           import os, re, shutil, subprocess
@@ -164,7 +164,7 @@ jobs:
               emit("gdb vm error", repr(e))
           PY
           RUSTUDIO_BRIDGE_TRACE=1 RUSTUDIO_VM=luaur timeout --signal=KILL 600 cargo test --locked -p rustudio-vm -- --nocapture --test-threads=1 > /tmp/vm-luaur-test.log 2>&1 \
-            || { python3 /tmp/report_failure.py "rustudio-vm facade tests (luaur)" /tmp/vm-luaur-test.log; python3 -c 'import re; ls = [re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", l) for l in open("/tmp/vm-luaur-test.log", errors="replace").read().splitlines()]; ix = next((i for i, l in enumerate(ls) if "LUAU_ASSERT" in l or "panicked" in l or "assertion" in l or "FAILED" in l or "engine_embedded" in l), max(0, len(ls) - 60)); sel = [l.replace("%", "%25").replace("\r", "%0D") for l in ls[max(0, ix - 30):ix + 20]]; print("::error title=luaur vm failure context::" + "%0A".join(sel))'; python3 /tmp/gdb_vm.py; exit 1; }
+            || { python3 /tmp/report_failure.py "rustudio-vm facade tests (luaur)" /tmp/vm-luaur-test.log; python3 -c 'import re; ls = [re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", l) for l in open("/tmp/vm-luaur-test.log", errors="replace").read().splitlines()]; ix = next((i for i, l in enumerate(ls) if "LUAU_ASSERT" in l or "panicked" in l or "assertion" in l or "FAILED" in l or "engine_embedded" in l), max(0, len(ls) - 60)); sel = [l.replace("%", "%25").replace("\r", "%0D") for l in ls[max(0, ix - 30):ix + 80]]; print("::error title=luaur vm failure context::" + "%0A".join(sel))'; python3 /tmp/gdb_vm.py; exit 1; }
           tail -5 /tmp/vm-luaur-test.log
           if echo " $PACKAGES " | grep -q " rustudio-engine "; then
             cargo check --locked -p rustudio-engine --features default-luaur --lib > /tmp/luaur-check.log 2>&1 \
