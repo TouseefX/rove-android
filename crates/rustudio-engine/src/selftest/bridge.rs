@@ -285,7 +285,8 @@ fn bridge_coroutine_enums_and_userdata() {
             print("self", e(Enum.KeyCode.E.IsA, Enum.KeyCode.E), e(Enum.KeyCode.E.IsA, workspace))
             local p = Instance.new("Part")
             print("inst", p:IsA("BasePart"), p.ClassName)
-            local c = p.Changed:Connect(function()
+            local c
+            c = p.Changed:Connect(function()
                 print("conn", c.Connected, typeof(c))
             end)
             p.Name = "InCoroutine"
