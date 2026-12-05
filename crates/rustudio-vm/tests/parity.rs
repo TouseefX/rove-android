@@ -138,6 +138,43 @@ fn userdata_parts_raw_peek_and_get_or_init_from_ptr() {
     assert_eq!(text, "Pair(4, 10)");
 }
 
+/// mlua's C++ Luau uses `LUAI_MAXCSTACK = 1_000_000` while luaur uses `8_000`;
+/// facade pseudo-indices must translate to luaur's space on the luaur path.
+#[test]
+fn raw_pseudo_indices_route_on_both_backends() {
+    let lua = Lua::new();
+    unsafe extern "C-unwind" fn up_sum(l: *mut ffi::lua_State) -> c_int {
+        unsafe {
+            let _hook = ffi::enter_raw_hook(l);
+            let a = ffi::lua_tointegerx(l, ffi::lua_upvalueindex(1), std::ptr::null_mut());
+            let b = ffi::lua_tointegerx(l, ffi::lua_upvalueindex(2), std::ptr::null_mut());
+            ffi::lua_pushinteger(l, a + b);
+            1
+        }
+    }
+    let f: Function = unsafe {
+        lua.exec_raw::<Function>((), |l| {
+            ffi::lua_pushinteger(l, 30);
+            ffi::lua_pushinteger(l, 12);
+            ffi::lua_pushcclosurek(l, up_sum, c"up_sum".as_ptr(), 2, None);
+            ffi::lua_pushinteger(l, 77);
+            ffi::lua_rawseti(l, ffi::LUA_REGISTRYINDEX, 777);
+        })
+        .unwrap()
+    };
+    assert_eq!(f.call::<i64>(()).unwrap(), 42);
+    let (g, r): (i64, i64) = unsafe {
+        lua.exec_raw::<(i64, i64)>((), |l| {
+            ffi::lua_pushnumber(l, 99.0);
+            ffi::lua_setfield(l, ffi::LUA_GLOBALSINDEX, c"rs_pseudo_g".as_ptr());
+            ffi::lua_getfield(l, ffi::LUA_GLOBALSINDEX, c"rs_pseudo_g".as_ptr());
+            ffi::lua_rawgeti(l, ffi::LUA_REGISTRYINDEX, 777);
+        })
+        .unwrap()
+    };
+    assert_eq!((g, r), (99, 77));
+}
+
 #[test]
 fn tagged_userdata_header_matches_luau() {
     const TAG: c_int = 70;

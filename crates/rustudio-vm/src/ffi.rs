@@ -51,6 +51,28 @@ pub const fn lua_upvalueindex(i: c_int) -> c_int {
     LUA_GLOBALSINDEX - i
 }
 
+/// `mlua-sys` builds C++ Luau with `LUAI_MAXCSTACK = 1_000_000`
+/// (`LUA_GLOBALSINDEX = -1_002_002`), while `luaur` uses `LUAI_MAXCSTACK = 8_000`
+/// (`LUA_GLOBALSINDEX = -10_002`). Every pseudo-index (`LUA_REGISTRYINDEX`,
+/// `LUA_ENVIRONINDEX`, `LUA_GLOBALSINDEX`, `lua_upvalueindex(i)`) differs by
+/// exactly that delta, so shift pseudo-indices into luaur's space before calling
+/// any `luaur-vm` function that resolves indices through `index2addr`.
+#[inline(always)]
+const fn l_idx(idx: c_int) -> c_int {
+    if idx <= LUA_REGISTRYINDEX {
+        idx - LUA_REGISTRYINDEX + luaur_vm::macros::lua_registryindex::LUA_REGISTRYINDEX
+    } else {
+        idx
+    }
+}
+
+macro_rules! map_idx {
+    (idx) => { l_idx(idx) };
+    (funcindex) => { l_idx(funcindex) };
+    (objindex) => { l_idx(objindex) };
+    ($other:ident) => { $other };
+}
+
 
 // Macro taking `(L: *mut lua_State, ...)` first so arguments after `L` can be
 // forwarded directly after casting `L`.
@@ -62,7 +84,7 @@ macro_rules! api {
                 if active_backend() == Backend::Mlua {
                     unsafe { mlua_c::ffi::$name(L $(, $arg)*) }
                 } else {
-                    unsafe { $luaur_path(ls(L) $(, $arg)*) }
+                    unsafe { $luaur_path(ls(L) $(, map_idx!($arg))*) }
                 }
             }
         )*
@@ -166,7 +188,7 @@ api! {
     fn lua_pushthread() -> c_int => l_pushthread;
     fn lua_pushvalue(idx: c_int) => l_pushvalue;
     fn lua_rawcheckstack(sz: c_int) => l_rawcheckstack;
-    fn lua_rawequal(idx1: c_int, idx2: c_int) -> c_int => l_rawequal;
+    fn lua_rawequal(idx1: c_int, idx2: c_int) -> c_int => |l: *mut LuaurState, a: c_int, b: c_int| l_rawequal(l, l_idx(a), l_idx(b));
     fn lua_rawget(idx: c_int) -> c_int => l_rawget;
     fn lua_rawset(idx: c_int) => l_rawset;
     fn lua_remove(idx: c_int) => l_remove;
@@ -176,7 +198,7 @@ api! {
     fn lua_setsafeenv(idx: c_int, enabled: c_int) => l_setsafeenv;
     fn lua_setmemcat(category: c_int) => l_setmemcat;
     fn lua_setthreaddata(data: *mut c_void) => l_setthreaddata;
-    fn lua_settop(idx: c_int) => l_settop;
+    fn lua_settop(top: c_int) => l_settop;
     fn lua_setupvalue(funcindex: c_int, n: c_int) -> *const c_char => l_setupvalue;
     fn lua_setuserdatametatable(tag: c_int) => l_setudmt;
     fn lua_status() -> c_int => l_status;
@@ -240,7 +262,7 @@ pub unsafe fn lua_tointegerx(L: *mut lua_State, idx: c_int, isnum: *mut c_int) -
         unsafe { mlua_c::ffi::lua_tointegerx(L, idx, isnum) }
     } else {
         let mut ok = 0;
-        let n = unsafe { l_tonumberx(ls(L), idx, &mut ok) };
+        let n = unsafe { l_tonumberx(ls(L), l_idx(idx), &mut ok) };
         let n_int = n as lua_Integer;
         if ok != 0
             && n >= lua_Integer::MIN as lua_Number
@@ -319,7 +341,7 @@ pub unsafe fn lua_objlen(L: *mut lua_State, idx: c_int) -> usize {
     if active_backend() == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_objlen(L, idx) }
     } else {
-        unsafe { l_objlen(ls(L), idx) as usize }
+        unsafe { l_objlen(ls(L), l_idx(idx)) as usize }
     }
 }
 
@@ -328,7 +350,7 @@ pub unsafe fn lua_rawgeti(L: *mut lua_State, idx: c_int, n: lua_Integer) -> c_in
     if active_backend() == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_rawgeti(L, idx, n) }
     } else {
-        unsafe { l_rawgeti(ls(L), idx, n as c_int) }
+        unsafe { l_rawgeti(ls(L), l_idx(idx), n as c_int) }
     }
 }
 
@@ -337,7 +359,7 @@ pub unsafe fn lua_rawseti(L: *mut lua_State, idx: c_int, n: lua_Integer) {
     if active_backend() == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_rawseti(L, idx, n) }
     } else {
-        unsafe { l_rawseti(ls(L), idx, n as c_int) }
+        unsafe { l_rawseti(ls(L), l_idx(idx), n as c_int) }
     }
 }
 
@@ -383,7 +405,7 @@ pub unsafe fn lua_xpush(from: *mut lua_State, to: *mut lua_State, idx: c_int) {
             if from != to {
                 ensure_xmove_stack(ls(to), from, 1);
             }
-            l_xpush(from.cast(), to.cast(), idx);
+            l_xpush(from.cast(), to.cast(), l_idx(idx));
         }
     }
 }
@@ -547,26 +569,6 @@ unsafe fn c_shim<const N: c_int>(l: *mut LuaurState) -> c_int {
     let _sg = unsafe { luaur_rt::enter_raw_state(l) };
     let up = lua_upvalueindex(N + 1);
     let p = unsafe { l_touserdata(l, up) };
-    if p.is_null() {
-        unsafe {
-            let ci = (*l).ci;
-            let cl = luaur_vm::clvalue!((*ci).func);
-            let cc = std::ptr::addr_of!((*cl).inner.c) as *const luaur_vm::records::closure::CClosure;
-            eprintln!(
-                "c_shim<{N}> null up: ci_depth={} ci_func_tt={} cl={cl:p} isC={} nup={} cc_f={:?} cc_cont={:?} up0=(tt={}, p={:p}) up1=(tt={}, p={:p})",
-                ci.offset_from((*l).base_ci),
-                (*(*ci).func).tt,
-                (*cl).isC,
-                (*cl).nupvalues,
-                (*cc).f,
-                (*cc).cont,
-                (*cc).upvals[0].tt,
-                (*cc).upvals[0].value.p,
-                (*cc).upvals.as_ptr().add(1).read().tt,
-                (*cc).upvals.as_ptr().add(1).read().value.p,
-            );
-        }
-    }
     let f: lua_CFunction = unsafe { std::mem::transmute::<*mut c_void, lua_CFunction>(p) };
     unsafe { f(l.cast()) }
 }
@@ -685,7 +687,7 @@ pub unsafe fn lua_rawgetfield(L: *mut lua_State, idx: c_int, k: *const c_char) -
         unsafe { mlua_c::ffi::lua_rawgetfield(L, idx, k) }
     } else {
         unsafe {
-            let tidx = if idx > 0 || idx <= LUA_REGISTRYINDEX { idx } else { idx - 1 };
+            let tidx = l_idx(if idx > 0 || idx <= LUA_REGISTRYINDEX { idx } else { idx - 1 });
             l_pushstring_(ls(L), k);
             l_rawget(ls(L), tidx)
         }
@@ -791,7 +793,7 @@ pub unsafe fn lua_setcfunctionname(L: *mut lua_State, idx: c_int, name: *const c
         use luaur_vm::{clvalue, ttisfunction};
         unsafe {
             let l = ls(L);
-            let o = luaur_vm::functions::index_2_addr::index2addr(l, idx);
+            let o = luaur_vm::functions::index_2_addr::index2addr(l, l_idx(idx));
             if !ttisfunction!(o) {
                 return;
             }
@@ -816,7 +818,7 @@ pub unsafe fn lua_rs_ismainthreadenv(L: *mut lua_State, idx: c_int) -> c_int {
     use luaur_vm::{hvalue, ttistable};
     unsafe {
         let l = ls(L);
-        let o = luaur_vm::functions::index_2_addr::index2addr(l, idx);
+        let o = luaur_vm::functions::index_2_addr::index2addr(l, l_idx(idx));
         let mt = (*(*l).global).mainthread;
         if mt.is_null() || !ttistable!(o) {
             return 0;
