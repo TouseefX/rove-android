@@ -5,7 +5,7 @@ use std::ffi::c_int;
 
 use rustudio_vm as mlua;
 use mlua::{
-    ffi, AnyUserData, Backend, ChunkMode, Compiler, FromLua, Function, Lua, MultiValue,
+    ffi, AnyUserData, Backend, ChunkMode, Compiler, Error, FromLua, Function, Lua, MultiValue,
     Result, Table, Thread, UserData, UserDataFields, UserDataMethods, Value, Variadic,
 };
 
