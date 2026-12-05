@@ -718,17 +718,18 @@ fn engine_embedded_scripts_compile_and_load_bytecode() {
                     }
                     6 => { let _ = varint(&bc, &mut off); }
                     7 => off += 16,
-                    8 => { off += 1; let _ = varint(&bc, &mut off); }
-                    9 => {
+                    8 => {
                         let keys = varint(&bc, &mut off);
                         for _ in 0..keys { let _ = varint(&bc, &mut off); off += 4; }
                     }
+                    9 => { off += 1; let _ = varint(&bc, &mut off); }
                     10 => {
                         let _ = varint(&bc, &mut off);
                         let np = varint(&bc, &mut off);
                         let nm = varint(&bc, &mut off);
                         for _ in 0..(np + nm) { let _ = varint(&bc, &mut off); }
                     }
+                    11 => off += 32,
                     _ => panic!("O{opt} proto {i} const {j}: unknown tag {tag} at {off}"),
                 }
             }
