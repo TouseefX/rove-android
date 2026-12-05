@@ -11,6 +11,7 @@ use luaur_rt::Lua;
 pub(crate) fn set_userdata_type(lua: &Lua, userdata: luaur_rt::AnyUserData, name: &str) -> luaur_rt::Result<()> {
     use luaur_vm::functions::{
         lua_getmetatable::lua_getmetatable, lua_pushboolean::lua_pushboolean,
+        lua_replace::lua_replace,
         lua_pushlstring::lua_pushlstring, lua_setfield::lua_setfield,
     };
     use luaur_vm::macros::lua_pop::lua_pop;
@@ -23,6 +24,7 @@ pub(crate) fn set_userdata_type(lua: &Lua, userdata: luaur_rt::AnyUserData, name
                 lua_pop(state, 1);
             }
             lua_pushboolean(state, i32::from(has));
+            lua_replace(state, 1);
         })?
     };
     if set { Ok(()) } else { Err(luaur_rt::Error::runtime("userdata has no metatable")) }

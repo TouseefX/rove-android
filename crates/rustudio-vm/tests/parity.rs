@@ -181,12 +181,14 @@ fn yieldable_c_continuation_matches() {
     }
     unsafe extern "C-unwind" fn call_yieldable(l: *mut ffi::lua_State) -> c_int {
         unsafe {
+            // Mirrors cmeta::call_lua: the function to call is at 1 with its
+            // arguments after it; on resume `cont` sees only the call's results.
             let n = ffi::lua_gettop(l);
-            ffi::lua_hostcall(l, 1);
-            ffi::lua_pushvalue(l, 1);
-            ffi::lua_hostcall(l, -1);
-            ffi::lua_insert(l, 1);
-            ffi::lua_pcallyieldable(l, n - 1, ffi::LUA_MULTRET, 0)
+            let status = ffi::lua_pcallyieldable(l, n - 1, ffi::LUA_MULTRET, 0);
+            if status != ffi::LUA_OK {
+                ffi::lua_error(l);
+            }
+            ffi::lua_gettop(l)
         }
     }
 
@@ -268,13 +270,21 @@ fn custom_env_safe_imports_and_setfenv_match() {
     // On a main thread whose globals are NOT safeenv, `math.sqrt` / `string.len`
     // inside a custom environment only resolve if `luau_load` sees `env` as the
     // current global table for safe-import resolution (lvmload.cpp:176).
+    // Level 1 replaces the running closure's `cl->env` (what LOP_GETGLOBAL reads).
     let f: Function = lua
-        .load("local old = getfenv(0) setfenv(0, ... ) return math.sqrt(81) + answer, getfenv(0) == old")
+        .load("local old = getfenv(1) setfenv(1, ... ) return math.sqrt(81) + answer, getfenv(1) == old")
         .into_function()
         .unwrap();
     let (sum, leaked): (f64, bool) = f.call(env.clone()).unwrap();
     assert_eq!(sum, 51.0);
     assert!(!leaked);
+
+    // Level 0 changes the thread's `gt`: chunks loaded afterwards with `env = 0`
+    // pick up the new thread globals on both backends.
+    let lua0 = Lua::new();
+    lua0.load("setfenv(0, ...)").call::<()>(env.clone()).unwrap();
+    assert_eq!(lua0.globals().raw_get::<i64>("answer").unwrap(), 42);
+    assert_eq!(lua0.load("return answer").eval::<i64>().unwrap(), 42);
 
     let f2: Function = lua
         .load("return math.floor(3.7), string.len('abcd')")

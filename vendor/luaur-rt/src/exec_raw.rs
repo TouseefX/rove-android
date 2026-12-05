@@ -44,13 +44,13 @@ unsafe fn exec_raw_trampoline(state: *mut lua_State) -> c_int {
         }
         let slot = &*(ud as *const RawFnSlot);
         let f = slot.0.take();
-        let base = lua_gettop(state);
         if let Some(f) = f {
             f(state);
         }
-        // Everything the closure left above the stack base is a result.
-        let top = lua_gettop(state);
-        (top - base).max(0)
+        // Match mlua's `exec_raw`: everything left on the stack when `f`
+        // returns is a result (`f` consumes/replaces its arguments, e.g.
+        // `lua_pushcclosure` popping upvalues or `lua_replace`/`lua_remove`).
+        lua_gettop(state).max(0)
     }
 }
 
@@ -63,8 +63,10 @@ impl Lua {
     /// call. Mirrors `mlua::Lua::exec_raw`.
     ///
     /// `args` are pushed first (as the function arguments); then `f` runs with
-    /// the raw `*mut lua_State`, pushing any results it wants returned. A
-    /// `lua_error` raised inside `f` is caught and returned as an [`Error`].
+    /// the raw `*mut lua_State`. As in `mlua`, everything left on the stack
+    /// when `f` returns is returned, so `f` must consume or replace arguments
+    /// it does not want returned. A `lua_error` raised inside `f` is caught
+    /// and returned as an [`Error`].
     ///
     /// # Safety
     /// `f` operates on the raw stack with no safety net beyond the protected

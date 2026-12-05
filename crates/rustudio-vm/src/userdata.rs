@@ -776,6 +776,9 @@ impl AnyUserData {
                         if mlua_c::ffi::lua_getmetatable(l, -1) == 0 {
                             mlua_c::ffi::lua_pushnil(l);
                         }
+                        // mlua's exec_raw returns everything left on the stack:
+                        // consume the userdata argument so only `mt` remains.
+                        mlua_c::ffi::lua_replace(l, 1);
                     })
                 }
                 .map(Table::Mlua)
