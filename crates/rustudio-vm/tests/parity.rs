@@ -123,6 +123,81 @@ fn tiny_foreign_userdata_never_reads_past_its_payload() {
 }
 
 #[test]
+fn many_userdata_types_keep_distinct_metatables() {
+    // `Runtime::new` registers ~60 userdata types in `luaur_rt.ud_mts` before
+    // `LEnums` is indexed. Interleave meta-only types (`LEnums` shape: `__index`
+    // meta field, no methods) with method+`__tostring` types (`LRandom` shape)
+    // across several hash-table resizes and verify no metatable is crossed.
+    macro_rules! gen_types {
+        ($($m:ident : $n:ident : $label:literal),* $(,)?) => {
+            $(
+                struct $m;
+                impl UserData for $m {
+                    fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
+                        f.add_meta_field("__type", $label);
+                        f.add_meta_field_with("__index", |lua| {
+                            let label = $label;
+                            lua.create_function(move |lua, args: (AnyUserData, String)| {
+                                let (_u, k) = args;
+                                let t = lua.create_table()?;
+                                t.raw_set("Default", format!("{label}:{}", k))?;
+                                Ok(t)
+                            })
+                        });
+                    }
+                }
+                struct $n;
+                impl UserData for $n {
+                    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+                        m.add_method("ping", |_, _this: &Self, ()| Ok($label));
+                        m.add_meta_method("__tostring", |_, _this: &Self, ()| Ok(concat!("ud:", $label)));
+                    }
+                }
+            )*
+        };
+    }
+    gen_types! {
+        M0: N0: "T0", M1: N1: "T1", M2: N2: "T2", M3: N3: "T3", M4: N4: "T4",
+        M5: N5: "T5", M6: N6: "T6", M7: N7: "T7", M8: N8: "T8", M9: N9: "T9",
+        M10: N10: "T10", M11: N11: "T11", M12: N12: "T12", M13: N13: "T13", M14: N14: "T14",
+        M15: N15: "T15", M16: N16: "T16", M17: N17: "T17", M18: N18: "T18", M19: N19: "T19",
+        M20: N20: "T20", M21: N21: "T21", M22: N22: "T22", M23: N23: "T23", M24: N24: "T24",
+        M25: N25: "T25", M26: N26: "T26", M27: N27: "T27", M28: N28: "T28", M29: N29: "T29",
+        M30: N30: "T30", M31: N31: "T31", M32: N32: "T32", M33: N33: "T33", M34: N34: "T34",
+        M35: N35: "T35", M36: N36: "T36", M37: N37: "T37", M38: N38: "T38", M39: N39: "T39",
+    }
+    let lua = Lua::new();
+    let g = lua.globals();
+    macro_rules! check_all {
+        ($($m:ident : $n:ident : $label:literal : $var:ident),* $(,)?) => {
+            $(
+                g.set(stringify!($var), lua.create_userdata($m).unwrap()).unwrap();
+                g.set(concat!("N_", stringify!($var)), lua.create_userdata($n).unwrap()).unwrap();
+            )*
+            $(
+                let got: String = lua
+                    .load(format!("return {}.Foo.Default", stringify!($var)))
+                    .eval()
+                    .unwrap_or_else(|e| panic!("{} failed: {e}", stringify!($var)));
+                assert_eq!(got, concat!($label, ":Foo"), "type {} got crossed metatable", stringify!($var));
+                let s: String = lua.load(format!("return tostring(N_{})", stringify!($var))).eval().unwrap();
+                assert_eq!(s, concat!("ud:", $label));
+            )*
+        };
+    }
+    check_all! {
+        M0: N0: "T0": E0, M1: N1: "T1": E1, M2: N2: "T2": E2, M3: N3: "T3": E3, M4: N4: "T4": E4,
+        M5: N5: "T5": E5, M6: N6: "T6": E6, M7: N7: "T7": E7, M8: N8: "T8": E8, M9: N9: "T9": E9,
+        M10: N10: "T10": E10, M11: N11: "T11": E11, M12: N12: "T12": E12, M13: N13: "T13": E13, M14: N14: "T14": E14,
+        M15: N15: "T15": E15, M16: N16: "T16": E16, M17: N17: "T17": E17, M18: N18: "T18": E18, M19: N19: "T19": E19,
+        M20: N20: "T20": E20, M21: N21: "T21": E21, M22: N22: "T22": E22, M23: N23: "T23": E23, M24: N24: "T24": E24,
+        M25: N25: "T25": E25, M26: N26: "T26": E26, M27: N27: "T27": E27, M28: N28: "T28": E28, M29: N29: "T29": E29,
+        M30: N30: "T30": E30, M31: N31: "T31": E31, M32: N32: "T32": E32, M33: N33: "T33": E33, M34: N34: "T34": E34,
+        M35: N35: "T35": E35, M36: N36: "T36": E36, M37: N37: "T37": E37, M38: N38: "T38": E38, M39: N39: "T39": E39,
+    }
+}
+
+#[test]
 fn userdata_meta_field_with_raw_c_closure_ten_upvalues_and_lock() {
     // Exact shape of `LEnums` + `cmeta::wrap_meta` + `cmeta::lock`:
     // `__index` added via `add_meta_field_with`, a raw 10-upvalue C trampoline

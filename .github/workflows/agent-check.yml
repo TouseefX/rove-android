@@ -144,7 +144,7 @@ jobs:
             || { python3 /tmp/report_failure.py "default-luaur engine check" /tmp/luaur-check.log; exit 1; }
           tail -5 /tmp/luaur-check.log
           RUSTUDIO_BRIDGE_TRACE=1 RUST_BACKTRACE=1 RUSTUDIO_VM=luaur timeout --signal=KILL 900 cargo test --locked -p rustudio-engine --features default-luaur --lib bridge_ -- --nocapture --test-threads=1 > /tmp/luaur-engine-test.log 2>&1 \
-            || { python3 /tmp/report_failure.py "default-luaur engine bridge_" /tmp/luaur-engine-test.log; python3 -c 'ls = open("/tmp/luaur-engine-test.log", errors="replace").read().splitlines(); br = [l for l in ls if "[bridge " in l]; pn = [l for l in ls if "panicked" in l or "`Err` value" in l]; sel = ((br[:50] + pn[:6]) or ls[-60:]); print("::error title=luaur engine bridge trace::" + "%0A".join(sel))'; exit 1; }
+            || { python3 /tmp/report_failure.py "default-luaur engine bridge_" /tmp/luaur-engine-test.log; python3 -c 'ls = open("/tmp/luaur-engine-test.log", errors="replace").read().splitlines(); br = [l for l in ls if "[bridge " in l]; key = [l for l in br if any(k in l for k in ("prelude", "LEnum", "check_self", "meta_trampoline", "[bridge fail]"))]; rest = [l for l in br if l not in key]; pn = [l for l in ls if "panicked" in l or "`Err` value" in l]; sel = ((key[:30] + rest[:20] + pn[:5]) or ls[-60:]); print("::error title=luaur engine bridge trace::" + "%0A".join(sel))'; exit 1; }
           tail -10 /tmp/luaur-engine-test.log
       - name: Ordered server sound event regression
         run: |
