@@ -341,12 +341,36 @@ pub unsafe fn lua_rawseti(L: *mut lua_State, idx: c_int, n: lua_Integer) {
     }
 }
 
+/// luaur's `lua_xmove`/`lua_xpush` omit lapi.cpp's `ensure_stack_impl(to, from, n)`
+/// and `LUAU_ASSERT` (`int 3`) when `to` has no free C-frame slots; grow `to` first.
+#[inline(always)]
+unsafe fn ensure_xmove_stack(to: *mut LuaurState, from: *mut lua_State, n: c_int) {
+    if n <= 0 {
+        return;
+    }
+    let free = unsafe { (*(*to).ci).top.offset_from((*to).top) };
+    if free < n as isize && unsafe { l_checkstack(to, n) } == 0 {
+        unsafe {
+            if l_checkstack(ls(from), 1) != 0 {
+                let msg = c"stack overflow";
+                l_pushlstring_(ls(from), msg.as_ptr(), msg.to_bytes().len());
+            }
+            l_error(ls(from));
+        }
+    }
+}
+
 #[inline(always)]
 pub unsafe fn lua_xmove(from: *mut lua_State, to: *mut lua_State, n: c_int) {
     if active_backend() == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_xmove(from, to, n) }
     } else {
-        unsafe { l_xmove(from.cast(), to.cast(), n) }
+        unsafe {
+            if from != to {
+                ensure_xmove_stack(ls(to), from, n);
+            }
+            l_xmove(from.cast(), to.cast(), n);
+        }
     }
 }
 
@@ -355,7 +379,12 @@ pub unsafe fn lua_xpush(from: *mut lua_State, to: *mut lua_State, idx: c_int) {
     if active_backend() == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_xpush(from, to, idx) }
     } else {
-        unsafe { l_xpush(from.cast(), to.cast(), idx) }
+        unsafe {
+            if from != to {
+                ensure_xmove_stack(ls(to), from, 1);
+            }
+            l_xpush(from.cast(), to.cast(), idx);
+        }
     }
 }
 

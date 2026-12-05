@@ -383,12 +383,14 @@ jobs:
         run: |
           ls -l out/ || true
           found=0
-          for log in out/core-gui-layer.log out/core-gui-visibility.log out/live-tests.log out/live-animation-wire.log out/live-animation-rig.log out/live-local-weld-physics.log out/live-local-weld-tick.log out/live-shift-lock.log out/scene-scratch.log out/scene-network-metadata.log out/scene-material-cache.log out/name-normalizer.log out/name-luau.log out/character-replacement.log out/solo-respawn.log out/live-stream-watch.log out/live-stream-bench.log out/gui-tool-tracking.log out/gui-tool-watch.log out/gui-tool-bench.log out/gui-prompts.log out/live-remote.log out/live-drain.log out/character-weld.log out/runtime-startup.log out/live-sound.log out/live-touch.log out/build.log; do
+          for log in out/live-remote.log out/live-drain.log out/build.log out/core-gui-layer.log out/core-gui-visibility.log out/live-tests.log out/live-animation-wire.log out/live-animation-rig.log out/live-local-weld-physics.log out/live-local-weld-tick.log out/live-shift-lock.log out/scene-scratch.log out/scene-network-metadata.log out/scene-material-cache.log out/name-normalizer.log out/name-luau.log out/character-replacement.log out/solo-respawn.log out/live-stream-watch.log out/live-stream-bench.log out/gui-tool-tracking.log out/gui-tool-watch.log out/gui-tool-bench.log out/gui-prompts.log out/character-weld.log out/runtime-startup.log out/live-sound.log out/live-touch.log; do
             [ -f "$log" ] || continue
             found=$((found+1))
+            # Passing logs emit a spurious "the failure" tail in annotate.py and
+            # exhaust the step's 10-annotation budget before the failing log.
+            grep -Eq '(^error(\[|:)|panicked at|test result: FAILED|test .* FAILED$|^---- .* stdout ----|LUAU_ASSERT failed)' "$log" || continue
             echo "=== $log"
-            # One call: a step keeps ten error annotations, whatever it emits,
-            # so paging from several calls drops everything after the first.
+            # One call per failing log: a step keeps ten error annotations.
             python3 tools/ci/annotate.py "$log" || true
           done
           if [ "$found" -eq 0 ]; then

@@ -81,8 +81,8 @@ jobs:
           text = open(path, errors="replace").read()
           text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
           lines = text.splitlines()
-          start = re.compile(r"^(error(\[|:)|thread '.*' panicked|---- .* stdout ----|test .* FAILED)")
-          stop = re.compile(r"^(For more information about (this|an) error|Some errors have detailed explanations|error: aborting|warning: .* generated|test result:)")
+          start = re.compile(r"^(error(\[|:)|thread '.*' panicked|---- .* stdout ----|test .* FAILED|LUAU_ASSERT failed)")
+          stop = re.compile(r"^(For more information about (this|an) error|Some errors have detailed explanations|error: aborting|error: test failed|warning: .* generated|test result:)")
           blocks, cur = [], []
           for line in lines:
               if start.match(line):

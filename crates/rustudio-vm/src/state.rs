@@ -846,7 +846,7 @@ impl Lua {
                 unsafe {
                     l.exec_raw::<(), _>(mv, |s| {
                         if s.cast::<ffi::lua_State>() != state {
-                            luaur_vm::functions::lua_xmove::lua_xmove(s, state.cast(), 1);
+                            ffi::lua_xmove(s.cast(), state, 1);
                         }
                     })
                     .map_err(Error::from)?;
