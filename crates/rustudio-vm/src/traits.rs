@@ -689,7 +689,7 @@ macro_rules! tuple_conv {
     };
 }
 macro_rules! tuple_conv_impl {
-    ($($name:ident)* $last:ident) => {
+    ($last:ident $($name:ident)*) => {
         impl<$($name,)* $last> IntoLuaMulti for ($($name,)* $last,)
         where
             $($name: IntoLua,)*
@@ -728,7 +728,7 @@ macro_rules! tuple_conv_impl {
         }
     };
 }
-tuple_conv!(P O N M L K J I H G F E D C B A);
+tuple_conv!(A B C D E F G H I J K L M N O P);
 
 // --------------------------------------------------------------- ObjectLike
 
