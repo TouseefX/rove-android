@@ -269,6 +269,44 @@ fn bridge_enums() {
     );
 }
 
+/// luaur-rt used to push a `LuaRef` onto the main thread even while a
+/// coroutine was running, so `recover_cell` / `check_self` read the coroutine's
+/// unrelated top slot: inside a game coroutine every `AnyUserData` argument
+/// failed with `UserDataTypeMismatch`, and `GETIMPORT`'s safe resolver cached
+/// `Enum.ComputerCameraMovementMode` as `nil` (MM2 camera / ControllerIcons /
+/// EmoteController crashes). Probe both nested coroutines and userdata args.
+#[test]
+fn bridge_coroutine_enums_and_userdata() {
+    let text = run_lib(
+        r#"
+        local co = coroutine.create(function()
+            local mode = Enum.ComputerCameraMovementMode.Default
+            print("cam", mode, mode.EnumType == Enum.ComputerCameraMovementMode)
+            print("self", e(Enum.KeyCode.E.IsA, Enum.KeyCode.E), e(Enum.KeyCode.E.IsA, workspace))
+            local p = Instance.new("Part")
+            print("inst", p:IsA("BasePart"), p.ClassName)
+            local c = p.Changed:Connect(function()
+                print("conn", c.Connected, typeof(c))
+            end)
+            p.Name = "InCoroutine"
+            c:Disconnect()
+        end)
+        local ok, err = coroutine.resume(co)
+        if not ok then print("err", err) end
+        "#,
+        3,
+    );
+    expect(
+        &text,
+        &[
+            "cam Enum.ComputerCameraMovementMode.Default true",
+            "self ok LOC: invalid argument #1 to 'IsA' (EnumItem expected, got Instance)",
+            "inst true Part",
+            "conn true RBXScriptConnection",
+        ],
+    );
+}
+
 /// Studio probes 4: index/newindex argument and assignment errors.
 #[test]
 fn bridge_index_errors() {

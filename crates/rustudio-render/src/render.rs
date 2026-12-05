@@ -3024,8 +3024,13 @@ pub struct Renderer {
     cull_alias: HashMap<(u32, bool, MeshFidelity), u32>,
     tex_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    /// Texture bind groups; index 0 is plain white.
+    /// Texture bind groups; index 0 is plain white. Pruned slots are replaced
+    /// by a clone of index 0 (never reused as an index, so a stale draw can
+    /// never sample an unrelated texture).
     textures: Vec<wgpu::BindGroup>,
+    /// Slots in `textures[1..]` whose bind group was dropped by
+    /// [`Renderer::prune_unused_textures`].
+    freed_textures: rustc_hash::FxHashSet<u32>,
     /// Unsubmitted texture upload bytes since the last staging flush.
     pending_upload_bytes: usize,
     /// See-through draws in Studio's encoded blend (SeeThrough).
@@ -3072,7 +3077,7 @@ impl Renderer {
             self.meshes.len(),
             slabs,
             mesh_bytes >> 20,
-            self.textures.len(),
+            self.live_textures(),
             self.items.len(),
             self.per_frame.len(),
             self.stats.static_instances,
@@ -3862,6 +3867,7 @@ impl Renderer {
             tex_layout,
             sampler,
             textures: Vec::new(),
+            freed_textures: Default::default(),
             pending_upload_bytes: 0,
             black_view,
             instance_buf: Self::make_buf(
@@ -4199,11 +4205,49 @@ impl Renderer {
         if let Some(i) = REUSE_TEXTURE_SLOT.with(|c| c.take()) {
             if let Some(slot) = self.textures.get_mut(i as usize) {
                 *slot = bg;
+                self.freed_textures.remove(&i);
                 return i;
             }
         }
         self.textures.push(bg);
         (self.textures.len() - 1) as u32
+    }
+
+    /// Live (non-pruned) texture bind groups, including plain white at 0.
+    pub fn live_textures(&self) -> usize {
+        self.textures.len().saturating_sub(self.freed_textures.len())
+    }
+
+    /// Drops part-texture bind groups no live item (world, static batch or
+    /// ViewportFrame layer) references once more than `min_live` non-white
+    /// textures are allocated. A streamed place used to keep every texture
+    /// ever uploaded for the whole session (`part texture … none released`,
+    /// 2026-12-02 / 2026-12-05 Android device loss at 1.3 GB). Indices are
+    /// never handed out again; returns the freed slots so the caller's
+    /// `TextureCache` forgets their entries and re-uploads on next use.
+    pub fn prune_unused_textures(&mut self, min_live: usize) -> Vec<u32> {
+        let live = self.live_textures().saturating_sub(1);
+        if live <= min_live {
+            return Vec::new();
+        }
+        let mut used: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
+        for item in self.items.values() {
+            for d in &item.draws {
+                if let Some(t) = d.texture {
+                    used.insert(t);
+                }
+            }
+        }
+        let white = self.textures[0].clone();
+        let mut freed = Vec::new();
+        for i in 1..self.textures.len() {
+            let slot = i as u32;
+            if !used.contains(&slot) && self.freed_textures.insert(slot) {
+                self.textures[i] = white.clone();
+                freed.push(slot);
+            }
+        }
+        freed
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -133,7 +133,7 @@ impl Lua {
         // Two `Lua` handles share the same VM iff their inner state pointers are
         // equal (cloning a `Lua` shares the `Rc<LuaInner>`; a separate
         // `Lua::new()` has a distinct state).
-        key.reference.state() == self.state()
+        key.reference.state() == self.main_state()
     }
 
     /// Expire any [`RegistryKey`]s whose strong handles have all been dropped.
@@ -196,7 +196,7 @@ impl IntoLua for RegistryKey {
 
 impl IntoLua for &RegistryKey {
     fn into_lua(self, lua: &Lua) -> Result<Value> {
-        if self.reference.state() != lua.state() {
+        if self.reference.state() != lua.main_state() {
             return Err(Error::MismatchedRegistryKey);
         }
         let state = lua.state();

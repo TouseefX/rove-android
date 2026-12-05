@@ -229,7 +229,7 @@ impl AnyUserData {
     /// A raw pointer identifying this userdata. Mirrors
     /// `mlua::AnyUserData::to_pointer`.
     pub fn to_pointer(&self) -> *const c_void {
-        let state = self.reference.state();
+        let state = self.reference.lua().state();
         unsafe {
             self.reference.push();
             let p = lua_topointer(state, -1);
@@ -256,7 +256,7 @@ impl AnyUserData {
     /// embedded `TypeId`. Returns `UserDataTypeMismatch` if the concrete type
     /// differs.
     fn cell<T: 'static>(&self) -> Result<&UserDataCell<T>> {
-        let state = self.reference.state();
+        let state = self.reference.lua().state();
         unsafe {
             self.reference.push();
             let ptr = lua_touserdata(state, -1);
@@ -286,7 +286,7 @@ impl AnyUserData {
     /// Mirrors `mlua::AnyUserData::type_id` (here it returns the concrete
     /// `TypeId` whenever the userdata carries a luaur-rt wrapper header).
     pub fn type_id(&self) -> Option<TypeId> {
-        let state = self.reference.state();
+        let state = self.reference.lua().state();
         unsafe {
             self.reference.push();
             let ptr = lua_touserdata(state, -1);
@@ -1358,7 +1358,7 @@ pub(crate) fn create_scoped_userdata<T: UserData>(
     //    dropping the (possibly borrowing) `T` while the cell memory stays valid.
     let ud_for_dtor = ud.clone();
     let neutralise: Box<dyn FnOnce()> = Box::new(move || {
-        let state = ud_for_dtor.reference.state();
+        let state = ud_for_dtor.reference.lua().state();
         unsafe {
             ud_for_dtor.reference.push();
             let ptr = lua_touserdata(state, -1);
@@ -1444,7 +1444,7 @@ impl AnyUserData {
 
     /// The userdata's metatable, if it has one.
     pub fn get_metatable(&self) -> Result<Table> {
-        let state = self.reference.state();
+        let state = self.reference.lua().state();
         unsafe {
             self.reference.push();
             if lua_getmetatable(state, -1) == 0 {
@@ -1459,7 +1459,7 @@ impl AnyUserData {
 
     /// Replace this userdata's metatable.
     pub fn set_metatable(&self, metatable: Option<Table>) -> Result<()> {
-        let state = self.reference.state();
+        let state = self.reference.lua().state();
         unsafe {
             self.reference.push();
             match metatable {

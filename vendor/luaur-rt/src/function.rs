@@ -264,7 +264,7 @@ impl Function {
     /// A raw pointer identifying this function (for identity comparison).
     /// Mirrors `mlua::Function::to_pointer`.
     pub fn to_pointer(&self) -> *const std::ffi::c_void {
-        let state = self.reference.state();
+        let state = self.reference.lua().state();
         unsafe {
             self.reference.push();
             let p = lua_topointer(state, -1);
@@ -322,7 +322,7 @@ impl Function {
     /// Whether the value on top of the stack (this function, just pushed) is a
     /// Lua closure (vs a C function). Determined via the debug `what` field.
     unsafe fn is_lua_closure(&self) -> bool {
-        let state = self.reference.state();
+        let state = self.reference.lua().state();
         unsafe {
             // The function is on top of the stack (index -1). Ask lua_getinfo
             // about it via the ">" level convention: push the function and use

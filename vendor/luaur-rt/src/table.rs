@@ -114,7 +114,7 @@ impl Table {
     /// Mirrors `mlua::Table::raw_len` (returns `usize`). luaur's `lua_objlen`
     /// gives the same border-length semantics as `lua_rawlen`.
     pub fn raw_len(&self) -> usize {
-        let state = self.reference.state();
+        let state = self.reference.lua().state();
         unsafe {
             self.reference.push();
             let n = lua_objlen(state, -1);
@@ -145,7 +145,7 @@ impl Table {
     /// hash part (a table with only string keys is *not* empty). Uses a single
     /// `lua_next` probe — present iff the table has at least one key.
     pub fn is_empty(&self) -> bool {
-        let state = self.reference.state();
+        let state = self.reference.lua().state();
         unsafe {
             self.reference.push(); // table
             lua_pushnil(state); // first key
@@ -392,7 +392,7 @@ impl Table {
     /// A raw pointer identifying this table (for identity comparison).
     /// Mirrors `mlua::Table::to_pointer`.
     pub fn to_pointer(&self) -> *const std::ffi::c_void {
-        let state = self.reference.state();
+        let state = self.reference.lua().state();
         unsafe {
             self.reference.push();
             let p = lua_topointer(state, -1);
@@ -464,7 +464,7 @@ impl Table {
     /// Whether the table is marked readonly (Luau). Mirrors
     /// `mlua::Table::is_readonly`.
     pub fn is_readonly(&self) -> bool {
-        let state = self.reference.state();
+        let state = self.reference.lua().state();
         unsafe {
             self.reference.push();
             let ro = lua_getreadonly(state, -1);
@@ -476,7 +476,7 @@ impl Table {
     /// Mark the table readonly or writable (Luau). Mirrors
     /// `mlua::Table::set_readonly`.
     pub fn set_readonly(&self, enabled: bool) {
-        let state = self.reference.state();
+        let state = self.reference.lua().state();
         unsafe {
             self.reference.push();
             lua_setreadonly(state, -1, enabled as c_int);

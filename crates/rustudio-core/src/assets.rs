@@ -2153,6 +2153,20 @@ impl TextureCache {
         (self.decoding.len() + self.decoded.len(), self.entries.len())
     }
 
+    /// Forget GPU slots the renderer pruned (`Renderer::prune_unused_textures`):
+    /// their loaded entries, composites and editable composites are re-uploaded
+    /// into fresh slots if asked for again, rather than caching a slot that now
+    /// holds plain white.
+    pub fn forget_gpu_slots(&mut self, freed: &[u32]) {
+        if freed.is_empty() {
+            return;
+        }
+        let set: std::collections::HashSet<u32> = freed.iter().copied().collect();
+        self.entries.retain(|_, v| v.is_none_or(|t| !set.contains(&t.index)));
+        self.composites.retain(|_, i| !set.contains(i));
+        self.editable_composites.retain(|_, (_, i)| !set.contains(i));
+    }
+
     /// An EditableImage's pixels (`rbxtemp://rustudio/editable/img/<n>@<gen>`),
     /// re-uploaded in place when they changed.
     fn editable_image(&mut self, id: &str, upload: &mut TextureUpload) -> Option<LoadedTexture> {
@@ -3073,6 +3087,24 @@ pub fn composite_over(under: Option<&Rgba>, over: Option<&Rgba>) -> Option<Rgba>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forgotten_gpu_slots_drop_loaded_entries_and_composites_only() {
+        let mut cache = TextureCache::default();
+        let tex = |index| Some(LoadedTexture { index, width: 4, height: 4 });
+        cache.entries.insert("gone".into(), tex(3));
+        cache.entries.insert("kept".into(), tex(4));
+        cache.entries.insert("failed".into(), None);
+        cache.composites.insert("c_gone".into(), 3);
+        cache.composites.insert("c_kept".into(), 4);
+        cache.editable_composites.insert("rbxtemp://rustudio/editable/c/1".into(), ("k@1".into(), 3));
+        cache.forget_gpu_slots(&[3]);
+        assert!(cache.entries.contains_key("kept") && cache.entries.contains_key("failed"));
+        assert!(!cache.entries.contains_key("gone"));
+        assert_eq!(cache.composites.get("c_kept"), Some(&4));
+        assert!(!cache.composites.contains_key("c_gone"));
+        assert!(cache.editable_composites.is_empty());
+    }
 
     /// The unit box is centred on the mesh's bounds; their centre comes
     /// back so a CharacterMesh can sit by the mesh's own origin.

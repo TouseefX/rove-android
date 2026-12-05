@@ -84,6 +84,10 @@ pub fn type_name(v: &Value) -> String {
     }
 }
 
+fn bridge_trace() -> bool {
+    std::env::var_os("RUSTUDIO_BRIDGE_TRACE").is_some()
+}
+
 unsafe fn check_self(l: *mut ffi::lua_State, types: &[&CStr]) {
     unsafe {
         if ffi::lua_type(l, 1) == ffi::LUA_TUSERDATA {
@@ -91,6 +95,14 @@ unsafe fn check_self(l: *mut ffi::lua_State, types: &[&CStr]) {
             if types.contains(&t) {
                 return;
             }
+        }
+        if bridge_trace() {
+            let got = if ffi::lua_type(l, 1) == ffi::LUA_TNONE {
+                "no value".into()
+            } else {
+                CStr::from_ptr(ffi::luaL_typename(l, 1)).to_string_lossy().into_owned()
+            };
+            eprintln!("[bridge check_self] failed: lua_type(1)={} got={got:?} want={types:?}", ffi::lua_type(l, 1));
         }
         ffi::luaL_typeerror(l, 1, types[0].as_ptr());
     }
@@ -128,6 +140,16 @@ unsafe fn fail(l: *mut ffi::lua_State, errtext: c_int) -> ! {
             ffi::luaL_where(l, 1);
             ffi::lua_insert(l, -2);
             ffi::lua_concat(l, 2);
+        }
+        if bridge_trace() {
+            let mut len = 0usize;
+            let s = ffi::lua_tolstring(l, -1, &mut len);
+            let msg = if s.is_null() {
+                "<non-string>".to_string()
+            } else {
+                String::from_utf8_lossy(std::slice::from_raw_parts(s as *const u8, len)).into_owned()
+            };
+            eprintln!("[bridge fail] raising: {msg}");
         }
         ffi::lua_error(l)
     }
@@ -185,6 +207,13 @@ unsafe extern "C-unwind" fn meta_trampoline(l: *mut ffi::lua_State) -> c_int {
         ffi::lua_insert(l, 1);
         if ffi::lua_pcall(l, n, ffi::LUA_MULTRET, 0) != 0 {
             fail(l, ffi::lua_upvalueindex(2));
+        }
+        if bridge_trace() {
+            eprintln!(
+                "[bridge meta_trampoline] nargs={n} pcall ok -> top={} type(-1)={}",
+                ffi::lua_gettop(l),
+                ffi::lua_type(l, -1)
+            );
         }
         if ffi::lua_toboolean(l, ffi::lua_upvalueindex(3)) != 0 {
             if ffi::lua_toboolean(l, 1) == 0 {

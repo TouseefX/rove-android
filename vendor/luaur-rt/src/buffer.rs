@@ -58,7 +58,7 @@ impl Buffer {
 
     /// A raw pointer identifying this buffer object.
     pub fn to_pointer(&self) -> *const std::ffi::c_void {
-        let state = self.reference.state();
+        let state = self.reference.lua().state();
         unsafe {
             self.reference.push();
             let p = lua_topointer(state, -1);
@@ -69,7 +69,7 @@ impl Buffer {
 
     /// Raw (`rawequal`) buffer identity comparison.
     pub fn equals(&self, other: &Buffer) -> Result<bool> {
-        let state = self.reference.state();
+        let state = self.reference.lua().state();
         unsafe {
             self.reference.push();
             other.push_to_stack();
@@ -156,7 +156,7 @@ impl Buffer {
     /// `lua_tobuffer`. Pushes the buffer, reads the parts, then pops — the
     /// pointer remains valid because the registry ref keeps the object alive.
     unsafe fn as_raw_parts(&self) -> (*mut u8, usize) {
-        let state = self.reference.state();
+        let state = self.reference.lua().state();
         unsafe {
             self.reference.push();
             let mut size = 0usize;

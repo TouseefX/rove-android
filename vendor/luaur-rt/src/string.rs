@@ -41,7 +41,7 @@ impl LuaString {
     /// Mirrors `mlua::String::as_bytes` (we return an owned `Vec<u8>` rather
     /// than a borrowed guard — a deliberate simplification).
     pub fn as_bytes(&self) -> Vec<u8> {
-        let state = self.reference.state();
+        let state = self.reference.lua().state();
         unsafe {
             self.reference.push();
             let mut len = 0usize;
@@ -60,7 +60,7 @@ impl LuaString {
     /// `&self` pins the VM registry reference, so the `TString` buffer cannot
     /// be collected or reallocated while `f` runs.
     pub fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
-        let state = self.reference.state();
+        let state = self.reference.lua().state();
         unsafe {
             self.reference.push();
             let mut len = 0usize;
@@ -106,7 +106,7 @@ impl LuaString {
     /// A raw pointer identifying the interned string (for identity
     /// comparison). Mirrors `mlua::String::to_pointer`.
     pub fn to_pointer(&self) -> *const std::ffi::c_void {
-        let state = self.reference.state();
+        let state = self.reference.lua().state();
         unsafe {
             self.reference.push();
             let p = lua_topointer(state, -1);

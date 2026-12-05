@@ -893,16 +893,29 @@ impl LuaRef {
         self.id.get()
     }
 
-    /// Push the referenced value back onto the stack.
+    /// Push the referenced value back onto the **current** thread's stack
+    /// (the active coroutine inside a callback, else the main thread).
+    /// Previously this pushed onto `self.inner.state` (the main thread) even
+    /// while a coroutine was running, corrupting `set_metatable`, `Table`
+    /// reads and `AnyUserData::borrow` inside every game coroutine.
     pub(crate) fn push(&self) {
         // The registry table lives at LUA_REGISTRYINDEX; `lua_ref` stores
         // values keyed by their integer id, so a `rawgeti` on the registry
         // recovers them. luaur exposes this through getfield on the registry
         // via the same mechanism `lua_getref` uses in upstream Luau:
         // `lua_rawgeti(L, LUA_REGISTRYINDEX, id)`.
+        let state = self.lua().state();
         unsafe {
+            // luaur's `lua_rawgeti` omits lapi's `ensure_stack`: grow first so
+            // a full coroutine C frame does not overrun `ci->top`.
+            if luaur_vm::functions::lua_checkstack::lua_checkstack(state, 1) == 0 {
+                luaur_vm::functions::lua_d_throw_ldo::luaD_throw(
+                    state,
+                    luaur_vm::enums::lua_status::lua_Status::LUA_ERRMEM as i32,
+                );
+            }
             luaur_vm::functions::lua_rawgeti::lua_rawgeti(
-                self.state(),
+                state,
                 luaur_vm::macros::lua_registryindex::LUA_REGISTRYINDEX,
                 self.id.get(),
             );

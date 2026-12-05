@@ -93,6 +93,41 @@ impl UserData for Pair {
 }
 
 #[test]
+fn userdata_methods_and_metatable_inside_coroutine() {
+    let lua = Lua::new();
+    let ud: AnyUserData = lua.create_userdata(Pair([3.0, 4.0])).unwrap();
+    lua.globals().set("p", ud.clone()).unwrap();
+    // Inside a resumed coroutine, `p:sum(2)` recovers `self` from the Lua stack
+    // and `inspect` calls `metatable()` / `set_metatable()` / `to_pointer()`
+    // on the active coroutine's stack (not the main thread's).
+    let inspect = lua
+        .create_function(move |lua: &Lua, u: AnyUserData| {
+            let mt = u.metatable()?;
+            let ptr = u.to_pointer() as usize;
+            if lua.backend() == Backend::Luaur {
+                u.set_metatable(Some(mt))?;
+            }
+            let v = u.borrow::<Pair>()?;
+            Ok(format!("{}:{}", v.0[0], ptr != 0))
+        })
+        .unwrap();
+    lua.globals().set("inspect", inspect).unwrap();
+    let (sum, tag): (f32, String) = lua
+        .load(
+            "local co = coroutine.create(function()
+                 return p:sum(2), inspect(p)
+             end)
+             local ok, s, t = coroutine.resume(co)
+             assert(ok, s)
+             return s, t",
+        )
+        .eval()
+        .unwrap();
+    assert_eq!(sum, 9.0);
+    assert_eq!(tag, "3:true");
+}
+
+#[test]
 fn userdata_parts_raw_peek_and_get_or_init_from_ptr() {
     let lua = Lua::new();
     let ud: AnyUserData = lua.create_userdata(Pair([3.0, 4.0])).unwrap();

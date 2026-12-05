@@ -74,7 +74,7 @@ impl Thread {
     /// Build a [`Thread`] from a registry ref to a thread value. Caches the
     /// coroutine's raw state via `lua_tothread`.
     pub(crate) fn from_ref(reference: LuaRef) -> Thread {
-        let state = reference.state();
+        let state = reference.lua().state();
         let thread_state = unsafe {
             reference.push();
             let ts = lua_tothread(state, -1);
@@ -421,7 +421,7 @@ impl Thread {
 
     /// A raw pointer identifying this thread. Mirrors `mlua::Thread::to_pointer`.
     pub fn to_pointer(&self) -> *const c_void {
-        let state = self.reference.state();
+        let state = self.reference.lua().state();
         unsafe {
             self.reference.push();
             let p = lua_topointer(state, -1);
