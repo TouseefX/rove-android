@@ -740,28 +740,31 @@ impl RpcSession {
                 if !view.contains(target) || view.class_name(target) != Some("RemoteFunction") {
                     results.push(failed(&pending, "RemoteFunction receiver was removed"));
                 } else {
-                    let tuple = args[1].as_array().ok_or_else(|| {
-                        RpcError::Invalid("Invalid RemoteFunction success tuple".into())
-                    })?;
-                    if tuple.len() > MAX_ARGS {
-                        return Err(RpcError::Invalid(
-                            "Invalid RemoteFunction success tuple".into(),
-                        ));
+                    // A malformed success reply fails and drains only this
+                    // waiter; aborting the whole record would leak later
+                    // waiters and wedge subsequent outbound replies.
+                    let decoded = args[1]
+                        .as_array()
+                        .filter(|tuple| tuple.len() <= MAX_ARGS)
+                        .ok_or_else(|| "Invalid RemoteFunction success tuple".to_owned())
+                        .and_then(|tuple| {
+                            tuple
+                                .iter()
+                                .map(|value| {
+                                    crate::runtime_delta::normalize_remote_variant(value, 0)
+                                })
+                                .collect::<Result<Vec<_>, _>>()
+                        });
+                    match decoded {
+                        Ok(values) => results.push(RemoteResult {
+                            node: pending.node.clone(),
+                            request_id: pending.token,
+                            ok: true,
+                            values: Some(values),
+                            error: None,
+                        }),
+                        Err(message) => results.push(failed(&pending, &message)),
                     }
-                    let values = tuple
-                        .iter()
-                        .map(|value| {
-                            crate::runtime_delta::normalize_remote_variant(value, 0)
-                                .map_err(RpcError::Invalid)
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    results.push(RemoteResult {
-                        node: pending.node.clone(),
-                        request_id: pending.token,
-                        ok: true,
-                        values: Some(values),
-                        error: None,
-                    });
                 }
                 self.pending.remove(&key);
             } else if event_id == pending.error_event {

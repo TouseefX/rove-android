@@ -464,6 +464,17 @@ pub unsafe fn lua_getinfo(
     }
 }
 
+/// Reads `Closure::inner.l.p` through a raw pointer cast (no `ManuallyDrop`
+/// `Deref` autoref on a raw-pointer deref: `dangerous_implicit_autorefs`).
+#[inline(always)]
+unsafe fn luaur_lclosure_proto(
+    cl: *mut luaur_vm::records::closure::Closure,
+) -> *mut luaur_vm::records::proto::Proto {
+    let lp = std::ptr::addr_of!((*cl).inner.l)
+        .cast::<luaur_vm::records::closure::LClosure>();
+    unsafe { (*lp).p }
+}
+
 /// vendor/luau0-src ldebug.cpp 'N': `userdata = 1` when the frame's Proto has
 /// native code (`execdata`), 0 when interpreted (or a C function).
 unsafe fn luaur_native_bit(l: *mut LuaurState, level: c_int) -> *mut c_void {
@@ -481,7 +492,7 @@ unsafe fn luaur_native_bit(l: *mut LuaurState, level: c_int) -> *mut c_void {
             if (*cl).isC != 0 {
                 std::ptr::null_mut()
             } else {
-                (*cl).inner.l.p
+                luaur_lclosure_proto(cl)
             }
         } else if (level as isize) < (*l).ci.offset_from((*l).base_ci) {
             let ci = (*l).ci.offset(-(level as isize));
@@ -491,7 +502,7 @@ unsafe fn luaur_native_bit(l: *mut LuaurState, level: c_int) -> *mut c_void {
             } else if !(*ci).p.is_null() {
                 (*ci).p
             } else {
-                (*cl).inner.l.p
+                luaur_lclosure_proto(cl)
             }
         } else {
             std::ptr::null_mut()
