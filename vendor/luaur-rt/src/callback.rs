@@ -66,7 +66,7 @@ pub(crate) struct WrappedErrorHeader {
 /// The wrapped-error userdata storage: a magic `TypeId` followed by the boxed
 /// structured `Error`.
 #[repr(C)]
-struct WrappedError {
+pub(crate) struct WrappedError {
     type_id: TypeId,
     error: Box<Error>,
 }
@@ -210,6 +210,7 @@ pub(crate) unsafe fn raise_structured_error(state: *mut lua_State, err: Error) -
         }
         // Store the boxed error on the userdata before generating the traceback,
         // so a longjmp inside `luaL_traceback` cannot leak `err`.
+        let fallback = err.to_string();
         let wrapped = push_wrapped_error_value(
             state,
             Error::CallbackError {
@@ -218,7 +219,7 @@ pub(crate) unsafe fn raise_structured_error(state: *mut lua_State, err: Error) -
             },
         );
         if wrapped.is_null() {
-            return raise_lua_error(state, &err.to_string());
+            return raise_lua_error(state, &fallback);
         }
         let traceback = callback_traceback(state);
         if let Error::CallbackError { traceback: slot, .. } = &mut *(*wrapped).error {

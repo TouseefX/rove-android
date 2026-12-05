@@ -388,7 +388,7 @@ pub(crate) fn push_value(lua: &Lua, value: &Value) -> Result<()> {
             // through Lua keeps its structure.
             Value::Error(e) => {
                 if lua_checkstack(state, 4) == 0
-                    || crate::callback::push_wrapped_error_value(state, (*e).clone()).is_null()
+                    || crate::callback::push_wrapped_error_value(state, e.as_ref().clone()).is_null()
                 {
                     let msg = e.to_string();
                     lua_pushlstring(state, msg.as_ptr() as *const c_char, msg.len());
