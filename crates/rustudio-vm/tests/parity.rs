@@ -761,7 +761,7 @@ fn engine_embedded_scripts_compile_and_load_bytecode() {
                     eprintln!("O{opt} proto {i}: weird fb kind {kind}");
                 }
             }
-            if flags & 0x20 != 0 {
+            if flags & 0x8 != 0 {
                 let _cost = varint(&bc, &mut off);
             }
             let consumed = off - pstart;
