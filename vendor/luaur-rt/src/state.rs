@@ -172,6 +172,7 @@ impl Drop for LuaInner {
             #[cfg(feature = "serde")]
             crate::serde::clear_sentinels(self.state);
             crate::interrupt::clear_interrupt(self.state);
+            crate::callback::clear_stashed_errors(self.state);
             crate::luau_ext::clear_vm_state(self.state);
             // The memory map is keyed by the global-state pointer and must be
             // dropped AFTER `lua_close` (the allocator `MemoryControl` handed to
@@ -994,6 +995,12 @@ impl Lua {
             // "not enough memory" message, so we also detect it by message.
             if status == 4 || msg == "not enough memory" {
                 return Error::MemoryError(msg);
+            }
+            if let Some(cause) = crate::callback::take_stashed_error(state, &msg) {
+                return Error::CallbackError {
+                    traceback: String::new(),
+                    cause: std::sync::Arc::new(cause),
+                };
             }
             Error::RuntimeError(msg)
         }

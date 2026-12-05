@@ -187,6 +187,29 @@ pub struct AnyUserData {
 }
 
 impl AnyUserData {
+    /// Push this userdata directly onto `state` (a running thread of this VM),
+    /// leaving it on top of `state`'s stack without resetting `state`'s top the
+    /// way `exec_raw` does. Returns `false` if `state`'s stack cannot grow.
+    ///
+    /// # Safety
+    /// `state` must be a live thread of the VM that created this userdata.
+    #[doc(hidden)]
+    pub unsafe fn push_onto_state(&self, state: *mut crate::sys::lua_State) -> bool {
+        unsafe {
+            if luaur_vm::functions::lua_checkstack::lua_checkstack(state, 1) == 0 {
+                return false;
+            }
+            luaur_vm::functions::lua_rawgeti::lua_rawgeti(
+                state,
+                luaur_vm::macros::lua_registryindex::LUA_REGISTRYINDEX,
+                self.reference.id.get(),
+            );
+        }
+        true
+    }
+}
+
+impl AnyUserData {
     pub(crate) fn from_ref(reference: LuaRef) -> AnyUserData {
         AnyUserData {
             reference: XRc::new(reference),

@@ -228,10 +228,9 @@ fn thread_state_thread_data_and_interrupt_slot() {
     let co: Thread = lua.load("return coroutine.create(function() coroutine.yield(1) return 2 end)").eval().unwrap();
     let state = co.state();
     assert!(!state.is_null());
-    if lua.backend() == Backend::Luaur {
-        // `Thread::to_pointer` is lua_topointer on luaur; `state()` is the lua_State*.
-        assert_ne!(co.to_pointer() as usize, state as usize);
-    }
+    // Luau's `lua_topointer` returns `gcvalue(o)` (lapi.cpp), and `lua_State`
+    // starts with `GCheader`, so a thread's pointer IS its `lua_State*` on both.
+    assert_eq!(co.to_pointer() as usize, state as usize);
     lua.set_thread_data(&co, 0x1234usize as *mut std::ffi::c_void);
     assert_eq!(lua.thread_data(&co) as usize, 0x1234);
     lua.with_thread_state(&co, |l| unsafe {

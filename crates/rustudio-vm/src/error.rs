@@ -263,6 +263,12 @@ impl From<luaur_rt::Error> for Error {
             L::MemoryError(s) => Error::MemoryError(s),
             L::FromLuaConversionError { from, to, message } => Error::FromLuaConversionError { from, to, message },
             L::ToLuaConversionError { from, to, message } => Error::ToLuaConversionError { from, to, message },
+            L::BadArgument { to, pos, name, cause } => Error::BadArgument {
+                to,
+                pos,
+                name,
+                cause: Arc::new(Error::from((*cause).clone())),
+            },
             L::UserDataTypeMismatch => Error::UserDataTypeMismatch,
             L::UserDataDestructed => Error::UserDataDestructed,
             L::CallbackDestructed => Error::CallbackDestructed,
@@ -311,6 +317,12 @@ impl From<Error> for luaur_rt::Error {
             },
             Error::CallbackError { traceback, cause } => L::CallbackError {
                 traceback,
+                cause: Arc::new(luaur_rt::Error::from((*cause).clone())),
+            },
+            Error::BadArgument { to, pos, name, cause } => L::BadArgument {
+                to,
+                pos,
+                name,
                 cause: Arc::new(luaur_rt::Error::from((*cause).clone())),
             },
             other => L::RuntimeError(other.to_string()),

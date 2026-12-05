@@ -841,17 +841,9 @@ impl Lua {
             Lua::Mlua(m) => m.push_userdata_unref(state, Ud(data)).map_err(Error::from),
             Lua::Luaur(l) => {
                 let ud = l.create_userdata(Ud(data)).map_err(Error::from)?;
-                let mut mv = luaur_rt::MultiValue::new();
-                mv.push_back(luaur_rt::Value::UserData(ud));
-                unsafe {
-                    l.exec_raw::<(), _>(mv, |s| {
-                        if s.cast::<ffi::lua_State>() != state {
-                            ffi::lua_xmove(s.cast(), state, 1);
-                        }
-                    })
-                    .map_err(Error::from)?;
-                }
-                Ok(true)
+                // Push directly onto `state`: `exec_raw` resets `state`'s top to
+                // `base` on return, erasing the value `raw_swap` just returned.
+                Ok(unsafe { ud.push_onto_state(state.cast()) })
             }
         }
     }

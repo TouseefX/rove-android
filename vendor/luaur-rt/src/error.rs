@@ -58,6 +58,18 @@ pub enum Error {
         /// Optional extra detail.
         message: Option<String>,
     },
+    /// A callback argument at 1-based `pos` failed conversion. Mirrors
+    /// `mlua::Error::BadArgument`.
+    BadArgument {
+        /// Optional function/method name the argument belonged to.
+        to: Option<String>,
+        /// 1-based argument position.
+        pos: usize,
+        /// Optional named argument.
+        name: Option<String>,
+        /// The underlying conversion error.
+        cause: Arc<Error>,
+    },
     /// A `UserData` value was accessed as the wrong concrete type.
     UserDataTypeMismatch,
     /// A `UserData` value was used after it had been destructed (dropped).
@@ -206,6 +218,17 @@ impl fmt::Display for Error {
                 }
                 Ok(())
             }
+            Error::BadArgument { to, pos, name, cause } => {
+                if let Some(name) = name {
+                    write!(f, "bad argument `{name}`")?;
+                } else {
+                    write!(f, "bad argument #{pos}")?;
+                }
+                if let Some(to) = to {
+                    write!(f, " to `{to}`")?;
+                }
+                write!(f, ": {cause}")
+            }
             Error::UserDataTypeMismatch => write!(f, "userdata type mismatch"),
             Error::UserDataDestructed => write!(f, "userdata used after being destructed"),
             Error::CallbackDestructed => write!(
@@ -279,6 +302,7 @@ impl StdError for Error {
         match self {
             Error::ExternalError(err) => Some(&**err),
             Error::CallbackError { cause, .. } => Some(&**cause),
+            Error::BadArgument { cause, .. } => Some(&**cause),
             Error::WithContext { cause, .. } => Some(&**cause),
             _ => None,
         }
