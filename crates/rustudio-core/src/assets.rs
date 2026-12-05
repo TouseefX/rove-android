@@ -2161,10 +2161,13 @@ impl TextureCache {
         if freed.is_empty() {
             return;
         }
-        let set: std::collections::HashSet<u32> = freed.iter().copied().collect();
-        self.entries.retain(|_, v| v.is_none_or(|t| !set.contains(&t.index)));
-        self.composites.retain(|_, i| !set.contains(i));
-        self.editable_composites.retain(|_, (_, i)| !set.contains(i));
+        // `Renderer::prune_unused_textures` walks slots in ascending order, so
+        // `freed` is sorted: binary search avoids a temporary HashSet.
+        debug_assert!(freed.is_sorted());
+        let gone = |slot: &u32| freed.binary_search(slot).is_ok();
+        self.entries.retain(|_, v| v.is_none_or(|t| !gone(&t.index)));
+        self.composites.retain(|_, i| !gone(i));
+        self.editable_composites.retain(|_, (_, i)| !gone(i));
     }
 
     /// An EditableImage's pixels (`rbxtemp://rustudio/editable/img/<n>@<gen>`),

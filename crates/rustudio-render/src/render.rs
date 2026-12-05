@@ -3031,6 +3031,8 @@ pub struct Renderer {
     /// Slots in `textures[1..]` whose bind group was dropped by
     /// [`Renderer::prune_unused_textures`].
     freed_textures: rustc_hash::FxHashSet<u32>,
+    /// Reused live-slot set for `prune_unused_textures` (`mem-reuse-collections`).
+    texture_used_scratch: rustc_hash::FxHashSet<u32>,
     /// Unsubmitted texture upload bytes since the last staging flush.
     pending_upload_bytes: usize,
     /// See-through draws in Studio's encoded blend (SeeThrough).
@@ -3868,6 +3870,7 @@ impl Renderer {
             sampler,
             textures: Vec::new(),
             freed_textures: Default::default(),
+            texture_used_scratch: Default::default(),
             pending_upload_bytes: 0,
             black_view,
             instance_buf: Self::make_buf(
@@ -4230,7 +4233,8 @@ impl Renderer {
         if live <= min_live {
             return Vec::new();
         }
-        let mut used: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
+        let used = &mut self.texture_used_scratch;
+        used.clear();
         for item in self.items.values() {
             for d in &item.draws {
                 if let Some(t) = d.texture {

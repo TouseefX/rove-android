@@ -93,6 +93,36 @@ impl UserData for Pair {
 }
 
 #[test]
+fn tiny_foreign_userdata_never_reads_past_its_payload() {
+    // `unsafe-sound-abstractions`: a 4-byte C-API tagged userdata has no room
+    // for luaur-rt's 16-byte `TypeId` header. Error recovery and AnyUserData
+    // downcasts must check tag + payload length before reading any header.
+    let lua = Lua::new();
+    let mt = lua.create_table().unwrap();
+    unsafe {
+        lua.exec_raw::<()>(&mt, |l| ffi::lua_setuserdatametatable(l, 70)).unwrap();
+    }
+    let tiny: AnyUserData = unsafe {
+        lua.exec_raw::<AnyUserData>((), |l| {
+            let p = ffi::lua_newuserdatataggedwithmetatable(l, 4, 70) as *mut u8;
+            for i in 0..4 {
+                p.add(i).write(0xAB);
+            }
+        })
+        .unwrap()
+    };
+    assert!(!tiny.is::<Pair>());
+    assert!(tiny.borrow::<Pair>().is_err());
+    let boom = lua
+        .create_function(|_, _: AnyUserData| -> Result<()> { Err(mlua::Error::runtime("tiny-ud-err")) })
+        .unwrap();
+    lua.globals().set("tiny", tiny).unwrap();
+    lua.globals().set("boom", boom).unwrap();
+    let err = lua.load("local ok, e = pcall(boom, tiny) assert(not ok) error(e)").eval::<()>();
+    assert!(err.is_err(), "error path must still raise cleanly");
+}
+
+#[test]
 fn userdata_meta_field_with_raw_c_closure_ten_upvalues_and_lock() {
     // Exact shape of `LEnums` + `cmeta::wrap_meta` + `cmeta::lock`:
     // `__index` added via `add_meta_field_with`, a raw 10-upvalue C trampoline
@@ -160,11 +190,30 @@ fn userdata_meta_field_with_raw_c_closure_ten_upvalues_and_lock() {
         .unwrap();
     }
     lua.globals().set("Enum", ud).unwrap();
+    // Same compiler configuration as `Runtime::new` (bytecode_cache::compiler_for).
+    lua.set_compiler(
+        Compiler::for_backend(lua.backend())
+            .set_optimization_level(1)
+            .set_debug_level(1)
+            .set_vector_ctor("Vector3.new")
+            .set_vector_type("Vector3")
+            .set_mutable_globals(["Game", "Workspace", "_G", "game", "plugin", "script", "shared", "workspace"]),
+    );
     let s: String = lua
         .load("return Enum.ComputerCameraMovementMode.Default")
         .eval()
         .unwrap();
     assert_eq!(s, "enum:ComputerCameraMovementMode");
+
+    // `library.luau` is ~1,400 lines (>1,024 constants): GETIMPORT packs three
+    // 10-bit constant indices into AUX; verify a large constant pool too.
+    let mut big = String::from("local pool = {");
+    for i in 0..1300 {
+        big.push_str(&format!("\"k{}\",", i));
+    }
+    big.push_str("}\nlocal _ = #pool\nreturn Enum.ComputerCameraMovementMode.Default");
+    let s2: String = lua.load(&big).eval().unwrap();
+    assert_eq!(s2, "enum:ComputerCameraMovementMode");
 }
 
 #[test]

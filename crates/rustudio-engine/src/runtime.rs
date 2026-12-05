@@ -7376,6 +7376,23 @@ impl Runtime {
                 Ok(Value::Table(t))
             })?,
         )?;
+        if std::env::var_os("RUSTUDIO_BRIDGE_TRACE").is_some() {
+            let probe = lua
+                .load("return typeof(Enum), tostring(Enum), tostring(Enum.ComputerCameraMovementMode), tostring(Enum.ComputerCameraMovementMode and Enum.ComputerCameraMovementMode.Default)")
+                .eval::<(String, String, String, String)>();
+            eprintln!("[bridge prelude probe] {probe:?}");
+            let bc = crate::bytecode_cache::compiler_for(lua.backend())
+                .compile("local t = { ComputerCameraMovementMode = Enum.ComputerCameraMovementMode.Default } return tostring(t.ComputerCameraMovementMode)");
+            eprintln!("[bridge prelude bc compile] len={:?}", bc.as_ref().map(|b| b.len()));
+            if let Ok(bytes) = bc {
+                let r = lua
+                    .load(&bytes[..])
+                    .set_mode(mlua::ChunkMode::Binary)
+                    .set_name("=probe_bc")
+                    .eval::<String>();
+                eprintln!("[bridge prelude bc eval] {r:?}");
+            }
+        }
         lua.load(include_str!("library.luau"))
             .set_name("=rustudio.library")
             .call::<()>((rs_create, rs_fire))?;

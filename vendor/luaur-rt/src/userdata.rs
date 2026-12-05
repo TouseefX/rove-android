@@ -27,6 +27,7 @@ use std::cell::RefCell;
 use std::marker::PhantomData;
 
 use crate::callback::{create_callback_function, BoxedCallback};
+use crate::sys::dtor_payload_fits;
 use crate::error::{Error, Result};
 use crate::function::Function;
 use crate::state::{Lua, LuaRef};
@@ -259,12 +260,14 @@ impl AnyUserData {
         let state = self.reference.lua().state();
         unsafe {
             self.reference.push();
-            let ptr = lua_touserdata(state, -1);
+            let fits = dtor_payload_fits(state, -1, core::mem::size_of::<UserDataCell<T>>());
+            let ptr = if fits { lua_touserdata(state, -1) } else { core::ptr::null_mut() };
             lua_pop(state, 1);
             if ptr.is_null() {
                 return Err(Error::UserDataTypeMismatch);
             }
-            // The wrapper stores the TypeId first; check it before downcasting.
+            // SAFETY: `dtor_payload_fits` proved tag UTAG_IDTOR and room for
+            // the full `UserDataCell<T>`; check TypeId before downcasting.
             let header = &*(ptr as *const UserDataHeader);
             if header.type_id != TypeId::of::<T>() {
                 return Err(Error::UserDataTypeMismatch);
@@ -289,7 +292,8 @@ impl AnyUserData {
         let state = self.reference.lua().state();
         unsafe {
             self.reference.push();
-            let ptr = lua_touserdata(state, -1);
+            let fits = dtor_payload_fits(state, -1, core::mem::size_of::<UserDataHeader>());
+            let ptr = if fits { lua_touserdata(state, -1) } else { core::ptr::null_mut() };
             lua_pop(state, 1);
             if ptr.is_null() {
                 return None;
@@ -473,6 +477,11 @@ struct UserDataHeader {
     type_id: TypeId,
 }
 
+// `mem-assert-type-size`: `recover_cell` casts `UserDataHeader` to
+// `UserDataCell<T>` after comparing `type_id`; both must place `type_id` at 0.
+const _: () = assert!(core::mem::size_of::<UserDataHeader>() == core::mem::size_of::<TypeId>());
+const _: () = assert!(core::mem::offset_of!(UserDataCell<()>, type_id) == 0);
+
 /// The typed userdata storage: a `TypeId` followed by the `RefCell<Option<T>>`.
 #[repr(C)]
 struct UserDataCell<T> {
@@ -487,7 +496,8 @@ fn recover_cell<'a, T: 'static>(lua: &Lua, value: &Value) -> Result<&'a UserData
             let state = lua.state();
             unsafe {
                 ud.reference.push();
-                let ptr = lua_touserdata(state, -1);
+                let fits = dtor_payload_fits(state, -1, core::mem::size_of::<UserDataCell<T>>());
+                let ptr = if fits { lua_touserdata(state, -1) } else { core::ptr::null_mut() };
                 lua_pop(state, 1);
                 if ptr.is_null() {
                     return Err(Error::UserDataTypeMismatch);
@@ -867,7 +877,8 @@ unsafe fn recover_scoped_cell<'a, T>(
             let state = lua.state();
             unsafe {
                 ud.reference.push();
-                let ptr = lua_touserdata(state, -1);
+                let fits = dtor_payload_fits(state, -1, core::mem::size_of::<ScopedCell<T>>());
+                let ptr = if fits { lua_touserdata(state, -1) } else { core::ptr::null_mut() };
                 lua_pop(state, 1);
                 if ptr.is_null() {
                     return Err(Error::UserDataTypeMismatch);
