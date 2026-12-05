@@ -1417,8 +1417,32 @@ impl Game {
         {
             return;
         }
+        let live = self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client);
+        // `Humanoid:EquipTool` parents via `equip_now` before `requests.equip`
+        // drains; on a live client `sync_live_equipped_tool` may already have
+        // adopted and announced this tool earlier in the same tick. Re-equipping
+        // the tool already held must not tear it down (`unequip_tool` fired a
+        // spurious `Unequipped` while still in the character, then a second
+        // `Equipped`). Keep `client_told` so an untold adopt still fires once.
+        let already_told = self
+            .play
+            .as_ref()
+            .and_then(|s| s.game.equipped.as_ref())
+            .filter(|e| e.tool == tool)
+            .map(|e| e.client_told);
+        if let Some(told) = already_told {
+            if live {
+                self.with_side(Side::Client, |rt, _, _| rt.apply_parent(tool, model));
+            } else {
+                self.with_side(Side::Server, |rt, _, _| rt.apply_parent(tool, model));
+            }
+            if let Some(e) = self.play.as_mut().and_then(|s| s.game.equipped.as_mut()) {
+                e.client_told = told;
+            }
+            return;
+        }
         self.unequip_tool();
-        if self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client) {
+        if live {
             // No server VM exists in a live join: parent in the client's
             // DataModel so `tool.Parent` is the character when `Equipped`
             // fires (via `tell_client_equipped`, which also passes Mouse).

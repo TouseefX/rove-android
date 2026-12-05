@@ -31,6 +31,9 @@ use crate::error::{Error, Result};
 use crate::sync::{MaybeSend, MaybeSync, NotSync, XRc, XWeak, NOT_SYNC};
 use crate::sys::*;
 use crate::value::Value;
+use luaur_code_gen::records::base_code_gen_context::BaseCodeGenContext;
+use luaur_code_gen::records::code_allocation_data::CodeAllocationData;
+use luaur_code_gen::records::standalone_code_gen_context::StandaloneCodeGenContext;
 
 // Re-export the GC-control types here so they live at `luaur_rt::state::{..}`,
 // matching mlua's `mlua::state::{GcMode, GcIncParams, GcGenParams}` path.
@@ -136,38 +139,19 @@ pub unsafe fn enter_raw_state(state: *mut lua_State) -> Option<RawStateGuard> {
 /// but no `impl Drop` wired to it, so `on_close_state`'s `drop_in_place` drops
 /// `CodeAllocator` with that one allocation still live. Deallocate the gate first
 /// (idempotently), then run luaur's own `on_close_state`.
-#[inline]
-fn trace_drop(stage: &str) {
-    if std::env::var_os("LUAUR_RT_TRACE").is_some() {
-        eprintln!("[luaur-rt drop] {stage}");
-    }
-}
-
 unsafe extern "C" fn close_codegen_state(l: *mut lua_State) {
-    trace_drop("close_codegen_state: enter");
     unsafe {
-        let global = (*l).global;
-        if let Some(close) = (*global).ecb.close {
-            use luaur_code_gen::records::code_allocation_data::CodeAllocationData;
-            use luaur_code_gen::records::standalone_code_gen_context::StandaloneCodeGenContext;
-
-            if close as *const ()
-                == luaur_code_gen::functions::on_close_state::on_close_state_export as *const ()
-                && !(*global).ecb.context.is_null()
-            {
-                trace_drop("close_codegen_state: gate dealloc");
-                let ctx = (*global).ecb.context as *mut StandaloneCodeGenContext;
-                luaur_code_gen::records::base_code_gen_context::BaseCodeGenContext::drop(
-                    &mut (*ctx).base,
-                );
-                (*ctx).base.gate_allocation_data = CodeAllocationData::default();
-                trace_drop("close_codegen_state: gate dealloc done");
-            }
-            close(l);
-            trace_drop("close_codegen_state: on_close_state done");
+        let ctx = (*(*l).global).ecb.context as *mut StandaloneCodeGenContext;
+        if !ctx.is_null() {
+            BaseCodeGenContext::drop(&mut (*ctx).base);
+            (*ctx).base.gate_allocation_data = CodeAllocationData::default();
         }
+        // Call luaur's close hook directly: `ecb.close` here IS this shim, so
+        // reading and calling `ecb.close` would recurse until stack overflow.
+        luaur_code_gen::functions::on_close_state::on_close_state_export(l);
     }
 }
+
 impl Drop for LuaInner {
     fn drop(&mut self) {
         if self.owned && !self.state.is_null() {
@@ -194,7 +178,6 @@ impl Drop for LuaInner {
             // the VM as `ud` is used throughout close to free every object), so
             // capture the key now, while the state is still valid.
             let mem_key = unsafe { crate::memory::memory_key(self.state) };
-            trace_drop("LuaInner::drop: before lua_close");
             unsafe {
                 // `close_state` invokes `global.ecb.close` (`close_codegen_state`
                 // above) *after* `luaC_freeall` frees every Proto's native module
@@ -209,10 +192,8 @@ impl Drop for LuaInner {
                 crate::sys::lua_setmemcat(self.state, 0);
                 lua_close(self.state)
             }
-            trace_drop("LuaInner::drop: after lua_close");
             // Now the allocator is no longer needed: drop its control block.
             crate::memory::clear_memory(mem_key);
-            trace_drop("LuaInner::drop: after clear_memory");
         }
     }
 }
