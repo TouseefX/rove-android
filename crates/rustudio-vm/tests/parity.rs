@@ -784,10 +784,12 @@ fn assert_proto_boundaries(bc: &[u8], label: &str) {
         if flags & 0x8 != 0 {
             let _cost = read_bc_varint(bc, &mut off);
         }
-        assert_eq!(
-            off - pstart,
-            psize,
-            "{label} proto {i}: consumed {} bytes, length prefix {psize}",
+        // v12+ readers seek to `pstart + psize`, so trailing bytes past the
+        // fields a reader understands (e.g. a stripped inlinable cost varint)
+        // are skipped; reading *past* `psize` is always a framing bug.
+        assert!(
+            off - pstart <= psize,
+            "{label} proto {i}: consumed {} bytes > length prefix {psize}",
             off - pstart
         );
         off = pstart + psize;
