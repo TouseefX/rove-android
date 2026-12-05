@@ -1052,38 +1052,52 @@ fn numeric_for_loop_math_sin_sum() {
     .unwrap();
     v3.set("yAxis", mlua::Vector::new(0.0, 1.0, 0.0)).unwrap();
     lua.globals().set("Vector3", v3).unwrap();
-    for opt in [1, 2] {
+    let public = lua.create_table().unwrap();
+    public.set("Vector3", lua.globals().get::<Table>("Vector3").unwrap()).unwrap();
+    public.set("math", lua.globals().get::<Table>("math").unwrap()).unwrap();
+    public.set("string", lua.globals().get::<Table>("string").unwrap()).unwrap();
+    let pmt = lua.create_table().unwrap();
+    let host = lua.globals();
+    pmt.set(
+        "__index",
+        lua.create_function(move |_, (_t, k): (Table, Value)| host.raw_get::<Value>(k)).unwrap(),
+    )
+    .unwrap();
+    public.set_metatable(Some(pmt)).unwrap();
+    let env_mt = lua.create_table().unwrap();
+    env_mt.set("__index", public).unwrap();
+    let env = lua.create_table().unwrap();
+    env.set_metatable(Some(env_mt)).unwrap();
+    env.set_safeenv(true);
+
+    for (opt, use_env) in [(1, false), (1, true), (2, true)] {
         lua.set_compiler(
             Compiler::for_backend(lua.backend())
                 .set_optimization_level(opt)
                 .set_debug_level(1)
                 .set_vector_ctor("Vector3.new")
-                .set_vector_type("Vector3"),
+                .set_vector_type("Vector3")
+                .set_mutable_globals(["Game", "Workspace", "_G", "game", "plugin", "script", "shared", "workspace"]),
         );
-        let out: String = lua
-            .load(
-                r#"--!native
-                local function f(n)
-                    local s, v = 0, Vector3.new(1, 2, 3)
-                    local bad = "none"
-                    for i = 1, n do
-                        s += math.sin(i * 0.01) * (i % 7)
-                        v = v * 0.5 + Vector3.yAxis
-                        if s ~= s and bad == "none" then
-                            bad = string.format("i=%d sin=%s mod=%s v=%s", i, tostring(math.sin(i * 0.01)), tostring(i % 7), tostring(v))
-                        end
-                    end
-                    return string.format("%.6f", s) .. "|" .. tostring(v) .. "|" .. bad
-                end
-                return f(1000) .. "|fmt=" .. string.format("%.6f", 548.727801)
-                "#,
-            )
-            .eval()
-            .unwrap();
-        assert_eq!(
-            out,
-            "548.727801|0, 2, 0|none|fmt=548.727801",
-            "opt={opt}"
+        let src = r#"--!native
+            local function f(n)
+                local s, v = 0, Vector3.new(1, 2, 3)
+                for i = 1, n do s += math.sin(i * 0.01) * (i % 7) v = v * 0.5 + Vector3.yAxis end
+                return s, v
+            end
+            local s, v = f(1000)
+            return s, v, string.format("%.6f", s)
+        "#;
+        let mut chunk = lua.load(src);
+        if use_env {
+            chunk = chunk.set_environment(env.clone());
+        }
+        let (s, v, fmt): (f64, mlua::Vector, String) = chunk.eval().unwrap();
+        assert!(
+            (s - 548.7278005332775).abs() < 1e-9,
+            "opt={opt} env={use_env}: s={s} fmt={fmt:?} v={v}"
         );
+        assert_eq!(fmt, "548.727801", "opt={opt} env={use_env}");
+        assert_eq!((v.x(), v.y(), v.z()), (0.0, 2.0, 0.0), "opt={opt} env={use_env}");
     }
 }
