@@ -131,7 +131,7 @@ impl<T: FromLuaMulti> mlua_c::FromLuaMulti for FromMluaMulti<T> {
     fn from_lua_multi(values: mlua_c::MultiValue, lua: &mlua_c::Lua) -> mlua_c::Result<Self> {
         let f_lua = Lua::Mlua(lua.clone());
         let mv = MultiValue::from_vec(values.into_iter().map(Value::from_mlua).collect());
-        T::from_lua_multi(mv, &f_lua)
+        T::from_lua_args(mv, 1, None, &f_lua)
             .map(FromMluaMulti)
             .map_err(mlua_c::Error::from)
     }
@@ -180,7 +180,7 @@ impl<T: FromLuaMulti> luaur_rt::FromLuaMulti for FromLuaurMulti<T> {
     fn from_lua_multi(values: luaur_rt::MultiValue, lua: &luaur_rt::Lua) -> luaur_rt::Result<Self> {
         let f_lua = Lua::Luaur(lua.clone());
         let mv = MultiValue::from_vec(values.into_iter().map(Value::from_luaur).collect());
-        T::from_lua_multi(mv, &f_lua)
+        T::from_lua_args(mv, 1, None, &f_lua)
             .map(FromLuaurMulti)
             .map_err(luaur_rt::Error::from)
     }

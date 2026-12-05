@@ -2,9 +2,9 @@
 
 use std::fmt;
 
+pub use crate::types::ThreadStatus;
 use crate::{
-    Error, FromLuaMulti, Function, IntoLua, IntoLuaMulti, Lua, MultiValue, Result, ThreadStatus,
-    Value, WeakLua,
+    Error, FromLuaMulti, Function, IntoLua, IntoLuaMulti, Lua, MultiValue, Result, Value, WeakLua,
 };
 
 #[derive(Clone)]

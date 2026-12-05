@@ -995,6 +995,17 @@ pub enum RegistryKey {
     Mlua(mlua_c::RegistryKey),
     Luaur(luaur_rt::RegistryKey),
 }
+impl RegistryKey {
+    /// Returns the underlying Lua registry reference of this `RegistryKey`
+    /// (matches `mlua::RegistryKey::id`).
+    #[inline(always)]
+    pub fn id(&self) -> std::ffi::c_int {
+        match self {
+            RegistryKey::Mlua(k) => k.id(),
+            RegistryKey::Luaur(k) => k.id(),
+        }
+    }
+}
 impl fmt::Debug for RegistryKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

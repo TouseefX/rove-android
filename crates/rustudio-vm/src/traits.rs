@@ -44,6 +44,14 @@ pub trait IntoLuaMulti: Sized {
 
 pub trait FromLuaMulti: Sized {
     fn from_lua_multi(values: MultiValue, lua: &Lua) -> Result<Self>;
+
+    /// Converts callback arguments starting at 1-based position `i`, tagging
+    /// conversion failures with `BadArgument { pos, to }` (matches mlua 0.12).
+    #[inline]
+    fn from_lua_args(args: MultiValue, i: usize, to: Option<&str>, lua: &Lua) -> Result<Self> {
+        let _ = (i, to);
+        Self::from_lua_multi(args, lua)
+    }
 }
 
 #[derive(Default, Debug, Clone)]
@@ -606,6 +614,11 @@ impl<T: FromLua> FromLuaMulti for T {
     fn from_lua_multi(mut values: MultiValue, lua: &Lua) -> Result<Self> {
         T::from_lua(values.pop_front().unwrap_or(Value::Nil), lua)
     }
+
+    #[inline]
+    fn from_lua_args(mut args: MultiValue, i: usize, to: Option<&str>, lua: &Lua) -> Result<Self> {
+        T::from_lua_arg(args.pop_front().unwrap_or(Value::Nil), i, to, lua)
+    }
 }
 
 impl IntoLuaMulti for MultiValue {
@@ -664,39 +677,58 @@ impl<T: FromLua> FromLuaMulti for Variadic<T> {
     }
 }
 
+// Like mlua 0.12 (`impl_tuple!`), every element except the last is a single
+// value (`IntoLua`/`FromLua`) and the last is multi (`IntoLuaMulti`/`FromLuaMulti`),
+// so `()`, nested tuples, `MultiValue`, `Variadic<T>`, and generic `A: FromLuaMulti`
+// tails all work as callback arguments.
 macro_rules! tuple_conv {
     () => {};
-    ($head:ident $(, $tail:ident)*) => {
-        tuple_conv!($($tail),*);
-        tuple_conv_impl!($head $(, $tail)*);
+    ($last:ident $($name:ident)*) => {
+        tuple_conv!($($name)*);
+        tuple_conv_impl!($($name)* $last);
     };
 }
 macro_rules! tuple_conv_impl {
-    ($($name:ident),+) => {
-        impl<$($name: IntoLua),+> IntoLuaMulti for ($($name,)+) {
+    ($($name:ident)* $last:ident) => {
+        impl<$($name,)* $last> IntoLuaMulti for ($($name,)* $last,)
+        where
+            $($name: IntoLua,)*
+            $last: IntoLuaMulti,
+        {
             #[allow(non_snake_case)]
             fn into_lua_multi(self, lua: &Lua) -> Result<MultiValue> {
-                let ($($name,)+) = self;
-                let mut out = Vec::new();
-                $(out.extend($name.into_lua_multi(lua)?);)+
-                Ok(MultiValue::from_vec(out))
+                let ($($name,)* $last,) = self;
+                let mut out = MultiValue::new();
+                $(out.push_back($name.into_lua(lua)?);)*
+                out.extend($last.into_lua_multi(lua)?);
+                Ok(out)
             }
         }
-        impl<$($name: FromLua),+> FromLuaMulti for ($($name,)+) {
+        impl<$($name,)* $last> FromLuaMulti for ($($name,)* $last,)
+        where
+            $($name: FromLua,)*
+            $last: FromLuaMulti,
+        {
             #[allow(non_snake_case)]
             fn from_lua_multi(mut values: MultiValue, lua: &Lua) -> Result<Self> {
-                let mut pos = 0usize;
+                $(let $name = FromLua::from_lua(values.pop_front().unwrap_or(Value::Nil), lua)?;)*
+                let $last = FromLuaMulti::from_lua_multi(values, lua)?;
+                Ok(($($name,)* $last,))
+            }
+
+            #[allow(unused_mut, non_snake_case)]
+            fn from_lua_args(mut args: MultiValue, mut i: usize, to: Option<&str>, lua: &Lua) -> Result<Self> {
                 $(
-                    pos += 1;
-                    let $name = $name::from_lua_arg(values.pop_front().unwrap_or(Value::Nil), pos, Some(stringify!($name)), lua)?;
-                )+
-                let _ = pos;
-                Ok(($($name,)+))
+                    let $name = FromLua::from_lua_arg(args.pop_front().unwrap_or(Value::Nil), i, to, lua)?;
+                    i += 1;
+                )*
+                let $last = FromLuaMulti::from_lua_args(args, i, to, lua)?;
+                Ok(($($name,)* $last,))
             }
         }
     };
 }
-tuple_conv!(A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P);
+tuple_conv!(P O N M L K J I H G F E D C B A);
 
 // --------------------------------------------------------------- ObjectLike
 

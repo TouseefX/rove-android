@@ -41,6 +41,13 @@ impl RegistryKey {
         }
     }
 
+    /// Returns the underlying Lua registry reference of this `RegistryKey`
+    /// (matches `mlua::RegistryKey::id`).
+    #[inline(always)]
+    pub fn id(&self) -> std::ffi::c_int {
+        self.reference.id()
+    }
+
     /// Push the stored value onto the owning state's stack.
     pub(crate) fn push(&self) {
         self.reference.push();

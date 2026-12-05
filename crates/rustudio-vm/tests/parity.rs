@@ -1,11 +1,11 @@
 //! Backend-parity tests: run once normally (`RUSTUDIO_VM=mlua`) and once with
 //! `RUSTUDIO_VM=luaur` (see `.github/workflows/agent-check.yml`).
 
-use std::ffi::{c_char, c_int};
+use std::ffi::c_int;
 
 use rustudio_vm as mlua;
 use mlua::{
-    ffi, AnyUserData, Backend, ChunkMode, Compiler, FromLua, Function, IntoLua, Lua, MultiValue,
+    ffi, AnyUserData, Backend, ChunkMode, Compiler, FromLua, Function, Lua, MultiValue,
     Result, Table, Thread, UserData, UserDataFields, UserDataMethods, Value, Variadic,
 };
 
@@ -314,4 +314,53 @@ fn c_function_debug_name_and_malformed_bytecode_match() {
         msg.contains("bad_chunk"),
         "load error should carry chunk name, got: {msg}"
     );
+}
+
+#[test]
+fn callback_tuple_tails_and_registry_key_id() {
+    let lua = Lua::new();
+    let f = lua
+        .create_function(|lua, (a, rest): (i64, MultiValue)| {
+            let mut sum = a;
+            for v in rest {
+                sum += i64::from_lua(v, lua)?;
+            }
+            Ok(sum)
+        })
+        .unwrap();
+    assert_eq!(f.call::<i64>((1, 2, 3)).unwrap(), 6);
+
+    let g = lua
+        .create_function(|_, (v, more): (i64, Variadic<i64>)| Ok((v, more.len() as i64)))
+        .unwrap();
+    assert_eq!(g.call::<(i64, i64)>((7, 8, 9)).unwrap(), (7, 2));
+    assert_eq!(g.call::<(i64, i64)>(5).unwrap(), (5, 0));
+
+    let nested = lua
+        .create_function(|_, (a, (b, c)): (i64, (i64, i64))| Ok(a + b * 10 + c * 100))
+        .unwrap();
+    assert_eq!(nested.call::<i64>((1, 2, 3)).unwrap(), 321);
+
+    let unit_tail = lua.create_function(|_, (a, ()): (i64, ())| Ok(a * 2)).unwrap();
+    assert_eq!(unit_tail.call::<i64>(21).unwrap(), 42);
+
+    let err = nested.call::<i64>((1, Value::Boolean(true), 3)).unwrap_err();
+    let mut cur = &err;
+    loop {
+        match cur {
+            mlua::Error::BadArgument { to, pos, .. } => {
+                assert_eq!(to, &None);
+                assert_eq!(*pos, 2);
+                break;
+            }
+            mlua::Error::CallbackError { cause, .. } | mlua::Error::WithContext { cause, .. } => {
+                cur = cause;
+            }
+            other => panic!("expected BadArgument, got {other:?}"),
+        }
+    }
+
+    let key = lua.create_registry_value(123i64).unwrap();
+    assert!(key.id() > 0);
+    assert_eq!(lua.registry_value::<i64>(&key).unwrap(), 123);
 }
