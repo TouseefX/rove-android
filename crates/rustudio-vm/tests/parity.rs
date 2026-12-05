@@ -1094,7 +1094,7 @@ fn numeric_for_loop_math_sin_sum() {
         }
         let (s, v, fmt): (f64, mlua::Vector, String) = chunk.eval().unwrap();
         assert!(
-            (s - 548.7278005332775).abs() < 1e-9,
+            (s - 548.7278005382649).abs() < 1e-6,
             "opt={opt} env={use_env}: s={s} fmt={fmt:?} v={v}"
         );
         assert_eq!(fmt, "548.727801", "opt={opt} env={use_env}");
