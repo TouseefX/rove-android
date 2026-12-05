@@ -1303,15 +1303,6 @@ fn build_metatable<T>(
             setters.raw_set(field.name, func)?;
         }
     }
-    if std::env::var_os("RUSTUDIO_BRIDGE_TRACE").is_some() {
-        let ui: Value = metatable.raw_get("__index")?;
-        eprintln!(
-            "[bridge build_metatable] {} fields={has_fields} methods={has_methods} user_index={} mt={:p}",
-            core::any::type_name::<T>(),
-            ui.type_name(),
-            metatable.to_pointer(),
-        );
-    }
     install_index_dispatcher(lua, &metatable, method_table, getters, setters, has_fields, has_methods)?;
     let _ = PhantomData::<T>;
     Ok(metatable)
@@ -1442,23 +1433,11 @@ pub(crate) fn create_userdata<T: UserData + MaybeSend + MaybeSync + 'static>(
         }
     };
     let metatable: Table = match mts.raw_get::<Value>(&cache_key)? {
-        Value::Table(mt) => {
-            if std::env::var_os("RUSTUDIO_BRIDGE_TRACE").is_some() {
-                eprintln!(
-                    "[bridge ud_mt HIT] {} mt={:p}",
-                    core::any::type_name::<T>(),
-                    mt.to_pointer(),
-                );
-            }
-            mt
-        }
+        Value::Table(mt) => mt,
         _ => {
             let mut collector = Collector::<T>::new();
             T::add_fields(&mut collector);
             T::add_methods(&mut collector);
-            if std::env::var_os("RUSTUDIO_BRIDGE_TRACE").is_some() {
-                eprintln!("[bridge ud_mt MISS] {}", core::any::type_name::<T>());
-            }
             let mt = build_metatable::<T>(lua, collector.methods, collector.fields, collector.consts)?;
             mts.raw_set(&cache_key, mt.clone())?;
             mt

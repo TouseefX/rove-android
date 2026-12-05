@@ -642,3 +642,29 @@ fn callback_tuple_tails_and_registry_key_id() {
     assert!(key.id() > 0);
     assert_eq!(lua.registry_value::<i64>(&key).unwrap(), 123);
 }
+
+#[test]
+fn engine_embedded_scripts_compile_and_load_bytecode() {
+    let lua = Lua::new();
+    let comp = Compiler::for_backend(lua.backend())
+        .set_optimization_level(1)
+        .set_debug_level(1)
+        .set_vector_ctor("Vector3.new")
+        .set_vector_type("Vector3")
+        .set_mutable_globals(["Game", "Workspace", "_G", "game", "plugin", "script", "shared", "workspace"]);
+    for (name, src) in [
+        ("library", include_str!("../../rustudio-engine/src/library.luau")),
+        ("gui_input", include_str!("../../rustudio-engine/src/domains/gui_input.luau")),
+    ] {
+        eprintln!("[compile {name}] {} bytes source on {:?}", src.len(), lua.backend());
+        let bc = comp.clone().compile(src).unwrap_or_else(|e| panic!("{name} compile failed: {e}"));
+        eprintln!("[compile {name}] bc len={} version={} typesversion={}", bc.len(), bc[0], bc.get(1).copied().unwrap_or(0));
+        let f = lua
+            .load(&bc[..])
+            .set_mode(ChunkMode::Binary)
+            .set_name(format!("={name}"))
+            .into_function();
+        eprintln!("[compile {name}] load result ok={}", f.is_ok());
+        assert!(f.is_ok(), "{name} failed to load: {:?}", f.err());
+    }
+}

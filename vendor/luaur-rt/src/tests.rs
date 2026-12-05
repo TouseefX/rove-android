@@ -431,3 +431,37 @@ fn negate_integer_literal_zero_does_not_overflow() {
     assert!(lua.load("return -1i").into_function().is_ok());
     assert!(lua.load("return 0i").into_function().is_ok());
 }
+
+#[test]
+fn distinct_userdata_types_get_distinct_metatables() {
+    // Regression: a `static` inside `fn ud_type_key<T>()` is NOT monomorphized
+    // per `T` in Rust, so every type previously shared the first type's
+    // metatable. Keyed by `TypeId` now.
+    use crate::{UserData, UserDataFields, UserDataMethods};
+    struct MetaOnly;
+    impl UserData for MetaOnly {
+        fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
+            f.add_meta_field("__type", "MetaOnly");
+            f.add_meta_field_with("__index", |lua| {
+                lua.create_function(|_, (_ud, key): (crate::AnyUserData, String)| Ok(format!("meta:{key}")))
+            });
+        }
+    }
+    struct WithMethods;
+    impl UserData for WithMethods {
+        fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+            m.add_method("tag", |_, _this: &Self, ()| Ok("methods"));
+            m.add_meta_method("__tostring", |_, _this: &Self, ()| Ok("WithMethods!"));
+        }
+    }
+    let lua = Lua::new();
+    let a = lua.create_userdata(MetaOnly).unwrap();
+    let b = lua.create_userdata(WithMethods).unwrap();
+    lua.globals().set("a", a).unwrap();
+    lua.globals().set("b", b).unwrap();
+    let (x, y, z): (String, String, String) = lua
+        .load("return a.hello, tostring(b), b:tag()")
+        .eval()
+        .unwrap();
+    assert_eq!((x.as_str(), y.as_str(), z.as_str()), ("meta:hello", "WithMethods!", "methods"));
+}

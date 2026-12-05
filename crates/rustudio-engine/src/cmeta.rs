@@ -85,7 +85,8 @@ pub fn type_name(v: &Value) -> String {
 }
 
 fn bridge_trace() -> bool {
-    std::env::var_os("RUSTUDIO_BRIDGE_TRACE").is_some()
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSTUDIO_BRIDGE_TRACE").is_some())
 }
 
 unsafe fn check_self(l: *mut ffi::lua_State, types: &[&CStr]) {
