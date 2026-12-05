@@ -137,8 +137,8 @@ jobs:
           timeout --signal=KILL 600 cargo test --locked -p rustudio-vm -- --nocapture --test-threads=1 > /tmp/vm-mlua-test.log 2>&1 \
             || { python3 /tmp/report_failure.py "rustudio-vm facade tests (mlua)" /tmp/vm-mlua-test.log; exit 1; }
           tail -5 /tmp/vm-mlua-test.log
-          RUSTUDIO_VM=luaur timeout --signal=KILL 600 cargo test --locked -p rustudio-vm -- --nocapture --test-threads=1 > /tmp/vm-luaur-test.log 2>&1 \
-            || { python3 /tmp/report_failure.py "rustudio-vm facade tests (luaur)" /tmp/vm-luaur-test.log; python3 -c 'ls = open("/tmp/vm-luaur-test.log", errors="replace").read().splitlines(); ix = next((i for i, l in enumerate(ls) if "panicked" in l or "assertion" in l or "FAILED" in l or "many_userdata" in l), max(0, len(ls) - 60)); sel = [l.replace("%", "%25").replace("\r", "%0D") for l in ls[max(0, ix - 12):ix + 35]]; print("::error title=luaur vm failure context::" + "%0A".join(sel))'; exit 1; }
+          RUSTUDIO_BRIDGE_TRACE=1 RUSTUDIO_VM=luaur timeout --signal=KILL 600 cargo test --locked -p rustudio-vm -- --nocapture --test-threads=1 > /tmp/vm-luaur-test.log 2>&1 \
+            || { python3 /tmp/report_failure.py "rustudio-vm facade tests (luaur)" /tmp/vm-luaur-test.log; python3 -c 'ls = open("/tmp/vm-luaur-test.log", errors="replace").read().splitlines(); ix = next((i for i, l in enumerate(ls) if "panicked" in l or "assertion" in l or "FAILED" in l or "many_userdata" in l), max(0, len(ls) - 60)); sel = [l.replace("%", "%25").replace("\r", "%0D") for l in ls[max(0, ix - 30):ix + 20]]; print("::error title=luaur vm failure context::" + "%0A".join(sel))'; exit 1; }
           tail -5 /tmp/vm-luaur-test.log
           cargo check --locked -p rustudio-engine --features default-luaur --lib > /tmp/luaur-check.log 2>&1 \
             || { python3 /tmp/report_failure.py "default-luaur engine check" /tmp/luaur-check.log; exit 1; }
