@@ -889,7 +889,7 @@ fn coroutine_open_upvalue_survives_reentrant_rust_call() {
     let trigger = lua
         .create_function(|lua, ()| {
             let cb: Function = lua.globals().get("held_cb")?;
-            cb.call::<()>(())
+            cb.call::<String>(())
         })
         .unwrap();
     g.set("trigger", trigger).unwrap();
@@ -897,11 +897,12 @@ fn coroutine_open_upvalue_survives_reentrant_rust_call() {
         .load(
             r#"
             local co = coroutine.create(function()
-                local c = connect(function()
-                    return "inside:" .. tostring(c)
+                local d
+                d = connect(function()
+                    return "inside:" .. tostring(d)
                 end)
-                local ok, err = pcall(trigger)
-                return tostring(ok) .. ":" .. tostring(err) .. ":after:" .. tostring(c)
+                local ok, r = pcall(trigger)
+                return tostring(ok) .. ":" .. tostring(r) .. ":after:" .. tostring(d)
             end)
             local ok, res = coroutine.resume(co)
             local cb_ok, cb_res = pcall(held_cb)
