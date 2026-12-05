@@ -918,3 +918,67 @@ fn coroutine_open_upvalue_survives_reentrant_rust_call() {
         lua.backend()
     );
 }
+
+#[test]
+fn c_continuation_error_unwind_restores_frame_and_closes_upvalues() {
+    // Mirrors bridge_lua_method_errors: a Lua `pcall` in a coroutine wraps a
+    // yieldable C continuation whose callee fails synchronously or after a
+    // yield, and keeps a closure over an open upvalue in the unwound callee.
+    unsafe extern "C-unwind" fn cont(l: *mut ffi::lua_State, status: c_int) -> c_int {
+        unsafe {
+            ffi::lua_cont_frame_ready(l);
+            if status != ffi::LUA_OK {
+                ffi::lua_error(l);
+            }
+            ffi::lua_gettop(l)
+        }
+    }
+    unsafe extern "C-unwind" fn invoke(l: *mut ffi::lua_State) -> c_int {
+        unsafe {
+            let n = ffi::lua_gettop(l);
+            ffi::lua_pcallyieldable(l, n - 1, ffi::LUA_MULTRET, 0)
+        }
+    }
+
+    let lua = Lua::new();
+    let f: Function = unsafe {
+        lua.exec_raw((), |l| {
+            ffi::lua_pushcclosurek(l, invoke, c"invoke".as_ptr(), 0, Some(cont));
+        })
+        .unwrap()
+    };
+    lua.globals().set("invoke", f).unwrap();
+    let result: String = lua
+        .load(
+            r##"
+            local saved
+            local function probe(mode)
+                local ok, err = pcall(invoke, function()
+                    local up = "before"
+                    saved = function(v)
+                        if v ~= nil then up = v end
+                        return up
+                    end
+                    if mode == "late" then coroutine.yield("waiting") end
+                    local n = nil
+                    return n.missing
+                end)
+                saved("after")
+                local a, b = invoke(function() return 7, 8 end)
+                return tostring(ok) .. "|" .. tostring(err) .. "|" .. saved() .. "|" .. tostring(a + b)
+            end
+            local co = coroutine.create(function()
+                return probe("sync") .. "#" .. probe("late")
+            end)
+            local ok1, y = coroutine.resume(co)
+            local ok2, out = coroutine.resume(co)
+            return tostring(ok1) .. ":" .. tostring(y) .. ":" .. tostring(ok2) .. ":" .. tostring(out)
+            "##,
+        )
+        .eval()
+        .unwrap();
+    assert!(
+        result.starts_with("true:waiting:true:false|") && result.contains("|after|15#false|") && result.ends_with("|after|15"),
+        "unexpected continuation unwind result: {result}"
+    );
+}

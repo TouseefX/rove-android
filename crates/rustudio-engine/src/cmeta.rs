@@ -340,6 +340,7 @@ pub fn cached(
 /// called function sat at 1); a failure is raised on.
 unsafe extern "C-unwind" fn call_cont(l: *mut ffi::lua_State, status: c_int) -> c_int {
     unsafe {
+        ffi::lua_cont_frame_ready(l);
         if status != ffi::LUA_OK {
             ffi::lua_error(l);
         }

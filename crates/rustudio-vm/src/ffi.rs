@@ -700,6 +700,39 @@ pub unsafe fn lua_rawgetfield(L: *mut lua_State, idx: c_int, k: *const c_char) -
     }
 }
 
+/// Restores the continuation's own `CallInfo` at the start of a C continuation
+/// on `luaur`. Upstream `ldo.cpp` `resume_handle` sets `L->ci = ci` and runs
+/// `luaF_close(L, ci->base)` *before* calling `cl->c.cont`, and `resume_continue`
+/// clears `LUA_CALLINFO_HANDLE`. `luaur`'s `resume_handle` calls `cont` while
+/// `L->ci` still points at the inner frame the error unwound past (making
+/// `lua_gettop` count dead inner slots and `luau_poscall` pop the wrong frame),
+/// and never closes those frames' open upvalues when `cont` raises. Both resume
+/// paths set `L->base = ci->base` before `cont`, so the continuation frame is the
+/// topmost frame with `ci->base == L->base`. No-op on mlua.
+#[inline(always)]
+pub unsafe fn lua_cont_frame_ready(L: *mut lua_State) {
+    if active_backend() != Backend::Luaur {
+        return;
+    }
+    unsafe {
+        use luaur_vm::functions::lua_f_close::luaF_close;
+        use luaur_vm::macros::lua_callinfo_handle::LUA_CALLINFO_HANDLE;
+
+        let l = ls(L);
+        let mut ci = (*l).ci;
+        while ci > (*l).base_ci && (*ci).base != (*l).base {
+            ci = ci.sub(1);
+        }
+        if ci > (*l).base_ci {
+            (*l).ci = ci;
+            (*ci).flags &= !(LUA_CALLINFO_HANDLE as u32);
+            if !(*l).openupval.is_null() && (*(*l).openupval).v as usize >= (*ci).base as usize {
+                luaF_close(l, (*ci).base);
+            }
+        }
+    }
+}
+
 #[inline(always)]
 pub unsafe fn lua_pcallyieldable(
     L: *mut lua_State,

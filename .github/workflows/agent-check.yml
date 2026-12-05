@@ -152,7 +152,9 @@ jobs:
               print(f"::error title={esc(title)}::{esc(chr(10).join(body)[:9000])}", flush=True)
           ls = [re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", l) for l in open("/tmp/luaur-engine-test.log", errors="replace").read().splitlines()]
           prog = [l for l in ls if re.match(r"^test (bridge::|selftest)", l)]
-          crashing = next((m.group(1) for l in reversed(prog) if (m := re.match(r"^test (\S+) \.\.\. $", l))), None)
+          started = [m.group(1) for l in prog if (m := re.match(r"^test (\S+) \.\.\.", l))]
+          done = sum(1 for l in ls if l.strip() == "ok" or l.endswith(" ... ok"))
+          crashing = started[done] if done < len(started) else (started[-1] if started else None)
           ix = [i for i, l in enumerate(ls) if "panicked at" in l or "LUAU_ASSERT" in l or "`Err` value" in l]
           ctx, seen = [], set()
           for i in ix[:3]:
