@@ -137,20 +137,24 @@ pub unsafe fn enter_raw_state(state: *mut lua_State) -> Option<RawStateGuard> {
 /// `CodeAllocator` with that one allocation still live. Deallocate the gate first
 /// (idempotently), then run luaur's own `on_close_state`.
 unsafe extern "C" fn close_codegen_state(l: *mut lua_State) {
-    let global = (*l).global;
-    if let Some(close) = (*global).ecb.close {
-        use luaur_code_gen::records::code_allocation_data::CodeAllocationData;
-        use luaur_code_gen::records::standalone_code_gen_context::StandaloneCodeGenContext;
+    unsafe {
+        let global = (*l).global;
+        if let Some(close) = (*global).ecb.close {
+            use luaur_code_gen::records::code_allocation_data::CodeAllocationData;
+            use luaur_code_gen::records::standalone_code_gen_context::StandaloneCodeGenContext;
 
-        if close as usize
-            == luaur_code_gen::functions::on_close_state::on_close_state_export as usize
-            && !(*global).ecb.context.is_null()
-        {
-            let ctx = (*global).ecb.context as *mut StandaloneCodeGenContext;
-            luaur_code_gen::records::base_code_gen_context::BaseCodeGenContext::drop(&mut (*ctx).base);
-            (*ctx).base.gate_allocation_data = CodeAllocationData::default();
+            if close as *const ()
+                == luaur_code_gen::functions::on_close_state::on_close_state_export as *const ()
+                && !(*global).ecb.context.is_null()
+            {
+                let ctx = (*global).ecb.context as *mut StandaloneCodeGenContext;
+                luaur_code_gen::records::base_code_gen_context::BaseCodeGenContext::drop(
+                    &mut (*ctx).base,
+                );
+                (*ctx).base.gate_allocation_data = CodeAllocationData::default();
+            }
+            close(l);
         }
-        close(l);
     }
 }
 
@@ -182,7 +186,7 @@ impl Drop for LuaInner {
             let mem_key = unsafe { crate::memory::memory_key(self.state) };
             unsafe {
                 // `close_state` invokes `global.ecb.close` (`close_codegen_state`
-                // below) *after* `luaC_freeall` frees every Proto's native module
+                // above) *after* `luaC_freeall` frees every Proto's native module
                 // ref. Calling `luau_codegen_destroy` before `lua_close` dropped
                 // `CodeAllocator` while Protos (and the gate) were still live,
                 // tripping `CODEGEN_ASSERT(live_allocations == 0)` -> `int 3`.
