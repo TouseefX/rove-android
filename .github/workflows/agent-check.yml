@@ -81,7 +81,7 @@ jobs:
           text = open(path, errors="replace").read()
           text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
           lines = text.splitlines()
-          start = re.compile(r"^(error(\[|:)|thread '.*' panicked|---- .* stdout ----|test .* FAILED|LUAU_ASSERT failed)")
+          start = re.compile(r"LUAU_ASSERT failed|^(error(\[|:)|thread '.*' panicked|---- .* stdout ----|test .* FAILED)")
           stop = re.compile(r"^(For more information about (this|an) error|Some errors have detailed explanations|error: aborting|error: test failed|warning: .* generated|test result:)")
           blocks, cur = [], []
           for line in lines:
@@ -94,9 +94,13 @@ jobs:
                   else:
                       cur.append(line)
           if cur: blocks.append(cur)
-          if not blocks:
-              tail = lines[-30:]
-              if tail: blocks = [tail]
+          if any("signal:" in l for l in lines):
+              # A fatal signal kills the test process before libtest prints captured
+              # output or the `... ok` suffix; always include the tail so the last
+              # `test <name> ... ` line names the trapping test.
+              blocks.append(lines[-30:])
+          if not blocks and lines:
+              blocks = [lines[-30:]]
           # GitHub keeps 10 annotations per step (1 is the step-failed header).
           # Pack every error block into the remaining 9 (~3500 chars each), so
           # a large error list is visible in one CI run instead of first/last 4.
@@ -130,10 +134,10 @@ jobs:
           fi
       - name: Dual-backend VM facade checks
         run: |
-          cargo test --locked -p rustudio-vm > /tmp/vm-mlua-test.log 2>&1 \
+          cargo test --locked -p rustudio-vm -- --nocapture --test-threads=1 > /tmp/vm-mlua-test.log 2>&1 \
             || { python3 /tmp/report_failure.py "rustudio-vm facade tests (mlua)" /tmp/vm-mlua-test.log; exit 1; }
           tail -5 /tmp/vm-mlua-test.log
-          RUSTUDIO_VM=luaur cargo test --locked -p rustudio-vm > /tmp/vm-luaur-test.log 2>&1 \
+          RUSTUDIO_VM=luaur cargo test --locked -p rustudio-vm -- --nocapture --test-threads=1 > /tmp/vm-luaur-test.log 2>&1 \
             || { python3 /tmp/report_failure.py "rustudio-vm facade tests (luaur)" /tmp/vm-luaur-test.log; exit 1; }
           tail -5 /tmp/vm-luaur-test.log
           cargo check --locked -p rustudio-engine --features default-luaur --lib > /tmp/luaur-check.log 2>&1 \
