@@ -178,15 +178,18 @@ pub(crate) mod status {
 /// first: C-API tagged userdata can be 0 bytes long or carry another layout,
 /// so reading a `TypeId` from an arbitrary userdata was out-of-bounds UB.
 pub(crate) unsafe fn dtor_payload_fits(state: *mut lua_State, idx: c_int, payload_size: usize) -> bool {
-    if lua_type(state, idx) != luaur_vm::enums::lua_type::lua_Type::LUA_TUSERDATA as c_int {
+    // SAFETY: caller guarantees `state` is a live lua_State and `idx` is valid.
+    if unsafe { lua_type(state, idx) } != luaur_vm::enums::lua_type::lua_Type::LUA_TUSERDATA as c_int {
         return false;
     }
-    if luaur_vm::functions::lua_userdatatag::lua_userdatatag(state, idx)
+    // SAFETY: `idx` was just verified to be userdata on `state`.
+    if unsafe { luaur_vm::functions::lua_userdatatag::lua_userdatatag(state, idx) }
         != luaur_vm::macros::utag_idtor::UTAG_IDTOR
     {
         return false;
     }
     let dtor_len = core::mem::size_of::<Option<unsafe extern "C" fn(*mut c_void)>>();
-    usize::try_from(lua_objlen(state, idx))
-        .is_ok_and(|len| len >= payload_size.saturating_add(dtor_len))
+    // SAFETY: `idx` is verified userdata; `lua_objlen` returns its byte length.
+    let len = unsafe { lua_objlen(state, idx) };
+    usize::try_from(len).is_ok_and(|len| len >= payload_size.saturating_add(dtor_len))
 }
