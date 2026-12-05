@@ -137,8 +137,26 @@ jobs:
           timeout --signal=KILL 600 cargo test --locked -p rustudio-vm -- --nocapture --test-threads=1 > /tmp/vm-mlua-test.log 2>&1 \
             || { python3 /tmp/report_failure.py "rustudio-vm facade tests (mlua)" /tmp/vm-mlua-test.log; python3 -c 'import re; ls = [re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", l) for l in open("/tmp/vm-mlua-test.log", errors="replace").read().splitlines()]; ix = next((i for i, l in enumerate(ls) if "LUAU_ASSERT" in l or "panicked" in l or "assertion" in l or "FAILED" in l or "engine_embedded" in l), max(0, len(ls) - 60)); sel = [l.replace("%", "%25").replace("\r", "%0D") for l in ls[max(0, ix - 30):ix + 20]]; print("::error title=mlua vm failure context::" + "%0A".join(sel))'; exit 1; }
           tail -5 /tmp/vm-mlua-test.log
+          cat > /tmp/gdb_vm.py <<'PY'
+          import os, re, subprocess
+          def esc(s):
+              return s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          ls = [re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", l) for l in open("/tmp/vm-luaur-test.log", errors="replace").read().splitlines()]
+          started = [m.group(1) for l in ls if (m := re.match(r"^test (\S+) \.\.\.", l))]
+          done = sum(1 for l in ls if l.endswith(" ... ok"))
+          crashing = started[done] if done < len(started) else None
+          bm = re.search(r"process didn't exit successfully: `(\S+)", "\n".join(ls))
+          if crashing and bm:
+              env = dict(os.environ, RUSTUDIO_VM="luaur", RUST_BACKTRACE="1")
+              r = subprocess.run(["gdb", "-batch", "-ex", "set pagination off", "-ex", "handle SIGPIPE nostop noprint pass",
+                                  "-ex", "run", "-ex", "bt 40", "--args", bm.group(1), crashing, "--exact", "--nocapture", "--test-threads=1"],
+                                 capture_output=True, text=True, timeout=180, env=env)
+              out = (r.stdout + "\n" + r.stderr).splitlines()
+              sig = next((i for i, l in enumerate(out) if "SIGSEGV" in l or "SIGABRT" in l or "#0 " in l), max(0, len(out) - 50))
+              print(f"::error title=gdb vm luaur {esc(crashing)}::{esc(chr(10).join(out[max(0, sig - 3):sig + 50])[:9000])}", flush=True)
+          PY
           RUSTUDIO_BRIDGE_TRACE=1 RUSTUDIO_VM=luaur timeout --signal=KILL 600 cargo test --locked -p rustudio-vm -- --nocapture --test-threads=1 > /tmp/vm-luaur-test.log 2>&1 \
-            || { python3 /tmp/report_failure.py "rustudio-vm facade tests (luaur)" /tmp/vm-luaur-test.log; python3 -c 'import re; ls = [re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", l) for l in open("/tmp/vm-luaur-test.log", errors="replace").read().splitlines()]; ix = next((i for i, l in enumerate(ls) if "LUAU_ASSERT" in l or "panicked" in l or "assertion" in l or "FAILED" in l or "engine_embedded" in l), max(0, len(ls) - 60)); sel = [l.replace("%", "%25").replace("\r", "%0D") for l in ls[max(0, ix - 30):ix + 20]]; print("::error title=luaur vm failure context::" + "%0A".join(sel))'; exit 1; }
+            || { python3 /tmp/report_failure.py "rustudio-vm facade tests (luaur)" /tmp/vm-luaur-test.log; python3 -c 'import re; ls = [re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", l) for l in open("/tmp/vm-luaur-test.log", errors="replace").read().splitlines()]; ix = next((i for i, l in enumerate(ls) if "LUAU_ASSERT" in l or "panicked" in l or "assertion" in l or "FAILED" in l or "engine_embedded" in l), max(0, len(ls) - 60)); sel = [l.replace("%", "%25").replace("\r", "%0D") for l in ls[max(0, ix - 30):ix + 20]]; print("::error title=luaur vm failure context::" + "%0A".join(sel))'; python3 /tmp/gdb_vm.py; exit 1; }
           tail -5 /tmp/vm-luaur-test.log
           if echo " $PACKAGES " | grep -q " rustudio-engine "; then
             cargo check --locked -p rustudio-engine --features default-luaur --lib > /tmp/luaur-check.log 2>&1 \
