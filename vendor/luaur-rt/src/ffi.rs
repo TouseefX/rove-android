@@ -187,5 +187,6 @@ pub(crate) unsafe fn dtor_payload_fits(state: *mut lua_State, idx: c_int, payloa
         return false;
     }
     let dtor_len = core::mem::size_of::<Option<unsafe extern "C" fn(*mut c_void)>>();
-    lua_objlen(state, idx) >= payload_size.saturating_add(dtor_len)
+    usize::try_from(lua_objlen(state, idx))
+        .is_ok_and(|len| len >= payload_size.saturating_add(dtor_len))
 }
