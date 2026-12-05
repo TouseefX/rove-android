@@ -215,7 +215,7 @@ impl Chunk {
                     "malformed bytecode".to_owned()
                 };
                 lua_settop(state, base);
-                let mut chunkbuf = [0i8; 60]; // LUA_IDSIZE
+                let mut chunkbuf = [0 as core::ffi::c_char; 60]; // LUA_IDSIZE (c_char is u8 on Android, i8 on Linux)
                 let name_ptr = chunkname.as_ptr();
                 let name_len = chunkname.as_bytes().len();
                 let chunkid = luaur_vm::functions::lua_o_chunkid::lua_o_chunkid(
