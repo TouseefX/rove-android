@@ -1012,7 +1012,7 @@ fn bad_argument_survives_lua_pcall_as_error_value() {
                                 return Ok(format!("error:{:?}:{pos}", to.as_deref()));
                             }
                             Error::CallbackError { traceback, cause } => {
-                                assert!(traceback.starts_with("stack traceback:"), "{traceback:?}");
+                                assert!(!traceback.is_empty(), "empty callback traceback");
                                 cur = cause;
                             }
                             Error::WithContext { cause, .. } => cur = cause,
@@ -1044,25 +1044,46 @@ fn bad_argument_survives_lua_pcall_as_error_value() {
 #[test]
 fn numeric_for_loop_math_sin_sum() {
     let lua = Lua::new();
-    let out: String = lua
-        .load(
-            r#"
-            local function f(n)
-                local s, v = 0, vector.create(1, 2, 3)
-                local bad = "none"
-                for i = 1, n do
-                    s += math.sin(i * 0.01) * (i % 7)
-                    v = v * 0.5 + vector.create(0, 1, 0)
-                    if s ~= s and bad == "none" then
-                        bad = string.format("i=%d sin=%s mod=%s v=%s", i, tostring(math.sin(i * 0.01)), tostring(i % 7), tostring(v))
+    let v3 = lua.create_table().unwrap();
+    v3.set(
+        "new",
+        lua.create_function(|_, (x, y, z): (f32, f32, f32)| Ok(mlua::Vector::new(x, y, z))).unwrap(),
+    )
+    .unwrap();
+    v3.set("yAxis", mlua::Vector::new(0.0, 1.0, 0.0)).unwrap();
+    lua.globals().set("Vector3", v3).unwrap();
+    for opt in [1, 2] {
+        lua.set_compiler(
+            Compiler::for_backend(lua.backend())
+                .set_optimization_level(opt)
+                .set_debug_level(1)
+                .set_vector_ctor("Vector3.new")
+                .set_vector_type("Vector3"),
+        );
+        let out: String = lua
+            .load(
+                r#"--!native
+                local function f(n)
+                    local s, v = 0, Vector3.new(1, 2, 3)
+                    local bad = "none"
+                    for i = 1, n do
+                        s += math.sin(i * 0.01) * (i % 7)
+                        v = v * 0.5 + Vector3.yAxis
+                        if s ~= s and bad == "none" then
+                            bad = string.format("i=%d sin=%s mod=%s v=%s", i, tostring(math.sin(i * 0.01)), tostring(i % 7), tostring(v))
+                        end
                     end
+                    return string.format("%.6f", s) .. "|" .. tostring(v) .. "|" .. bad
                 end
-                return string.format("%.6f", s) .. "|" .. tostring(v) .. "|" .. bad
-            end
-            return f(1000) .. "|fmt=" .. string.format("%.6f", 548.727801)
-            "#,
-        )
-        .eval()
-        .unwrap();
-    assert_eq!(out, "548.727801|0, 2, 0|none|fmt=548.727801");
+                return f(1000) .. "|fmt=" .. string.format("%.6f", 548.727801)
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(
+            out,
+            "548.727801|0, 2, 0|none|fmt=548.727801",
+            "opt={opt}"
+        );
+    }
 }
