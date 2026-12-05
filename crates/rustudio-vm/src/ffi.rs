@@ -547,6 +547,26 @@ unsafe fn c_shim<const N: c_int>(l: *mut LuaurState) -> c_int {
     let _sg = unsafe { luaur_rt::enter_raw_state(l) };
     let up = lua_upvalueindex(N + 1);
     let p = unsafe { l_touserdata(l, up) };
+    if p.is_null() {
+        unsafe {
+            let ci = (*l).ci;
+            let cl = luaur_vm::clvalue!((*ci).func);
+            let cc = std::ptr::addr_of!((*cl).inner.c) as *const luaur_vm::records::closure::CClosure;
+            eprintln!(
+                "c_shim<{N}> null up: ci_depth={} ci_func_tt={} cl={cl:p} isC={} nup={} cc_f={:?} cc_cont={:?} up0=(tt={}, p={:p}) up1=(tt={}, p={:p})",
+                ci.offset_from((*l).base_ci),
+                (*(*ci).func).tt,
+                (*cl).isC,
+                (*cl).nupvalues,
+                (*cc).f,
+                (*cc).cont,
+                (*cc).upvals[0].tt,
+                (*cc).upvals[0].value.p,
+                (*cc).upvals.as_ptr().add(1).read().tt,
+                (*cc).upvals.as_ptr().add(1).read().value.p,
+            );
+        }
+    }
     let f: lua_CFunction = unsafe { std::mem::transmute::<*mut c_void, lua_CFunction>(p) };
     unsafe { f(l.cast()) }
 }
