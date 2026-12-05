@@ -1004,12 +1004,22 @@ fn bad_argument_survives_lua_pcall_as_error_value() {
     let inspect = lua
         .create_function(|_, v: mlua::Value| -> Result<String> {
             match v {
-                mlua::Value::Error(e) => match e.as_ref() {
-                    Error::BadArgument { to, pos, .. } => {
-                        Ok(format!("error:{:?}:{pos}", to.as_deref()))
+                mlua::Value::Error(e) => {
+                    let mut cur = e.as_ref();
+                    loop {
+                        match cur {
+                            Error::BadArgument { to, pos, .. } => {
+                                return Ok(format!("error:{:?}:{pos}", to.as_deref()));
+                            }
+                            Error::CallbackError { traceback, cause } => {
+                                assert!(traceback.starts_with("stack traceback:"), "{traceback:?}");
+                                cur = cause;
+                            }
+                            Error::WithContext { cause, .. } => cur = cause,
+                            other => return Ok(format!("other-error:{other}")),
+                        }
                     }
-                    other => Ok(format!("other-error:{other}")),
-                },
+                }
                 other => Ok(format!("not-error:{}", other.type_name())),
             }
         })
@@ -1019,7 +1029,8 @@ fn bad_argument_survives_lua_pcall_as_error_value() {
         .load(
             r#"
             local ok, err = pcall(fail)
-            return tostring(ok) .. "|" .. type(err) .. "|" .. tostring(err) .. "|" .. inspect(err)
+            local first = tostring(err):match("^[^\n]*")
+            return tostring(ok) .. "|" .. type(err) .. "|" .. first .. "|" .. inspect(err)
             "#,
         )
         .eval()

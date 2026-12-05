@@ -29,9 +29,8 @@
 //! ordinary catchable Lua error, not a process abort.
 
 use std::any::TypeId;
-use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::function::Function;
@@ -91,55 +90,25 @@ unsafe extern "C" fn wrapped_error_dtor(ptr: *mut c_void) {
     }
 }
 
-thread_local! {
-    /// Callback errors whose Rust structure must survive `lua_pcall` while Lua
-    /// itself still sees a plain error string (mirroring mlua's failure stash).
-    /// Bounded per VM so errors swallowed by a Lua `pcall` loop cannot grow it.
-    static STASHED_ERRORS: RefCell<HashMap<*mut core::ffi::c_void, VecDeque<(String, Error)>>> =
-        RefCell::new(HashMap::new());
-}
-
-const STASH_CAP: usize = 64;
-
-fn stashed_kind(err: &Error) -> bool {
-    match err {
-        Error::BadArgument { .. } => true,
-        Error::CallbackError { cause, .. } | Error::WithContext { cause, .. } => stashed_kind(cause),
-        _ => false,
+/// Formats a `luaL_traceback` of the current callback stack without leaving
+/// anything on the Lua stack (mirrors mlua's `callback_error` traceback).
+unsafe fn callback_traceback(state: *mut lua_State) -> String {
+    unsafe {
+        if lua_checkstack(state, 8) == 0 {
+            return String::new();
+        }
+        let top = lua_gettop(state);
+        luaur_vm::functions::lua_l_traceback::lua_l_traceback(state, state, None, 0);
+        let mut len = 0usize;
+        let p = lua_tolstring(state, -1, &mut len);
+        let tb = if p.is_null() {
+            String::new()
+        } else {
+            String::from_utf8_lossy(core::slice::from_raw_parts(p as *const u8, len)).into_owned()
+        };
+        lua_settop(state, top);
+        tb
     }
-}
-
-fn stash_error(state: *mut lua_State, msg: String, err: Error) {
-    let key = unsafe { (*state).global as *mut core::ffi::c_void };
-    STASHED_ERRORS.with(|m| {
-        let mut map = m.borrow_mut();
-        let q = map.entry(key).or_default();
-        if q.len() >= STASH_CAP {
-            q.pop_front();
-        }
-        q.push_back((msg, err));
-    });
-}
-
-pub(crate) fn take_stashed_error(state: *mut lua_State, msg: &str) -> Option<Error> {
-    let key = unsafe { (*state).global as *mut core::ffi::c_void };
-    STASHED_ERRORS.with(|m| {
-        let mut map = m.borrow_mut();
-        let q = map.get_mut(&key)?;
-        let idx = q.iter().rposition(|(text, _)| text == msg)?;
-        let (_, err) = q.remove(idx)?;
-        if q.is_empty() {
-            map.remove(&key);
-        }
-        Some(err)
-    })
-}
-
-pub(crate) fn clear_stashed_errors(state: *mut lua_State) {
-    let key = unsafe { (*state).global as *mut core::ffi::c_void };
-    STASHED_ERRORS.with(|m| {
-        m.borrow_mut().remove(&key);
-    });
 }
 
 /// Whether the given error should be raised as a *structured* userdata error
@@ -219,13 +188,24 @@ pub(crate) unsafe fn raise_structured_error(state: *mut lua_State, err: Error) -
             // Fall back to a string error if we cannot allocate the userdata.
             return raise_lua_error(state, &err.to_string());
         }
+        // Store the boxed error on the userdata before generating the traceback,
+        // so a longjmp inside `luaL_traceback` cannot leak `err`.
         core::ptr::write(
             storage as *mut WrappedError,
             WrappedError {
                 type_id: wrapped_error_tag(),
-                error: Box::new(err),
+                error: Box::new(Error::CallbackError {
+                    traceback: String::new(),
+                    cause: Arc::new(err),
+                }),
             },
         );
+        let traceback = callback_traceback(state);
+        if let Error::CallbackError { traceback: slot, .. } =
+            &mut *(*(storage as *mut WrappedError)).error
+        {
+            *slot = traceback;
+        }
         push_wrapped_error_metatable(state);
         lua_setmetatable(state, -2);
         lua_error(state) // diverges (`-> !`)
@@ -341,10 +321,6 @@ unsafe fn trampoline(state: *mut lua_State) -> c_int {
                 }
                 if is_structured(&err) {
                     raise_structured_error(state, err)
-                } else if stashed_kind(&err) {
-                    let msg = err.to_string();
-                    stash_error(state, msg.clone(), err);
-                    raise_lua_error(state, &msg)
                 } else {
                     raise_lua_error(state, &err.to_string())
                 }
