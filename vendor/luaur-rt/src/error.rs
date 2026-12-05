@@ -201,8 +201,11 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::SyntaxError { message, .. } => write!(f, "syntax error: {message}"),
-            Error::RuntimeError(msg) => write!(f, "runtime error: {msg}"),
+            // mlua 0.12 prints the bare message (non-structured callback errors
+            // cross `lua_error` via `to_string()`, so a "runtime error: " prefix
+            // here would leak into every script-visible `pcall` message).
+            Error::SyntaxError { message, .. } => write!(f, "{message}"),
+            Error::RuntimeError(msg) => write!(f, "{msg}"),
             Error::MemoryError(msg) => write!(f, "memory error: {msg}"),
             Error::FromLuaConversionError { from, to, message } => {
                 write!(f, "error converting Lua {from} to {to}")?;
@@ -231,11 +234,16 @@ impl fmt::Display for Error {
             }
             Error::UserDataTypeMismatch => write!(f, "userdata type mismatch"),
             Error::UserDataDestructed => write!(f, "userdata used after being destructed"),
-            Error::CallbackDestructed => write!(
-                f,
-                "a destructed callback or destructed userdata method was called"
-            ),
-            Error::CallbackError { cause, .. } => write!(f, "{cause}"),
+            Error::CallbackDestructed => {
+                write!(f, "a destructed callback or userdata method was called")
+            }
+            Error::CallbackError { traceback, cause } => {
+                write!(f, "{cause}")?;
+                if !traceback.is_empty() {
+                    write!(f, "\n{traceback}")?;
+                }
+                Ok(())
+            }
             Error::UserDataBorrowError => write!(f, "userdata already mutably borrowed"),
             Error::UserDataBorrowMutError => write!(f, "userdata already borrowed"),
             Error::CoroutineUnresumable => write!(f, "cannot resume this coroutine"),

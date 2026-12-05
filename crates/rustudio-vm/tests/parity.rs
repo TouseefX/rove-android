@@ -874,3 +874,46 @@ fn inlinable_proto_64bit_cost_loads() {
     let n: MultiValue = f.call(()).expect("cost64 call failed");
     assert_eq!(n.len(), 0);
 }
+
+#[test]
+fn coroutine_open_upvalue_survives_reentrant_rust_call() {
+    let lua = Lua::new();
+    let g = lua.globals();
+    let connect = lua
+        .create_function(|lua, cb: Function| {
+            lua.globals().set("held_cb", cb)?;
+            Ok("CONN")
+        })
+        .unwrap();
+    g.set("connect", connect).unwrap();
+    let trigger = lua
+        .create_function(|lua, ()| {
+            let cb: Function = lua.globals().get("held_cb")?;
+            cb.call::<()>(())
+        })
+        .unwrap();
+    g.set("trigger", trigger).unwrap();
+    let out: String = lua
+        .load(
+            r#"
+            local co = coroutine.create(function()
+                local c = connect(function()
+                    return "inside:" .. tostring(c)
+                end)
+                local ok, err = pcall(trigger)
+                return tostring(ok) .. ":" .. tostring(err) .. ":after:" .. tostring(c)
+            end)
+            local ok, res = coroutine.resume(co)
+            local cb_ok, cb_res = pcall(held_cb)
+            return tostring(ok) .. "|" .. tostring(res) .. "|late:" .. tostring(cb_ok) .. ":" .. tostring(cb_res)
+            "#,
+        )
+        .eval()
+        .unwrap();
+    eprintln!("[coroutine upvalue] {:?} => {out}", lua.backend());
+    assert!(
+        out.contains("true:inside:CONN:after:CONN") && out.contains("late:true:inside:CONN"),
+        "coroutine upvalue lost on {:?}: {out}",
+        lua.backend()
+    );
+}

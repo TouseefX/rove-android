@@ -480,8 +480,9 @@ unsafe extern "C-unwind" fn luaur_debug_info(l: *mut ffi::lua_State) -> c_int {
         let opt_ptr = ffi::luaL_checklstring(l, 2, &mut opt_len);
         let options = std::slice::from_raw_parts(opt_ptr as *const u8, opt_len);
         let mut ar: ffi::lua_Debug = std::mem::zeroed();
-        // `'f'` leaves the closure right before any results we push.
-        if ffi::lua_getinfo(l, level, c"slnf".as_ptr(), &mut ar) == 0 {
+        // `'f'` leaves the closure right before any results we push; `'a'`
+        // fills `nparams`/`isvararg` (omitting it left `isvararg` always false).
+        if ffi::lua_getinfo(l, level, c"slnaf".as_ptr(), &mut ar) == 0 {
             return 0;
         }
         let as_c = (!ar.what.is_null() && CStr::from_ptr(ar.what).to_bytes() == b"C")
@@ -525,8 +526,12 @@ unsafe extern "C-unwind" fn luaur_debug_info(l: *mut ffi::lua_State) -> c_int {
                     results += 1;
                 }
                 b'a' => {
-                    ffi::lua_pushinteger(l, ar.nparams as ffi::lua_Integer);
-                    ffi::lua_pushboolean(l, ar.isvararg as c_int);
+                    // Engine chunks presented as `[C]` / `-1` also have C arity
+                    // (vararg, 0 params), as on Mlua's `lua_getinfoscript`.
+                    let (nparams, isvararg) =
+                        if as_c { (0, 1) } else { (ar.nparams as ffi::lua_Integer, ar.isvararg as c_int) };
+                    ffi::lua_pushinteger(l, nparams);
+                    ffi::lua_pushboolean(l, isvararg);
                     results += 2;
                 }
                 _ => {
