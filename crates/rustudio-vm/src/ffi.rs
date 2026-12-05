@@ -67,10 +67,10 @@ const fn l_idx(idx: c_int) -> c_int {
 }
 
 macro_rules! map_idx {
-    (idx) => { l_idx(idx) };
-    (funcindex) => { l_idx(funcindex) };
-    (objindex) => { l_idx(objindex) };
-    ($other:ident) => { $other };
+    (idx $v:ident) => { l_idx($v) };
+    (funcindex $v:ident) => { l_idx($v) };
+    (objindex $v:ident) => { l_idx($v) };
+    ($other:ident $v:ident) => { $v };
 }
 
 
@@ -84,7 +84,7 @@ macro_rules! api {
                 if active_backend() == Backend::Mlua {
                     unsafe { mlua_c::ffi::$name(L $(, $arg)*) }
                 } else {
-                    unsafe { $luaur_path(ls(L) $(, map_idx!($arg))*) }
+                    unsafe { $luaur_path(ls(L) $(, map_idx!($arg $arg))*) }
                 }
             }
         )*
