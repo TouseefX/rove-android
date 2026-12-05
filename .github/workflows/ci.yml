@@ -33,7 +33,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # Step 8 links engine+player, live, client-core and the root `--features live`
+    # test binary on Linux; once every gate passes, a cold cache needs >60 min.
+    timeout-minutes: 90
     steps:
       # The lock job may have committed a refresh to this branch, and
       # `github.sha` is the commit that started the run — one behind it. Check
