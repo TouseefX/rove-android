@@ -843,7 +843,7 @@ fn inlinable_proto_64bit_cost_loads() {
     proto.extend_from_slice(&[2, 0, 0, 0, 1 << 3]);
     push_bc_varint(&mut proto, 0); // typesize
     push_bc_varint(&mut proto, 1); // sizecode
-    let ret = 22u32 | (1 << 24); // LOP_RETURN A=0 B=1 (zero values)
+    let ret = 22u32 | (1 << 16); // LOP_RETURN A=0 (bits 8..15) B=1 (bits 16..23): zero values
     proto.extend_from_slice(&ret.to_le_bytes());
     push_bc_varint(&mut proto, 0); // sizek
     push_bc_varint(&mut proto, 0); // sizep
