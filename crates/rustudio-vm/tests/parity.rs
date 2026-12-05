@@ -1048,24 +1048,21 @@ fn numeric_for_loop_math_sin_sum() {
         .load(
             r#"
             local function f(n)
-                local s = 0
+                local s, v = 0, vector.create(1, 2, 3)
                 local bad = "none"
                 for i = 1, n do
-                    local a = i * 0.01
-                    local b = math.sin(a)
-                    local c = i % 7
-                    local d = b * c
-                    s += d
+                    s += math.sin(i * 0.01) * (i % 7)
+                    v = v * 0.5 + vector.create(0, 1, 0)
                     if s ~= s and bad == "none" then
-                        bad = string.format("i=%d a=%s b=%s c=%s d=%s", i, tostring(a), tostring(b), tostring(c), tostring(d))
+                        bad = string.format("i=%d sin=%s mod=%s v=%s", i, tostring(math.sin(i * 0.01)), tostring(i % 7), tostring(v))
                     end
                 end
-                return string.format("%.6f", s) .. "|" .. bad
+                return string.format("%.6f", s) .. "|" .. tostring(v) .. "|" .. bad
             end
-            return f(1000)
+            return f(1000) .. "|fmt=" .. string.format("%.6f", 548.727801)
             "#,
         )
         .eval()
         .unwrap();
-    assert_eq!(out, "548.727801|none");
+    assert_eq!(out, "548.727801|0, 2, 0|none|fmt=548.727801");
 }

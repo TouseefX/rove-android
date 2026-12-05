@@ -169,6 +169,35 @@ unsafe fn push_wrapped_error_metatable(state: *mut lua_State) {
     }
 }
 
+/// Pushes `err` as a wrapped-error userdata with the shared error metatable
+/// (mirrors mlua pushing `WrappedFailure::Error`). Returns null on allocation
+/// failure (nothing pushed).
+///
+/// # Safety
+/// `state` must be valid with at least 4 stack slots available.
+pub(crate) unsafe fn push_wrapped_error_value(state: *mut lua_State, err: Error) -> *mut WrappedError {
+    unsafe {
+        let storage = lua_newuserdatadtor(
+            state,
+            core::mem::size_of::<WrappedError>(),
+            Some(wrapped_error_dtor),
+        ) as *mut WrappedError;
+        if storage.is_null() {
+            return core::ptr::null_mut();
+        }
+        core::ptr::write(
+            storage,
+            WrappedError {
+                type_id: wrapped_error_tag(),
+                error: Box::new(err),
+            },
+        );
+        push_wrapped_error_metatable(state);
+        lua_setmetatable(state, -2);
+        storage
+    }
+}
+
 /// Push a structured [`Error`] as a wrapped-error userdata error object and
 /// invoke [`lua_error`]. Diverges (unwinds via the VM's longjmp).
 ///
@@ -179,35 +208,22 @@ pub(crate) unsafe fn raise_structured_error(state: *mut lua_State, err: Error) -
         if lua_checkstack(state, 4) == 0 {
             return raise_lua_error(state, &err.to_string());
         }
-        let storage = lua_newuserdatadtor(
-            state,
-            core::mem::size_of::<WrappedError>(),
-            Some(wrapped_error_dtor),
-        );
-        if storage.is_null() {
-            // Fall back to a string error if we cannot allocate the userdata.
-            return raise_lua_error(state, &err.to_string());
-        }
         // Store the boxed error on the userdata before generating the traceback,
         // so a longjmp inside `luaL_traceback` cannot leak `err`.
-        core::ptr::write(
-            storage as *mut WrappedError,
-            WrappedError {
-                type_id: wrapped_error_tag(),
-                error: Box::new(Error::CallbackError {
-                    traceback: String::new(),
-                    cause: Arc::new(err),
-                }),
+        let wrapped = push_wrapped_error_value(
+            state,
+            Error::CallbackError {
+                traceback: String::new(),
+                cause: Arc::new(err),
             },
         );
+        if wrapped.is_null() {
+            return raise_lua_error(state, &err.to_string());
+        }
         let traceback = callback_traceback(state);
-        if let Error::CallbackError { traceback: slot, .. } =
-            &mut *(*(storage as *mut WrappedError)).error
-        {
+        if let Error::CallbackError { traceback: slot, .. } = &mut *(*wrapped).error {
             *slot = traceback;
         }
-        push_wrapped_error_metatable(state);
-        lua_setmetatable(state, -2);
         lua_error(state) // diverges (`-> !`)
     }
 }

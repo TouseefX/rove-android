@@ -383,12 +383,16 @@ pub(crate) fn push_value(lua: &Lua, value: &Value) -> Result<()> {
             Value::Vector(v) => {
                 lua_pushvector_lua_state_f32_f32_f32_f32(state, v.x(), v.y(), v.z(), 0.0)
             }
-            // An error value pushes as its message string (so Lua code that
-            // receives it can `tostring(err)` it). This matches how a Rust
-            // callback's `Err` surfaces to Lua as a string error object.
+            // Mirrors mlua: push the error back as a wrapped-error userdata
+            // (whose `__tostring` formats it), so round-tripping `Value::Error`
+            // through Lua keeps its structure.
             Value::Error(e) => {
-                let msg = e.to_string();
-                lua_pushlstring(state, msg.as_ptr() as *const c_char, msg.len());
+                if lua_checkstack(state, 4) == 0
+                    || crate::callback::push_wrapped_error_value(state, (*e).clone()).is_null()
+                {
+                    let msg = e.to_string();
+                    lua_pushlstring(state, msg.as_ptr() as *const c_char, msg.len());
+                }
             }
         }
     }
@@ -429,8 +433,12 @@ pub fn value_from_stack(lua: &Lua, idx: c_int) -> Result<Value> {
                 Value::Function(Function::from_ref(lua.pop_ref()))
             }
             x if x == ttype::USERDATA => {
-                lua_pushvalue(state, idx);
-                Value::UserData(crate::userdata::AnyUserData::from_ref(lua.pop_ref()))
+                if let Some(err) = crate::callback::recover_wrapped_error(state, idx) {
+                    Value::Error(Box::new(err))
+                } else {
+                    lua_pushvalue(state, idx);
+                    Value::UserData(crate::userdata::AnyUserData::from_ref(lua.pop_ref()))
+                }
             }
             x if x == ttype::THREAD => {
                 lua_pushvalue(state, idx);
