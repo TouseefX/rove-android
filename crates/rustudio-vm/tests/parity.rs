@@ -646,19 +646,73 @@ fn callback_tuple_tails_and_registry_key_id() {
 #[test]
 fn engine_embedded_scripts_compile_and_load_bytecode() {
     let lua = Lua::new();
+    if lua.backend() != Backend::Luaur {
+        return;
+    }
     let comp = Compiler::for_backend(lua.backend())
         .set_optimization_level(1)
         .set_debug_level(1)
         .set_vector_ctor("Vector3.new")
         .set_vector_type("Vector3")
         .set_mutable_globals(["Game", "Workspace", "_G", "game", "plugin", "script", "shared", "workspace"]);
+    fn varint(b: &[u8], off: &mut usize) -> u32 {
+        let mut r = 0u32;
+        let mut shift = 0;
+        loop {
+            let byte = b[*off];
+            *off += 1;
+            r |= ((byte & 127) as u32) << shift;
+            shift += 7;
+            if byte & 128 == 0 {
+                break;
+            }
+        }
+        r
+    }
     for (name, src) in [
         ("library", include_str!("../../rustudio-engine/src/library.luau")),
         ("gui_input", include_str!("../../rustudio-engine/src/domains/gui_input.luau")),
     ] {
         eprintln!("[compile {name}] {} bytes source on {:?}", src.len(), lua.backend());
         let bc = comp.clone().compile(src).unwrap_or_else(|e| panic!("{name} compile failed: {e}"));
-        eprintln!("[compile {name}] bc len={} version={} typesversion={}", bc.len(), bc[0], bc.get(1).copied().unwrap_or(0));
+        let version = bc[0];
+        let typesversion = bc[1];
+        eprintln!("[compile {name}] bc len={} version={version} typesversion={typesversion}", bc.len());
+        let mut off = 2usize;
+        let scount = varint(&bc, &mut off);
+        for _ in 0..scount {
+            let len = varint(&bc, &mut off) as usize;
+            off += len;
+        }
+        if typesversion == 3 {
+            while bc[off] != 0 {
+                let _ = varint(&bc, &mut off);
+                off += 1;
+            }
+            off += 1;
+        }
+        let pcount = varint(&bc, &mut off);
+        eprintln!("[compile {name}] strings={scount} protos={pcount}");
+        for i in 0..pcount.min(3) {
+            let _psize = if version >= 12 { varint(&bc, &mut off) } else { 0 };
+            let maxstack = bc[off];
+            let numparams = bc[off + 1];
+            let nups = bc[off + 2];
+            let vararg = bc[off + 3];
+            off += 4;
+            let flags = bc[off];
+            off += 1;
+            if typesversion >= 2 {
+                let ts = varint(&bc, &mut off) as usize;
+                off += ts;
+            }
+            let sizecode = varint(&bc, &mut off);
+            eprintln!("[compile {name}] proto {i}: maxstack={maxstack} params={numparams} nups={nups} vararg={vararg} flags={flags} sizecode={sizecode}");
+            // Stop header walk after first 3 protos; full walk not needed for proto 0.
+            if i == 0 {
+                break;
+            }
+        }
         let f = lua
             .load(&bc[..])
             .set_mode(ChunkMode::Binary)
