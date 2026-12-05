@@ -183,10 +183,13 @@ jobs:
           crashing = started[done] if done < len(started) else (started[-1] if started else None)
           ix = [i for i, l in enumerate(ls) if "panicked at" in l or "LUAU_ASSERT" in l or "`Err` value" in l]
           ctx, seen = [], set()
-          for i in ix[:3]:
-              for j in range(max(0, i - 2), min(len(ls), i + 26)):
+          for i in ix:
+              for j in range(max(0, i - 1), min(len(ls), i + 45)):
                   if j not in seen:
-                      seen.add(j); ctx.append(ls[j])
+                      seen.add(j)
+                      if "stack backtrace:" in ls[j]:
+                          break
+                      ctx.append(ls[j])
           tail = [l for l in ls if "[bridge " in l and "meta_trampoline" not in l][-15:]
           note("luaur bridge progress", [f"crashing={crashing}"] + prog[-25:])
           if ctx:

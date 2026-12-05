@@ -148,13 +148,55 @@ pub(crate) fn clear_stashed_errors(state: *mut lua_State) {
 /// preserve backward-compatible `RuntimeError` behavior.
 pub(crate) fn is_structured(err: &Error) -> bool {
     match err {
-        Error::CallbackDestructed | Error::UserDataDestructed | Error::RecursiveMutCallback => true,
+        Error::CallbackDestructed
+        | Error::UserDataDestructed
+        | Error::RecursiveMutCallback
+        // Argument/conversion errors must stay structured inside Lua `pcall`
+        // too (mirrors mlua's WrappedFailure userdata): engine `pcall`-then-
+        // reformat shims (`dtmeta::errtext`) read them back as `Value::Error`
+        // to produce Luau's `invalid argument #N to 'name' (...)` text.
+        | Error::BadArgument { .. }
+        | Error::FromLuaConversionError { .. } => true,
         // A `CallbackError` produced when a *nested* structured error crossed a
         // `pcall` boundary is itself re-raised structured, so each boundary adds
         // one `CallbackError` wrapper layer — mirroring mlua's nested
         // `CallbackError { cause: CallbackError { cause: .. } }`.
-        Error::CallbackError { cause, .. } => is_structured(cause),
+        Error::CallbackError { cause, .. } | Error::WithContext { cause, .. } => is_structured(cause),
         _ => false,
+    }
+}
+
+/// mlua's `error_tostring` (`util/error.rs`): `tostring(err)` formats the
+/// wrapped `Error` via `Display`, keeping stringified output identical to the
+/// flat-string path while Lua holds a structured error userdata.
+unsafe fn wrapped_error_tostring(state: *mut lua_State) -> c_int {
+    unsafe {
+        if let Some(err) = recover_wrapped_error(state, 1) {
+            let msg = err.to_string();
+            if lua_checkstack(state, 1) != 0 {
+                lua_pushlstring(state, msg.as_ptr() as *const c_char, msg.len());
+                return 1;
+            }
+        }
+        raise_lua_error(state, "userdata type mismatch")
+    }
+}
+
+/// Pushes the shared `{ __tostring, __type = "error" }` metatable for wrapped
+/// error userdata (mirrors mlua's `init_error_registry`).
+unsafe fn push_wrapped_error_metatable(state: *mut lua_State) {
+    unsafe {
+        lua_getfield(state, LUA_REGISTRYINDEX, c"luaur_rt.WrappedError".as_ptr());
+        if lua_type(state, -1) == ttype::NIL {
+            lua_pop(state, 1);
+            lua_createtable(state, 0, 2);
+            lua_pushcclosurek(state, Some(wrapped_error_tostring), c"__tostring".as_ptr(), 0, None);
+            lua_setfield(state, -2, c"__tostring".as_ptr());
+            lua_pushlstring(state, c"error".as_ptr() as *const c_char, 5);
+            lua_setfield(state, -2, c"__type".as_ptr());
+            lua_pushvalue(state, -1);
+            lua_setfield(state, LUA_REGISTRYINDEX, c"luaur_rt.WrappedError".as_ptr());
+        }
     }
 }
 
@@ -165,6 +207,9 @@ pub(crate) fn is_structured(err: &Error) -> bool {
 /// `state` must be a valid `lua_State` with at least one free stack slot.
 pub(crate) unsafe fn raise_structured_error(state: *mut lua_State, err: Error) -> c_int {
     unsafe {
+        if lua_checkstack(state, 4) == 0 {
+            return raise_lua_error(state, &err.to_string());
+        }
         let storage = lua_newuserdatadtor(
             state,
             core::mem::size_of::<WrappedError>(),
@@ -181,6 +226,8 @@ pub(crate) unsafe fn raise_structured_error(state: *mut lua_State, err: Error) -
                 error: Box::new(err),
             },
         );
+        push_wrapped_error_metatable(state);
+        lua_setmetatable(state, -2);
         lua_error(state) // diverges (`-> !`)
     }
 }

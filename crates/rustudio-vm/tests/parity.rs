@@ -982,3 +982,79 @@ fn c_continuation_error_unwind_restores_frame_and_closes_upvalues() {
         "unexpected continuation unwind result: {result}"
     );
 }
+
+#[test]
+fn bad_argument_survives_lua_pcall_as_error_value() {
+    let lua = Lua::new();
+    let fail = lua
+        .create_function(|_, ()| -> Result<()> {
+            Err(Error::BadArgument {
+                to: Some("CFrame.Lerp".into()),
+                pos: 2,
+                name: None,
+                cause: std::sync::Arc::new(Error::FromLuaConversionError {
+                    from: "number",
+                    to: "LCFrame".into(),
+                    message: None,
+                }),
+            })
+        })
+        .unwrap();
+    lua.globals().set("fail", fail).unwrap();
+    let inspect = lua
+        .create_function(|_, v: mlua::Value| -> Result<String> {
+            match v {
+                mlua::Value::Error(e) => match e.as_ref() {
+                    Error::BadArgument { to, pos, .. } => {
+                        Ok(format!("error:{:?}:{pos}", to.as_deref()))
+                    }
+                    other => Ok(format!("other-error:{other}")),
+                },
+                other => Ok(format!("not-error:{}", other.type_name())),
+            }
+        })
+        .unwrap();
+    lua.globals().set("inspect", inspect).unwrap();
+    let out: String = lua
+        .load(
+            r#"
+            local ok, err = pcall(fail)
+            return tostring(ok) .. "|" .. type(err) .. "|" .. tostring(err) .. "|" .. inspect(err)
+            "#,
+        )
+        .eval()
+        .unwrap();
+    assert_eq!(
+        out,
+        "false|userdata|bad argument #2 to `CFrame.Lerp`: error converting Lua number to LCFrame|error:Some(\"CFrame.Lerp\"):2"
+    );
+}
+
+#[test]
+fn numeric_for_loop_math_sin_sum() {
+    let lua = Lua::new();
+    let out: String = lua
+        .load(
+            r#"
+            local function f(n)
+                local s = 0
+                local bad = "none"
+                for i = 1, n do
+                    local a = i * 0.01
+                    local b = math.sin(a)
+                    local c = i % 7
+                    local d = b * c
+                    s += d
+                    if s ~= s and bad == "none" then
+                        bad = string.format("i=%d a=%s b=%s c=%s d=%s", i, tostring(a), tostring(b), tostring(c), tostring(d))
+                    end
+                end
+                return string.format("%.6f", s) .. "|" .. bad
+            end
+            return f(1000)
+            "#,
+        )
+        .eval()
+        .unwrap();
+    assert_eq!(out, "548.727801|none");
+}
