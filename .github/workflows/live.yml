@@ -388,7 +388,9 @@ jobs:
             found=$((found+1))
             # Passing logs emit a spurious "the failure" tail in annotate.py and
             # exhaust the step's 10-annotation budget before the failing log.
-            grep -Eq '(^error(\[|:)|panicked at|test result: FAILED|test .* FAILED$|^---- .* stdout ----|LUAU_ASSERT failed)' "$log" || continue
+            # CARGO_TERM_COLOR=always wraps `error:` and `FAILED` in ANSI escapes;
+            # strip them before testing (annotate.py strips them too).
+            sed 's/\x1b\[[0-9;]*[A-Za-z]//g' "$log" | grep -Eq '(^error(\[|:)|panicked at|test result: FAILED|test .* FAILED$|^---- .* stdout ----|LUAU_ASSERT failed|signal:)' || continue
             echo "=== $log"
             # One call per failing log: a step keeps ten error annotations.
             python3 tools/ci/annotate.py "$log" || true
