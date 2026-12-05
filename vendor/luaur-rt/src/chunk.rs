@@ -121,6 +121,8 @@ impl Chunk {
                 incomplete_input,
             });
         }
+        let mut bytes = bytes;
+        crate::compiler::strip_inlinable_cost_flags(&mut bytes);
         Ok(bytes)
     }
 
@@ -129,11 +131,14 @@ impl Chunk {
     ///
     /// Mirrors `mlua::Chunk::into_function`.
     pub fn into_function(self) -> Result<Function> {
-        let bytecode = if matches!(self.mode, Some(ChunkMode::Binary)) {
+        let mut bytecode = if matches!(self.mode, Some(ChunkMode::Binary)) {
             self.source.clone()
         } else {
             self.compile()?
         };
+        // Also sanitize caller-supplied v12+ binary chunks (cached or dumped
+        // bytecode may carry LPF_INLINABLE + 64-bit cost from luaur-compiler).
+        crate::compiler::strip_inlinable_cost_flags(&mut bytecode);
         let state = self.lua.state();
         unsafe {
             let chunkname = std::ffi::CString::new(self.name.clone())

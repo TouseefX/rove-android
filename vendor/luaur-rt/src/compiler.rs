@@ -202,6 +202,94 @@ impl Compiler {
                 incomplete_input,
             });
         }
+        let mut bytes = bytes;
+        strip_inlinable_cost_flags(&mut bytes);
         Ok(bytes)
+    }
+}
+
+/// `luaur-compiler` emits `LPF_INLINABLE` (bit 3) plus a 64-bit `cost` varint
+/// after the feedback vector when `LuauEmitCallFeedback` is enabled (via
+/// `set_all_flags(true)`). `luaur-vm` `loadsafe` at a74ad6a7 decodes that cost
+/// with 32-bit `read_var_int` instead of `read_var_int_64`: hot protos whose
+/// cost model sets bits >= 35 overflow the shift inside `luaD_rawrunprotected`,
+/// which then trips `luau_load`'s `LUA_OK || LUA_ERRMEM` assertion (SIGTRAP).
+///
+/// Version 12+ prefixes each proto with its byte length and `loadsafe` seeks to
+/// `proto_start_offset + proto_size` after every proto, so clearing
+/// `LPF_INLINABLE` makes the loader skip the trailing cost bytes cleanly. Only
+/// the native JIT inliner consumes the cost model; interpreted execution is
+/// unaffected. Drop this once `luaur-vm` `loadsafe` reads cost via
+/// `read_var_int_64` (and bump `rustudio-engine`'s bytecode-cache salt).
+pub(crate) fn strip_inlinable_cost_flags(bytes: &mut [u8]) {
+    fn read_varint(bytes: &[u8], off: &mut usize) -> Option<usize> {
+        let mut result: usize = 0;
+        let mut shift: u32 = 0;
+        loop {
+            let byte = *bytes.get(*off)?;
+            *off += 1;
+            if shift >= usize::BITS {
+                return None;
+            }
+            result |= ((byte & 127) as usize) << shift;
+            shift += 7;
+            if byte & 128 == 0 {
+                return Some(result);
+            }
+        }
+    }
+
+    // Versions < 12 have neither per-proto length prefixes nor cost models;
+    // 0 is the compiler's error marker (already handled by callers).
+    if bytes.len() < 3 || bytes[0] < 12 {
+        return;
+    }
+    let typesversion = bytes[1];
+    let mut off = 2usize;
+    let Some(string_count) = read_varint(bytes, &mut off) else {
+        return;
+    };
+    for _ in 0..string_count {
+        let Some(len) = read_varint(bytes, &mut off) else {
+            return;
+        };
+        let Some(next) = off.checked_add(len) else {
+            return;
+        };
+        if next > bytes.len() {
+            return;
+        }
+        off = next;
+    }
+    if typesversion == 3 {
+        loop {
+            let Some(&index) = bytes.get(off) else {
+                return;
+            };
+            off += 1;
+            if index == 0 {
+                break;
+            }
+            if read_varint(bytes, &mut off).is_none() {
+                return;
+            }
+        }
+    }
+    let Some(proto_count) = read_varint(bytes, &mut off) else {
+        return;
+    };
+    for _ in 0..proto_count {
+        let Some(psize) = read_varint(bytes, &mut off) else {
+            return;
+        };
+        let Some(end) = off.checked_add(psize) else {
+            return;
+        };
+        if psize < 5 || end > bytes.len() {
+            return;
+        }
+        // Proto header: maxstacksize, numparams, numupvalues, isvararg, flags.
+        bytes[off + 4] &= !(1 << 3);
+        off = end;
     }
 }

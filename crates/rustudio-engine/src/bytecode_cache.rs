@@ -80,7 +80,7 @@ local function f(a, ...) local s = `{a}:{select("#", ...)}` for i, v in ipairs(t
 local v = Vector3.new(1, 2, 3) local g = game:GetService("Workspace") workspace.Name = script.Name
 return f(1, 2, 3), math.floor(v.X // 2) % 3, (if t[1] then 1 else 2) + bit32.band(7, 3), string.format("%d", 4)"##;
         let mut h = blake3::Hasher::new();
-        h.update(format!("rustudio bytecode 3|{}|O{} D1 Vector3.new Vector3 mutable globals _G|", backend.name(), optimization_level()).as_bytes());
+        h.update(format!("rustudio bytecode 4|{}|O{} D1 Vector3.new Vector3 mutable globals _G|", backend.name(), optimization_level()).as_bytes());
         h.update(&compiler_for(backend).compile(PROBE).unwrap_or_default());
         h.finalize().as_bytes().to_vec()
     })
