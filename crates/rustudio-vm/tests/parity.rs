@@ -93,6 +93,81 @@ impl UserData for Pair {
 }
 
 #[test]
+fn userdata_meta_field_with_raw_c_closure_ten_upvalues_and_lock() {
+    // Exact shape of `LEnums` + `cmeta::wrap_meta` + `cmeta::lock`:
+    // `__index` added via `add_meta_field_with`, a raw 10-upvalue C trampoline
+    // that pcalls upvalue 1, `__metatable` locked raw on the shared metatable,
+    // then a chained `Enum.ComputerCameraMovementMode.Default` read from Lua.
+    struct EnumsProbe;
+    impl UserData for EnumsProbe {
+        fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
+            f.add_meta_field("__type", "Enums");
+            f.add_meta_field_with("__index", |lua| {
+                let inner = lua.create_function(|lua: &Lua, args: (AnyUserData, String)| {
+                    let (_u, k) = args;
+                    let t = lua.create_table()?;
+                    t.raw_set("Default", format!("enum:{}", k))?;
+                    Ok(t)
+                })?;
+                let errtext = lua.create_function(|_, v: Value| Ok(v))?;
+                let marker = 0x1234_5678usize;
+                unsafe extern "C-unwind" fn tramp(l: *mut ffi::lua_State) -> c_int {
+                    unsafe {
+                        let m = ffi::lua_touserdata(l, ffi::lua_upvalueindex(4)) as usize;
+                        assert_eq!(m, 0x1234_5678);
+                        let n = ffi::lua_gettop(l);
+                        ffi::lua_pushvalue(l, ffi::lua_upvalueindex(1));
+                        ffi::lua_insert(l, 1);
+                        if ffi::lua_pcall(l, n, ffi::LUA_MULTRET, 0) != 0 {
+                            ffi::lua_error(l);
+                        }
+                        ffi::lua_gettop(l)
+                    }
+                }
+                unsafe {
+                    lua.exec_raw::<Function>(
+                        (
+                            inner,
+                            errtext,
+                            false,
+                            Value::LightUserData(mlua::LightUserData(marker as *mut std::ffi::c_void)),
+                            false,
+                            Value::Nil,
+                            Value::Nil,
+                            Value::Nil,
+                            Value::Nil,
+                            Value::Nil,
+                        ),
+                        |l| {
+                            ffi::lua_pushcclosurek(l, tramp, std::ptr::null(), 10, None);
+                        },
+                    )
+                }
+            });
+        }
+    }
+    let lua = Lua::new();
+    let ud = lua.create_userdata(EnumsProbe).unwrap();
+    unsafe {
+        lua.exec_raw::<()>(ud.clone(), |l| {
+            if ffi::lua_getmetatable(l, -1) != 0 {
+                ffi::lua_pushstring(l, c"__metatable".as_ptr());
+                ffi::lua_pushstring(l, c"The metatable is locked".as_ptr());
+                ffi::lua_rawset(l, -3);
+            }
+            ffi::lua_settop(l, 0);
+        })
+        .unwrap();
+    }
+    lua.globals().set("Enum", ud).unwrap();
+    let s: String = lua
+        .load("return Enum.ComputerCameraMovementMode.Default")
+        .eval()
+        .unwrap();
+    assert_eq!(s, "enum:ComputerCameraMovementMode");
+}
+
+#[test]
 fn userdata_methods_and_metatable_inside_coroutine() {
     let lua = Lua::new();
     let ud: AnyUserData = lua.create_userdata(Pair([3.0, 4.0])).unwrap();
