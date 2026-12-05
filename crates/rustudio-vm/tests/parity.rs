@@ -175,7 +175,6 @@ fn many_userdata_types_keep_distinct_metatables() {
                 g.set(concat!("N_", stringify!($var)), lua.create_userdata($n).unwrap()).unwrap();
             )*
             $(
-                eprintln!("checking {} / N_{}", stringify!($var), stringify!($var));
                 let got: String = lua
                     .load(format!("return {}.Foo.Default", stringify!($var)))
                     .eval()

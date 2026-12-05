@@ -1317,10 +1317,34 @@ fn build_metatable<T>(
     Ok(metatable)
 }
 
-/// Unique process-wide key per `T` (address of `T`'s own monomorphized static).
-fn ud_type_key<T: 'static>() -> usize {
-    static KEY: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    &KEY as *const _ as usize
+/// Unique per-`T` key for the VM's metatable cache (`luaur_rt.ud_mts`).
+///
+/// Unlike C++ template statics, a Rust `static` inside `fn f<T>()` is **not**
+/// monomorphized per `T` — taking its address gave every userdata type the
+/// same key, so every type after the first reused the first type's metatable.
+/// `TypeId::of::<T>()` is unique per `'static` type; capture its 128-bit value
+/// as a 16-byte Lua string (interned by Luau, owned by the registry table).
+fn type_id_key<T: 'static>(lua: &Lua) -> crate::LuaString {
+    struct TypeIdHasher([u8; 16]);
+    impl std::hash::Hasher for TypeIdHasher {
+        fn finish(&self) -> u64 {
+            u64::from_le_bytes(self.0[..8].try_into().unwrap())
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            let n = bytes.len().min(16);
+            self.0[..n].copy_from_slice(&bytes[..n]);
+        }
+        fn write_u128(&mut self, n: u128) {
+            self.0 = n.to_le_bytes();
+        }
+        fn write_u64(&mut self, n: u64) {
+            self.0[..8].copy_from_slice(&n.to_le_bytes());
+        }
+    }
+    use std::hash::{Hash, Hasher};
+    let mut hasher = TypeIdHasher([0u8; 16]);
+    TypeId::of::<T>().hash(&mut hasher);
+    lua.create_string(hasher.0)
 }
 
 /// Build a scoped (non-`'static`) userdata wrapping `data`, with a metatable
@@ -1408,7 +1432,7 @@ pub(crate) fn create_userdata<T: UserData + MaybeSend + MaybeSync + 'static>(
     let state = lua.state();
 
     // 1. Fetch (or build once per VM) the shared metatable for `T`.
-    let cache_key = ud_type_key::<T>();
+    let cache_key = type_id_key::<T>(lua);
     let mts: Table = match lua.named_registry_value::<Table>("luaur_rt.ud_mts") {
         Ok(t) => t,
         Err(_) => {
@@ -1417,11 +1441,11 @@ pub(crate) fn create_userdata<T: UserData + MaybeSend + MaybeSync + 'static>(
             t
         }
     };
-    let metatable: Table = match mts.raw_get::<Value>(cache_key)? {
+    let metatable: Table = match mts.raw_get::<Value>(&cache_key)? {
         Value::Table(mt) => {
             if std::env::var_os("RUSTUDIO_BRIDGE_TRACE").is_some() {
                 eprintln!(
-                    "[bridge ud_mt HIT] {} key={cache_key:#x} mt={:p}",
+                    "[bridge ud_mt HIT] {} mt={:p}",
                     core::any::type_name::<T>(),
                     mt.to_pointer(),
                 );
@@ -1433,10 +1457,10 @@ pub(crate) fn create_userdata<T: UserData + MaybeSend + MaybeSync + 'static>(
             T::add_fields(&mut collector);
             T::add_methods(&mut collector);
             if std::env::var_os("RUSTUDIO_BRIDGE_TRACE").is_some() {
-                eprintln!("[bridge ud_mt MISS] {} key={cache_key:#x}", core::any::type_name::<T>());
+                eprintln!("[bridge ud_mt MISS] {}", core::any::type_name::<T>());
             }
             let mt = build_metatable::<T>(lua, collector.methods, collector.fields, collector.consts)?;
-            mts.raw_set(cache_key, mt.clone())?;
+            mts.raw_set(&cache_key, mt.clone())?;
             mt
         }
     };
