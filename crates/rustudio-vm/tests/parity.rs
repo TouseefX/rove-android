@@ -184,11 +184,9 @@ fn yieldable_c_continuation_matches() {
             // Mirrors cmeta::call_lua: the function to call is at 1 with its
             // arguments after it; on resume `cont` sees only the call's results.
             let n = ffi::lua_gettop(l);
-            let status = ffi::lua_pcallyieldable(l, n - 1, ffi::LUA_MULTRET, 0);
-            if status != ffi::LUA_OK {
-                ffi::lua_error(l);
-            }
-            ffi::lua_gettop(l)
+            // Returns C_CALL_YIELD (-1) when it yields (propagated as-is) and
+            // runs `cont` itself when the call finishes synchronously.
+            ffi::lua_pcallyieldable(l, n - 1, ffi::LUA_MULTRET, 0)
         }
     }
 
@@ -282,7 +280,7 @@ fn custom_env_safe_imports_and_setfenv_match() {
     // Level 0 changes the thread's `gt`: chunks loaded afterwards with `env = 0`
     // pick up the new thread globals on both backends.
     let lua0 = Lua::new();
-    lua0.load("setfenv(0, ...)").call::<()>(env.clone()).unwrap();
+    lua0.load("setfenv(0, { answer = 42 })").exec().unwrap();
     assert_eq!(lua0.globals().raw_get::<i64>("answer").unwrap(), 42);
     assert_eq!(lua0.load("return answer").eval::<i64>().unwrap(), 42);
 

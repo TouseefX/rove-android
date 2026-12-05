@@ -903,8 +903,11 @@ impl Lua {
         idx: std::os::raw::c_int,
     ) -> Option<T> {
         match self {
-            Lua::Mlua(_) => unsafe { self.userdata_copy_of::<T>(state, idx) },
-            Lua::Luaur(l) => unsafe { self.userdata_copy_of::<T>(state, idx) },
+            // Checks the registered metatable before touching UserDataStorage:
+            // calling userdata_copy_of directly reinterpreted foreign userdata
+            // (e.g. Color3 in Vector2.__mul) and panicked on raw non-mlua userdata.
+            Lua::Mlua(m) => unsafe { m.peek_userdata_copy::<Ud<T>>(state, idx).map(|u| u.0) },
+            Lua::Luaur(_) => unsafe { self.userdata_copy_of::<T>(state, idx) },
         }
     }
 }
