@@ -1239,6 +1239,57 @@ fn dump_bytecode(bc: &[u8]) -> String {
     out
 }
 #[test]
+fn safeenv_import_resolves_math_sin_not_acos() {
+    let lua = Lua::new();
+    let env = lua.create_table().unwrap();
+    let mt = lua.create_table().unwrap();
+    mt.set("__index", lua.globals()).unwrap();
+    env.set_metatable(Some(mt)).unwrap();
+    env.set_safeenv(true);
+
+    let src = r#"
+        local function probe(x, y)
+            return {
+                sin = math.sin(x), cos = math.cos(x), tan = math.tan(x),
+                asin = math.asin(x), acos = math.acos(x), atan = math.atan(x),
+                sinh = math.sinh(x), cosh = math.cosh(x), tanh = math.tanh(x),
+                exp = math.exp(x), log = math.log(x), log10 = math.log10(x),
+                rad = math.rad(x), deg = math.deg(x),
+                pow = math.pow(x, y), atan2 = math.atan2(x, y), fmod = math.fmod(x, y),
+                clamp = math.clamp(x, 0, 0.5), sign = math.sign(x), round = math.round(x),
+            }
+        end
+        return probe(...)
+    "#;
+    for use_env in [false, true] {
+        let mut chunk = lua.load(src);
+        if use_env {
+            chunk = chunk.set_environment(env.clone());
+        }
+        let f: Function = chunk.into_function().unwrap();
+        let t: Table = f.call((0.25_f64, 2.0_f64)).unwrap();
+        let (x, y) = (0.25_f64, 2.0_f64);
+        let expected: &[(&str, f64)] = &[
+            ("sin", x.sin()), ("cos", x.cos()), ("tan", x.tan()),
+            ("asin", x.asin()), ("acos", x.acos()), ("atan", x.atan()),
+            ("sinh", x.sinh()), ("cosh", x.cosh()), ("tanh", x.tanh()),
+            ("exp", x.exp()), ("log", x.ln()), ("log10", x.log10()),
+            ("rad", x.to_radians()), ("deg", x.to_degrees()),
+            ("pow", x.powf(y)), ("atan2", x.atan2(y)), ("fmod", x % y),
+            ("clamp", x.clamp(0.0, 0.5)), ("sign", 1.0), ("round", 0.0),
+        ];
+        let mut mismatches = Vec::new();
+        for (k, want) in expected {
+            let got: f64 = t.raw_get(*k).unwrap();
+            if (got - want).abs() > 1e-12 {
+                mismatches.push(format!("{k}: got {got}, want {want}"));
+            }
+        }
+        assert!(mismatches.is_empty(), "env={use_env}: {}", mismatches.join("; "));
+    }
+}
+
+#[test]
 fn numeric_for_loop_math_sin_sum() {
     let lua = Lua::new();
     let v3 = lua.create_table().unwrap();
