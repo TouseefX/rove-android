@@ -1443,7 +1443,15 @@ mod tests {
         assert!(bone_hosts(&doc, part).is_empty());
         assert!(bones_of(&doc, part).is_empty());
         assert!(face_controls(&doc, part).is_empty());
-        assert!(pose(&doc, part, &b).is_some(), "rest palette, no panic");
+        // `pose` returns None at rest for whole meshes (`matrices`) or an
+        // identity palette for partial ones; either way no deform, no panic.
+        if let Some((mats, _, _)) = pose(&doc, part, &b) {
+            assert!(
+                mats.iter().all(|m| m.pos == Vec3::ZERO && m.rot == Mat3::IDENTITY),
+                "destroyed part stays at rest: {mats:?}"
+            );
+        }
+        assert!(posed_triangles(&doc, part, "uncached-mesh-id").is_none());
     }
 }
 
