@@ -53,7 +53,8 @@ pub fn set_luaur_fflag(name: &str, enabled: bool) -> Result<(), ()> {
         "LuauCodegenExtraTableOpts" => { luaur_common::FFlag::LuauCodegenExtraTableOpts.set(enabled); Ok(()) }
         "LuauCodegenFixBufferLenCheck" => { luaur_common::FFlag::LuauCodegenFixBufferLenCheck.set(enabled); Ok(()) }
         "LuauCodegenForwardRematerialize" => { luaur_common::FFlag::LuauCodegenForwardRematerialize.set(enabled); Ok(()) }
-        "LuauCodegenFreeBlocks" => { luaur_common::FFlag::LuauCodegenFreeBlocks.set(enabled); Ok(()) }
+        // Retired in luaur 33afd7b2 (71838fc3): block freeing is unconditional.
+        "LuauCodegenFreeBlocks" => Ok(()),
         "LuauCodegenInteger2" => { luaur_common::FFlag::LuauCodegenInteger2.set(enabled); Ok(()) }
         "LuauCodegenIntegerArg3Fix" => { luaur_common::FFlag::LuauCodegenIntegerArg3Fix.set(enabled); Ok(()) }
         "LuauCodegenIntegerFastcall2k" => { luaur_common::FFlag::LuauCodegenIntegerFastcall2k.set(enabled); Ok(()) }
@@ -140,6 +141,7 @@ pub fn set_luaur_fflag(name: &str, enabled: bool) -> Result<(), ()> {
         "LuauUseNativeStackGuard" => { luaur_common::FFlag::LuauUseNativeStackGuard.set(enabled); Ok(()) }
         "LuauVisitCallTypeArgsInDfg" => { luaur_common::FFlag::LuauVisitCallTypeArgsInDfg.set(enabled); Ok(()) }
         "LuauYieldIter2" => { luaur_common::FFlag::LuauYieldIter2.set(enabled); Ok(()) }
+        "LuauLoadExplicitGcDisable" => { luaur_common::FFlag::LuauLoadExplicitGcDisable.set(enabled); Ok(()) }
         _ => Err(()),
     }
 }

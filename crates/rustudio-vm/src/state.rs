@@ -596,12 +596,17 @@ impl Lua {
         }
     }
 
+    /// Toggles mlua's JIT. On luaur, `--!native` modules / `@native` functions
+    /// are already AOT-compiled at chunk load (`luaur-rt` `CodeGen_OnlyNativeModules`)
+    /// where native codegen + unwind are supported; there is no separate toggle.
     pub fn enable_jit(&self, enable: bool) {
         if let Lua::Mlua(m) = self {
             m.enable_jit(enable);
         }
     }
 
+    /// Queues a single function for mlua native compilation. No-op on luaur
+    /// (native compilation happens at chunk load).
     pub fn compile_native(&self, f: &Function) {
         if let (Lua::Mlua(m), Function::Mlua(f)) = (self, f) {
             m.compile_native(f);
