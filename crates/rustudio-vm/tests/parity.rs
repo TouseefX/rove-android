@@ -1281,9 +1281,14 @@ fn safeenv_import_resolves_math_sin_not_acos() {
         ];
         let mut mismatches = Vec::new();
         for (k, want) in expected {
-            let got: f64 = t.raw_get(*k).unwrap();
-            if (got - want).abs() > 1e-12 {
-                mismatches.push(format!("{k}: got {got}, want {want}"));
+            let got: Value = t.raw_get(*k).unwrap();
+            let ok = match &got {
+                Value::Number(n) => (n - want).abs() <= 1e-12,
+                Value::Integer(i) => (*i as f64 - want).abs() <= 1e-12,
+                _ => false,
+            };
+            if !ok {
+                mismatches.push(format!("{k}: got {got:?}, want {want}"));
             }
         }
         assert!(mismatches.is_empty(), "native={native} env={use_env}: {}", mismatches.join("; "));
