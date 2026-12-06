@@ -1261,8 +1261,9 @@ fn safeenv_import_resolves_math_sin_not_acos() {
         end
         return probe(...)
     "#;
-    for use_env in [false, true] {
-        let mut chunk = lua.load(src);
+    for (native, use_env) in [(false, true), (true, false), (true, true)] {
+        let source = if native { format!("--!native\n{src}") } else { src.to_string() };
+        let mut chunk = lua.load(source);
         if use_env {
             chunk = chunk.set_environment(env.clone());
         }
@@ -1285,7 +1286,7 @@ fn safeenv_import_resolves_math_sin_not_acos() {
                 mismatches.push(format!("{k}: got {got}, want {want}"));
             }
         }
-        assert!(mismatches.is_empty(), "env={use_env}: {}", mismatches.join("; "));
+        assert!(mismatches.is_empty(), "native={native} env={use_env}: {}", mismatches.join("; "));
     }
 }
 
