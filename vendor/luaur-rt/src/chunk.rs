@@ -241,6 +241,7 @@ impl Chunk {
                     Error::RuntimeError(msg)
                 });
             }
+            #[cfg(feature = "native-codegen")]
             if luaur_code_gen::functions::luau_codegen_supported::luau_codegen_supported() != 0 {
                 // Same policy as mlua `luau-jit` (`Chunk::into_function`): only
                 // `--!native` modules / `@native` functions are AOT-compiled;

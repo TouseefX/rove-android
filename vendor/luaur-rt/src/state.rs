@@ -31,8 +31,11 @@ use crate::error::{Error, Result};
 use crate::sync::{MaybeSend, MaybeSync, NotSync, XRc, XWeak, NOT_SYNC};
 use crate::sys::*;
 use crate::value::Value;
+#[cfg(feature = "native-codegen")]
 use luaur_code_gen::records::base_code_gen_context::BaseCodeGenContext;
+#[cfg(feature = "native-codegen")]
 use luaur_code_gen::records::code_allocation_data::CodeAllocationData;
+#[cfg(feature = "native-codegen")]
 use luaur_code_gen::records::standalone_code_gen_context::StandaloneCodeGenContext;
 
 // Re-export the GC-control types here so they live at `luaur_rt::state::{..}`,
@@ -134,11 +137,17 @@ pub unsafe fn enter_raw_state(state: *mut lua_State) -> Option<RawStateGuard> {
     Some(RawStateGuard { inner, prev })
 }
 
+/// Native JIT is opt-in (`native-codegen`): pinned `luaur-code-gen` a74ad6a7
+/// miscompiles math builtins (`get_native_context_offset` matches an unbound
+/// `LBF_MATH_ACOS` pattern for every bfid, so all `INVOKE_LIBM` call `acos`;
+/// `math.deg` computes `rad`; `math.log` uses stale bfids and stores tag 0/nil).
+/// Default builds run `--!native` on the interpreter, which is exact.
 /// luaur's `BaseCodeGenContext` has `pub fn drop(&mut self)` (deallocating
 /// `gate_allocation_data`, the `<luau gate>` allocated by `initHeaderFunctions`)
 /// but no `impl Drop` wired to it, so `on_close_state`'s `drop_in_place` drops
 /// `CodeAllocator` with that one allocation still live. Deallocate the gate first
 /// (idempotently), then run luaur's own `on_close_state`.
+#[cfg(feature = "native-codegen")]
 unsafe extern "C" fn close_codegen_state(l: *mut lua_State) {
     unsafe {
         let ctx = (*(*l).global).ecb.context as *mut StandaloneCodeGenContext;
@@ -309,6 +318,7 @@ impl Lua {
     }
 
     fn from_owned_state(state: *mut lua_State) -> Lua {
+        #[cfg(feature = "native-codegen")]
         if !state.is_null()
             && luaur_code_gen::functions::luau_codegen_supported::luau_codegen_supported() != 0
         {
