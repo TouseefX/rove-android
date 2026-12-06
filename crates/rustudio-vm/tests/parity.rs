@@ -1160,3 +1160,42 @@ fn numeric_for_loop_math_sin_sum() {
         assert_eq!((v.x(), v.y(), v.z()), (0.0, 2.0, 0.0), "opt={opt} env={use_env}");
     }
 }
+
+/// Raw `ffi::*` calls made *outside* `exec_raw` (ambient `ACTIVE_BACKEND` is
+/// `Mlua`) must route by the state pointer's owner, not the thread default.
+/// With both backends live on one thread, writing main's thread data outside a
+/// guard used to call C++ Luau's `lua_setthreaddata` on the `luaur` main state,
+/// overwriting `LG::g.strt.hash` at +144 and segfaulting on the next intern.
+#[test]
+fn raw_ffi_outside_exec_raw_routes_to_owning_backend() {
+    let mlua_vm = Lua::new_with_backend(Backend::Mlua);
+    let luaur_vm = Lua::new_with_backend(Backend::Luaur);
+    // Ambient thread backend outside any guard must be Mlua.
+    for vm in [&mlua_vm, &luaur_vm] {
+        let mut main: *mut ffi::lua_State = std::ptr::null_mut();
+        unsafe {
+            vm.exec_raw::<()>((), |s| {
+                main = ffi::lua_mainthread(s);
+            })
+            .unwrap();
+        }
+        assert!(!main.is_null());
+        // No BackendGuard active here: dispatch must come from `main` itself.
+        unsafe {
+            assert!(ffi::lua_getthreaddata(main).is_null(), "{:?}", vm.backend());
+            ffi::lua_setthreaddata(main, 5usize as *mut std::ffi::c_void);
+            assert_eq!(ffi::lua_getthreaddata(main) as usize, 5, "{:?}", vm.backend());
+        }
+        let g = vm.create_table().unwrap();
+        g.set("marker", 42).unwrap();
+        vm.set_named_registry_value("rs_script_G", g).unwrap();
+        let back: Table = vm.named_registry_value("rs_script_G").unwrap();
+        assert_eq!(back.get::<i64>("marker").unwrap(), 42, "{:?}", vm.backend());
+        let s = vm.create_string("outside_guard_intern").unwrap();
+        assert_eq!(s.to_string_lossy(), "outside_guard_intern", "{:?}", vm.backend());
+        unsafe {
+            ffi::lua_setthreaddata(main, std::ptr::null_mut());
+            assert!(ffi::lua_getthreaddata(main).is_null(), "{:?}", vm.backend());
+        }
+    }
+}

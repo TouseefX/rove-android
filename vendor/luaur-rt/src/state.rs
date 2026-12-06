@@ -77,6 +77,12 @@ impl LuaInner {
 thread_local! {
     static OWNERS: std::cell::RefCell<std::collections::HashMap<*mut core::ffi::c_void, XWeak<LuaInner>>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
+    /// Number of live owned `luaur` VMs on this thread. Lets `is_luaur_state`
+    /// answer `false` with a single `Cell` read (no `(*state).global` deref, no
+    /// `RefCell<HashMap>` borrow) on threads running only C++ Luau, so routing
+    /// every raw `rustudio-vm` `ffi` call through `is_luaur_state` adds no map
+    /// lookup to mlua's raw fast paths.
+    static LIVE_LUAUR_VMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Restores the VM's previous current-state pointer on drop (unwind-safe).
@@ -96,7 +102,7 @@ impl Drop for RawStateGuard {
 /// `state` must be null or a valid `lua_State` pointer (not dereferenced past
 /// its header's `global` field, which both Luau implementations share).
 pub unsafe fn is_luaur_state(state: *mut lua_State) -> bool {
-    if state.is_null() {
+    if state.is_null() || LIVE_LUAUR_VMS.with(std::cell::Cell::get) == 0 {
         return false;
     }
     let key = unsafe { (*state).global as *mut core::ffi::c_void };
@@ -135,9 +141,12 @@ impl Drop for LuaInner {
     fn drop(&mut self) {
         if self.owned && !self.state.is_null() {
             let gkey = unsafe { (*self.state).global as *mut core::ffi::c_void };
-            let _ = OWNERS.try_with(|m| {
-                m.borrow_mut().remove(&gkey);
-            });
+            let removed = OWNERS
+                .try_with(|m| m.borrow_mut().remove(&gkey).is_some())
+                .unwrap_or(false);
+            if removed {
+                let _ = LIVE_LUAUR_VMS.try_with(|c| c.set(c.get().saturating_sub(1)));
+            }
             // Evict every per-VM thread-local entry keyed by this state before
             // closing it, so none of them leaks one slot per state created. All
             // are keyed by the still-valid state/global pointer here. (The serde
@@ -306,6 +315,7 @@ impl Lua {
             OWNERS.with(|m| {
                 m.borrow_mut().insert(key, XRc::downgrade(&inner));
             });
+            LIVE_LUAUR_VMS.with(|c| c.set(c.get() + 1));
         }
         Lua { inner, _not_sync: NOT_SYNC }
     }

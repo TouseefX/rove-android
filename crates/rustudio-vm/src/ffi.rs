@@ -1,8 +1,14 @@
 //! Dual-backend raw Luau C API.
 //!
-//! Signatures match `mlua::ffi` (`mlua-sys` Luau). When called inside a `luaur`
-//! VM (`Lua::exec_raw`, callbacks, coroutines), calls route to `luaur-vm`'s
-//! pure-Rust C API; otherwise they route directly to `mlua-sys` (C++ Luau).
+//! Signatures match `mlua::ffi` (`mlua-sys` Luau). Every state-taking entry
+//! point routes through [`backend_of`]: inside `luaur` execution the active
+//! backend guard short-circuits, and outside any guard (default `Mlua`) the
+//! live `luaur` owner table identifies `luaur` states. Raw calls made outside
+//! `exec_raw` (e.g. RAII guards in `Drop` such as `security::with_main_identity`)
+//! therefore reach the VM that owns `L`, never C++ Luau on a `luaur` state:
+//! C++ Luau's `lua_State` has an extra `finalizers` field before `userdata`, so
+//! calling `mlua_c::ffi::lua_setthreaddata` on a `luaur` state writes at +144 —
+//! which on `luaur` is `LG::g.strt.hash`, corrupting the string table.
 //!
 //! `lua_Callbacks` is intentionally *not* cast across backends (Luau 745 added
 //! fields and uses `extern "C-unwind"`); VM-level hooks go through
@@ -81,7 +87,7 @@ macro_rules! api {
         $(
             #[inline(always)]
             pub unsafe fn $name(L: *mut lua_State $(, $arg: $ty)* ) $(-> $ret)? {
-                if active_backend() == Backend::Mlua {
+                if unsafe { backend_of(L) } == Backend::Mlua {
                     unsafe { mlua_c::ffi::$name(L $(, $arg)*) }
                 } else {
                     unsafe { $luaur_path(ls(L) $(, map_idx!($arg $arg))*) }
@@ -249,7 +255,7 @@ pub unsafe fn lua_tonumber(L: *mut lua_State, idx: c_int) -> lua_Number {
 
 #[inline(always)]
 pub unsafe fn lua_pushinteger(L: *mut lua_State, i: lua_Integer) {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_pushinteger(L, i) }
     } else {
         if let Ok(v) = c_int::try_from(i) {
@@ -264,7 +270,7 @@ pub unsafe fn lua_pushinteger(L: *mut lua_State, i: lua_Integer) {
 
 #[inline(always)]
 pub unsafe fn lua_tointegerx(L: *mut lua_State, idx: c_int, isnum: *mut c_int) -> lua_Integer {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_tointegerx(L, idx, isnum) }
     } else {
         let mut ok = 0;
@@ -294,7 +300,7 @@ pub unsafe fn lua_tointeger(L: *mut lua_State, idx: c_int) -> lua_Integer {
 
 #[inline(always)]
 pub unsafe fn lua_pushlightuserdata(L: *mut lua_State, p: *mut c_void) {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_pushlightuserdata(L, p) }
     } else {
         unsafe { l_pushlightud(ls(L), p, 0) }
@@ -303,7 +309,7 @@ pub unsafe fn lua_pushlightuserdata(L: *mut lua_State, p: *mut c_void) {
 
 #[inline(always)]
 pub unsafe fn lua_pushvector(L: *mut lua_State, x: f32, y: f32, z: f32) {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_pushvector(L, x, y, z) }
     } else {
         unsafe { l_pushvector4(ls(L), x, y, z, 0.0) }
@@ -312,7 +318,7 @@ pub unsafe fn lua_pushvector(L: *mut lua_State, x: f32, y: f32, z: f32) {
 
 #[inline(always)]
 pub unsafe fn lua_pushlstring(L: *mut lua_State, s: *const c_char, len: usize) -> *const c_char {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_pushlstring(L, s, len) }
     } else {
         unsafe {
@@ -328,7 +334,7 @@ pub unsafe fn lua_pushlstring(L: *mut lua_State, s: *const c_char, len: usize) -
 
 #[inline(always)]
 pub unsafe fn lua_pushstring(L: *mut lua_State, s: *const c_char) -> *const c_char {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_pushstring(L, s) }
     } else {
         unsafe {
@@ -344,7 +350,7 @@ pub unsafe fn lua_pushstring(L: *mut lua_State, s: *const c_char) -> *const c_ch
 
 #[inline(always)]
 pub unsafe fn lua_objlen(L: *mut lua_State, idx: c_int) -> usize {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_objlen(L, idx) }
     } else {
         unsafe { l_objlen(ls(L), l_idx(idx)) as usize }
@@ -353,7 +359,7 @@ pub unsafe fn lua_objlen(L: *mut lua_State, idx: c_int) -> usize {
 
 #[inline(always)]
 pub unsafe fn lua_rawgeti(L: *mut lua_State, idx: c_int, n: lua_Integer) -> c_int {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_rawgeti(L, idx, n) }
     } else {
         unsafe { l_rawgeti(ls(L), l_idx(idx), n as c_int) }
@@ -362,7 +368,7 @@ pub unsafe fn lua_rawgeti(L: *mut lua_State, idx: c_int, n: lua_Integer) -> c_in
 
 #[inline(always)]
 pub unsafe fn lua_rawseti(L: *mut lua_State, idx: c_int, n: lua_Integer) {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_rawseti(L, idx, n) }
     } else {
         unsafe { l_rawseti(ls(L), l_idx(idx), n as c_int) }
@@ -390,7 +396,7 @@ unsafe fn ensure_xmove_stack(to: *mut LuaurState, from: *mut lua_State, n: c_int
 
 #[inline(always)]
 pub unsafe fn lua_xmove(from: *mut lua_State, to: *mut lua_State, n: c_int) {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(from) } == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_xmove(from, to, n) }
     } else {
         unsafe {
@@ -404,7 +410,7 @@ pub unsafe fn lua_xmove(from: *mut lua_State, to: *mut lua_State, n: c_int) {
 
 #[inline(always)]
 pub unsafe fn lua_xpush(from: *mut lua_State, to: *mut lua_State, idx: c_int) {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(from) } == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_xpush(from, to, idx) }
     } else {
         unsafe {
@@ -418,7 +424,7 @@ pub unsafe fn lua_xpush(from: *mut lua_State, to: *mut lua_State, idx: c_int) {
 
 #[inline(always)]
 pub unsafe fn luaL_checkstack(L: *mut lua_State, sz: c_int, msg: *const c_char) {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_c::ffi::luaL_checkstack(L, sz, msg) }
     } else {
         let s = if msg.is_null() {
@@ -432,7 +438,7 @@ pub unsafe fn luaL_checkstack(L: *mut lua_State, sz: c_int, msg: *const c_char) 
 
 #[inline(always)]
 pub unsafe fn luaL_typeerror(L: *mut lua_State, narg: c_int, tname: *const c_char) -> ! {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_c::ffi::luaL_typeerror(L, narg, tname) }
     } else {
         let s = unsafe { CStr::from_ptr(tname) }.to_string_lossy();
@@ -442,7 +448,7 @@ pub unsafe fn luaL_typeerror(L: *mut lua_State, narg: c_int, tname: *const c_cha
 
 #[inline(always)]
 pub unsafe fn luaL_argerror(L: *mut lua_State, narg: c_int, extramsg: *const c_char) -> ! {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_c::ffi::luaL_argerror(L, narg, extramsg) }
     } else {
         let s = if extramsg.is_null() {
@@ -456,7 +462,7 @@ pub unsafe fn luaL_argerror(L: *mut lua_State, narg: c_int, extramsg: *const c_c
 
 #[inline(always)]
 pub unsafe fn luaL_checktype(L: *mut lua_State, narg: c_int, ty: c_int) {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_c::ffi::luaL_checktype(L, narg, ty) }
     } else {
         luaur_vm::functions::lua_l_checktype::lua_l_checktype(ls(L), narg, ty)
@@ -465,7 +471,7 @@ pub unsafe fn luaL_checktype(L: *mut lua_State, narg: c_int, ty: c_int) {
 
 #[inline(always)]
 pub unsafe fn luaL_checkinteger_(L: *mut lua_State, narg: c_int) -> c_int {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_c::ffi::luaL_checkinteger_(L, narg) }
     } else {
         luaur_vm::functions::lua_l_checkinteger::lua_l_checkinteger(ls(L), narg)
@@ -474,7 +480,7 @@ pub unsafe fn luaL_checkinteger_(L: *mut lua_State, narg: c_int) -> c_int {
 
 #[inline(always)]
 pub unsafe fn luaL_optinteger_(L: *mut lua_State, narg: c_int, def: c_int) -> c_int {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_c::ffi::luaL_optinteger_(L, narg, def) }
     } else {
         luaur_vm::functions::lua_l_optinteger::lua_l_optinteger(ls(L), narg, def)
@@ -489,7 +495,7 @@ pub unsafe fn lua_getinfo(
     what: *const c_char,
     ar: *mut lua_Debug,
 ) -> c_int {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_getinfo(L, level, what, ar) }
     } else {
         let mut lar = unsafe { std::mem::zeroed::<luaur_vm::records::lua_debug::LuaDebug>() };
@@ -665,7 +671,7 @@ pub unsafe fn lua_pushcclosurek(
     nup: c_int,
     cont: Option<lua_Continuation>,
 ) {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_pushcclosurek(L, f, debugname, nup, cont) }
     } else {
         let idx = usize::try_from(nup).expect("negative upvalue count");
@@ -694,7 +700,7 @@ pub unsafe fn lua_pushcclosurek(
 
 #[inline(always)]
 pub unsafe fn lua_rawgetfield(L: *mut lua_State, idx: c_int, k: *const c_char) -> c_int {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_rawgetfield(L, idx, k) }
     } else {
         unsafe {
@@ -716,7 +722,7 @@ pub unsafe fn lua_rawgetfield(L: *mut lua_State, idx: c_int, k: *const c_char) -
 /// topmost frame with `ci->base == L->base`. No-op on mlua.
 #[inline(always)]
 pub unsafe fn lua_cont_frame_ready(L: *mut lua_State) {
-    if active_backend() != Backend::Luaur {
+    if unsafe { backend_of(L) } != Backend::Luaur {
         return;
     }
     unsafe {
@@ -745,7 +751,7 @@ pub unsafe fn lua_pcallyieldable(
     nresults: c_int,
     errfunc: c_int,
 ) -> c_int {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_pcallyieldable(L, nargs, nresults, errfunc) }
     } else {
         if errfunc != 0 {
@@ -802,7 +808,7 @@ pub unsafe fn lua_pcallyieldable(
 
 #[inline(always)]
 pub unsafe fn lua_totalbytes(L: *mut lua_State, category: c_int) -> usize {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_totalbytes(L, category) }
     } else {
         let _ = category;
@@ -815,7 +821,7 @@ pub unsafe fn lua_totalbytes(L: *mut lua_State, category: c_int) -> usize {
 
 #[inline(always)]
 pub unsafe fn lua_setpointerencodekey(L: *mut lua_State, a: u64, b: u64, c: u64, d: u64) {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_setpointerencodekey(L, a, b, c, d) }
     } else {
         unsafe { (*(*ls(L)).global).ptrenckey = [a, b, c, d] };
@@ -831,7 +837,7 @@ unsafe extern "C-unwind" {
 /// (`debug.info(f, "n")`, argument errors). No-op on Lua closures.
 #[inline(always)]
 pub unsafe fn lua_setcfunctionname(L: *mut lua_State, idx: c_int, name: *const c_char) {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_lua_setcfunctionname(L, idx, name) }
     } else if !name.is_null() {
         use luaur_vm::{clvalue, ttisfunction};
@@ -856,7 +862,7 @@ pub unsafe fn lua_setcfunctionname(L: *mut lua_State, idx: c_int, name: *const c
 /// (Mlua implements `publicenv`/`threadenv` inside vendor/luau0-src lbaselib.cpp).
 #[inline(always)]
 pub unsafe fn lua_rs_ismainthreadenv(L: *mut lua_State, idx: c_int) -> c_int {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         return 0;
     }
     use luaur_vm::{hvalue, ttistable};
@@ -873,7 +879,7 @@ pub unsafe fn lua_rs_ismainthreadenv(L: *mut lua_State, idx: c_int) -> c_int {
 
 #[inline(always)]
 pub unsafe fn lua_singlestep(L: *mut lua_State, enabled: c_int) {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_singlestep(L, enabled) }
     } else {
         unsafe { luaur_vm::functions::lua_singlestep::lua_singlestep(ls(L), enabled) }
@@ -882,7 +888,7 @@ pub unsafe fn lua_singlestep(L: *mut lua_State, enabled: c_int) {
 
 #[inline(always)]
 pub unsafe fn lua_stackdepth(L: *mut lua_State) -> c_int {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_stackdepth(L) }
     } else {
         let mut depth = 0;
@@ -899,7 +905,7 @@ pub unsafe fn lua_stackdepth(L: *mut lua_State) -> c_int {
 
 #[inline(always)]
 pub unsafe fn lua_rs_callname(L: *mut lua_State, level: c_int) -> *const c_char {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_rs_callname(L, level) }
     } else {
         std::ptr::null()
@@ -920,7 +926,7 @@ pub unsafe fn luaL_traceback_(
     msg: *const c_char,
     level: c_int,
 ) {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L1) } == Backend::Mlua {
         unsafe { mlua_c::ffi::luaL_traceback_(L, L1, msg, level) }
     } else {
         let msg_str = if msg.is_null() {
@@ -947,7 +953,7 @@ pub unsafe fn luaL_traceback(
     msg: *const c_char,
     level: c_int,
 ) {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L1) } == Backend::Mlua {
         unsafe { mlua_c::ffi::luaL_traceback(L, L1, msg, level) }
     } else {
         unsafe { luaL_traceback_(L, L1, msg, level) }
@@ -958,7 +964,7 @@ pub unsafe fn luaL_traceback(
 /// while the VM is alive) on whichever backend owns `L`.
 #[inline(always)]
 pub unsafe fn interrupt_slot_of(L: *mut lua_State) -> *mut Option<crate::InterruptProc> {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { std::ptr::addr_of_mut!((*mlua_c::ffi::lua_callbacks(L)).interrupt) }
     } else {
         unsafe {
@@ -979,7 +985,7 @@ unsafe extern "C-unwind" {
 /// +1 on entering host code inside a continuation-bearing C closure, -1 on exit.
 #[inline(always)]
 pub unsafe fn lua_hostcall(L: *mut lua_State, delta: c_int) {
-    if active_backend() == Backend::Mlua {
+    if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_lua_hostcall(L, delta) }
     } else {
         unsafe {

@@ -739,11 +739,13 @@ impl Lua {
         let _g = self.enter();
         unsafe {
             match self {
-                Lua::Mlua(m) => m
-                    .exec_raw::<()>((), |s| {
-                        (*mlua_c::ffi::lua_callbacks(s)).userthread = Some(hook);
+                Lua::Mlua(m) => {
+                    mlua_userthread_shim::install(hook);
+                    m.exec_raw::<()>((), |s| {
+                        (*mlua_c::ffi::lua_callbacks(s)).userthread = Some(mlua_userthread_shim::dispatch);
                     })
-                    .map_err(Error::from),
+                    .map_err(Error::from)
+                }
                 Lua::Luaur(l) => {
                     luaur_userthread_shim::install(hook);
                     l.exec_raw::<(), _>((), |s| {
@@ -764,11 +766,13 @@ impl Lua {
         let _g = self.enter();
         unsafe {
             match self {
-                Lua::Mlua(m) => m
-                    .exec_raw::<()>((), |s| {
-                        (*mlua_c::ffi::lua_callbacks(s)).useratom = Some(hook);
+                Lua::Mlua(m) => {
+                    mlua_useratom_shim::install(hook);
+                    m.exec_raw::<()>((), |s| {
+                        (*mlua_c::ffi::lua_callbacks(s)).useratom = Some(mlua_useratom_shim::dispatch);
                     })
-                    .map_err(Error::from),
+                    .map_err(Error::from)
+                }
                 Lua::Luaur(l) => {
                     luaur_useratom_shim::install(hook);
                     l.exec_raw::<(), _>((), |s| {
@@ -1034,6 +1038,63 @@ impl Hash for RegistryKey {
 }
 
 pub type InterruptProc = unsafe extern "C-unwind" fn(*mut ffi::lua_State, std::ffi::c_int);
+
+// Raw C++ Luau hooks enter `Backend::Mlua` symmetrically with the luaur shims
+// below: otherwise an mlua VM dropped or stepped while a luaur guard is active
+// on the thread would run its hook under `ACTIVE_BACKEND == Luaur`.
+mod mlua_userthread_shim {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static HOOK: AtomicUsize = AtomicUsize::new(0);
+    pub(super) fn install(
+        f: unsafe extern "C-unwind" fn(*mut crate::ffi::lua_State, *mut crate::ffi::lua_State),
+    ) {
+        HOOK.store(f as usize, Ordering::Release);
+    }
+    pub(super) unsafe extern "C-unwind" fn dispatch(
+        parent: *mut crate::ffi::lua_State,
+        child: *mut crate::ffi::lua_State,
+    ) {
+        let _g = crate::state::BackendGuard::enter(crate::Backend::Mlua);
+        let p = HOOK.load(Ordering::Acquire);
+        if p != 0 {
+            let f: unsafe extern "C-unwind" fn(*mut crate::ffi::lua_State, *mut crate::ffi::lua_State) =
+                unsafe { std::mem::transmute(p) };
+            unsafe { f(parent, child) };
+        }
+    }
+}
+
+mod mlua_useratom_shim {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static HOOK: AtomicUsize = AtomicUsize::new(0);
+    pub(super) fn install(
+        f: unsafe extern "C-unwind" fn(
+            *mut crate::ffi::lua_State,
+            *const std::ffi::c_char,
+            usize,
+        ) -> i16,
+    ) {
+        HOOK.store(f as usize, Ordering::Release);
+    }
+    pub(super) unsafe extern "C-unwind" fn dispatch(
+        l: *mut crate::ffi::lua_State,
+        s: *const std::ffi::c_char,
+        len: usize,
+    ) -> i16 {
+        let _g = crate::state::BackendGuard::enter(crate::Backend::Mlua);
+        let p = HOOK.load(Ordering::Acquire);
+        if p != 0 {
+            let f: unsafe extern "C-unwind" fn(
+                *mut crate::ffi::lua_State,
+                *const std::ffi::c_char,
+                usize,
+            ) -> i16 = unsafe { std::mem::transmute(p) };
+            unsafe { f(l, s, len) }
+        } else {
+            -1
+        }
+    }
+}
 
 mod luaur_userthread_shim {
     use std::sync::atomic::{AtomicUsize, Ordering};
