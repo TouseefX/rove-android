@@ -77,6 +77,7 @@ pub fn lost() -> Option<&'static str> {
 /// uploads that would panic on destroyed buffers are skipped
 /// (world_gui.rs `stage`).
 pub fn mark_lost(text: String) {
+    egui_wgpu::prewarm::cancel();
     let _ = LOST.set(text);
 }
 

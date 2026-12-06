@@ -1834,6 +1834,17 @@ impl Game {
             scene.refresh_skin_deps(&self.doc, r);
         }
         self.draw_stats = self.draw_cache.totals();
+        if !layered {
+            // Phone GPU memory is system RAM: keep at most ~96 unused-tolerant
+            // part textures there (512 on desktop), and on a full rebuild
+            // (place switch / live leave) drop every texture of the old world.
+            let cap = if cfg!(target_os = "android") { 96 } else { 512 };
+            let min_live = if changes.full { 0 } else { cap };
+            if changes.full || changes.removed.len() >= 8 || renderer.live_textures() > cap * 2 {
+                let freed = renderer.prune_unused_textures(min_live);
+                self.textures.forget_gpu_slots(&freed);
+            }
+        }
         let msgs: Vec<String> = std::mem::take(&mut self.meshes.messages)
             .into_iter()
             .chain(std::mem::take(&mut self.textures.messages))

@@ -163,6 +163,9 @@ pub struct RobloxSession {
     cookie: Secret,
     csrf: HashMap<String, Secret>,
     transport: Box<dyn HttpTransport>,
+    /// The place this session plays: asset delivery checks a game's private
+    /// assets (its own animations ...) against the place, like Roblox's client.
+    asset_place_id: Option<u64>,
 }
 impl fmt::Debug for RobloxSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -196,7 +199,13 @@ impl RobloxSession {
             cookie: Secret(cookie.to_owned()),
             csrf: HashMap::new(),
             transport,
+            asset_place_id: None,
         })
+    }
+    /// Send `Roblox-Place-Id` with asset delivery requests.
+    pub fn with_asset_place(mut self, place_id: u64) -> Self {
+        self.asset_place_id = Some(place_id).filter(|id| *id > 0);
+        self
     }
 
     pub fn request(
@@ -241,6 +250,9 @@ impl RobloxSession {
             ];
             if body.is_some() {
                 headers.push(("Content-Type".into(), "application/json".into()));
+            }
+            if let Some(place) = self.asset_place_id.filter(|_| host == "assetdelivery.roblox.com") {
+                headers.push(("Roblox-Place-Id".into(), place.to_string()));
             }
             if let Some(token) = self.csrf.get(host) {
                 headers.push(("X-CSRF-TOKEN".into(), token.expose().to_owned()));
@@ -545,9 +557,17 @@ pub enum AllocationResult {
     Rejected {
         http_status: u16,
         status: Option<i64>,
+        /// Roblox's own explanation from the reply, when it sent one.
+        message: Option<String>,
     },
     Ready(IssuedJoinAllocation),
 }
+
+/// gamejoin statuses the official client keeps polling (from its join
+/// handler): 0/1 waiting for a server, 13 "Flooded" (rate-limited, retried
+/// with backoff) and 22 "Queued" (waiting for a slot in the chosen server).
+pub const JOIN_STATUS_FLOODED: i64 = 13;
+pub const JOIN_STATUS_QUEUED: i64 = 22;
 
 /// Performs the normal join-allocation exchange; caller owns any retry delay.
 pub fn request_allocation(
@@ -612,7 +632,7 @@ pub fn request_allocation(
     let data = reply.data.as_ref().and_then(Value::as_object);
     let status = data.and_then(|v| v.get("status")).and_then(Value::as_i64);
     if reply.http_status == 200
-        && matches!(status, Some(0 | 1))
+        && matches!(status, Some(0 | 1 | JOIN_STATUS_FLOODED | JOIN_STATUS_QUEUED))
         && data
             .and_then(|d| d.get("joinScript"))
             .map_or(true, Value::is_null)
@@ -626,9 +646,15 @@ pub fn request_allocation(
         });
     }
     if reply.http_status != 200 || status != Some(2) {
+        let message = data
+            .and_then(|d| d.get("message"))
+            .and_then(Value::as_str)
+            .map(|m| m.chars().filter(|c| !c.is_control()).take(300).collect::<String>())
+            .filter(|m| !m.trim().is_empty());
         return Ok(AllocationResult::Rejected {
             http_status: reply.http_status,
             status,
+            message,
         });
     }
     let join = data
@@ -1285,6 +1311,22 @@ mod tests {
                 ..
             }
         ));
+    }
+    #[test]
+    fn queued_and_flooded_statuses_keep_polling_and_rejections_keep_robloxs_reason() {
+        for (body, expected) in [(r#"{"status":22}"#, 22), (r#"{"status":13,"message":""}"#, 13), (r#"{"status":0}"#, 0)] {
+            let (mut s, _) = mock_session(vec![wire(200, None, false, body)]);
+            let result = request_allocation(&mut s, &target(12), None, "00000000-0000-4000-8000-000000000001", 42).unwrap();
+            assert!(matches!(result, AllocationResult::Pending { status, .. } if status == expected), "{body}");
+        }
+        let (mut s, _) = mock_session(vec![wire(200, None, false, r#"{"status":12,"message":"You don't have permission to join this experience."}"#)]);
+        let result = request_allocation(&mut s, &target(12), None, "00000000-0000-4000-8000-000000000001", 42).unwrap();
+        match result {
+            AllocationResult::Rejected { status: Some(12), message: Some(m), .. } => {
+                assert_eq!(m, "You don't have permission to join this experience.")
+            }
+            _ => panic!("expected a rejection with Roblox's message"),
+        }
     }
     #[test]
     fn explicit_null_join_script_fields_are_pending() {

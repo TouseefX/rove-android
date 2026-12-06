@@ -108,12 +108,14 @@ fn protocol_sync_has_the_layout_rove_documents() {
 
     let packet = protocol_sync(join, Some(ticket), Some((13, 14))).unwrap();
     assert_eq!(&packet[..10], &[0x90, 0x01, 36, 0x00, 0x00, 0x00, 13, 14, 0x00, 0x00]);
-    // The six constants the packet ends with, from the vector's own tail.
+    // The five build words the 0.749 packet ends with (20 bytes), matching the
+    // `packet_hex` tail: 0.748's `a` had clear mask bits so it repeated `a` once
+    // (six words / 24 bytes); 0.749's `a = 0x6cb6_c89c` sets every mask bit.
     assert_eq!(
-        &packet[packet.len() - 24..],
+        &packet[packet.len() - 20..],
         &[
-            0x5e, 0x1f, 0xcb, 0x85, 0x98, 0x7b, 0x90, 0xbf, 0x9e, 0xa7, 0xb1, 0x8a, 0x5e, 0x1f,
-            0xcb, 0x85, 0x16, 0x60, 0x49, 0x11, 0x78, 0xfe, 0xef, 0xcb
+            0x9c, 0xc8, 0xb6, 0x6c, 0x5a, 0x07, 0xd2, 0x69, 0xab, 0x39, 0x81, 0xac, 0x76, 0xd0,
+            0x1e, 0xf1, 0x89, 0x62, 0x46, 0x5b
         ][..]
     );
     // The three ranges differ only in bytes 6..8: everything else is identical

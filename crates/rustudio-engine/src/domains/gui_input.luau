@@ -195,6 +195,10 @@ end
 methods["GuiService.SetGlobalGuiInset"] = function(_, x1, y1, x2, y2)
     gs_state.global_inset = { tonumber(x1) or 0, tonumber(y1) or 0, tonumber(x2) or 0, tonumber(y2) or 0 }
 end
+-- Scoped so settings-row watcher tables do not stay live for the rest of the
+-- main chunk (Luau's 200-live-local limit; see the note above touch_input).
+local disable_unsupported_settings_rows
+do
 local UNSUPPORTED_SETTINGS_ROWS = {
     ["Output DeviceFrame"] = true,
     ["HapticsFrame"] = true,
@@ -229,7 +233,7 @@ local function disable_settings_row(row)
         dim(d)
     end
 end
-local function disable_unsupported_settings_rows()
+disable_unsupported_settings_rows = function()
     local cg = svc("CoreGui")
     if not cg then return end
     local rg = cg:FindFirstChild("RobloxGui")
@@ -253,6 +257,7 @@ local function disable_unsupported_settings_rows()
         end)
     end
 end
+end -- settings-row watchers
 local function sync_core_menu()
     G.set_core_menu_open(next(gs_state.open_menus) ~= nil or gs_state.inspect_open)
 end
@@ -692,6 +697,8 @@ local function step_tools()
 end
 
 ------------------------------------------------------------ GuiObject state
+local check_gui_state
+do
 local function compute_gui_state(o)
     if not o.Interactable then return Enum.GuiState.NonInteractable end
     local hovered, pressed = G.hover_state(o)
@@ -700,7 +707,7 @@ local function compute_gui_state(o)
     return Enum.GuiState.Idle
 end
 local last_gui_state = setmetatable({}, { __mode = "k" })
-local function check_gui_state(o)
+check_gui_state = function(o)
     if not o or not pcall(function() return o.Parent end) then return end
     local now = compute_gui_state(o)
     if last_gui_state[o] ~= now then
@@ -793,6 +800,8 @@ methods["LayerCollector.GetLayoutNodeTree"] = function(self)
     return node(self)
 end
 
+end -- GuiObject state and hit-testing
+
 ----------------------------------------------------------------- PlayerGui
 local topbar = {}
 get["PlayerGui.CurrentScreenOrientation"] = function() return Enum.ScreenOrientation.LandscapeLeft end
@@ -840,6 +849,8 @@ get["ImageButton.IsLoaded"] = function(o) return G.image_loaded(o.Image) end
 -- cursor goes to the end (or clicked glyph), Focused then UserInputService.TextBoxFocused.
 -- ReleaseFocus: cursor and selection to -1, FocusLost(submitted, input) then
 -- TextBoxFocusReleased.
+local step_focus
+do
 local cursor, selstart = setmetatable({}, { __mode = "k" }), setmetatable({}, { __mode = "k" })
 local last_text = nil
 local function set_cursor(box, v)
@@ -952,7 +963,7 @@ end
 methods["TextBox.IsFocused"] = function(box) return focused == box end
 -- (moved here from runtime_ext.rs, which answered nil)
 methods["UserInputService.GetFocusedTextBox"] = function() return focused end
-local function step_focus()
+step_focus = function()
     for _, e in G.focus_events() do
         if e.gained then
             if focused and focused ~= e.box then lose(focused, false, nil) end
@@ -1017,6 +1028,8 @@ function M.apply_textbox_edit(box, new_text, new_cur, new_sel)
     if sel_changed then changed(box, "SelectionStart") end
     if text_changed then changed(box, "Text") end
 end
+
+end -- TextBox focus
 
 ------------------------------------------------------------- ScrollingFrame
 -- The wheel scrolls in whole steps here: no fling to slow down.
@@ -1340,6 +1353,8 @@ end
 -- studs along the face's axis since the press; ArcHandles: angle in
 -- radians and radius change on the ring's plane), MouseButton1Up on the
 -- pressed one, MouseLeave; hovering keeps changing while dragging.
+local hover_a, press, step_adorns
+do
 local HANDLE_R = 0.55
 local function adornee_cf(a)
     local ad = a.Adornee
@@ -1428,8 +1443,7 @@ local function adorn_hit(a, o, d)
     end
     return nil
 end
-local hover_a, hover_part = nil, nil
-local press = nil
+local hover_part = nil
 local function enum_of(a, part)
     if part == nil then return nil end
     if a:IsA("Handles") then return Enum.NormalId[part] end
@@ -1453,7 +1467,7 @@ local function ring_point(o, d, c, n)
     if t < 0 then return nil end
     return o + d * t
 end
-local function step_adorns()
+step_adorns = function()
     if next(tracked.Adorn) == nil then
         if hover_a or press then G.set_adorn_hot(false) end
         hover_a = nil press = nil
@@ -1542,6 +1556,8 @@ local function step_adorns()
     local held = (press and press.a) or hover_a
     G.set_adorn_hot(hover_a ~= nil or press ~= nil, held ~= nil and held:IsA("HandlesBase"))
 end
+
+end -- HandleAdornments
 
 -------------------------------------------------------------------- Styles
 -- StyleRule properties / transitions, StyleSheet derives, StyleQuery

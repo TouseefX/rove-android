@@ -42,7 +42,11 @@ pub fn optimization_level() -> u8 {
 /// The compiler every script runs through: Studio's options (runtime.rs
 /// Runtime::new explains each).
 pub fn compiler() -> mlua::chunk::Compiler {
-    mlua::chunk::Compiler::new()
+    compiler_for(mlua::default_backend())
+}
+
+pub fn compiler_for(backend: mlua::Backend) -> mlua::chunk::Compiler {
+    mlua::chunk::Compiler::for_backend(backend)
         .set_optimization_level(optimization_level())
         .set_debug_level(1)
         .set_vector_ctor("Vector3.new")
@@ -63,16 +67,21 @@ fn enabled() -> bool {
 /// and the compiler itself, fingerprinted by its output for a probe chunk
 /// (a Luau update that changes code generation or the bytecode version
 /// changes it; rebuilding rustudio alone does not).
-fn salt() -> &'static [u8] {
-    static SALT: OnceLock<Vec<u8>> = OnceLock::new();
-    SALT.get_or_init(|| {
+fn salt(backend: mlua::Backend) -> &'static [u8] {
+    static SALT_MLUA: OnceLock<Vec<u8>> = OnceLock::new();
+    static SALT_LUAUR: OnceLock<Vec<u8>> = OnceLock::new();
+    let cell = match backend {
+        mlua::Backend::Mlua => &SALT_MLUA,
+        mlua::Backend::Luaur => &SALT_LUAUR,
+    };
+    cell.get_or_init(|| {
         const PROBE: &str = r##"local t = {1, 2.5, "s", true, nil, x = {y = vector.create(1, 2, 3)}, [10] = -0.0}
 local function f(a, ...) local s = `{a}:{select("#", ...)}` for i, v in ipairs(t) do s ..= tostring(v) end return s, #t end
 local v = Vector3.new(1, 2, 3) local g = game:GetService("Workspace") workspace.Name = script.Name
 return f(1, 2, 3), math.floor(v.X // 2) % 3, (if t[1] then 1 else 2) + bit32.band(7, 3), string.format("%d", 4)"##;
         let mut h = blake3::Hasher::new();
-        h.update(format!("rustudio bytecode 2|O{} D1 Vector3.new Vector3 mutable globals _G|", optimization_level()).as_bytes());
-        h.update(&compiler().compile(PROBE).unwrap_or_default());
+        h.update(format!("rustudio bytecode 4|{}|O{} D1 Vector3.new Vector3 mutable globals _G|", backend.name(), optimization_level()).as_bytes());
+        h.update(&compiler_for(backend).compile(PROBE).unwrap_or_default());
         h.finalize().as_bytes().to_vec()
     })
 }
@@ -94,14 +103,14 @@ fn dir() -> PathBuf {
 /// Bytecode for a script's source, compiled once per process (and kept on
 /// disk for big sources). None: compile it the usual way (small, a syntax
 /// error, or the cache is off).
-pub fn get(source: &str) -> Option<Arc<Vec<u8>>> {
+pub fn get(source: &str, backend: mlua::Backend) -> Option<Arc<Vec<u8>>> {
     // Do not cache sources beginning with a low control byte; live clients
     // compile such Source as text instead of loading network bytecode.
     if !enabled() || source.len() < MIN_MEMORY || source.as_bytes()[0] < 0x09 {
         return None;
     }
     let mut h = blake3::Hasher::new();
-    h.update(salt());
+    h.update(salt(backend));
     h.update(source.as_bytes());
     let key: [u8; 32] = *h.finalize().as_bytes();
     if let Some(b) = memory().lock().ok()?.map.get(&key) {
@@ -116,7 +125,7 @@ pub fn get(source: &str) -> Option<Arc<Vec<u8>>> {
         None => {
             // A failed compile (or Luau's error bytecode, first byte 0) goes
             // the usual way, for the usual message.
-            let b = compiler().compile(source).ok().filter(|b| b.first().is_some_and(|v| *v != 0))?;
+            let b = compiler_for(backend).compile(source).ok().filter(|b| b.first().is_some_and(|v| *v != 0))?;
             if disk {
                 let _ = std::fs::create_dir_all(dir());
                 let tmp = file.with_extension(format!("tmp{}", std::process::id()));
@@ -160,6 +169,7 @@ pub fn precompile(sources: Vec<String>) {
     if !enabled() || std::env::var_os("RUSTUDIO_NO_PRECOMPILE").is_some_and(|v| v != "0") {
         return;
     }
+    let backend = mlua::default_backend();
     let sources: Vec<String> = sources.into_iter().filter(|s| s.len() >= MIN_MEMORY).collect();
     if sources.is_empty() {
         return;
@@ -182,12 +192,12 @@ pub fn precompile(sources: Vec<String>) {
             }
             let had = {
                 let mut h = blake3::Hasher::new();
-                h.update(salt());
+                h.update(salt(backend));
                 h.update(s.as_bytes());
                 let key: [u8; 32] = *h.finalize().as_bytes();
                 memory().lock().is_ok_and(|m| m.map.contains_key(&key))
             };
-            if get(s).is_some() {
+            if get(s, backend).is_some() {
                 done += 1;
                 if !had {
                     fresh += 1;

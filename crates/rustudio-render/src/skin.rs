@@ -163,6 +163,9 @@ fn uniques(corner_vertex: &[u32], corners: usize) -> (Vec<u32>, Vec<u32>) {
 /// The parts whose Bones skin `part`: itself, then the parts jointed to it
 /// (its assembly: Studio finds an importer rig's Bones under the root part).
 pub fn bone_hosts(doc: &Document, part: Ref) -> Vec<Ref> {
+    if !doc.exists(part) {
+        return Vec::new();
+    }
     let mut hosts = vec![part];
     let Some(model) = doc.dom.get_by_ref(part).map(|i| i.parent()).filter(|m| {
         doc.class_of(*m).is_some_and(|c| rustudio_core::doc::is_a(&c, "Model"))
@@ -206,6 +209,9 @@ pub fn part_has_bones(doc: &Document, part: Ref, mesh: &str) -> bool {
 }
 
 pub fn has_bones(doc: &Document, part: Ref) -> bool {
+    if !doc.exists(part) {
+        return false;
+    }
     let gen = RIG_GEN.load(std::sync::atomic::Ordering::Relaxed);
     let mut all = RIG_INDEX.lock().unwrap_or_else(|e| e.into_inner());
     if all.len() > 8 && !all.contains_key(&doc.id) {
@@ -245,6 +251,9 @@ pub fn has_bones(doc: &Document, part: Ref) -> bool {
 /// Whether `part` is jointed to at least one other part inside a Model
 /// (candidate for S15 / BasePart-driven skinning when its mesh has skin data).
 pub fn part_in_jointed_model(doc: &Document, part: Ref) -> bool {
+    if !doc.exists(part) {
+        return false;
+    }
     let Some(model) = doc.dom.get_by_ref(part).map(|i| i.parent()).filter(|m| {
         doc.class_of(*m).is_some_and(|c| rustudio_core::doc::is_a(&c, "Model"))
     }) else {
@@ -459,6 +468,12 @@ pub fn deps_of(doc: &Document, part: Ref, mesh: Option<&str>) -> Vec<Ref> {
 }
 
 fn face_controls(doc: &Document, part: Ref) -> Vec<Ref> {
+    // A character/rig part destroyed while `scene` still holds its draw entry
+    // is not in this DOM; `descendants_of` would panic on it (Android MM2
+    // round reset, 2026-12-05, from `lookup`'s `face_controls(doc, part)`).
+    if !doc.exists(part) {
+        return Vec::new();
+    }
     doc.dom.descendants_of(part).filter(|i| i.class == "FaceControls").map(|i| i.referent()).collect()
 }
 
@@ -508,6 +523,19 @@ static LOOKUPS: std::sync::LazyLock<Mutex<HashMap<Ref, (usize, Arc<Lookup>)>>> =
 /// assembly, else a jointed BasePart of its assembly (S15 / R15).
 pub fn lookup(doc: &Document, part: Ref, base: &Base) -> Arc<Lookup> {
     let gen = RIG_GEN.load(std::sync::atomic::Ordering::Relaxed);
+    // Checked before the cache too: a cached Lookup from before `part` was
+    // destroyed still names its old Bones / jointed parts if `RIG_GEN` has
+    // not caught up with the removal yet.
+    if !doc.exists(part) {
+        return Arc::new(Lookup {
+            gen,
+            doc: doc.id,
+            bones: vec![None; base.skin.bones.len()],
+            part_rest: vec![None; base.skin.bones.len()],
+            deps: Vec::new(),
+            any: false,
+        });
+    }
     let key = base as *const Base as usize;
     if let Some((k, l)) = LOOKUPS.lock().ok().and_then(|m| m.get(&part).cloned()) {
         if k == key && l.gen == gen && l.doc == doc.id && l.bones.len() == base.skin.bones.len() {
@@ -1382,6 +1410,48 @@ mod tests {
         b.skin.bones[0].name = "Held".into();
         b.skin.bones[1].name = "UpperTorso".into();
         assert!(lookup(&doc, torso, &b).deps.contains(&held));
+    }
+
+    /// The draw list can still hold a part for a frame after live replication
+    /// destroyed it (MM2 death / round reset, 2026-12-05: `face_controls`
+    /// walked `descendants_of(part)` unguarded). Every skin query on the gone
+    /// part answers empty / rest, never panics — even with a cached lookup
+    /// from the same rig generation.
+    #[test]
+    fn destroyed_part_skin_queries_are_empty_without_panic() {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut doc = rustudio_core::doc::Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Rig"));
+        let part = doc.dom.insert(
+            model,
+            InstanceBuilder::new("MeshPart")
+                .with_name("Head")
+                .with_property("CFrame", Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe()),
+        );
+        doc.dom.insert(part, InstanceBuilder::new("Bone").with_name("Root"));
+        doc.dom.insert(part, InstanceBuilder::new("FaceControls").with_name("FACS"));
+        rig_changed();
+        let b = base();
+        assert!(lookup(&doc, part, &b).any);
+        doc.dom.destroy(model);
+        // Deliberately do NOT bump `rig_changed()` yet: same-generation cache.
+        assert!(!lookup(&doc, part, &b).any);
+        assert!(!part_has_bones(&doc, part, "uncached-mesh-id"));
+        assert!(!has_bones(&doc, part));
+        assert!(!part_in_jointed_model(&doc, part));
+        assert!(bone_hosts(&doc, part).is_empty());
+        assert!(bones_of(&doc, part).is_empty());
+        assert!(face_controls(&doc, part).is_empty());
+        // `pose` returns None at rest for whole meshes (`matrices`) or an
+        // identity palette for partial ones; either way no deform, no panic.
+        if let Some((mats, _, _)) = pose(&doc, part, &b) {
+            assert!(
+                mats.iter().all(|m| m.pos == Vec3::ZERO && m.rot == Mat3::IDENTITY),
+                "destroyed part stays at rest: {mats:?}"
+            );
+        }
+        assert!(posed_triangles(&doc, part, "uncached-mesh-id").is_none());
     }
 }
 

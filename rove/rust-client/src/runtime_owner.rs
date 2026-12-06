@@ -30,12 +30,15 @@ pub struct Runtime {
     local_errors: VecDeque<Value>,
     remote_client_replies: VecDeque<Value>,
     remote_server_events: VecDeque<Value>,
+    /// Latest replicated InputAction states (server-authority places only).
+    input_actions: Option<Value>,
     remote_server_calls: VecDeque<Value>,
     remote_server_active: BTreeSet<u64>,
     movement_intents: VecDeque<Value>,
     networked: bool,
     unhandled_effects: BTreeMap<&'static str, u64>,
     render_cache: Option<(Instant, u64, RenderProjection)>,
+    render_has_parts: bool,
     render_sample: u64,
     started: Instant,
     original_input_devices: [bool; 2],
@@ -115,12 +118,14 @@ impl Runtime {
             local_errors: VecDeque::new(),
             remote_client_replies: VecDeque::new(),
             remote_server_events: VecDeque::new(),
+            input_actions: None,
             remote_server_calls: VecDeque::new(),
             remote_server_active: BTreeSet::new(),
             movement_intents: VecDeque::new(),
             networked: world.is_some(),
             unhandled_effects: BTreeMap::new(),
             render_cache: None,
+            render_has_parts: false,
             render_sample: 0,
             started: Instant::now(),
             original_input_devices: ["KeyboardEnabled", "MouseEnabled"].map(|key| {
@@ -147,6 +152,19 @@ impl Runtime {
     ) -> Result<Value, String> {
         self.call_inner(command, false, Some(world))
     }
+    #[cfg(feature = "rust-host")]
+    pub(crate) fn with_host_world<R>(
+        &mut self,
+        f: impl FnOnce(
+            &crate::rust_host::lua_api::Lua,
+            &crate::rust_host::world::WorldRef,
+        ) -> Result<R, String>,
+    ) -> Result<Option<R>, String> {
+        let Some(session) = self.vm.as_mut() else {
+            return Ok(None);
+        };
+        session.with_host_world(f)
+    }
     fn call_inner(
         &mut self,
         mut command: Value,
@@ -169,7 +187,7 @@ impl Runtime {
             if command.get("loaded_animation_responses").is_some() {
                 return Err("Animation loading responses are owned by this runtime".into());
             }
-            if command.get("animation_responses").is_none() && command.pointer("/delta/animation_responses").is_none() {
+            if command.get("animation_responses").is_none() && command.get("delta").and_then(|v| v.get("animation_responses")).is_none() {
                 if let Some(service) = &self.animation_service {
                     let ready = service.drain();
                     if !ready.is_empty() { command["loaded_animation_responses"] = Value::Array(ready); }
@@ -240,6 +258,24 @@ impl Runtime {
         // of CPU to finish a batch without aborting callbacks mid-flight.
         self.poll_with_budget(64)
     }
+    /// How long a live session waits between frames (see `FramePacing`).
+    pub(crate) fn idle_poll_interval(&self) -> Duration {
+        #[cfg(feature = "rust-host")]
+        if let Some(handle) = self.vm.as_ref().and_then(Session::fps_cap_handle) {
+            let bits = handle.load(std::sync::atomic::Ordering::Acquire);
+            if bits != u64::MAX {
+                let fps = f64::from_bits(bits);
+                if fps == 0.0 {
+                    return Duration::from_millis(2);
+                }
+                if fps.is_finite() && fps > 0.0 {
+                    return Duration::from_secs_f64((1.0 / fps).clamp(0.001, 0.250));
+                }
+            }
+        }
+        // Roblox's default frame rate is 60.
+        cpu_saver_interval().unwrap_or(Duration::from_micros(16_667))
+    }
     pub(crate) fn poll_with_budget(&mut self, timeout_ms: u32) -> Result<Value, String> {
         if !(1..=2000).contains(&timeout_ms) {
             return Err("VM polling budget must be 1..2000 ms".into());
@@ -302,10 +338,8 @@ impl Runtime {
             if let Some(value) = response.get(key) {
                 // Keep a compact diagnostic view; full actor/source catalogs
                 // and snapshots must never become a second retained world.
-                if let Ok(bytes) = serde_json::to_vec(value) {
-                    if bytes.len() <= 16 * 1024 {
-                        self.diagnostics[key] = value.clone();
-                    }
+                if crate::json_bounds::encoded_within(value, 16 * 1024) {
+                    self.diagnostics[key] = value.clone();
                 }
             }
         }
@@ -490,6 +524,9 @@ impl Runtime {
         {
             self.remote_server_events.extend(items.iter().cloned());
         }
+        if let Some(actions) = response.get("input_actions").filter(|v| v.is_object()) {
+            self.input_actions = Some(actions.clone());
+        }
         if self.networked {
             if let Some(calls) = response
                 .get("remote_server_calls")
@@ -503,10 +540,17 @@ impl Runtime {
         }
         if self.networked {
             if let Some(intents) = response.get("movement_intents").and_then(Value::as_array) {
-                if self.movement_intents.len() + intents.len() > crate::movement_queue::PENDING_LIMIT {
-                    return Err("Movement intent queue limit exceeded".into());
-                }
+                // Each intent supersedes the ones before it, so a full queue drops the oldest
+                // instead of ending the session (a long-running script can hold the network
+                // side off for a while).
                 self.movement_intents.extend(intents.iter().cloned());
+                let excess = self
+                    .movement_intents
+                    .len()
+                    .saturating_sub(crate::movement_queue::PENDING_LIMIT);
+                if excess > 0 {
+                    self.movement_intents.drain(..excess);
+                }
             }
         }
         for field in [
@@ -529,6 +573,11 @@ impl Runtime {
 
     pub fn take_remote_server_events(&mut self) -> Vec<Value> {
         self.remote_server_events.drain(..).collect()
+    }
+
+    /// The newest replicated InputAction states, if any arrived since the last call.
+    pub fn take_input_actions(&mut self) -> Option<Value> {
+        self.input_actions.take()
     }
 
     pub fn take_remote_server_calls(&mut self) -> Vec<Value> {
@@ -593,14 +642,21 @@ impl Runtime {
     }
 
     pub fn render(&mut self, after: Option<u64>) -> Result<Value, String> {
+        self.render_view(after, true)
+    }
+
+    /// `parts: false` samples only the GUI (the frame's `parts` stay empty);
+    /// a cached sample that has parts still serves such a request.
+    pub fn render_view(&mut self, after: Option<u64>, parts: bool) -> Result<Value, String> {
         // All callers see a sample from this same VM. Cache only its bounded
         // display projection, never a second complete world snapshot.
-        if self
-            .render_cache
-            .as_ref()
-            .is_none_or(|(at, _, _)| at.elapsed() >= Duration::from_millis(100))
+        if (parts && !self.render_has_parts)
+            || self
+                .render_cache
+                .as_ref()
+                .is_none_or(|(at, _, _)| at.elapsed() >= Duration::from_millis(100))
         {
-            let mut response = self.call(json!({"op":"render"}))?;
+            let mut response = self.call(json!({"op":"render","parts":parts}))?;
             successful(&response)?;
             let frame = response
                 .get_mut("frame")
@@ -612,6 +668,7 @@ impl Runtime {
                 .checked_add(1)
                 .ok_or("Render sequence exhausted")?;
             self.render_cache = Some((Instant::now(), self.render_sample, projection));
+            self.render_has_parts = parts;
         }
         let (at, sample, projection) = self.render_cache.as_ref().unwrap();
         if after == Some(*sample) {
@@ -942,8 +999,11 @@ mod tests {
             "local h=game:GetService('Workspace').Humanoid; h:Move(Vector3.new(2,0,1),false); h:Move(Vector3.new(0,0,-1),true); game:GetService('Players').LocalPlayer:Move(Vector3.new(1,0,0),false); h.Jump=true; h:MoveTo(Vector3.new(4,0,0))"}))
             .unwrap();
         successful(&result).unwrap();
-        let intents = runtime.take_movement_intents();
+        let mut intents = runtime.take_movement_intents();
         assert_eq!(intents.len(), 5);
+        // Humanoid:Move carries the Humanoid's facing settings for the predictor.
+        let facing = intents[0].as_object_mut().unwrap().remove("facing").unwrap();
+        assert_eq!(facing["humanoid_id"], "scope:humanoid");
         assert_eq!(
             intents[0],
             json!({
@@ -981,18 +1041,14 @@ mod tests {
                 r#"
                 local d=DateTime.fromUnixTimestampMillis(1577934245006)
                 local localD=DateTime.fromLocalTime(2020,1,2,3,4,5,6)
-                local isoStart=DateTime.fromUniversalTime(2021,1,1)
-                local isoEnd=DateTime.fromUniversalTime(2019,12,30)
-                assert(not pcall(function()return d:FormatUniversalTime('%Q','en')end))
-                assert(not pcall(function()return d:FormatUniversalTime('%Y','zz')end))
-                assert(not pcall(function()return d:FormatUniversalTime(string.rep('x',4097),'en')end))
-                return d:FormatUniversalTime('%Y-%m-%d %H:%M:%S.%L'),
-                    d:FormatUniversalTime('%A %a %B %b %e %j %I %p %r','en-US'),
-                    localD:FormatLocalTime('%F %T'),
-                    d:FormatUniversalTime('literal %% %Y'),
-                    d:FormatUniversalTime('%c %s %Z','en'),
-                    isoStart:FormatUniversalTime('%G %g %V','en'),
-                    isoEnd:FormatUniversalTime('%G %g %V','en')
+                -- Roblox (checked): both arguments are required, '%' is
+                -- plain text and a locale without a config formats as en-us.
+                assert(not pcall(function()return d:FormatUniversalTime('YYYY')end))
+                return d:FormatUniversalTime('YYYY-MM-DD HH:mm:ss.SSS','en-us'),
+                    d:FormatUniversalTime('dddd ddd MMMM MMM D DDDD hh A LTS','en-us'),
+                    localD:FormatLocalTime('YYYY-MM-DD HH:mm:ss','en-us'),
+                    d:FormatUniversalTime('literal %% %Y [YYYY] YYYY','zz'),
+                    d:FormatUniversalTime('LLLL','en-gb')
                 "#.into(),
                 50,
             )
@@ -1001,12 +1057,10 @@ mod tests {
             result["values"],
             json!([
                 "2020-01-02 03:04:05.006",
-                "Thursday Thu January Jan  2 002 03 AM 03:04:05 AM",
+                "Thursday Thu January Jan 2 002 03 AM 3:04:05 AM",
                 "2020-01-02 03:04:05",
-                "literal % 2020",
-                "Thu Jan  2 03:04:05 2020 1577934245 UTC",
-                "2020 20 53",
-                "2020 20 01"
+                "1/2/2020iteram1/2/2020 %% %Y YYYY 2020",
+                "Thursday, 2 January 2020 03:04"
             ])
         );
     }
@@ -1029,4 +1083,21 @@ mod tests {
         assert!(runtime.poll_with_budget(0).is_err());
         assert!(runtime.poll_with_budget(2001).is_err());
     }
+}
+
+/// Opt-in CPU saver (`ROVE_CPU_SAVER=1` for 30 frames per second, or a frame
+/// rate from 5 to 59): live sessions run fewer frames when no FPS cap was set.
+/// Scripts then see a slower client (Heartbeat's step grows to match), as on a
+/// low-end device; every frame still runs in full. Off by default.
+fn cpu_saver_interval() -> Option<Duration> {
+    static INTERVAL: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *INTERVAL.get_or_init(|| {
+        let text = std::env::var("ROVE_CPU_SAVER").ok()?;
+        let fps = match text.trim() {
+            "" | "0" | "off" | "false" => return None,
+            "1" | "on" | "true" => 30.0,
+            other => other.parse::<f64>().ok().filter(|fps| (5.0..60.0).contains(fps))?,
+        };
+        Some(Duration::from_secs_f64(1.0 / fps))
+    })
 }

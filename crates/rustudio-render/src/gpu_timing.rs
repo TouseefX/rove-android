@@ -143,7 +143,7 @@ fn write(st: &mut State, encoder: &mut wgpu::CommandEncoder) -> Option<u32> {
 
 /// Starts a timed run of work in `encoder` (each encoder that is timed).
 pub fn begin(device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder) {
-    if !on() || UNSUPPORTED.get().is_some() {
+    if !on() || UNSUPPORTED.get().is_some() || crate::gpu_health::lost().is_some() {
         return;
     }
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -181,6 +181,14 @@ pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
     }
     let _scope = rustudio_core::bench::scope("gpu_timing_end_frame");
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    // Once the device is lost, `queue.submit`, `map_async` and `device.poll`
+    // panic in wgpu (`Parent device is lost` in `Device::poll` took down the
+    // Android recovery restart on 2026-12-05). Drop the ring and stop timing;
+    // the frame's own recovery path handles the loss.
+    if crate::gpu_health::lost().is_some() {
+        *g = None;
+        return;
+    }
     let Some(st) = g.as_mut() else { return };
     if let Some(cur) = st.cur {
         let slot = &mut st.slots[cur];

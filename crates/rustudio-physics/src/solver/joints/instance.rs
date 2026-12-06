@@ -33,7 +33,7 @@ fn kd(r: f32) -> (f32, f32) {
 /// One end of a constraint: its body (None = the world / an anchored part, whose
 /// frame is then in world space), the attachment frame in that body, and the part's
 /// assembly mass (Studio, the spring arbiter's).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct End {
     pub body: Option<rp::RigidBodyHandle>,
     pub pos: Vec3,
@@ -56,7 +56,7 @@ impl End {
 }
 
 /// Roblox properties of each class, as the Instance holds them (degrees as degrees).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Class {
     Hinge { actuator: u32, ang_resp: f32, ang_speed: f32, ang_vel: f32, lower: f32, upper: f32, motor_max_acc: f32, motor_max_torque: f32, restitution: f32, servo_max_torque: f32, target: f32, limits: bool },
     BallSocket { max_friction: f32, restitution: f32, twist_lower: f32, twist_upper: f32, upper: f32, limits: bool, twist_limits: bool },
@@ -136,7 +136,7 @@ impl Class {
 
 /// CylindricalConstraint's rotation part (its second apply table Studio, sub-object
 /// Inst; JOINT I.3 [J2]).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CylAngular {
     pub actuator: u32,
     pub resp: f32,
@@ -154,7 +154,7 @@ pub struct CylAngular {
 }
 
 /// What physics_joints.rs reads each frame.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Desc {
     pub class: Class,
     pub a: End,
@@ -179,7 +179,10 @@ pub struct Inst {
     pub active: u32,
     pub in_world: bool,
     pub force: Option<Force>,
-    pub seen: bool,
+    /// The Roblox Ref that owns this slot (lets `end_sync` sweep linearly).
+    pub owner: rbx_dom_weak::types::Ref,
+    /// Last `JointList::sync_gen` that kept or upserted this slot.
+    pub seen_gen: u32,
     /// SpringConstraint: the (K, D, masses) its arbiter level was picked with (§5:
     /// picked at insertion and on every re-add; Stiffness / Damping re-add, I.8).
     spring_pick: Option<(f32, f32, f32, f32)>,
@@ -351,7 +354,7 @@ impl Inst {
             Class::Fixed => vec![bis(next), orient(next)],
             _ => Vec::new(),
         };
-        let mut inst = Inst { class: desc.class_id(), a: desc.a, b: desc.b, conns, active: 0, in_world: false, force: None, seen: true, spring_pick: None, props: None };
+        let mut inst = Inst { class: desc.class_id(), a: desc.a, b: desc.b, conns, active: 0, in_world: false, force: None, owner: rbx_dom_weak::types::Ref::none(), seen_gen: 0, spring_pick: None, props: None };
         // Every ctor writes its connectors' fixed modes (e.g. Prismatic's Orientation is
         // the rigid lock, I.3); `apply` does the rest.
         inst.apply(desc, next);

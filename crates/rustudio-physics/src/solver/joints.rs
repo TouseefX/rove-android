@@ -628,6 +628,10 @@ pub struct JointList {
     pub of: FxHashMap<Ref, u32>,
     free: Vec<u32>,
     next_key: u64,
+    /// Bumped once per `begin_sync`: unchanged Instances need only `keep`, and
+    /// `end_sync` sweeps the slab linearly instead of walking `of` and
+    /// allocating a `gone` vector every frame.
+    sync_gen: u32,
     // -- per tick, per active connector --
     /// Body slots in the solve (NONE: world / anchored / not in the solve).
     pub a: Vec<u32>,
@@ -683,8 +687,12 @@ impl JointList {
 
     /// Instances seen by `begin_sync` and not `upsert`ed again are dropped by `end_sync`.
     pub fn begin_sync(&mut self) {
-        for i in self.insts.iter_mut().flatten() {
-            i.seen = false;
+        self.sync_gen = self.sync_gen.wrapping_add(1);
+        if self.sync_gen == 0 {
+            for i in self.insts.iter_mut().flatten() {
+                i.seen_gen = 0;
+            }
+            self.sync_gen = 1;
         }
     }
 
@@ -692,7 +700,7 @@ impl JointList {
     pub fn keep(&mut self, r: Ref) {
         if let Some(&i) = self.of.get(&r) {
             if let Some(x) = self.insts[i as usize].as_mut() {
-                x.seen = true;
+                x.seen_gen = self.sync_gen;
             }
         }
     }
@@ -720,12 +728,14 @@ impl JointList {
         let wake = wake_for_edit && desc.in_world
             && (!inst.in_world || frame_changed(inst.a, desc.a) || frame_changed(inst.b, desc.b));
         inst.apply(desc, next_key);
-        inst.seen = true;
+        inst.seen_gen = self.sync_gen;
         if wake { [desc.a.body, desc.b.body] } else { [None; 2] }
     }
 
     fn alloc(&mut self, r: Ref, desc: &Desc) -> u32 {
-        let inst = Inst::new(desc, &mut self.next_key);
+        let mut inst = Inst::new(desc, &mut self.next_key);
+        inst.owner = r;
+        inst.seen_gen = self.sync_gen;
         let i = match self.free.pop() {
             Some(i) => {
                 self.insts[i as usize] = Some(inst);
@@ -741,11 +751,13 @@ impl JointList {
     }
 
     pub fn end_sync(&mut self) {
-        let gone: Vec<Ref> = self.of.iter().filter(|(_, &i)| !self.insts[i as usize].as_ref().is_some_and(|x| x.seen)).map(|(r, _)| *r).collect();
-        for r in gone {
-            if let Some(i) = self.of.remove(&r) {
-                self.insts[i as usize] = None;
-                self.free.push(i);
+        let gen = self.sync_gen;
+        for (i, slot) in self.insts.iter_mut().enumerate() {
+            if slot.as_ref().is_some_and(|x| x.seen_gen != gen) {
+                if let Some(x) = slot.take() {
+                    self.of.remove(&x.owner);
+                    self.free.push(i as u32);
+                }
             }
         }
     }

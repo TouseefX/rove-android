@@ -1065,6 +1065,9 @@ pub struct PlaySession {
     live_core: Option<Result<(rustudio_core::core_scripts::Installed, String), String>>,
     /// `Players.LocalPlayer` was named and its client half started (`live_bound`).
     live_bound: bool,
+    /// The local provisional `Player` this client created while waiting for the
+    /// server's replicated `Player`. Only this ref is destroyed on handoff.
+    live_provisional: Option<Ref>,
     /// The "LocalPlayer has no character to bind" line was printed once.
     live_character_wait_logged: bool,
     /// Character whose local lifecycle was delivered, independently of when
@@ -1204,6 +1207,7 @@ impl PlaySession {
             other_doc: None,
             live_core: None,
             live_bound: false,
+            live_provisional: None,
             live_character_wait_logged: false,
             live_notified_character: None,
             live_camera_follow: None,
@@ -3461,18 +3465,33 @@ impl Game {
         // Asked and answered in one statement, so no borrow of `self` survives
         // into the work below (which needs `&mut self` throughout). Only a live
         // session (no server) does this, and only until it has succeeded.
-        if !self
-            .play
-            .as_ref()
-            .is_some_and(|s| s.server.is_none() && !s.live_bound)
-        {
+        // Re-run once bound only while the bound Player is still the local
+        // provisional one: when the server's replicated Player for us arrives,
+        // it takes over LocalPlayer (and inherits our local PlayerGui).
+        if !self.play.as_ref().is_some_and(|s| {
+            if s.server.is_some() {
+                return false;
+            }
+            if s.live_bound && self.doc.replicated_peer.contains_key(&s.player) {
+                return false;
+            }
+            let already_current = self
+                .doc
+                .find_child(self.doc.dom.root_ref(), "Players")
+                .and_then(|p| self.doc.prop(p, "LocalPlayer"))
+                == Some(Variant::Ref(s.player));
+            !(s.live_bound && already_current && self.doc.exists(s.player))
+        }) {
             return;
         }
+        let mut provisional_created = None;
         // Everything that reads or writes the document happens in this block,
         // which returns only owned values: `self.info`, `self.with_side` and
         // `sync_view_size` all take `&mut self`, and a `&mut self.doc` held
         // across them is four borrow errors (which is how CI found this).
         let uid = self.account.user_id();
+        let player_name = self.player_name();
+        let player_display_name = self.player_display_name();
         let mut no_player_yet = false;
         let mut live_templates = None;
         //
@@ -3489,11 +3508,24 @@ impl Game {
         // for us, and it is what `account` says we are. A server that has not
         // sent `Players` yet is not an error: the caller runs this once the
         // world has arrived.
+        let current_provisional = self.play.as_ref().and_then(|s| s.live_provisional);
         let me = players.and_then(|players| {
-            let uid = self.account.user_id()?;
+            // A server (or an already-bound client world) that named
+            // `Players.LocalPlayer` has answered this for us; trust it even
+            // when there is no signed-in account (offline tests / pre-login
+            // joins) to match `UserId` against. Our own provisional Player
+            // does not count: keep looking for the server's replicated one.
+            if let Some(Variant::Ref(p)) = doc.prop(players, "LocalPlayer") {
+                if doc.class_of(p).is_some_and(|k| k == "Player") && Some(p) != current_provisional {
+                    return Some(p);
+                }
+            }
             let children = doc.dom.get_by_ref(players).map(|i| i.children().to_vec())?;
             children.into_iter().find(|c| {
                 doc.dom.get_by_ref(*c).is_some_and(|i| {
+                    if i.class != "Player" || !doc.replicated_peer.contains_key(c) {
+                        return false;
+                    }
                     // `UserId` arrives as whatever the reflection database says;
                     // rove's converter decides between the integer widths, so
                     // both are read rather than guessed at.
@@ -3502,10 +3534,70 @@ impl Game {
                         Some(Variant::Int32(v)) => Some(*v as u64),
                         _ => None,
                     };
-                    i.class == "Player" && id == Some(uid)
+                    uid.is_some_and(|uid| id == Some(uid))
                 })
             })
         });
+        let me = me.or_else(|| current_provisional.filter(|&p| doc.exists(p)));
+        let me = match (players, me) {
+            (Some(players), None) => {
+                // Roblox has `Players.LocalPlayer` and its `PlayerGui` before
+                // ReplicatedFirst / client scripts run, before the server's
+                // Player arrives. Make a local provisional Player now; when
+                // the replicated Player for us arrives we re-bind above and
+                // carry the provisional containers onto it.
+                let provisional = doc.dom.insert(
+                    players,
+                    InstanceBuilder::new("Player")
+                        .with_name(player_name)
+                        .with_property("DisplayName", player_display_name)
+                        .with_property("UserId", uid.unwrap_or(1) as i64),
+                );
+                if let Some(i) = doc.dom.get_by_ref_mut(players) {
+                    i.properties.insert(ustr("LocalPlayer"), Variant::Ref(provisional));
+                }
+                doc.mark_prop(players, ustr("LocalPlayer"));
+                doc.mark_tree(provisional);
+                provisional_created = Some(provisional);
+                Some(provisional)
+            }
+            (_, me) => me,
+        };
+        let old_provisional = self.play.as_ref().and_then(|s| s.live_provisional);
+        if let Some(s) = self.play.as_mut() {
+            if provisional_created.is_some() {
+                s.live_provisional = provisional_created;
+            } else if me.is_some_and(|m| Some(m) != s.live_provisional) {
+                s.live_provisional = None;
+            }
+        }
+        let was_provisional = old_provisional.is_some_and(|p| me != Some(p));
+        let prev_player = self.play.as_ref().map(|s| s.player);
+        if let (Some(prev), Some(next)) = (prev_player.filter(|_| was_provisional), me) {
+            if prev != next
+                && doc.class_of(prev).is_some_and(|k| k == "Player")
+                && !doc.replicated_peer.contains_key(&prev)
+            {
+                // Carry the provisional Player's local containers across so a
+                // loading ScreenGui a ReplicatedFirst script already made is
+                // not lost when the server's Player replaces the provisional
+                // one (`Live::create` then binds the server's PlayerGui into
+                // this same unmapped instance).
+                for class in ["PlayerGui", "Backpack", "StarterGear", "PlayerScripts"] {
+                    let has = doc.dom.get_by_ref(next).is_some_and(|i| {
+                        i.children().iter().any(|&c| doc.class_of(c).as_deref() == Some(class))
+                    });
+                    if !has {
+                        if let Some(k) = doc.dom.get_by_ref(prev).and_then(|i| {
+                            i.children().iter().copied().find(|&c| doc.class_of(c).as_deref() == Some(class))
+                        }) {
+                            doc.dom.transfer_within(k, next);
+                        }
+                    }
+                }
+                doc.dom.destroy(prev);
+            }
+        }
         let Some(player) = me else {
             // Reported after the block, not inside it: `doc` borrows `self`
             // mutably for the whole block, and `self.info` needs `&mut self`.
@@ -3552,6 +3644,18 @@ impl Game {
                 live_templates = Some(copies);
             }
             doc.mark_tree(scripts);
+        }
+        // Roblox creates the local PlayerGui before ReplicatedFirst / client
+        // scripts run; the server's PlayerGui binds into this unmapped one
+        // when it arrives (`Live::create`, matching Play Solo's `arrive`).
+        // Without it, an early `LocalPlayer:WaitForChild("PlayerGui")` yielded
+        // until the server sent its own container.
+        if doc.find_child(player, "PlayerGui").is_none() {
+            let gui = doc.dom.insert(
+                player,
+                InstanceBuilder::new("PlayerGui").with_name("PlayerGui"),
+            );
+            doc.mark_tree(gui);
         }
         // Workspace.CurrentCamera, Custom — the PlayerModule's cameras drive it.
         if let Some(ws) = doc.workspace() {
@@ -3713,7 +3817,9 @@ impl Game {
             // Play Solo server-side player. Character binding and the live
             // signal bridge both use this ref.
             s.player = player_ref.expect("successful bind has a Player");
-            s.live_templates = live_templates;
+            if live_templates.is_some() || s.live_templates.is_none() {
+                s.live_templates = live_templates;
+            }
         }
         self.sync_view_size();
         // Start them on the client side. `start_collected` is idempotent per
@@ -4184,7 +4290,7 @@ impl Game {
                             RemoteKind::Invoke(id) => {
                                 rt.serve_invoke(remote, player, id, &msg.args, &c2s)
                             }
-                            RemoteKind::Reply(..) => {}
+                            RemoteKind::Reply(..) | RemoteKind::ClientReply(..) => {}
                         }
                     }
                     rt.dispatch();
@@ -4223,6 +4329,7 @@ impl Game {
                             }
                         }
                         RemoteKind::Reply(id, ok) => rt.finish_invoke(id, ok, &msg.args, &s2c),
+                        RemoteKind::ClientReply(..) => {}
                         RemoteKind::Invoke(id) => {
                             if let Some(remote) = m.s2c.get(&msg.inst).copied() {
                                 rt.serve_client_invoke(remote, id, &msg.args, &s2c);

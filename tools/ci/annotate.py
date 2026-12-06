@@ -146,18 +146,40 @@ def escape(text):
 # 1. The failure itself, whole.
 print("::error title=the failure::%s" % escape(text_region))
 
-# 2..10. Compiler diagnostics, nine of them.
-shown = 0
-for level, file, line, msg in errors[page * PER_PAGE : (page + 1) * PER_PAGE]:
-    msg = msg[:600]
-    if file and line:
-        print("::%s file=%s,line=%s::%s" % (level, file, line, escape(msg)))
-    else:
-        print("::%s::%s" % (level, escape(msg)))
-    shown += 1
+# 2..9: pack compiler diagnostics into eight multi-line annotations (~3500
+# characters each, ~28 KB of errors per run) so one CI round trip shows the
+# whole facade/crate error list rather than nine single lines.
+CHUNK_CHARS = 3500
+CHUNKS_PER_PAGE = 8
+formatted = []
+for level, file, line, msg in errors:
+    loc = "%s:%s: " % (file, line) if file and line else ""
+    formatted.append("%s%s%s" % (loc, level, (": " + msg) if loc else (": " + msg if not msg.startswith("could not") else " " + msg)))
 
-remaining = len(errors) - (page + 1) * PER_PAGE
-if remaining > 0:
+chunks = []
+cur, size = [], 0
+for item in formatted:
+    item = item[:1200]
+    if cur and size + len(item) + 1 > CHUNK_CHARS:
+        chunks.append(cur)
+        cur, size = [], 0
+    cur.append(item)
+    size += len(item) + 1
+if cur:
+    chunks.append(cur)
+
+start_chunk = page * CHUNKS_PER_PAGE
+shown_chunks = chunks[start_chunk : start_chunk + CHUNKS_PER_PAGE]
+consumed = sum(len(c) for c in chunks[: start_chunk + CHUNKS_PER_PAGE])
+remaining = len(errors) - consumed
+more_note = ""
+if remaining > 0 and len(shown_chunks) == CHUNKS_PER_PAGE:
+    more_note = "\n... %d more error(s): re-run with page %d" % (remaining, page + 1)
+for idx, chunk in enumerate(shown_chunks, 1):
+    tail = more_note if idx == len(shown_chunks) else ""
+    print("::error title=errors (part %d)::%s" % (
+        start_chunk + idx, escape("\n".join(chunk) + tail)))
+if remaining > 0 and len(shown_chunks) < CHUNKS_PER_PAGE:
     print("::error title=%d more error(s)::re-run with page %d" % (remaining, page + 1))
 elif not errors and diagnostics:
     print("::notice::the only diagnostics were %d warning(s)" % len(diagnostics))

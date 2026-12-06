@@ -148,6 +148,10 @@ pub struct Tracks {
     seqs: HashMap<String, Rc<Seq>>,
     /// Rig → cached animation bindings, refreshed when its topology changes.
     animated: rustc_hash::FxHashMap<Ref, RigBindings>,
+    /// Dependency ref → the rigs whose bindings depend on it (inverse of
+    /// `RigBindings::dependencies`, rebuilt only when `animated` changes so a
+    /// frame's journal marks don't scan every rig's dependency set).
+    dep_rigs: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
     /// The order in which rigs began posing.
     animated_order: Vec<Ref>,
     /// rig → the rig Studio builds from it for retargeting (None: not an R15
@@ -162,11 +166,25 @@ pub struct Tracks {
 
 struct RigBindings {
     joints: Rc<Vec<BoundJoint>>,
-    face_controls: Vec<Ref>,
+    face_controls: Rc<Vec<Ref>>,
     /// Joint and Bone references, their ancestors inside the rig, and the
     /// endpoints that determine the binding names. A move out of the rig
     /// leaves no ancestry path back to it in the current document.
     dependencies: FxHashSet<Ref>,
+}
+
+impl Tracks {
+    fn rebuild_dep_rigs(&mut self) {
+        self.dep_rigs.clear();
+        for (&rig, b) in &self.animated {
+            for &dep in &b.dependencies {
+                let v = self.dep_rigs.entry(dep).or_default();
+                if !v.contains(&rig) {
+                    v.push(rig);
+                }
+            }
+        }
+    }
 }
 
 fn tracks(lua: &Lua) -> mlua::AppDataRefMut<'_, Tracks> {
@@ -485,7 +503,13 @@ fn rank(priority: &Value) -> i64 {
 // --------------------------------------------------------------- events
 
 fn fire(lua: &Lua, r: Ref, name: &str, args: Vec<Value>) -> mlua::Result<()> {
-    world(lua)?.fire(r, name, args);
+    {
+        let mut w = world(lua)?;
+        if !w.listening.contains(&r) && !rustudio_core::telemetry::on() {
+            return Ok(());
+        }
+        w.fire(r, name, args);
+    }
     signal_timing::flush_immediate(lua);
     Ok(())
 }
@@ -507,6 +531,9 @@ fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
     let pending = {
         let t = tracks(lua);
         let Some(st) = t.all.get(&r) else { return Ok(None) };
+        if !st.active && st.pending.is_none() {
+            return Ok(None);
+        }
         st.pending.clone()
     };
     if let Some(id) = pending {
@@ -641,7 +668,7 @@ fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
                 let before_f64 = before as f64;
                 let emit_events = st.playing;
                 let events_fwd = |lo: f64, hi: f64, include_hi: bool, out: &mut Vec<usize>| {
-                    if !emit_events || lo.is_nan() || hi.is_nan() || lo > hi {
+                    if frames.is_empty() || !emit_events || lo.is_nan() || hi.is_nan() || lo > hi {
                         return;
                     }
                     let first = frames.partition_point(|f| f.t < lo);
@@ -649,7 +676,7 @@ fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
                     out.extend(first..end);
                 };
                 let events_rev = |lo: f64, hi: f64, include_lo: bool, include_hi: bool, out: &mut Vec<usize>| {
-                    if !emit_events || lo.is_nan() || hi.is_nan() || lo > hi {
+                    if frames.is_empty() || !emit_events || lo.is_nan() || hi.is_nan() || lo > hi {
                         return;
                     }
                     let first = frames.partition_point(|f| f.t < lo || (!include_lo && f.t == lo));
@@ -734,12 +761,15 @@ fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
             // then Stopped, then DidLoop.
             for &i in &crossed {
                 for (name, value) in &seq.frames[i].markers {
-                    fire(lua, r, &format!("MarkerReached:{name}"), vec![Value::String(lua.create_string(value)?)])?;
+                    if world(lua)?.hears_suffixed(r, "MarkerReached:", name) {
+                        fire(lua, r, &format!("MarkerReached:{name}"), vec![Value::String(lua.create_string(value)?)])?;
+                    }
                 }
             }
+            let keyframe_heard = world(lua)?.hears(r, "KeyframeReached");
             for &i in &crossed {
                 let f = &seq.frames[i];
-                if f.name != "Keyframe" {
+                if keyframe_heard && f.name != "Keyframe" {
                     fire(lua, r, "KeyframeReached", vec![Value::String(lua.create_string(&f.name)?)])?;
                 }
             }
@@ -934,7 +964,7 @@ fn joints_of(lua: &Lua, rig: Ref) -> mlua::Result<RigBindings> {
     for binding in out.iter_mut().rev() {
         binding.unqualified = seen.insert(binding.name.1);
     }
-    Ok(RigBindings { joints: Rc::new(out), face_controls, dependencies })
+    Ok(RigBindings { joints: Rc::new(out), face_controls: Rc::new(face_controls), dependencies })
 }
 
 fn dirty_bindings(lua: &Lua) -> mlua::Result<FxHashSet<Ref>> {
@@ -948,13 +978,17 @@ fn dirty_bindings(lua: &Lua) -> mlua::Result<FxHashSet<Ref>> {
     let Marks::Some(marks) = w.dm().marks_for(Reader::AnimatorBindings) else {
         return Ok(t.animated.keys().copied().collect());
     };
+    if marks.is_empty() {
+        return Ok(FxHashSet::default());
+    }
     let d = w.d();
-    let mut changed = FxHashSet::default();
     let mut dirty = FxHashSet::default();
     for mark in marks {
         match mark {
             Mark::Tree(r) => {
-                changed.insert(r);
+                if let Some(rigs) = t.dep_rigs.get(&r) {
+                    dirty.extend(rigs.iter().copied());
+                }
                 let mut node = r;
                 while let Some(i) = d.dom.get_by_ref(node) {
                     if t.animated.contains_key(&node) {
@@ -964,45 +998,67 @@ fn dirty_bindings(lua: &Lua) -> mlua::Result<FxHashSet<Ref>> {
                 }
             }
             Mark::Prop(r, key) if matches!(key.as_str(), "Part0" | "Part1" | "Attachment0" | "Attachment1") => {
-                changed.insert(r);
+                if let Some(rigs) = t.dep_rigs.get(&r) {
+                    dirty.extend(rigs.iter().copied());
+                }
             }
             _ => {}
         }
     }
-    if !changed.is_empty() {
-        dirty.extend(t.animated.iter().filter_map(|(rig, bindings)| {
-            bindings.dependencies.iter().any(|r| changed.contains(r)).then_some(*rig)
-        }));
-    }
     Ok(dirty)
+}
+
+thread_local! {
+    /// Reused `write_transforms` history buffer (curve clips call it once per
+    /// joint; keyframe clips once per rig — previously each call allocated).
+    static TRANSFORM_HISTORY: std::cell::RefCell<Vec<(Ref, Xform, Xform)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn write_transforms(lua: &Lua, dt: f64, pose: impl IntoIterator<Item = (Ref, Xform)>) -> mlua::Result<()> {
     // Transform goes to the engine's readers without firing Changed or
     // replicating. Apply each completed pose on the VM thread.
-    let mut w = world(lua)?;
-    let d = w.dm();
-    let key = rbx_dom_weak::ustr("Transform");
-    let mut history: Vec<(Ref, Xform, Xform)> = Vec::new();
-    for (motor, xf) in pose {
-        let Some(i) = d.dom.get_by_ref_mut(motor) else { continue };
-        let prev = match i.properties.get(&key) {
-            Some(Variant::CFrame(c)) => Xform::from_cframe(c),
-            _ => super::anim_ik::ident(),
-        };
-        history.push((motor, prev, xf));
-        let value = Variant::CFrame(xf.to_cframe());
-        if i.parent().is_some() && i.properties.get(&key) != Some(&value) {
-            i.properties.insert(key, value);
-            d.mark_prop(motor, key);
+    let track_dt = dt > 0.0;
+    let mut history = if track_dt {
+        TRANSFORM_HISTORY.with(|h| h.try_borrow_mut().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default())
+    } else {
+        Vec::new()
+    };
+    history.clear();
+    {
+        let mut w = world(lua)?;
+        let d = w.dm();
+        let key = rbx_dom_weak::ustr("Transform");
+        for (motor, xf) in pose {
+            let Some(i) = d.dom.get_by_ref_mut(motor) else { continue };
+            if track_dt {
+                let prev = match i.properties.get(&key) {
+                    Some(Variant::CFrame(c)) => Xform::from_cframe(c),
+                    _ => super::anim_ik::ident(),
+                };
+                history.push((motor, prev, xf));
+            }
+            let value = Variant::CFrame(xf.to_cframe());
+            if i.parent().is_some() && i.properties.get(&key) != Some(&value) {
+                i.properties.insert(key, value);
+                d.mark_prop(motor, key);
+            }
         }
     }
-    drop(w);
-    if !history.is_empty() && dt > 0.0 {
+    if !history.is_empty() {
         let mut t = tracks(lua);
-        for (m, prev, curr) in history {
+        for &(m, prev, curr) in &history {
             t.prev_transforms.insert(m, (prev, curr, dt));
         }
+    }
+    if track_dt {
+        TRANSFORM_HISTORY.with(|h| {
+            if let Ok(mut slot) = h.try_borrow_mut() {
+                if slot.capacity() < history.capacity() {
+                    *slot = history;
+                }
+            }
+        });
     }
     Ok(())
 }
@@ -1121,6 +1177,18 @@ fn retarget(name: &str, cf: Xform, retargeter: Option<&Retargeter>) -> Xform {
 fn blend(poses: &mut [(i64, Xform, f64)]) -> Option<Xform> {
     if poses.is_empty() {
         return None;
+    }
+    // One track at full weight is the common case (idle / walk / run): take 1,
+    // w = pw * 1 / pw = 1 and used = 1, so the NLERP below would only round-trip
+    // Mat3 -> Quat -> f64 -> Mat3 (adding float noise on every joint every frame).
+    if poses.len() == 1 {
+        let (_, cf, pw) = poses[0];
+        if pw >= 1.0 {
+            return Some(cf);
+        }
+        if pw < MIN_BLEND_WEIGHT {
+            return Some(super::anim_ik::ident());
+        }
     }
     poses.sort_by(|a, b| b.0.cmp(&a.0));
     let (mut remaining, mut used) = (1.0f64, 0.0f64);
@@ -1281,6 +1349,7 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                 let out = (bindings.joints.clone(), bindings.face_controls.clone());
                 let mut state = tracks(lua);
                 state.animated.insert(*rig, bindings);
+                state.rebuild_dep_rigs();
                 if previous.is_none() {
                     state.animated_order.push(*rig);
                 }
@@ -1305,15 +1374,41 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
             None => *retarget_on.insert(retargeting_enabled(lua)?),
         };
         if retarget {
-            for track in &mut posing {
-                track.retargeter = retargeter_for(lua, &track.seq, *rig)?;
+            // Cached retargeters in one app-data borrow; only a miss (first
+            // frame of a clip on this rig) drops it to build and insert.
+            let mut missing = Vec::new();
+            {
+                let t = tracks(lua);
+                for (idx, track) in posing.iter_mut().enumerate() {
+                    if track.seq.rig.is_none() {
+                        continue;
+                    }
+                    let key = (Rc::as_ptr(&track.seq) as usize, *rig);
+                    match t.retargeters.get(&key) {
+                        Some(r) => track.retargeter = Some(r.clone()),
+                        None => missing.push(idx),
+                    }
+                }
+            }
+            for idx in missing {
+                posing[idx].retargeter = retargeter_for(lua, &posing[idx].seq, *rig)?;
             }
         }
         rigs.push((joints, face_controls, posing));
     }
     let keyframes_only = |tracks: &[PoseTrack]| tracks.iter().all(|t| t.seq.curves.is_empty());
     let native_count = rigs.iter().filter(|(_, _, tracks)| keyframes_only(tracks)).count();
-    let mut worker_poses = if let Some(pool) = crate::rig::character_pool(native_count) {
+    let native_work: usize = rigs
+        .iter()
+        .filter(|(_, _, tracks)| keyframes_only(tracks))
+        .map(|(joints, _, _)| joints.len())
+        .sum();
+    // Waking the character pool across big.LITTLE cores costs more than it saves
+    // until there are enough joint evaluations (~1k) to amortize the dispatch.
+    let pool = (native_work >= 1024)
+        .then(|| crate::rig::character_pool(native_count))
+        .flatten();
+    let mut worker_poses = if let Some(pool) = pool {
         let inputs: Vec<_> = rigs.iter().filter(|(_, _, tracks)| keyframes_only(tracks)).map(|(joints, _, tracks)| {
             let tracks: Vec<_> = tracks.iter().map(|t| NativePoseTrack {
                 keys: &t.seq.keys,
@@ -1388,6 +1483,7 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                 return true;
             }
             t.animated.remove(r);
+            t.rebuild_dep_rigs();
             t.char_rigs.remove(r);
             t.retargeters.retain(|k, _| k.1 != *r);
             false

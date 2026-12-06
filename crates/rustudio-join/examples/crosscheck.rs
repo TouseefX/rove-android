@@ -173,10 +173,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The one packet whose reference shares this crate's nonce source: checked
     // against rove's own recorded vectors instead (`login.rs`'s test module).
     for (nonce, expected) in [
-        (0u32, "92909ebee101"),
-        (1, "92929ebee121"),
-        (0x8000_0000, "92efe1c19eeeffffffff01"),
-        (u32::MAX, "92919ebee101"),
+        (0u32, "92baa7979807"),
+        (1, "92b8a7979827"),
+        (0x8000_0000, "92c5d8e8e7e8ffffffff01"),
+        (u32::MAX, "92bba7979807"),
     ] {
         checks.set(checks.get() + 1);
         let mine = port::verification_with_nonce_for_check(nonce);

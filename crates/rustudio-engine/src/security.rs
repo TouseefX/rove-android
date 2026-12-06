@@ -316,7 +316,7 @@ pub fn member_write_secured(class: &str, name: &str) -> bool {
 // ------------------------------------------------------- thread identity
 
 fn state_of(th: &Thread) -> *mut ffi::lua_State {
-    th.to_pointer() as *mut ffi::lua_State
+    th.state()
 }
 
 unsafe fn ident_of(l: *mut ffi::lua_State) -> u8 {
@@ -336,29 +336,28 @@ unsafe extern "C-unwind" fn userthread(parent: *mut ffi::lua_State, child: *mut 
         unsafe { ffi::lua_setthreaddata(child, ffi::lua_getthreaddata(parent)) }
     } else {
         // Destroyed: drop it from the per-script thread map.
-        crate::runtime::domains::assets_cloud::scene::thread_died(unsafe { ffi::lua_callbacks(child) } as usize, child as usize);
+        crate::runtime::domains::assets_cloud::scene::thread_died(unsafe { ffi::interrupt_slot_of(child) } as usize, child as usize);
     }
 }
 
 /// Installs the inheritance callback (once per VM, before any script runs).
 pub fn install_thread_hook(lua: &Lua) -> mlua::Result<()> {
-    unsafe {
-        lua.exec_raw::<()>((), |state| {
-            (*ffi::lua_callbacks(state)).userthread = Some(userthread);
-        })
-    }
+    lua.set_userthread_hook(userthread)
 }
 
 /// The running thread's identity.
 pub fn current(lua: &Lua) -> u8 {
+    let _g = lua.enter();
     unsafe { ident_of(state_of(&lua.current_thread())) }
 }
 
 pub fn set_current(lua: &Lua, id: u8) {
+    let _g = lua.enter();
     unsafe { set_ident(state_of(&lua.current_thread()), id) }
 }
 
 pub fn set_thread(th: &Thread, id: u8) {
+    let _g = mlua::BackendGuard::enter(unsafe { ffi::backend_of(state_of(th)) });
     unsafe { set_ident(state_of(th), id) }
 }
 
@@ -373,6 +372,12 @@ pub fn of(th: &Thread) -> u8 {
 /// Runs `f` with the main thread at `id` (the harness), restoring it after
 /// (also on unwind).
 pub fn with_main_identity<R>(lua: &Lua, id: u8, f: impl FnOnce() -> R) -> R {
+    // Declared before `_restore` so `Restore::drop` (which writes main's thread
+    // data back via `ffi::lua_setthreaddata`) runs *before* this guard drops,
+    // while `ACTIVE_BACKEND` still names `lua`'s backend. `exec_raw`'s guard
+    // ends when `exec_raw` returns; `ffi::*` also checks `backend_of(L)` now,
+    // and holding this guard avoids a lookup per raw call inside `f`.
+    let _g = lua.enter();
     struct Restore(*mut ffi::lua_State, *mut std::ffi::c_void);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -398,7 +403,7 @@ pub fn with_main_identity<R>(lua: &Lua, id: u8, f: impl FnOnce() -> R) -> R {
 /// rustudio's own chunks (`=rustudio.*` and a few other engine names).
 /// Place scripts compile as `@` + their full name (runtime::place_chunk_name)
 /// and never match: instance names are place-controlled.
-fn internal_chunk(src: &[u8]) -> bool {
+pub(crate) fn internal_chunk(src: &[u8]) -> bool {
     if src.starts_with(b"@") {
         return false;
     }
@@ -760,6 +765,49 @@ mod tests {
 
     /// Missing or tampered rules are an error (scripts then don't run),
     /// never "no restrictions"; the bundled pinned dump loads.
+    /// Regression (Android SIGSEGV at `luaS_newlstr`, fault addr `0x5a55`):
+    /// `with_main_identity` read/wrote main's thread data *after* `exec_raw`'s
+    /// backend guard had dropped back to `Mlua`, calling C++ Luau's
+    /// `lua_setthreaddata` (whose `lua_State.userdata` sits at +144 behind
+    /// `finalizers`) on a `luaur` state (`userdata` at +136, `sizeof` 144).
+    /// In `luaur`'s `LG { l, g }` allocation, +144 IS `g.strt.hash`: setting
+    /// `CORE` (4 + 1 = 5) overwrote the string-table buckets with `5`, and the
+    /// next string intern (`harness_env` -> `reg("rs_script_G")`) dereferenced
+    /// `5 + bucket * 8`. Runs on both backends regardless of `RUSTUDIO_VM`, and
+    /// is named `bridge_*` so the `default-luaur` engine CI slice runs it.
+    #[test]
+    fn bridge_main_identity_preserves_string_table_on_both_backends() {
+        for backend in [mlua::Backend::Mlua, mlua::Backend::Luaur] {
+            let lua = Lua::new_with_backend(backend);
+            assert_eq!(lua.backend(), backend);
+            let g = lua.create_table().unwrap();
+            g.set("marker", 42).unwrap();
+            lua.set_named_registry_value("rs_script_G", g).unwrap();
+            let shared = lua.create_table().unwrap();
+            lua.globals().set("shared", shared).unwrap();
+            assert_eq!(current(&lua), GAME, "{backend:?} initial identity");
+
+            let got: i64 = with_main_identity(&lua, CORE, || {
+                assert_eq!(current(&lua), CORE, "{backend:?} inside with_main_identity");
+                let env = crate::globals_parity::harness_env(&lua).unwrap();
+                // Intern fresh strings both before and after the registry read.
+                let k = format!("rs_fresh_key_{}", if backend == mlua::Backend::Luaur { "luaur" } else { "mlua" });
+                env.set(k.as_str(), "ok").unwrap();
+                lua.load("local a = _G.marker return a + string.len('rs_script_G')")
+                    .set_name("=harness")
+                    .set_environment(env)
+                    .eval::<i64>()
+                    .unwrap()
+            });
+            assert_eq!(got, 42 + "rs_script_G".len() as i64, "{backend:?}");
+            assert_eq!(current(&lua), GAME, "{backend:?} restored identity");
+            let g: mlua::Table = lua.named_registry_value("rs_script_G").unwrap();
+            assert_eq!(g.get::<i64>("marker").unwrap(), 42, "{backend:?}");
+            let s = lua.create_string("post_restore_intern").unwrap();
+            assert_eq!(s.to_string_lossy(), "post_restore_intern", "{backend:?}");
+        }
+    }
+
     #[test]
     fn security_rules_fail_closed() {
         let dir = std::env::temp_dir().join(format!("rs-sec-{}", std::process::id()));

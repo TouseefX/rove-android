@@ -9,7 +9,7 @@ use crate::{
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex},
 };
 
 const MAX_PACKET_BYTES: usize = 16_384;
@@ -38,17 +38,13 @@ struct State {
     next_id: u64,
     next_generation: u64,
     observed: u64,
-    changes_received: u64,
-    changes_skipped: u64,
-    observe_errors: u64,
     resets: u64,
     sent: u64,
     packets_sent: u64,
+    changes_received: u64,
+    changes_skipped: u64,
+    observe_errors: u64,
     max_entries: usize,
-    /// Weak so acknowledgment bookkeeping never pins an old world revision.
-    pruned_identity: Option<Weak<()>>,
-    #[cfg(test)]
-    prune_runs: u64,
     error: Option<&'static str>,
 }
 
@@ -99,11 +95,11 @@ impl PropertyAcknowledgments {
             .0
             .lock()
             .map_err(|_| WireError::new("Property receipt queue lock unavailable"))?;
-        state.changes_received = state.changes_received.saturating_add(changes.len() as u64);
         if state.error.is_some() {
             return Ok(());
         }
         prune(&mut state, view);
+        state.changes_received = state.changes_received.saturating_add(changes.len() as u64);
         for change in changes {
             let (token, identity, key, reset) = match eligible(schema, view, change) {
                 Ok(Some(eligible)) => eligible,
@@ -229,13 +225,13 @@ impl PropertyAcknowledgments {
             return json!({"error":"observer_lock_unavailable"});
         };
         json!({
-            "changes_received":state.changes_received,
-            "changes_skipped_ineligible":state.changes_skipped,
-            "observe_errors":state.observe_errors,
             "received_cframe_changes":state.observed,
             "received_resets":state.resets,
             "replies_sent":state.sent,
             "packets_sent":state.packets_sent,
+            "changes_received":state.changes_received,
+            "changes_skipped_ineligible":state.changes_skipped,
+            "observe_errors":state.observe_errors,
             "pending":state.pending.len(),
             "tracked_properties":state.versions.len(),
             "error":state.error,
@@ -307,12 +303,6 @@ fn parse_guid(id: &str) -> Result<Guid, WireError> {
 }
 
 fn prune(state: &mut State, view: &WorldView) {
-    let epoch = view.identity_epoch().map(Arc::downgrade);
-    if epoch.as_ref().zip(state.pruned_identity.as_ref()).is_some_and(|(now, previous)| Weak::ptr_eq(now, previous)) {
-        return;
-    }
-    #[cfg(test)]
-    { state.prune_runs += 1; }
     state.versions.retain(|(id, _), entry| {
         view.read_only_node(id)
             .is_some_and(|node| node.created_sequence() == entry.identity)
@@ -321,7 +311,6 @@ fn prune(state: &mut State, view: &WorldView) {
         view.read_only_node(id)
             .is_some_and(|node| node.created_sequence() == entry.identity)
     });
-    state.pruned_identity = epoch;
 }
 
 pub fn encode_property_ack(
@@ -430,55 +419,6 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_count_received_ineligible_and_malformed_without_acking_them() {
-        let world = world();
-        let queue = PropertyAcknowledgments::new();
-        let unrelated = json!({"id":"1:2", "property_index":1, "reset_version":false});
-        let missing = change("123:999", false);
-        let malformed = json!({"id":"1:2", "reset_version":false});
-        assert!(queue.observe(&schema(), &world.view(), &[unrelated, missing, change("1:2", false), malformed], 1).is_err());
-        let report = queue.report();
-        assert_eq!(report["changes_received"], 4);
-        assert_eq!(report["changes_skipped_ineligible"], 2);
-        assert_eq!(report["received_cframe_changes"], 1);
-        assert_eq!(report["observe_errors"], 1);
-        assert_eq!(report["pending"], 1);
-    }
-
-    #[test]
-    fn pruning_skips_property_only_revisions_but_not_identity_or_overlay_changes() {
-        let mut store = world();
-        let queue = PropertyAcknowledgments::new();
-        queue.observe(&schema(), &store.view(), &[change("1:2", false)], 1).unwrap();
-        assert_eq!(queue.0.lock().unwrap().prune_runs, 1);
-        store.apply_delta(&json!({"version":1,"delta":true,"sequence":1,"actions":[
-            {"sequence":1,"kind":"set","id":"1:2","fields":{"Anchored":true}}
-        ]})).unwrap();
-        queue.observe(&schema(), &store.view(), &[change("1:2", false)], 2).unwrap();
-        let first = queue.prepare(&store.view()).unwrap().unwrap();
-        assert_eq!(queue.0.lock().unwrap().prune_runs, 1, "ordinary updates and prepare reuse the identity check");
-        queue.commit(first.id(), true).unwrap();
-        queue.observe(&schema(), &store.view(), &[change("1:2", false)], 3).unwrap();
-        store.apply_delta(&json!({"version":1,"delta":true,"sequence":3,"actions":[
-            {"sequence":2,"kind":"remove","id":"1:2"},
-            {"sequence":3,"kind":"create","node":{"id":"1:2","class_name":"Part","parent":null,"properties":{}}}
-        ]})).unwrap();
-        assert!(queue.prepare(&store.view()).unwrap().is_none(), "old generation must not be acknowledged");
-        assert_eq!(queue.0.lock().unwrap().prune_runs, 2);
-        queue.observe(&schema(), &store.view(), &[change("1:2", false)], 4).unwrap();
-        let mut overlay = store.view();
-        overlay.remove("1:2").unwrap();
-        assert!(queue.prepare(&overlay).unwrap().is_none(), "actor-local removals must invalidate pending acknowledgments");
-        assert_eq!(queue.0.lock().unwrap().prune_runs, 3);
-        // Even identical IDs and sequence in another independent store are not
-        // proof that it has the same instance generations.
-        queue.observe(&schema(), &store.view(), &[change("1:2", false)], 5).unwrap();
-        let other = world();
-        assert!(queue.prepare(&other.view()).unwrap().is_none());
-        assert_eq!(queue.0.lock().unwrap().prune_runs, 5);
-    }
-
-    #[test]
     fn native_layout_matches_reference_and_coalesces_versions() {
         assert_eq!(
             encode_property_ack((1, 2), 3, 128, 240)
@@ -584,5 +524,21 @@ mod tests {
             "too_many_property_receipt_counters"
         );
         assert!(PropertyAcknowledgments::with_limit(0).is_err());
+    }
+
+        #[test]
+    fn diagnostics_count_received_ineligible_and_malformed_without_acking_them() {
+        let world = world();
+        let queue = PropertyAcknowledgments::new();
+        let unrelated = json!({"id":"1:2", "property_index":1, "reset_version":false});
+        let missing = change("123:999", false);
+        let malformed = json!({"id":"1:2", "reset_version":false});
+        assert!(queue.observe(&schema(), &world.view(), &[unrelated, missing, change("1:2", false), malformed], 1).is_err());
+        let report = queue.report();
+        assert_eq!(report["changes_received"], 4);
+        assert_eq!(report["changes_skipped_ineligible"], 2);
+        assert_eq!(report["received_cframe_changes"], 1);
+        assert_eq!(report["observe_errors"], 1);
+        assert_eq!(report["pending"], 1);
     }
 }

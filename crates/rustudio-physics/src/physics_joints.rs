@@ -521,33 +521,52 @@ impl Physics {
             return;
         }
         let Some(ws) = doc.workspace() else { return };
-        let mut seen: HashSet<Ref> = HashSet::default();
-        let mut refs: Vec<Ref> = self.joint_cons.iter().chain(self.ropes.iter()).chain(self.movers.keys()).copied().filter(|r| seen.insert(*r)).collect();
-        // Connectors are allocated (and keyed: the batch's sort key, DUAL §1 step 5) in
-        // document order, standing in for Studio's creation order: new Instances are
-        // upserted in the order the Workspace lists them.
-        // (A Ref is new when last frame's list did not have it: one with no description
-        // never gets a solver Instance, and testing that made every frame walk the whole
-        // Workspace — the 3.2 M instructions a step of og.rbxl's ph_joints.)
-        let new = match &self.sj_cache {
-            Some(c) => refs.len() > c.known.len() || refs.iter().any(|r| !c.known.contains(r)),
-            None => true,
-        };
-        if new {
-            refs = doc.dom.descendants_of(ws).map(|i| i.referent()).filter(|r| seen.contains(r)).collect();
-            // Constraints outside Workspace (a character's ragdoll sockets kept in a
-            // Model, a destroyed original) are no connectors: forgotten here, or every
-            // frame finds them "new" and walks the Workspace again (round HANG: the
-            // client's world in a test place, 330k instances, every frame it stepped). A tree
-            // mark brings one back if it is ever parented in (`note_other`).
-            if refs.len() < seen.len() {
-                let inside: HashSet<Ref> = refs.iter().copied().collect();
-                self.joint_cons.retain(|r| inside.contains(r));
-                self.ropes.retain(|r| inside.contains(r));
+        // Fast path: when the candidate count matches `known` and every candidate
+        // is already known, the set is identical to last step's — no `seen` set or
+        // `refs` vector needs to be allocated at all (the common frame).
+        let candidate_len = self.joint_cons.len() + self.ropes.len() + self.movers.len();
+        let same_set = self.sj_cache.as_ref().is_some_and(|c| {
+            c.known.len() == candidate_len
+                && self.joint_cons.iter().chain(self.ropes.iter()).chain(self.movers.keys())
+                    .all(|r| c.known.contains(r))
+        });
+        let mut rebuilt: Option<Vec<Ref>> = None;
+        let mut new = false;
+        if !same_set {
+            let mut seen: HashSet<Ref> = HashSet::default();
+            let refs: Vec<Ref> = self.joint_cons.iter().chain(self.ropes.iter()).chain(self.movers.keys()).copied().filter(|r| seen.insert(*r)).collect();
+            // (A Ref is new when last frame's list did not have it: one with no description
+            // never gets a solver Instance, and testing that made every frame walk the whole
+            // Workspace — the 3.2 M instructions a step of og.rbxl's ph_joints.)
+            new = self.sj_cache.as_ref().is_none_or(|c| {
+                refs.len() > c.known.len() || refs.iter().any(|r| !c.known.contains(r))
+            });
+            if new {
+                let ordered: Vec<Ref> = doc.dom.descendants_of(ws).map(|i| i.referent()).filter(|r| seen.contains(r)).collect();
+                // Constraints outside Workspace (a character's ragdoll sockets kept in a
+                // Model, a destroyed original) are no connectors: forgotten here, or every
+                // frame finds them "new" and walks the Workspace again (round HANG: the
+                // client's world in a test place, 330k instances, every frame it stepped).
+                if ordered.len() < seen.len() {
+                    let inside: HashSet<Ref> = ordered.iter().copied().collect();
+                    self.joint_cons.retain(|r| inside.contains(r));
+                    self.ropes.retain(|r| inside.contains(r));
+                }
+                rebuilt = Some(ordered);
+            } else if let Some(c) = &self.sj_cache {
+                rebuilt = Some(c.refs.iter().copied().filter(|r| seen.contains(r)).collect());
             }
-        } else if let Some(c) = &self.sj_cache {
-            refs = c.refs.iter().copied().filter(|r| seen.contains(r)).collect();
         }
+        let refs_len = match (&rebuilt, &self.sj_cache) {
+            (Some(v), _) => v.len(),
+            (None, Some(c)) => c.refs.len(),
+            (None, None) => 0,
+        };
+        let refs_changed = match (&rebuilt, &self.sj_cache) {
+            (Some(v), Some(c)) => c.refs != *v,
+            (Some(v), None) => !v.is_empty(),
+            (None, _) => false,
+        };
         // Change tracking: a description is read again only when a journal mark touches
         // the constraint, one of its attachments or their parts; all of them when the set
         // of constraints, the bodies (dyn_version) or the collider / body counts change,
@@ -579,7 +598,7 @@ impl Physics {
                         wake_joints.extend(indices.iter().map(|&i| c.refs[i as usize]));
                     }
                 }
-                c.sig != sig || new || c.refs != refs || rebound
+                c.sig != sig || new || refs_changed || rebound
             }
             _ => true,
         };
@@ -597,43 +616,59 @@ impl Physics {
                 if c.sig != sig {
                     rustudio_core::bench::add("sj_full_bodies", 1.0, 1);
                 }
-                if c.refs != refs {
+                if refs_changed {
                     rustudio_core::bench::add("sj_full_refs", 1.0, 1);
                 }
             }
         }
-        let mut cache = if full { None } else { self.sj_cache.take() };
-        let dirty: Vec<usize> = match (&cache, &marks) {
-            (Some(c), doc::Marks::Some(ms)) => {
-                let mut d: Vec<usize> = c.volatile.clone();
+        let mut dirty = std::mem::take(&mut self.sj_dirty);
+        let mut upsert = std::mem::take(&mut self.sj_upsert);
+        dirty.clear();
+        upsert.clear();
+        if !full {
+            if let (Some(c), doc::Marks::Some(ms)) = (&self.sj_cache, &marks) {
+                dirty.extend_from_slice(&c.volatile);
                 for m in ms {
                     let r = match m {
                         doc::Mark::Prop(r, _) | doc::Mark::Tree(r) => *r,
                     };
                     if let Some(v) = c.deps.get(&r) {
-                        d.extend(v.iter().map(|&i| i as usize));
+                        dirty.extend(v.iter().map(|&i| i as usize));
                     }
                 }
-                d.sort_unstable();
-                d.dedup();
-                d
+                if dirty.len() > 1 {
+                    dirty.sort_unstable();
+                    dirty.dedup();
+                }
             }
-            _ => Vec::new(),
-        };
-        rustudio_core::bench::add("sj_joints", refs.len() as f64, refs.len() as u64);
+        }
+        let taken = self.sj_cache.take();
+        rustudio_core::bench::add("sj_joints", refs_len as f64, refs_len as u64);
         rustudio_core::bench::add("sj_dirty", dirty.len() as f64, dirty.len() as u64);
-        let mut c = match cache.take() {
-            Some(mut c) => {
+        let mut c = match taken {
+            Some(mut c) if !full => {
                 for &i in &dirty {
                     let r = c.refs[i];
-                    c.descs[i] = self.studio_desc_of(doc, ws, r);
+                    let next = self.studio_desc_of(doc, ws, r);
+                    // A volatile joint on a still / sleeping character (or a Tree
+                    // mark that changed no frame) needs only `keep`, not `apply`.
+                    if next != c.descs[i] {
+                        c.descs[i] = next;
+                        upsert.push(i);
+                    }
                 }
                 c
             }
-            None => {
-                let mut c = SjCache { sig, known: refs.iter().copied().collect(), refs: refs.clone(), descs: Vec::with_capacity(refs.len()), volatile: Vec::new(), deps: HashMap::default() };
-                for (i, &r) in refs.iter().enumerate() {
-                    c.descs.push(self.studio_desc_of(doc, ws, r));
+            other => {
+                let refs_vec = match rebuilt {
+                    Some(v) => v,
+                    None => other.map(|c| c.refs).unwrap_or_default(),
+                };
+                let mut c = SjCache { sig, known: refs_vec.iter().copied().collect(), refs: refs_vec, descs: Vec::with_capacity(refs_len), volatile: Vec::new(), deps: HashMap::default() };
+                for i in 0..c.refs.len() {
+                    let r = c.refs[i];
+                    let desc = self.studio_desc_of(doc, ws, r);
+                    c.descs.push(desc);
                     // NoCollisionConstraint has no connector description: its
                     // Part0/Part1 collision filter is maintained separately by
                     // apply_joints. Do not re-read it when a parent moves or
@@ -694,13 +729,27 @@ impl Physics {
                 Some((model, solver_joints::Desc { class: SClass::Fixed, a, b, in_world: true }))
             })
             .collect();
-        let Some(sv) = self.studio.as_mut() else { return };
+        let Some(sv) = self.studio.as_mut() else {
+            self.sj_dirty = dirty;
+            self.sj_upsert = upsert;
+            return;
+        };
         sv.joints.begin_sync();
-        let changed: HashSet<usize> = if full { (0..c.refs.len()).collect() } else { dirty.iter().copied().collect() };
+        // `upsert` is sorted (built from sorted `dirty`): merge-scan instead of
+        // allocating and hashing a `HashSet<usize>` on every step.
+        let mut ui = 0;
+        let has_wakes = !wake_joints.is_empty();
         for (i, (r, d)) in c.refs.iter().zip(&c.descs).enumerate() {
             let Some(d) = d else { continue };
-            if changed.contains(&i) {
-                for body in sv.joints.upsert(*r, d, wake_joints.contains(r)).into_iter().flatten() {
+            let changed = if full {
+                true
+            } else {
+                while ui < upsert.len() && upsert[ui] < i { ui += 1; }
+                ui < upsert.len() && upsert[ui] == i
+            };
+            if changed {
+                let wake = has_wakes && wake_joints.contains(r);
+                for body in sv.joints.upsert(*r, d, wake).into_iter().flatten() {
                     sv.property_wake(body);
                 }
             } else {
@@ -720,6 +769,8 @@ impl Physics {
         sv.joints.end_sync();
         c.sig = sig;
         self.sj_cache = Some(c);
+        self.sj_dirty = dirty;
+        self.sj_upsert = upsert;
     }
 
     /// One constraint's description (a client-owned mover: as the client's DataModel has

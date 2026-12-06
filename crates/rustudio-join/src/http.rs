@@ -111,6 +111,9 @@ pub struct AccountSession {
     /// Set when the last reply carried `rblx-challenge-id`: the account needs a
     /// human challenge before it can join, which this client does not solve.
     challenged: bool,
+    /// The place this session plays: asset delivery checks a game's private
+    /// assets (its own animations ...) against the place, like Roblox's client.
+    asset_place_id: Option<u64>,
 }
 
 impl std::fmt::Debug for AccountSession {
@@ -156,7 +159,14 @@ impl AccountSession {
             csrf: HashMap::new(),
             agent,
             challenged: false,
+            asset_place_id: None,
         })
+    }
+
+    /// Send `Roblox-Place-Id` with asset delivery requests.
+    pub fn with_asset_place(mut self, place_id: u64) -> Self {
+        self.asset_place_id = Some(place_id).filter(|id| *id > 0);
+        self
     }
 
     /// Whether the account needs a challenge. Nothing else is trusted from a
@@ -190,12 +200,18 @@ impl AccountSession {
             ));
         }
         for attempt in 0..2u8 {
-            let headers = request_headers(
+            let mut headers = request_headers(
                 &self.cookie,
                 self.csrf.get(host),
                 body.is_some(),
                 crate::client_version::user_agent,
             );
+            if let Some(place) = self
+                .asset_place_id
+                .filter(|_| host == "assetdelivery.roblox.com")
+            {
+                headers.push(("Roblox-Place-Id".into(), place.to_string()));
+            }
             let url = format!("https://{host}{path}");
             // GET and POST are different request types in ureq 3
             // (`RequestBuilder<WithoutBody>` / `<WithBody>`), so each arm builds

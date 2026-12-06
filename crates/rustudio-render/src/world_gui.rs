@@ -1690,10 +1690,15 @@ impl WorldGuiPass {
                 return None;
             }
             // (a grown font atlas's copy is made ahead of time: mip_copy_key)
-            let made = match egui_wgpu::prewarm::take(mip_copy_key(size.width, size.height)) {
-                Some(t) => Some(t),
-                None if !self.mip_room_for(mip_copy_bytes(size.width, size.height)) => None,
-                None => try_create_texture(
+            let prewarmed = egui_wgpu::prewarm::take(mip_copy_key(size.width, size.height));
+            let made = if !self.mip_room_for(mip_copy_bytes(size.width, size.height)) {
+                // A prewarmed copy drops here too: taking it must not bypass
+                // the mip budget on memory-tight devices.
+                None
+            } else if let Some(t) = prewarmed {
+                Some(t)
+            } else {
+                try_create_texture(
                     device,
                     &wgpu::TextureDescriptor {
                         label: Some("world gui effect texture"),
@@ -1705,7 +1710,7 @@ impl WorldGuiPass {
                         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
                         view_formats: &[],
                     },
-                ),
+                )
             };
             match made {
                 Some(t) => t,

@@ -2774,7 +2774,7 @@ dependencies = [
 [[package]]
 name = "luaur-ast"
 version = "0.1.8"
-source = "git+https://github.com/TouseefX/luaur.git?rev=cd667b6cf1bce8a03e82dfbaadc555ba804ada04#cd667b6cf1bce8a03e82dfbaadc555ba804ada04"
+source = "git+https://github.com/TouseefX/luaur.git?rev=33afd7b2cb7f87eb8da562f1069d34c7ce0a1a7c#33afd7b2cb7f87eb8da562f1069d34c7ce0a1a7c"
 dependencies = [
  "luaur-common",
 ]
@@ -2782,15 +2782,25 @@ dependencies = [
 [[package]]
 name = "luaur-bytecode"
 version = "0.1.8"
-source = "git+https://github.com/TouseefX/luaur.git?rev=cd667b6cf1bce8a03e82dfbaadc555ba804ada04#cd667b6cf1bce8a03e82dfbaadc555ba804ada04"
+source = "git+https://github.com/TouseefX/luaur.git?rev=33afd7b2cb7f87eb8da562f1069d34c7ce0a1a7c#33afd7b2cb7f87eb8da562f1069d34c7ce0a1a7c"
 dependencies = [
  "luaur-common",
 ]
 
 [[package]]
+name = "luaur-code-gen"
+version = "0.1.8"
+source = "git+https://github.com/TouseefX/luaur.git?rev=33afd7b2cb7f87eb8da562f1069d34c7ce0a1a7c#33afd7b2cb7f87eb8da562f1069d34c7ce0a1a7c"
+dependencies = [
+ "luaur-common",
+ "luaur-vm",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
 name = "luaur-common"
 version = "0.1.8"
-source = "git+https://github.com/TouseefX/luaur.git?rev=cd667b6cf1bce8a03e82dfbaadc555ba804ada04#cd667b6cf1bce8a03e82dfbaadc555ba804ada04"
+source = "git+https://github.com/TouseefX/luaur.git?rev=33afd7b2cb7f87eb8da562f1069d34c7ce0a1a7c#33afd7b2cb7f87eb8da562f1069d34c7ce0a1a7c"
 dependencies = [
  "libc",
  "windows-sys 0.52.0",
@@ -2799,7 +2809,7 @@ dependencies = [
 [[package]]
 name = "luaur-compiler"
 version = "0.1.8"
-source = "git+https://github.com/TouseefX/luaur.git?rev=cd667b6cf1bce8a03e82dfbaadc555ba804ada04#cd667b6cf1bce8a03e82dfbaadc555ba804ada04"
+source = "git+https://github.com/TouseefX/luaur.git?rev=33afd7b2cb7f87eb8da562f1069d34c7ce0a1a7c#33afd7b2cb7f87eb8da562f1069d34c7ce0a1a7c"
 dependencies = [
  "luaur-ast",
  "luaur-bytecode",
@@ -2809,19 +2819,21 @@ dependencies = [
 [[package]]
 name = "luaur-rt"
 version = "0.1.8"
-source = "git+https://github.com/TouseefX/luaur.git?rev=cd667b6cf1bce8a03e82dfbaadc555ba804ada04#cd667b6cf1bce8a03e82dfbaadc555ba804ada04"
 dependencies = [
+ "futures-util",
  "luaur-ast",
  "luaur-bytecode",
+ "luaur-code-gen",
  "luaur-common",
  "luaur-compiler",
  "luaur-vm",
+ "serde",
 ]
 
 [[package]]
 name = "luaur-vm"
 version = "0.1.8"
-source = "git+https://github.com/TouseefX/luaur.git?rev=cd667b6cf1bce8a03e82dfbaadc555ba804ada04#cd667b6cf1bce8a03e82dfbaadc555ba804ada04"
+source = "git+https://github.com/TouseefX/luaur.git?rev=33afd7b2cb7f87eb8da562f1069d34c7ce0a1a7c#33afd7b2cb7f87eb8da562f1069d34c7ce0a1a7c"
 dependencies = [
  "luaur-common",
 ]
@@ -4675,7 +4687,6 @@ dependencies = [
  "libc",
  "log",
  "md-5",
- "mlua",
  "ndk",
  "ndk-context",
  "ndk-sys",
@@ -4705,6 +4716,7 @@ dependencies = [
  "rustudio-player",
  "rustudio-profiler-ui",
  "rustudio-render",
+ "rustudio-vm",
  "serde",
  "serde_json",
  "sha1 0.10.7",
@@ -4794,7 +4806,6 @@ dependencies = [
  "luaur-rt",
  "luaur-vm",
  "md-5",
- "mlua",
  "rapier3d",
  "rbx_binary",
  "rbx_dom_weak",
@@ -4810,6 +4821,7 @@ dependencies = [
  "rustudio-live",
  "rustudio-physics",
  "rustudio-render",
+ "rustudio-vm",
  "serde",
  "serde_json",
  "sha1 0.10.7",
@@ -4903,7 +4915,6 @@ dependencies = [
  "image",
  "libc",
  "log",
- "mlua",
  "pollster 0.4.0",
  "rapier3d",
  "rbx_dom_weak",
@@ -4914,6 +4925,7 @@ dependencies = [
  "rustudio-physics",
  "rustudio-profiler-ui",
  "rustudio-render",
+ "rustudio-vm",
  "serde_json",
  "windows-sys 0.61.2",
 ]
@@ -4953,6 +4965,17 @@ dependencies = [
  "rustudio-core",
  "serde_json",
  "zstd",
+]
+
+[[package]]
+name = "rustudio-vm"
+version = "0.5.2"
+dependencies = [
+ "either",
+ "luaur-common",
+ "luaur-rt",
+ "luaur-vm",
+ "mlua",
 ]
 
 [[package]]

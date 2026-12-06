@@ -336,7 +336,9 @@ impl Game {
             p
         });
         let client_tool = self.client_tool_pose(&pose);
-        if let Some(s) = self.play.as_mut() {
+        if self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client) {
+            rig::write_pose(&mut self.doc, &client_tool, None);
+        } else if let Some(s) = self.play.as_mut() {
             if let Some(cdoc) = s.other_doc.as_mut() {
                 rig::write_pose(cdoc, &pose, Some(&s.map.s2c));
                 rig::write_pose(cdoc, &client_tool, None);
@@ -1141,7 +1143,11 @@ impl Game {
             p
         });
         let client_tool = self.client_tool_pose(&pose);
-        if let Some(s) = self.play.as_mut() {
+        if self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client) {
+            // A live client draws `self.doc`: without this, held client tools
+            // stayed where they were equipped while the body moved.
+            rig::write_pose(&mut self.doc, &client_tool, None);
+        } else if let Some(s) = self.play.as_mut() {
             if let Some(cdoc) = s.other_doc.as_mut() {
                 rig::write_pose(cdoc, &pose, Some(&s.map.s2c));
                 rig::write_pose(cdoc, &client_tool, None);
@@ -1176,6 +1182,10 @@ impl Game {
         // so it is asked in one place.
         if !live_client || self.live_character_owned() {
             rig::write_pose(&mut self.doc, server_pose.as_ref().unwrap_or(&pose), None);
+        } else {
+            // Limbs come from the server, but held tools must still follow the
+            // replicated hand rather than staying at their spawn frame.
+            self.place_live_held_tools_now();
         }
         let humanoid = out.humanoid;
         if let Some(m) = out.floor_changed {

@@ -16,7 +16,7 @@ use std::{
     hash::{Hash, Hasher},
     io,
     mem::size_of,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 
 // Smaller shards stay in the allocator's small pages and copy less data
@@ -1000,88 +1000,75 @@ impl ReceiptOrder {
     }
 }
 
-// Persistent parent index for subtree removals. Both levels are sharded:
-// a busy parent such as Workspace must not copy all of its children whenever
-// one effect spawns or despawns. Revisions share untouched buckets, so packet
-// validation and retained pre-receipt views remain isolated.
-#[derive(Clone)]
-struct ParentIndex {
-    shards: Arc<Vec<Option<Arc<ParentBucket>>>>,
-}
-type ParentBucket = HashMap<Arc<str>, Arc<ChildBuckets>>;
-#[derive(Clone, Default)]
-struct ChildBuckets {
-    shards: HashMap<u8, Arc<HashSet<Arc<str>>>>,
-}
-impl ParentIndex {
-    const CHILD_SHARDS: usize = 64;
-    fn new() -> Self { Self { shards: Arc::new(vec![None; SHARD_COUNT]) } }
-    fn child_shard(id: &str) -> u8 { (WorldData::shard_index(id) % Self::CHILD_SHARDS) as u8 }
-    fn insert(&mut self, parent: &Arc<str>, child: &Arc<str>) {
-        let slot = &mut Arc::make_mut(&mut self.shards)[WorldData::shard_index(parent)];
-        let bucket = Arc::make_mut(slot.get_or_insert_with(|| Arc::new(HashMap::new())));
-        let children = Arc::make_mut(bucket.entry(parent.clone()).or_insert_with(|| Arc::new(ChildBuckets::default())));
-        let shard = children.shards.entry(Self::child_shard(child)).or_insert_with(|| Arc::new(HashSet::new()));
-        Arc::make_mut(shard).insert(child.clone());
-    }
-    fn remove(&mut self, parent: &str, child: &str) {
-        let index = WorldData::shard_index(parent);
-        // Avoid COW copies for a missing edge.
-        if !self.shards[index].as_ref().and_then(|b| b.get(parent))
-            .and_then(|c| c.shards.get(&Self::child_shard(child)))
-            .is_some_and(|s| s.contains(child)) { return; }
-        let bucket = Arc::make_mut(Arc::make_mut(&mut self.shards)[index].as_mut().unwrap());
-        let children = Arc::make_mut(bucket.get_mut(parent).unwrap());
-        let shard_id = Self::child_shard(child);
-        let shard = Arc::make_mut(children.shards.get_mut(&shard_id).unwrap());
-        shard.remove(child);
-        if shard.is_empty() { children.shards.remove(&shard_id); }
-        if children.shards.is_empty() { bucket.remove(parent); }
-        if bucket.is_empty() { Arc::make_mut(&mut self.shards)[index] = None; }
-    }
-    fn children(&self, parent: &str) -> impl Iterator<Item = &Arc<str>> {
-        let children = self.shards[WorldData::shard_index(parent)].as_ref().and_then(|bucket| bucket.get(parent));
-        children.into_iter()
-            .flat_map(|children| children.shards.values())
-            .flat_map(|shard| shard.iter())
-    }
-    fn storage_bytes(&self) -> usize {
-        self.shards.capacity() * size_of::<Option<Arc<ParentBucket>>>()
-            + self.shards.iter().flatten().map(|bucket| {
-                bucket.capacity() * size_of::<(Arc<str>, Arc<ChildBuckets>)>()
-                    + bucket.values().map(|children| {
-                        children.shards.capacity() * size_of::<(u8, Arc<HashSet<Arc<str>>>)>()
-                            + children.shards.values().map(|shard| shard.capacity() * size_of::<Arc<str>>()).sum::<usize>()
-                    }).sum::<usize>()
-            }).sum::<usize>()
-    }
-}
-
 #[derive(Clone)]
 struct WorldData {
     sequence: u64,
-    /// Changes only when received instance identity/membership changes.
-    /// Property-only revisions share this token for generation-aware caches.
-    identity_epoch: Arc<()>,
     metadata: Arc<BTreeMap<Arc<str>, Arc<Value>>>,
     shards: Vec<Arc<NodeMap>>,
-    parents: ParentIndex,
     order: Arc<ReceiptOrder>,
     events: Arc<Vec<Arc<Value>>>,
     node_count: usize,
+    /// Each parent id's children, sharded like `shards` by the parent's id so a batch copies
+    /// only the shards and child lists it touches. Kept by `insert`, `replace_record` and
+    /// `remove`, the only writers of records. Like a scan of the records, it lists every
+    /// record whose parent names the key, whether or not that parent exists.
+    children: Vec<Arc<ChildShard>>,
 }
+
+type ChildShard = HashMap<Arc<str>, Arc<Vec<Arc<str>>>>;
 
 impl WorldData {
     fn new() -> Self {
         Self {
             sequence: 0,
-            identity_epoch: Arc::new(()),
             metadata: Arc::new(BTreeMap::new()),
             shards: (0..SHARD_COUNT).map(|_| Arc::new(NodeMap::default())).collect(),
-            parents: ParentIndex::new(),
             order: Arc::new(ReceiptOrder::default()),
             events: Arc::new(Vec::new()),
             node_count: 0,
+            children: (0..SHARD_COUNT).map(|_| Arc::new(ChildShard::new())).collect(),
+        }
+    }
+
+    /// Ids whose record names `parent` as its parent, in no particular order.
+    fn child_ids(&self, parent: &str) -> &[Arc<str>] {
+        self.children[Self::shard_index(parent)]
+            .get(parent)
+            .map_or(&[], |list| list.as_slice())
+    }
+
+    fn link_child(&mut self, parent: &Arc<str>, id: &Arc<str>) {
+        let shard = Arc::make_mut(&mut self.children[Self::shard_index(parent)]);
+        Arc::make_mut(shard.entry(Arc::clone(parent)).or_default()).push(Arc::clone(id));
+    }
+
+    fn unlink_child(&mut self, parent: &str, id: &str) {
+        let index = Self::shard_index(parent);
+        let Some(position) = self.children[index]
+            .get(parent)
+            .and_then(|list| list.iter().position(|child| child.as_ref() == id))
+        else {
+            return;
+        };
+        let shard = Arc::make_mut(&mut self.children[index]);
+        let Some(list) = shard.get_mut(parent) else { return };
+        let list = Arc::make_mut(list);
+        list.swap_remove(position);
+        if list.is_empty() {
+            shard.remove(parent);
+        }
+    }
+
+    /// Move `id` in the child index from `old` to `new` (either may be none).
+    fn relink_child(&mut self, id: &Arc<str>, old: Option<&Arc<str>>, new: Option<&Arc<str>>) {
+        if old == new {
+            return;
+        }
+        if let Some(old) = old {
+            self.unlink_child(old, id);
+        }
+        if let Some(new) = new {
+            self.link_child(new, id);
         }
     }
 
@@ -1097,6 +1084,8 @@ impl WorldData {
 
     fn insert(&mut self, node: NodeRecord) {
         let index = Self::shard_index(&node.id);
+        let old_parent = self.shards[index].get(&node.id).and_then(|old| old.parent.clone());
+        self.relink_child(&node.id.clone(), old_parent.as_ref(), node.parent.clone().as_ref());
         let existing = self.shards[index].position(&node.id);
         let position = if let Some(position) = existing {
             position
@@ -1106,21 +1095,14 @@ impl WorldData {
             Arc::make_mut(&mut self.order).push(Some(node.id.clone()));
             position
         };
-        self.update_parent_index(&node);
         Arc::make_mut(&mut self.shards[index]).insert(Arc::new(node), position);
-    }
-
-    fn update_parent_index(&mut self, record: &NodeRecord) {
-        let old = self.get(&record.id).and_then(|n| n.parent.clone());
-        if old == record.parent { return; }
-        if let Some(parent) = old { self.parents.remove(&parent, &record.id); }
-        if let Some(parent) = &record.parent { self.parents.insert(parent, &record.id); }
     }
 
     fn replace_record(&mut self, record: NodeRecord) {
         let index = Self::shard_index(&record.id);
+        let old_parent = self.shards[index].get(&record.id).and_then(|old| old.parent.clone());
+        self.relink_child(&record.id.clone(), old_parent.as_ref(), record.parent.clone().as_ref());
         let position = self.shards[index].position(&record.id).expect("replaced world record exists");
-        self.update_parent_index(&record);
         Arc::make_mut(&mut self.shards[index]).insert(Arc::new(record), position);
     }
 
@@ -1128,7 +1110,9 @@ impl WorldData {
         let index = Self::shard_index(id);
         let removed = Arc::make_mut(&mut self.shards[index]).remove(id);
         let Some((record, position)) = removed else { return false };
-        if let Some(parent) = &record.parent { self.parents.remove(parent, &record.id); }
+        if let Some(parent) = &record.parent {
+            self.unlink_child(parent, id);
+        }
         self.node_count = self.node_count.saturating_sub(1);
         if self.node_count == 0 {
             self.order = Arc::new(ReceiptOrder::default());
@@ -1193,11 +1177,332 @@ impl WorldData {
             .sum::<usize>();
         size_of::<Self>()
             + self.shards.len() * size_of::<Arc<NodeMap>>()
-            + self.parents.storage_bytes()
             + self.order.storage_bytes()
             + self.events.capacity() * size_of::<Arc<Value>>()
             + nodes
             + metadata
+    }
+}
+
+const MAX_PENDING_SETS: usize = 20_000;
+const PENDING_SHARD_COUNT: usize = 64;
+const PENDING_ORDER_CHUNK_SIZE: usize = 256;
+const PENDING_ID_CHUNK_SIZE: usize = 64;
+
+#[derive(Clone)]
+struct PendingSetEntry {
+    ticket: u64,
+    sequence: u64,
+    fields: Map<String, Value>,
+    shared_fields: Vec<SharedPropertyValue>,
+    attribute_snapshot: Option<Value>,
+    tag_snapshot: Option<Value>,
+}
+
+type PendingEntryChunk = VecDeque<Arc<PendingSetEntry>>;
+
+#[derive(Clone, Default)]
+struct PendingIdQueue {
+    chunks: VecDeque<Arc<PendingEntryChunk>>,
+    len: usize,
+}
+
+impl PendingIdQueue {
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn front_ticket(&self) -> Option<u64> {
+        self.chunks
+            .front()
+            .and_then(|chunk| chunk.front())
+            .map(|entry| entry.ticket)
+    }
+
+    fn push_back(&mut self, entry: Arc<PendingSetEntry>) {
+        if let Some(chunk) = self.chunks.back_mut() {
+            if chunk.len() < PENDING_ID_CHUNK_SIZE {
+                Arc::make_mut(chunk).push_back(entry);
+                self.len += 1;
+                return;
+            }
+        }
+        let mut fresh = if self.chunks.is_empty() {
+            VecDeque::with_capacity(1)
+        } else {
+            VecDeque::with_capacity(PENDING_ID_CHUNK_SIZE)
+        };
+        fresh.push_back(entry);
+        self.chunks.push_back(Arc::new(fresh));
+        self.len += 1;
+    }
+
+    fn pop_front_if_ticket(&mut self, ticket: u64) -> bool {
+        let Some(front_chunk) = self.chunks.front() else {
+            return false;
+        };
+        if !front_chunk
+            .front()
+            .is_some_and(|entry| entry.ticket == ticket)
+        {
+            return false;
+        }
+        if front_chunk.len() <= 1 {
+            self.chunks.pop_front();
+        } else {
+            let chunk = self.chunks.front_mut().expect("front chunk exists");
+            Arc::make_mut(chunk).pop_front();
+            if chunk.is_empty() {
+                self.chunks.pop_front();
+            }
+        }
+        self.len -= 1;
+        true
+    }
+}
+
+type PendingShard = HashMap<Arc<str>, Arc<PendingIdQueue>>;
+type PendingOrderChunk = VecDeque<(u64, Arc<str>)>;
+
+fn empty_pending_shard() -> &'static Arc<PendingShard> {
+    static EMPTY: OnceLock<Arc<PendingShard>> = OnceLock::new();
+    EMPTY.get_or_init(|| Arc::new(HashMap::new()))
+}
+
+fn shrink_pending_shard(shard: &mut PendingShard) {
+    if shard.is_empty() {
+        if shard.capacity() > 0 {
+            *shard = HashMap::new();
+        }
+    } else if shard.capacity() >= 64 && shard.capacity() > shard.len().saturating_mul(4) {
+        shard.shrink_to(shard.len().saturating_mul(2));
+    }
+}
+
+#[derive(Clone)]
+struct PendingSets {
+    shards: [Arc<PendingShard>; PENDING_SHARD_COUNT],
+    order: VecDeque<Arc<PendingOrderChunk>>,
+    order_len: usize,
+    total: usize,
+    next_ticket: u64,
+}
+
+impl Default for PendingSets {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Arc::clone(empty_pending_shard())),
+            order: VecDeque::new(),
+            order_len: 0,
+            total: 0,
+            next_ticket: 0,
+        }
+    }
+}
+
+impl PendingSets {
+    fn shard_index(id: &str) -> usize {
+        let mut hasher = DefaultHasher::new();
+        id.hash(&mut hasher);
+        (hasher.finish() as usize) & (PENDING_SHARD_COUNT - 1)
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.shards[Self::shard_index(id)].contains_key(id)
+    }
+
+    #[cfg(test)]
+    fn distinct_id_count(&self) -> usize {
+        self.shards.iter().map(|shard| shard.len()).sum()
+    }
+
+    fn pop_front_order(&mut self) -> Option<(u64, Arc<str>)> {
+        while let Some(chunk) = self.order.front() {
+            if chunk.is_empty() {
+                self.order.pop_front();
+                continue;
+            }
+            if chunk.len() == 1 {
+                let popped = chunk.front().cloned();
+                self.order.pop_front();
+                self.order_len -= 1;
+                return popped;
+            }
+            let chunk = self.order.front_mut()?;
+            let popped = Arc::make_mut(chunk).pop_front();
+            if popped.is_some() {
+                self.order_len -= 1;
+            }
+            return popped;
+        }
+        None
+    }
+
+    fn push_back_order(&mut self, ticket: u64, id: Arc<str>) {
+        if let Some(chunk) = self.order.back_mut() {
+            if chunk.len() < PENDING_ORDER_CHUNK_SIZE {
+                Arc::make_mut(chunk).push_back((ticket, id));
+                self.order_len += 1;
+                return;
+            }
+        }
+        let mut fresh = VecDeque::with_capacity(PENDING_ORDER_CHUNK_SIZE);
+        fresh.push_back((ticket, id));
+        self.order.push_back(Arc::new(fresh));
+        self.order_len += 1;
+    }
+
+    fn push(
+        &mut self,
+        id: &str,
+        sequence: u64,
+        fields: Map<String, Value>,
+        shared_fields: Vec<SharedPropertyValue>,
+        attribute_snapshot: Option<Value>,
+        tag_snapshot: Option<Value>,
+    ) {
+        while self.total >= MAX_PENDING_SETS {
+            let Some((ticket, evict_id)) = self.pop_front_order() else {
+                break;
+            };
+            let evict_shard_idx = Self::shard_index(&evict_id);
+            let is_live = self.shards[evict_shard_idx]
+                .get(&evict_id)
+                .is_some_and(|queue| queue.front_ticket() == Some(ticket));
+            if !is_live {
+                continue;
+            }
+            let drop_sole_entry = self.shards[evict_shard_idx].len() == 1
+                && self.shards[evict_shard_idx]
+                    .get(&evict_id)
+                    .is_some_and(|queue| queue.len == 1);
+            if drop_sole_entry {
+                self.shards[evict_shard_idx] = Arc::clone(empty_pending_shard());
+                self.total -= 1;
+                continue;
+            }
+            let mut drop_shard = false;
+            {
+                let shard = Arc::make_mut(&mut self.shards[evict_shard_idx]);
+                let remove_key = if let Some(queue) = shard.get_mut(&evict_id) {
+                    if Arc::make_mut(queue).pop_front_if_ticket(ticket) {
+                        self.total -= 1;
+                        queue.is_empty()
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if remove_key {
+                    shard.remove(&evict_id);
+                    if shard.is_empty() {
+                        drop_shard = true;
+                    } else {
+                        shrink_pending_shard(shard);
+                    }
+                }
+            }
+            if drop_shard {
+                self.shards[evict_shard_idx] = Arc::clone(empty_pending_shard());
+            }
+        }
+        let ticket = self.next_ticket;
+        self.next_ticket = self.next_ticket.wrapping_add(1);
+        let key = {
+            let shard = Arc::make_mut(&mut self.shards[Self::shard_index(id)]);
+            let key = if let Some((existing, _)) = shard.get_key_value(id) {
+                Arc::clone(existing)
+            } else {
+                Arc::from(id)
+            };
+            let queue = shard
+                .entry(Arc::clone(&key))
+                .or_insert_with(|| Arc::new(PendingIdQueue::default()));
+            Arc::make_mut(queue).push_back(Arc::new(PendingSetEntry {
+                ticket,
+                sequence,
+                fields,
+                shared_fields,
+                attribute_snapshot,
+                tag_snapshot,
+            }));
+            key
+        };
+        self.total += 1;
+        self.push_back_order(ticket, key);
+    }
+
+    fn take(&mut self, id: &str) -> Option<Arc<PendingIdQueue>> {
+        let shard_idx = Self::shard_index(id);
+        if !self.shards[shard_idx].contains_key(id) {
+            return None;
+        }
+        let entries = if self.shards[shard_idx].len() == 1 {
+            let entries = self.shards[shard_idx].get(id).cloned()?;
+            self.shards[shard_idx] = Arc::clone(empty_pending_shard());
+            entries
+        } else {
+            let mut drop_shard = false;
+            let entries = {
+                let shard = Arc::make_mut(&mut self.shards[shard_idx]);
+                let entries = shard.remove(id)?;
+                if shard.is_empty() {
+                    drop_shard = true;
+                } else {
+                    shrink_pending_shard(shard);
+                }
+                entries
+            };
+            if drop_shard {
+                self.shards[shard_idx] = Arc::clone(empty_pending_shard());
+            }
+            entries
+        };
+        self.total -= entries.len;
+        self.maybe_shrink();
+        Some(entries)
+    }
+
+    fn remove_id(&mut self, id: &str) -> bool {
+        self.take(id).is_some()
+    }
+
+    fn maybe_shrink(&mut self) {
+        if self.total == 0 {
+            *self = Self::default();
+            return;
+        }
+        if self.order_len > self.total.saturating_mul(2).max(PENDING_ORDER_CHUNK_SIZE) {
+            let mut rebuilt = VecDeque::new();
+            let mut current = VecDeque::with_capacity(PENDING_ORDER_CHUNK_SIZE);
+            let mut new_len = 0usize;
+            for chunk in &self.order {
+                for (ticket, id) in chunk.iter() {
+                    let shard_idx = Self::shard_index(id);
+                    let live = self.shards[shard_idx]
+                        .get(id)
+                        .and_then(|q| q.front_ticket())
+                        .is_some_and(|front_ticket| *ticket >= front_ticket);
+                    if !live {
+                        continue;
+                    }
+                    if current.len() == PENDING_ORDER_CHUNK_SIZE {
+                        rebuilt.push_back(Arc::new(std::mem::replace(
+                            &mut current,
+                            VecDeque::with_capacity(PENDING_ORDER_CHUNK_SIZE),
+                        )));
+                    }
+                    current.push_back((*ticket, Arc::clone(id)));
+                    new_len += 1;
+                }
+            }
+            if !current.is_empty() {
+                rebuilt.push_back(Arc::new(current));
+            }
+            self.order = rebuilt;
+            self.order_len = new_len;
+        }
     }
 }
 
@@ -1206,8 +1511,9 @@ impl WorldData {
 pub struct WorldStore {
     data: Arc<WorldData>,
     pool: InternPool,
-    /// Sets whose instance had not been created yet (streaming order).
-    pending_sets: Vec<Value>,
+    /// Sets whose instance had not been created yet (streaming order), indexed by
+    /// target node ID so unrelated packets do O(1) work without cloning or scanning.
+    pending_sets: Arc<PendingSets>,
 }
 
 impl WorldStore {
@@ -1254,7 +1560,7 @@ impl WorldStore {
         Ok(Self {
             data: Arc::new(data),
             pool,
-            pending_sets: Vec::new(),
+            pending_sets: Arc::new(PendingSets::default()),
         })
     }
 
@@ -1321,10 +1627,7 @@ impl WorldStore {
         // Stage in a shallow COW copy. No mutation reaches `self` until every
         // action validates, so malformed packets cannot leave partial state.
         let mut next = self.data.as_ref().clone();
-        // Pending sets are part of the transaction too. Borrow them until a
-        // packet actually changes the queue, then publish only after validation.
-        let mut pending_sets = std::borrow::Cow::Borrowed(&self.pending_sets);
-        let mut identity_changed = false;
+        let mut next_pending: Option<PendingSets> = None;
         let mut compact_by_action = HashMap::with_capacity(compact_properties.len());
         for binding in compact_properties {
             if compact_by_action
@@ -1342,45 +1645,6 @@ impl WorldStore {
             if creates.insert(binding.action_index, binding).is_some() {
                 return Err("duplicate compact create binding".into());
             }
-        }
-        // Replay sets whose node has since streamed in.
-        if !pending_sets.is_empty() {
-            let pending = std::mem::take(pending_sets.to_mut());
-            let mut still = Vec::new();
-            for action in pending {
-                let Some(id) = action.get("id").and_then(Value::as_str) else { continue };
-                let Some(fields) = action.get("fields").and_then(Value::as_object) else { continue };
-                let Some(record) = next.get(id).cloned() else {
-                    still.push(action);
-                    continue;
-                };
-                let mut changed = (*record).clone();
-                for (key, value) in fields {
-                    match key.as_str() {
-                        "Parent" => {
-                            let next_parent = resolve_parent_slot(
-                                value,
-                                changed.parent.as_ref(),
-                                Some(&next),
-                                &mut self.pool,
-                            )?;
-                            changed.set_parent(next_parent);
-                        }
-                        "Name" => {
-                            let next_name = resolve_name_slot(
-                                value,
-                                &changed.class_name,
-                                changed.name.as_ref(),
-                                &mut self.pool,
-                            )?;
-                            changed.set_name(next_name);
-                        }
-                        _ => changed.set_property_ref_with_shared(key, value, shared)?,
-                    }
-                }
-                next.replace_record(changed);
-            }
-            *pending_sets.to_mut() = still;
         }
         let mut last_action_sequence = self.data.sequence;
         let mut removed_any = false;
@@ -1485,11 +1749,41 @@ impl WorldStore {
                         metadata.extend(tags);
                         node.metadata = PackedMetadata::new(&metadata)?;
                     }
+                    let node_id = Arc::clone(&node.id);
                     next.insert(node);
-                    // Even a repeated create advances created_sequence.
-                    identity_changed = true;
                     if next.node_count > MAX_NODES {
                         return Err("world delta exceeds 400000 nodes".into());
+                    }
+                    let has_pending = next_pending
+                        .as_ref()
+                        .unwrap_or_else(|| self.pending_sets.as_ref())
+                        .contains(&node_id);
+                    if has_pending {
+                        let pending = next_pending
+                            .get_or_insert_with(|| self.pending_sets.as_ref().clone());
+                        if let Some(entries) = pending.take(&node_id) {
+                            if let Some(record) = next.get(&node_id).cloned() {
+                                let mut changed = record.as_ref().clone();
+                                for chunk in &entries.chunks {
+                                    for entry in chunk.iter() {
+                                        apply_set_to_record(
+                                            &mut changed,
+                                            &next,
+                                            &mut self.pool,
+                                            entry.sequence,
+                                            &entry.fields,
+                                            shared,
+                                            &mut |key| {
+                                                find_shared_field(&entry.shared_fields, key)
+                                            },
+                                            entry.attribute_snapshot.as_ref(),
+                                            entry.tag_snapshot.as_ref(),
+                                        )?;
+                                    }
+                                }
+                                next.replace_record(changed);
+                            }
+                        }
                     }
                 }
                 "set" => {
@@ -1499,112 +1793,102 @@ impl WorldStore {
                         .and_then(Value::as_object)
                         .ok_or("set action fields must be an object")?;
                     let Some(record) = next.get(id).cloned() else {
-                        compact_by_action.retain(|(index, _), _| *index != action_index);
-                        let pending = pending_sets.to_mut();
-                        if pending.len() >= 20_000 {
-                            pending.remove(0);
+                        let attribute_snapshot = validate_optional_object_snapshot(
+                            object.get("attribute_snapshot"),
+                            "attribute snapshot must be an object",
+                        )?;
+                        let tag_snapshot = validate_optional_object_snapshot(
+                            object.get("tag_snapshot"),
+                            "tag snapshot must be an object",
+                        )?;
+                        let mut pending_fields = Map::new();
+                        let mut shared_fields = Vec::new();
+                        for (key, value) in fields {
+                            if crate::lightweight::omitted(key) {
+                                compact_by_action.remove(&(action_index, key.as_str()));
+                                continue;
+                            }
+                            let stored_value = match key.as_str() {
+                                "Parent" => {
+                                    validate_parent_slot(value)?;
+                                    value.clone()
+                                }
+                                "Name" => {
+                                    validate_name_slot(value)?;
+                                    value.clone()
+                                }
+                                _ => {
+                                    if let Some((payload, force_bytes)) =
+                                        compact_by_action.remove(&(action_index, key.as_str()))
+                                    {
+                                        shared_fields.push(SharedPropertyValue {
+                                            key: intern_property_key(key),
+                                            payload,
+                                            force_bytes,
+                                        });
+                                        Value::Null
+                                    } else if let Some(resolved) = shared.and_then(|resolver| {
+                                        crate::packed_properties::resolve_shared_property(
+                                            key, value, resolver,
+                                        )
+                                    }) {
+                                        shared_fields.push(resolved);
+                                        Value::Null
+                                    } else {
+                                        value.clone()
+                                    }
+                                }
+                            };
+                            pending_fields.insert(key.clone(), stored_value);
                         }
-                        pending.push(delta["actions"][action_index].clone());
+                        PackedProperties::validate_map(&pending_fields)?;
+                        if pending_fields.is_empty()
+                            && attribute_snapshot.is_none()
+                            && tag_snapshot.is_none()
+                        {
+                            continue;
+                        }
+                        let pending = next_pending
+                            .get_or_insert_with(|| self.pending_sets.as_ref().clone());
+                        pending.push(
+                            id,
+                            sequence,
+                            pending_fields,
+                            shared_fields,
+                            attribute_snapshot,
+                            tag_snapshot,
+                        );
                         continue;
                     };
                     let mut changed = record.as_ref().clone();
-                    for (key, value) in fields {
-                        if crate::lightweight::omitted(key) {
-                            compact_by_action.remove(&(action_index,key.as_str()));
-                            continue;
-                        }
-                        match key.as_str() {
-                            "Parent" => {
-                                let next_parent = resolve_parent_slot(
-                                    value,
-                                    changed.parent.as_ref(),
-                                    Some(&next),
-                                    &mut self.pool,
-                                )?;
-                                changed.set_parent(next_parent);
-                            }
-                            "Name" => {
-                                let next_name = resolve_name_slot(
-                                    value,
-                                    &changed.class_name,
-                                    changed.name.as_ref(),
-                                    &mut self.pool,
-                                )?;
-                                changed.set_name(next_name);
-                            }
-                            _ => {
-                                if let Some((payload, force_bytes)) =
-                                    compact_by_action.remove(&(action_index, key.as_str()))
-                                {
-                                    changed.set_shared_property(key, payload, force_bytes)?;
-                                } else {
-                                    changed.set_property_ref_with_shared(key, value, shared)?;
-                                }
-                            }
-                        }
-                    }
-                    // Motion and mass projections need input revisions to
-                    // expire old observations. Stamp only these dependencies;
-                    // unrelated properties need no new per-field metadata.
-                    let revision_keys: Vec<_> = fields.keys().filter(|key| matches!(key.as_str(),
-                        "CFrame" | "ReplicationPV" | "Position" | "Orientation" | "Rotation"
-                        | "AssemblyLinearVelocity" | "Velocity" | "AssemblyAngularVelocity" | "RotVelocity"
-                        | "Mass" | "Size" | "size" | "Shape" | "Material" | "MaterialVariant"
-                        | "CustomPhysicalProperties" | "CurrentPhysicalProperties"
-                        | "CenterOfMass" | "AssemblyMass" | "AssemblyCenterOfMass"
-                        | "Anchored" | "Massless" | "RootPriority" | "Name" | "WalkSpeed" | "Gravity"
-                        | "Parent" | "NetworkOwnerV3" | "PhysicsRepRootPart" | "PhysicsRepRootRef" | "AssemblyRootPart"
-                    )).collect();
-                    if object.contains_key("attribute_snapshot")
-                        || fields.contains_key("AttributesReplicate")
-                        || fields.contains_key("Tags")
-                        || object.contains_key("tag_snapshot")
-                        || !revision_keys.is_empty()
-                    {
-                        let mut metadata = changed.metadata.unpack();
-                        if fields.contains_key("AttributesReplicate") {
-                            metadata.extend(crate::received_attributes::snapshot(
-                                &changed.property("AttributesReplicate").unwrap_or(Value::Null)));
-                        }
-                        if fields.contains_key("Tags") {
-                            metadata.extend(crate::received_tags::snapshot(
-                                &changed.property("Tags").unwrap_or(Value::Null)));
-                        }
-                        if let Some(value) = object.get("attribute_snapshot") {
-                            let fields = value
-                                .as_object()
-                                .ok_or("attribute snapshot must be an object")?;
-                            for (key, value) in fields {
-                                metadata.insert(key.clone(), value.clone());
-                            }
-                        }
-                        if let Some(value) = object.get("tag_snapshot") {
-                            let fields =
-                                value.as_object().ok_or("tag snapshot must be an object")?;
-                            for (key, value) in fields {
-                                metadata.insert(key.clone(), value.clone());
-                            }
-                        }
-                        if !revision_keys.is_empty() {
-                            let revisions = metadata.entry("property_revisions")
-                                .or_insert_with(|| Value::Object(Map::new()));
-                            if revisions.is_null() { *revisions = Value::Object(Map::new()); }
-                            let revisions = revisions.as_object_mut()
-                                .ok_or("property_revisions must be an object")?;
-                            for key in revision_keys {
-                                revisions.insert(key.clone(), Value::from(sequence));
-                            }
-                        }
-                        changed.metadata = PackedMetadata::new(&metadata)?;
-                    }
+                    apply_set_to_record(
+                        &mut changed,
+                        &next,
+                        &mut self.pool,
+                        sequence,
+                        fields,
+                        shared,
+                        &mut |key| compact_by_action.remove(&(action_index, key)),
+                        object.get("attribute_snapshot"),
+                        object.get("tag_snapshot"),
+                    )?;
                     next.replace_record(changed);
                 }
                 "remove" => {
-                    let id = required_string(object.get("id"), "remove id")?;
-                    let present = next.get(&id).is_some();
-                    identity_changed |= present;
-                    removed_any |= present;
-                    remove_subtree(&mut next, &id);
+                    let id = required_str(object.get("id"), "remove id")?;
+                    let has_pending = next_pending
+                        .as_ref()
+                        .unwrap_or_else(|| self.pending_sets.as_ref())
+                        .contains(id);
+                    if has_pending {
+                        let pending = next_pending
+                            .get_or_insert_with(|| self.pending_sets.as_ref().clone());
+                        pending.remove_id(id);
+                    }
+                    if next.get(id).is_some() {
+                        remove_subtree(&mut next, id);
+                        removed_any = true;
+                    }
                 }
                 "attribute" => {
                     let id = required_str(object.get("id"), "attribute id")?;
@@ -1663,19 +1947,10 @@ impl WorldStore {
         if removed_any {
             next.compact_if_sparse();
         }
-        if let std::borrow::Cow::Owned(mut pending) = pending_sets {
-            if pending.is_empty() && pending.capacity() > 0 {
-                pending.shrink_to_fit();
-            } else if pending.capacity() >= 64
-                && pending.capacity() > pending.len().saturating_mul(4)
-            {
-                let target = pending.len().saturating_mul(2);
-                pending.shrink_to(target);
-            }
-            self.pending_sets = pending;
-        }
         next.sequence = target_sequence;
-        if identity_changed { next.identity_epoch = Arc::new(()); }
+        if let Some(pending) = next_pending {
+            self.pending_sets = Arc::new(pending);
+        }
         self.data = Arc::new(next);
         self.prune_interns();
         Ok(())
@@ -1859,6 +2134,176 @@ impl WorldStore {
     }
 }
 
+fn validate_optional_object_snapshot(
+    value: Option<&Value>,
+    error_message: &str,
+) -> Result<Option<Value>, String> {
+    match value {
+        Some(value) => {
+            let object = value.as_object().ok_or_else(|| error_message.to_owned())?;
+            if let Some(revisions) = object.get("property_revisions") {
+                if !revisions.is_null() && !revisions.is_object() {
+                    return Err("property_revisions must be an object".into());
+                }
+            }
+            Ok(Some(value.clone()))
+        }
+        None => Ok(None),
+    }
+}
+
+fn find_shared_field(
+    shared_fields: &[SharedPropertyValue],
+    key: &str,
+) -> Option<(Arc<SharedPayload>, bool)> {
+    let entry = shared_fields
+        .iter()
+        .find(|entry| entry.key.as_ref() == key)?;
+    Some((Arc::clone(&entry.payload), entry.force_bytes))
+}
+
+fn is_revision_tracked_property(key: &str) -> bool {
+    matches!(
+        key,
+        "CFrame"
+            | "ReplicationPV"
+            | "Position"
+            | "Orientation"
+            | "Rotation"
+            | "AssemblyLinearVelocity"
+            | "Velocity"
+            | "AssemblyAngularVelocity"
+            | "RotVelocity"
+            | "Mass"
+            | "Size"
+            | "size"
+            | "Shape"
+            | "Material"
+            | "MaterialVariant"
+            | "CustomPhysicalProperties"
+            | "CurrentPhysicalProperties"
+            | "CenterOfMass"
+            | "AssemblyMass"
+            | "AssemblyCenterOfMass"
+            | "Anchored"
+            | "Massless"
+            | "RootPriority"
+            | "Name"
+            | "WalkSpeed"
+            | "Gravity"
+            | "Parent"
+            | "NetworkOwnerV3"
+            | "PhysicsRepRootPart"
+            | "PhysicsRepRootRef"
+            | "AssemblyRootPart"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_set_to_record<'a>(
+    changed: &mut NodeRecord,
+    next: &WorldData,
+    pool: &mut InternPool,
+    sequence: u64,
+    fields: &'a Map<String, Value>,
+    shared: Option<&SharedPayloadResolver<'_>>,
+    take_compact: &mut dyn FnMut(&'a str) -> Option<(Arc<SharedPayload>, bool)>,
+    attribute_snapshot: Option<&Value>,
+    tag_snapshot: Option<&Value>,
+) -> Result<(), String> {
+    for (key, value) in fields {
+        if crate::lightweight::omitted(key) {
+            take_compact(key);
+            continue;
+        }
+        match key.as_str() {
+            "Parent" => {
+                let next_parent =
+                    resolve_parent_slot(value, changed.parent.as_ref(), Some(next), pool)?;
+                changed.set_parent(next_parent);
+            }
+            "Name" => {
+                let next_name = resolve_name_slot(
+                    value,
+                    &changed.class_name,
+                    changed.name.as_ref(),
+                    pool,
+                )?;
+                changed.set_name(next_name);
+            }
+            _ => {
+                if let Some((payload, force_bytes)) = take_compact(key) {
+                    changed.set_shared_property(key, payload, force_bytes)?;
+                } else {
+                    changed.set_property_ref_with_shared(key, value, shared)?;
+                }
+            }
+        }
+    }
+    // Motion and mass projections need input revisions to expire old observations.
+    // Stamp only non-omitted tracked dependencies; unrelated properties need no
+    // new per-field metadata.
+    let mut revision_keys = Vec::new();
+    for key in fields.keys() {
+        if !crate::lightweight::omitted(key) && is_revision_tracked_property(key) {
+            revision_keys.push(key);
+        }
+    }
+    let has_attrs = fields.contains_key("AttributesReplicate")
+        && !crate::lightweight::omitted("AttributesReplicate");
+    let has_tags = fields.contains_key("Tags") && !crate::lightweight::omitted("Tags");
+    if attribute_snapshot.is_some()
+        || has_attrs
+        || has_tags
+        || tag_snapshot.is_some()
+        || !revision_keys.is_empty()
+    {
+        let mut metadata = changed.metadata.unpack();
+        if has_attrs {
+            metadata.extend(crate::received_attributes::snapshot(
+                &changed.property("AttributesReplicate").unwrap_or(Value::Null),
+            ));
+        }
+        if has_tags {
+            metadata.extend(crate::received_tags::snapshot(
+                &changed.property("Tags").unwrap_or(Value::Null),
+            ));
+        }
+        if let Some(value) = attribute_snapshot {
+            let fields = value
+                .as_object()
+                .ok_or("attribute snapshot must be an object")?;
+            for (key, value) in fields {
+                metadata.insert(key.clone(), value.clone());
+            }
+        }
+        if let Some(value) = tag_snapshot {
+            let fields = value
+                .as_object()
+                .ok_or("tag snapshot must be an object")?;
+            for (key, value) in fields {
+                metadata.insert(key.clone(), value.clone());
+            }
+        }
+        if !revision_keys.is_empty() {
+            let revisions = metadata
+                .entry("property_revisions")
+                .or_insert_with(|| Value::Object(Map::new()));
+            if revisions.is_null() {
+                *revisions = Value::Object(Map::new());
+            }
+            let revisions = revisions
+                .as_object_mut()
+                .ok_or("property_revisions must be an object")?;
+            for key in revision_keys {
+                revisions.insert(key.clone(), Value::from(sequence));
+            }
+        }
+        changed.metadata = PackedMetadata::new(&metadata)?;
+    }
+    Ok(())
+}
+
 /// each actor gets its own edits on top of a shared base.
 /// cloning a view just copies Arc handles; an edit copies the node it touches.
 #[derive(Clone)]
@@ -1871,13 +2316,6 @@ pub struct WorldView {
 }
 
 impl WorldView {
-    /// An identity-generation token for untouched views. Local overlays may
-    /// hide or replace nodes, so consumers must fall back to a full check.
-    pub(crate) fn identity_epoch(&self) -> Option<&Arc<()>> {
-        (self.overlay.is_empty() && self.removed.is_empty() && self.new_order.is_empty())
-            .then_some(&self.base.identity_epoch)
-    }
-
     fn node(&self, id: &str) -> Option<&NodeRecord> {
         if self.removed.contains(id) {
             return None;
@@ -1909,16 +2347,20 @@ impl WorldView {
     /// Visit nodes in canonical snapshot order without allocating an ID or
     /// JSON array. Handles pin one node record each and do not retain this view.
     pub fn for_each_node(&self, mut visit: impl FnMut(ReadOnlyNode)) {
-        for id in self.base.order.iter().flatten() {
-            if !self.removed.contains(id.as_ref()) {
-                if let Some(node) = self
-                    .overlay
-                    .get(id)
-                    .cloned()
-                    .or_else(|| self.base.get(id).cloned())
-                {
-                    visit(ReadOnlyNode(node));
+        // Base records in receipt order, placed by the receipt positions the shards keep
+        // instead of looking every id up through its shard (two hashes per instance).
+        let mut slots: Vec<Option<&Arc<NodeRecord>>> = vec![None; self.base.order.len()];
+        for shard in &self.base.shards {
+            for (record, position) in shard.entries.iter() {
+                if let Some(slot) = slots.get_mut(*position) {
+                    *slot = Some(record);
                 }
+            }
+        }
+        for record in slots.into_iter().flatten() {
+            if !self.removed.contains(record.id.as_ref()) {
+                let node = self.overlay.get(&record.id).cloned().unwrap_or_else(|| Arc::clone(record));
+                visit(ReadOnlyNode(node));
             }
         }
         for id in &self.new_order {
@@ -1928,6 +2370,26 @@ impl WorldView {
                 }
             }
         }
+    }
+    /// Direct children of `parent` in canonical world order, like `children_of`, but from
+    /// the maintained child index instead of a scan of every record. A view with local
+    /// edits answers with `children_of`, so its overlays and removals are honoured.
+    pub fn child_nodes(&self, parent: &str) -> Vec<ReadOnlyNode> {
+        if !(self.overlay.is_empty() && self.removed.is_empty() && self.new_order.is_empty()) {
+            return self.children_of(parent);
+        }
+        let mut children: Vec<(usize, ReadOnlyNode)> = self
+            .base
+            .child_ids(parent)
+            .iter()
+            .filter_map(|id| {
+                let shard = &self.base.shards[WorldData::shard_index(id)];
+                let position = shard.position(id)?;
+                shard.get(id).map(|record| (position, ReadOnlyNode(Arc::clone(record))))
+            })
+            .collect();
+        children.sort_unstable_by_key(|(position, _)| *position);
+        children.into_iter().map(|(_, node)| node).collect()
     }
     /// Return direct children in canonical world order, including view overlays.
     pub fn children_of(&self, parent: &str) -> Vec<ReadOnlyNode> {
@@ -2203,6 +2665,13 @@ impl ReadOnlyNode {
     /// Share the immutable identity without allocating another string.
     pub fn shared_id(&self) -> Arc<str> { self.0.id.clone() }
 
+    /// Records are replaced, never edited, when a node changes: the same
+    /// record means the same properties and parent. Callers cache per-node
+    /// results keyed on it.
+    pub fn same_record(&self, other: &ReadOnlyNode) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn id(&self) -> &str {
         &self.0.id
     }
@@ -2423,17 +2892,30 @@ fn required_string(value: Option<&Value>, label: &str) -> Result<String, String>
     required_str(value, label).map(ToOwned::to_owned)
 }
 
+/// Remove `root` and every record below it, found through the child index.
 fn remove_subtree(data: &mut WorldData, root: &str) {
-    if data.get(root).is_none() {
+    let Some(root_record) = data.get(root) else {
         return;
-    }
-    let mut pending: Vec<Arc<str>> = vec![Arc::from(root)];
+    };
+    let mut pending = vec![Arc::clone(&root_record.id)];
     let mut seen = HashSet::new();
-    while let Some(parent) = pending.pop() {
-        if !seen.insert(parent.clone()) { continue; }
-        pending.extend(data.parents.children(&parent).cloned());
+    let mut cursor = 0;
+    while cursor < pending.len() {
+        let parent = Arc::clone(&pending[cursor]);
+        cursor += 1;
+        if !seen.insert(Arc::clone(&parent)) {
+            continue;
+        }
+        pending.extend(
+            data.child_ids(&parent)
+                .iter()
+                .filter(|id| !seen.contains(*id))
+                .cloned(),
+        );
     }
-    for id in seen { data.remove(&id); }
+    for id in seen {
+        data.remove(&id);
+    }
 }
 
 fn data_to_snapshot(data: &WorldData) -> Value {
@@ -2541,126 +3023,106 @@ mod tests {
     }
     use super::*;
 
+    /// The child index lists exactly what a scan of the records finds, after creates (new and
+    /// repeated ids, missing and absent parents), reparents and subtree removals, and an
+    /// older version kept by a view still matches its own records.
+    #[test]
+    fn child_index_matches_a_scan_through_random_batches() {
+        use serde_json::json;
+        fn scanned(data: &WorldData) -> BTreeMap<String, Vec<String>> {
+            let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for shard in &data.shards {
+                for node in shard.values() {
+                    if let Some(parent) = &node.parent {
+                        out.entry(parent.to_string()).or_default().push(node.id.to_string());
+                    }
+                }
+            }
+            out.values_mut().for_each(|list| list.sort());
+            out
+        }
+        fn indexed(data: &WorldData) -> BTreeMap<String, Vec<String>> {
+            let mut out = BTreeMap::new();
+            for shard in &data.children {
+                for (parent, list) in shard.iter() {
+                    assert!(!list.is_empty(), "empty child list kept for {parent}");
+                    let mut list: Vec<String> = list.iter().map(|id| id.to_string()).collect();
+                    list.sort();
+                    let before = list.len();
+                    list.dedup();
+                    assert_eq!(before, list.len(), "duplicate child under {parent}");
+                    out.insert(parent.to_string(), list);
+                }
+            }
+            out
+        }
+        let mut nodes = vec![json!({"id":"root","class_name":"Folder","parent":null,"properties":{}})];
+        for i in 0..20 {
+            let parent = if i == 0 { "root".to_owned() } else { format!("n{}", i / 3) };
+            nodes.push(json!({"id":format!("n{i}"),"class_name":"Folder","parent":parent,"properties":{}}));
+        }
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":nodes})).unwrap();
+        assert_eq!(indexed(&store.data), scanned(&store.data));
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut sequence = 0;
+        for _batch in 0..600 {
+            let kept = Arc::clone(&store.data);
+            let kept_index = indexed(&kept);
+            let mut actions = Vec::new();
+            for _ in 0..1 + next(8) {
+                sequence += 1;
+                let id = format!("n{}", next(60));
+                let parent = match next(5) {
+                    0 => json!(null),
+                    1 => json!(format!("ghost{}", next(3))),
+                    _ => json!(format!("n{}", next(60))),
+                };
+                actions.push(match next(4) {
+                    0 => json!({"kind":"create","sequence":sequence,"node":{"id":id,"class_name":"Folder","parent":parent,"properties":{}}}),
+                    1 | 2 => json!({"kind":"set","sequence":sequence,"id":id,"fields":{"Parent":parent}}),
+                    _ => json!({"kind":"remove","sequence":sequence,"id":id}),
+                });
+            }
+            store
+                .apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,"actions":actions}))
+                .unwrap();
+            assert_eq!(indexed(&store.data), scanned(&store.data));
+            let mut visited = Vec::new();
+            store.view().for_each_node(|node| visited.push(node.id().to_owned()));
+            let in_order: Vec<String> = store.data.order.iter().flatten()
+                .filter(|id| store.data.get(id).is_some()).map(|id| id.to_string()).collect();
+            assert_eq!(visited, in_order);
+            // The indexed, ordered child query matches the scanning one for every parent.
+            let view = store.view();
+            for parent in (0..60).map(|i| format!("n{i}")).chain(["root".into(), "ghost0".into()]) {
+                let ids = |nodes: Vec<ReadOnlyNode>| nodes.iter().map(|n| n.id().to_owned()).collect::<Vec<_>>();
+                assert_eq!(ids(view.child_nodes(&parent)), ids(view.children_of(&parent)));
+            }
+            assert_eq!(indexed(&kept), kept_index);
+            assert_eq!(indexed(&kept), scanned(&kept));
+        }
+        // Removing a subtree removes everything below it, orphans of a missing parent included.
+        let ids: Vec<String> = store.data.shards.iter().flat_map(|s| s.values().map(|n| n.id.to_string())).collect();
+        for id in ids {
+            if store.data.get(&id).is_some() {
+                let below = scanned(&store.data).get(&id).cloned().unwrap_or_default();
+                sequence += 1;
+                store.apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,"actions":[{"kind":"remove","sequence":sequence,"id":id}]})).unwrap();
+                assert!(store.data.get(&id).is_none());
+                assert!(below.iter().all(|child| store.data.get(child).is_none()));
+                assert_eq!(indexed(&store.data), scanned(&store.data));
+            }
+        }
+    }
+
     fn fixture() -> Value {
         serde_json::from_str(include_str!("../../tests/fixtures/world_snapshot.json")).unwrap()
-    }
-
-    #[test]
-    fn rejected_packets_neither_enqueue_nor_consume_pending_sets() {
-        use serde_json::json;
-        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]})).unwrap();
-        let rejected = json!({"version":1,"delta":true,"sequence":2,"actions":[
-            {"sequence":1,"kind":"set","id":"late","fields":{"Value":9}},
-            {"sequence":2,"kind":"invalid"}
-        ]});
-        assert!(store.apply_delta(&rejected).is_err());
-        assert!(store.pending_sets.is_empty());
-        store.apply_delta(&json!({"version":1,"delta":true,"sequence":1,"actions":[
-            {"sequence":1,"kind":"set","id":"late","fields":{"Value":7}}
-        ]})).unwrap();
-        let queued = store.pending_sets.clone();
-        store.apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":[
-            {"sequence":2,"kind":"create","node":{"id":"late","class_name":"Folder","properties":{}}}
-        ]})).unwrap();
-        assert!(store.apply_delta(&json!({"version":1,"delta":true,"sequence":3,"actions":[
-            {"sequence":3,"kind":"invalid"}
-        ]})).is_err());
-        assert_eq!(store.pending_sets, queued);
-        store.apply_delta(&json!({"version":1,"delta":true,"sequence":3,"actions":[]})).unwrap();
-        assert!(store.pending_sets.is_empty());
-        assert_eq!(store.view().get_property("late", "Value"), Some(json!(7)));
-    }
-
-    #[test]
-    fn indexed_removals_follow_packet_order_and_rollback() {
-        use serde_json::json;
-        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[
-            {"id":"root","class_name":"Folder","parent":null,"properties":{}},
-            {"id":"a","class_name":"Folder","parent":"root","properties":{}},
-            {"id":"b","class_name":"Folder","parent":"a","properties":{}},
-            {"id":"keep","class_name":"Folder","parent":"root","properties":{}},
-            {"id":"orphan","class_name":"Folder","parent":"future","properties":{}}
-        ]})).unwrap();
-        let old = store.view();
-        let before = old.to_snapshot();
-        // Reparents and creates in the same packet update the index before a
-        // removal; a new parent also finds children received before it.
-        store.apply_delta(&json!({"version":1,"delta":true,"sequence":6,"actions":[
-            {"sequence":1,"kind":"create","node":{"id":"late","class_name":"Folder","parent":"root","properties":{}}},
-            {"sequence":2,"kind":"set","id":"keep","fields":{"Parent":null}},
-            {"sequence":3,"kind":"create","node":{"id":"future","class_name":"Folder","parent":null,"properties":{}}},
-            {"sequence":4,"kind":"remove","id":"future"},
-            {"sequence":5,"kind":"set","id":"b","fields":{"Parent":"root"}},
-            {"sequence":6,"kind":"remove","id":"a"}
-        ]})).unwrap();
-        assert!(store.view().contains("late"));
-        assert!(store.view().contains("b"));
-        for id in ["a", "future", "orphan"] { assert!(!store.view().contains(id), "{id}"); }
-        assert!(store.view().contains("keep"));
-        assert_eq!(old.to_snapshot(), before);
-        let committed = store.to_snapshot();
-        assert!(store.apply_delta(&json!({"version":1,"delta":true,"sequence":8,"actions":[
-            {"sequence":7,"kind":"remove","id":"root"},
-            {"sequence":8,"kind":"invalid"}
-        ]})).is_err());
-        assert_eq!(store.to_snapshot(), committed);
-        // After failure, index membership of the original root must still work.
-        store.apply_delta(&json!({"version":1,"delta":true,"sequence":9,"actions":[
-            {"sequence":9,"kind":"remove","id":"root"}
-        ]})).unwrap();
-        assert!(!store.view().contains("late"));
-        assert!(!store.view().contains("b"));
-        assert!(store.view().contains("keep"));
-    }
-
-    #[test]
-    fn indexed_removals_follow_pending_reparents_and_cycles() {
-        use serde_json::json;
-        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[
-            {"id":"a","class_name":"Folder","parent":null,"properties":{}},
-            {"id":"b","class_name":"Folder","parent":"a","properties":{}}
-        ]})).unwrap();
-        store.apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":[
-            {"sequence":1,"kind":"set","id":"late","fields":{"Parent":"b"}},
-            {"sequence":2,"kind":"create","node":{"id":"late","class_name":"Folder","parent":null,"properties":{}}}
-        ]})).unwrap();
-        store.apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":[
-            {"sequence":3,"kind":"set","id":"a","fields":{"Parent":"b"}},
-            {"sequence":4,"kind":"remove","id":"a"}
-        ]})).unwrap();
-        assert!(!store.view().contains("a"));
-        assert!(!store.view().contains("b"));
-        assert!(!store.view().contains("late"));
-    }
-
-    #[test]
-    fn indexed_removals_handle_spawn_despawn_burst() {
-        use serde_json::json;
-        let mut nodes = vec![json!({"id":"root","class_name":"Folder","parent":null,"properties":{}})];
-        nodes.extend((0..4096).map(|i| json!({"id":format!("existing-{i}"),"class_name":"Part","parent":"root","properties":{}})));
-        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":nodes})).unwrap();
-        let old = store.view();
-        let started = std::time::Instant::now();
-        let mut sequence = 0;
-        for i in 0..128 {
-            let parent = format!("effect-{i}");
-            let child = format!("particle-{i}");
-            store.apply_delta(&json!({"version":1,"delta":true,"sequence":sequence+2,"actions":[
-                {"sequence":sequence+1,"kind":"create","node":{"id":parent,"class_name":"Folder","parent":"root","properties":{}}},
-                {"sequence":sequence+2,"kind":"create","node":{"id":child,"class_name":"Part","parent":parent,"properties":{}}}
-            ]})).unwrap();
-            sequence += 2;
-            store.apply_delta(&json!({"version":1,"delta":true,"sequence":sequence+1,"actions":[
-                {"sequence":sequence+1,"kind":"remove","id":parent}
-            ]})).unwrap();
-            sequence += 1;
-            assert!(!store.view().contains(&parent));
-            assert!(!store.view().contains(&child));
-        }
-        eprintln!("indexed spawn/despawn burst: 128 effects with 4096 existing nodes, {:?} (debug build, not device FPS)", started.elapsed());
-        let mut expected = old.to_snapshot();
-        expected["sequence"] = json!(sequence);
-        assert_eq!(store.view().to_snapshot(), expected);
     }
 
     #[test]
@@ -3261,6 +3723,11 @@ mod tests {
             ["a"]
         );
         assert_eq!(base.children_of("root").len(), 2);
+        // The indexed query answers the same, in the same order, with and without edits.
+        let ids = |nodes: Vec<ReadOnlyNode>| nodes.iter().map(|n| n.id().to_owned()).collect::<Vec<_>>();
+        for (view, parent) in [(&base, "root"), (&base, "other"), (&overlay, "root"), (&overlay, "other")] {
+            assert_eq!(ids(view.child_nodes(parent)), ids(view.children_of(parent)));
+        }
     }
 
     #[test]
@@ -4348,5 +4815,903 @@ mod tests {
         assert_eq!(cleared_shard_cap, 0, "cleared world must release all shard HashTable capacity");
         assert_eq!(store.data.order.storage_bytes(), 0, "cleared world must release ReceiptOrder chunks");
         assert!(store.retained_bytes() * 8 < peak_retained);
+    }
+
+    #[test]
+    fn pending_sets_are_id_indexed_fifo_bounded_and_cow_preserved() {
+        use serde_json::json;
+
+        let mut store =
+            WorldStore::from_snapshot(&json!({"version": 1, "sequence": 0, "nodes": [{"id": "live", "class_name": "Part", "properties": {}}]}))
+                .unwrap();
+
+        let mut seq = 0u64;
+        let mut actions = Vec::with_capacity(MAX_PENDING_SETS + 5);
+        for i in 0..(MAX_PENDING_SETS + 5) {
+            seq += 1;
+            actions.push(json!({
+                "kind": "set",
+                "sequence": seq,
+                "id": format!("missing-{i}"),
+                "fields": {"Transparency": (i % 10) as f64 / 10.0}
+            }));
+        }
+        store
+            .apply_delta(&json!({"version": 1, "delta": true, "sequence": seq, "actions": actions}))
+            .unwrap();
+
+        assert_eq!(store.pending_sets.total, MAX_PENDING_SETS);
+        assert_eq!(store.pending_sets.distinct_id_count(), MAX_PENDING_SETS);
+        // First 5 entries (missing-0..missing-4) were evicted in FIFO order.
+        for evicted in 0..5 {
+            assert!(!store.pending_sets.contains(&format!("missing-{evicted}")));
+        }
+        assert!(store.pending_sets.contains("missing-5"));
+        assert!(store.pending_sets.contains(&format!("missing-{}", MAX_PENDING_SETS + 4)));
+
+        // WorldStore::clone() shares pending_sets in O(1), and an unrelated packet with
+        // no matching create/missing set must NOT trigger Arc::make_mut or break PtrEq.
+        let cloned = store.clone();
+        assert!(Arc::ptr_eq(&store.pending_sets, &cloned.pending_sets));
+        let seq1 = seq + 1;
+        let seq2 = seq + 2;
+        seq = seq2;
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": seq,
+                "actions": [
+                    {"kind": "create", "sequence": seq1, "id": "other-new", "node": {"id": "other-new", "class_name": "Part", "properties": {}}},
+                    {"kind": "set", "sequence": seq2, "id": "live", "fields": {"Anchored": true}}
+                ]
+            }))
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&store.pending_sets, &cloned.pending_sets),
+            "unrelated creates/sets must not clone or mutate pending_sets"
+        );
+        drop(cloned);
+
+        // Creating missing-5 flushes its pending set immediately in the same delta.
+        seq += 1;
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": seq,
+                "actions": [{"kind": "create", "sequence": seq, "id": "missing-5", "node": {"id": "missing-5", "class_name": "Part", "properties": {}}}]
+            }))
+            .unwrap();
+        assert_eq!(store.get_property("missing-5", "Transparency"), Some(json!(0.5)));
+        assert!(!store.pending_sets.contains("missing-5"));
+        assert_eq!(store.pending_sets.total, MAX_PENDING_SETS - 1);
+    }
+
+    #[test]
+    fn pending_sets_roll_back_atomically_on_malformed_delta() {
+        use crate::packed_properties::CompactSharedProperty;
+        use crate::shared_payload::SharedPayload;
+        use serde_json::json;
+
+        let mut store = WorldStore::from_snapshot(&json!({
+            "version": 1,
+            "sequence": 0,
+            "nodes": [{"id": "live", "class_name": "Part", "properties": {}}]
+        }))
+        .unwrap();
+
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 1,
+                "actions": [{"kind": "set", "sequence": 1, "id": "queued", "fields": {"Transparency": 0.5}}]
+            }))
+            .unwrap();
+        let before = store.clone();
+
+        let bad_defer = store.apply_delta(&json!({
+            "version": 1,
+            "delta": true,
+            "sequence": 3,
+            "actions": [
+                {"kind": "set", "sequence": 2, "id": "missing-new", "fields": {"Anchored": true}},
+                {"kind": "unsupported_kind", "sequence": 3, "id": "live"}
+            ]
+        }));
+        assert!(bad_defer.is_err());
+        assert!(Arc::ptr_eq(&store.pending_sets, &before.pending_sets));
+        assert!(!store.pending_sets.contains("missing-new"));
+
+        let bad_create = store.apply_delta(&json!({
+            "version": 1,
+            "delta": true,
+            "sequence": 3,
+            "actions": [
+                {"kind": "create", "sequence": 2, "id": "queued", "node": {"id": "queued", "class_name": "Part", "properties": {}}},
+                {"kind": "unsupported_kind", "sequence": 3, "id": "live"}
+            ]
+        }));
+        assert!(bad_create.is_err());
+        assert!(Arc::ptr_eq(&store.pending_sets, &before.pending_sets));
+        assert!(store.pending_sets.contains("queued"));
+        assert!(!store.contains("queued"));
+
+        let bad_remove = store.apply_delta(&json!({
+            "version": 1,
+            "delta": true,
+            "sequence": 3,
+            "actions": [
+                {"kind": "remove", "sequence": 2, "id": "queued"},
+                {"kind": "unsupported_kind", "sequence": 3, "id": "live"}
+            ]
+        }));
+        assert!(bad_remove.is_err());
+        assert!(Arc::ptr_eq(&store.pending_sets, &before.pending_sets));
+        assert!(store.pending_sets.contains("queued"));
+
+        let unused_binding = [CompactSharedProperty {
+            action_index: 0,
+            property: "NonExistentField".into(),
+            payload: SharedPayload::from_raw(b"orphan".to_vec()),
+            force_bytes: false,
+        }];
+        let bad_compact = store.apply_compact_delta(
+            &json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 2,
+                "actions": [
+                    {"kind": "set", "sequence": 2, "id": "missing-new", "fields": {"Anchored": true}}
+                ]
+            }),
+            None,
+            &unused_binding,
+        );
+        assert!(bad_compact.is_err());
+        assert!(Arc::ptr_eq(&store.pending_sets, &before.pending_sets));
+        assert!(!store.pending_sets.contains("missing-new"));
+    }
+
+    #[test]
+    fn pending_sets_shard_cow_preserves_untouched_shards_and_chunks() {
+        use serde_json::json;
+
+        let mut store = WorldStore::from_snapshot(&json!({
+            "version": 1,
+            "sequence": 0,
+            "nodes": [{"id": "live", "class_name": "Part", "properties": {}}]
+        }))
+        .unwrap();
+
+        let mut seq = 0u64;
+        let mut actions = Vec::with_capacity(MAX_PENDING_SETS);
+        for i in 0..MAX_PENDING_SETS {
+            seq += 1;
+            actions.push(json!({
+                "kind": "set",
+                "sequence": seq,
+                "id": format!("missing-{i}"),
+                "fields": {"Transparency": 0.25}
+            }));
+        }
+        store
+            .apply_delta(&json!({"version": 1, "delta": true, "sequence": seq, "actions": actions}))
+            .unwrap();
+
+        let pinned = store.clone();
+        seq += 1;
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": seq,
+                "actions": [{"kind": "set", "sequence": seq, "id": "churn-1", "fields": {"Anchored": true}}]
+            }))
+            .unwrap();
+
+        assert_eq!(store.pending_sets.total, MAX_PENDING_SETS);
+        assert!(!store.pending_sets.contains("missing-0"));
+        assert!(store.pending_sets.contains("churn-1"));
+
+        let shared_shards = store
+            .pending_sets
+            .shards
+            .iter()
+            .zip(pinned.pending_sets.shards.iter())
+            .filter(|(a, b)| Arc::ptr_eq(a, b))
+            .count();
+        assert!(
+            shared_shards >= PENDING_SHARD_COUNT - 2,
+            "expected >= {} shared shards, got {shared_shards}",
+            PENDING_SHARD_COUNT - 2
+        );
+
+        let min_chunks = store
+            .pending_sets
+            .order
+            .len()
+            .min(pinned.pending_sets.order.len());
+        let shared_middle_chunks = store
+            .pending_sets
+            .order
+            .iter()
+            .skip(1)
+            .zip(pinned.pending_sets.order.iter().skip(1))
+            .take(min_chunks.saturating_sub(2))
+            .filter(|(a, b)| Arc::ptr_eq(a, b))
+            .count();
+        assert!(
+            shared_middle_chunks >= min_chunks.saturating_sub(4),
+            "expected middle order chunks to stay shared, got {shared_middle_chunks}/{min_chunks}"
+        );
+    }
+
+    #[test]
+    fn pending_sets_hot_single_id_eviction_and_order_shrink_preserve_cow() {
+        use serde_json::json;
+
+        let mut store = WorldStore::from_snapshot(&json!({
+            "version": 1,
+            "sequence": 0,
+            "nodes": [{"id": "live", "class_name": "Part", "properties": {}}]
+        }))
+        .unwrap();
+
+        // 1. Hot single-ID queue: push MAX_PENDING_SETS + 5 sets for one ID while pinned
+        //    under strong_count == 2 and check middle chunks stay Arc::ptr_eq.
+        let mut seq = 0u64;
+        let mut hot_actions = Vec::with_capacity(MAX_PENDING_SETS);
+        for i in 0..MAX_PENDING_SETS {
+            seq += 1;
+            hot_actions.push(json!({
+                "kind": "set",
+                "sequence": seq,
+                "id": "hot-part",
+                "fields": {"Transparency": (i % 10) as f64 / 10.0}
+            }));
+        }
+        store
+            .apply_delta(&json!({"version": 1, "delta": true, "sequence": seq, "actions": hot_actions}))
+            .unwrap();
+
+        let pinned_hot = store.clone();
+        for _ in 0..5 {
+            seq += 1;
+            store
+                .apply_delta(&json!({
+                    "version": 1,
+                    "delta": true,
+                    "sequence": seq,
+                    "actions": [{"kind": "set", "sequence": seq, "id": "hot-part", "fields": {"Transparency": 0.9}}]
+                }))
+                .unwrap();
+        }
+        assert_eq!(store.pending_sets.total, MAX_PENDING_SETS);
+        let shard_idx = PendingSets::shard_index("hot-part");
+        let old_queue = pinned_hot.pending_sets.shards[shard_idx].get("hot-part").unwrap();
+        let new_queue = store.pending_sets.shards[shard_idx].get("hot-part").unwrap();
+        assert_eq!(old_queue.len, MAX_PENDING_SETS);
+        assert_eq!(new_queue.len, MAX_PENDING_SETS);
+        assert!(old_queue.chunks.len() >= 300);
+        assert!(old_queue.chunks[1].capacity() >= PENDING_ID_CHUNK_SIZE);
+        let shared_id_chunks = old_queue
+            .chunks
+            .iter()
+            .skip(1)
+            .zip(new_queue.chunks.iter().skip(1))
+            .take(old_queue.chunks.len().saturating_sub(2))
+            .filter(|(a, b)| Arc::ptr_eq(a, b))
+            .count();
+        assert!(
+            shared_id_chunks >= old_queue.chunks.len().saturating_sub(4),
+            "expected hot single-ID middle chunks to stay shared, got {shared_id_chunks}/{}",
+            old_queue.chunks.len()
+        );
+        drop(pinned_hot);
+
+        // Create "hot-part" to drain all 20,000 queued sets cleanly.
+        seq += 1;
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": seq,
+                "actions": [{"kind": "create", "sequence": seq, "id": "hot-part", "node": {"id": "hot-part", "class_name": "Part", "properties": {}}}]
+            }))
+            .unwrap();
+        assert_eq!(store.pending_sets.total, 0);
+        assert_eq!(store.get_property("hot-part", "Transparency"), Some(json!(0.9)));
+
+        // 2. Exercise PendingSets::maybe_shrink order-chunk rebuild when order_len > total * 2 > 256.
+        let mut stale_actions = Vec::with_capacity(300);
+        for i in 0..300 {
+            seq += 1;
+            stale_actions.push(json!({
+                "kind": "set",
+                "sequence": seq,
+                "id": format!("shrink-{i}"),
+                "fields": {"Transparency": 0.25}
+            }));
+        }
+        store
+            .apply_delta(&json!({"version": 1, "delta": true, "sequence": seq, "actions": stale_actions}))
+            .unwrap();
+        assert_eq!(store.pending_sets.total, 300);
+        assert_eq!(store.pending_sets.order_len, 300);
+
+        // Creating 151 items leaves total == 149 while order_len was 300 (> 149 * 2 = 298 > 256),
+        // triggering order compaction down to 149 live entries.
+        let mut create_actions = Vec::with_capacity(151);
+        for i in 0..151 {
+            seq += 1;
+            create_actions.push(json!({
+                "kind": "create",
+                "sequence": seq,
+                "id": format!("shrink-{i}"),
+                "node": {"id": format!("shrink-{i}"), "class_name": "Part", "properties": {}}
+            }));
+        }
+        store
+            .apply_delta(&json!({"version": 1, "delta": true, "sequence": seq, "actions": create_actions}))
+            .unwrap();
+        assert_eq!(store.pending_sets.total, 149);
+        assert_eq!(store.pending_sets.order_len, 149);
+        assert!(store.pending_sets.contains("shrink-151"));
+        assert!(!store.pending_sets.contains("shrink-150"));
+        for shard in &store.pending_sets.shards {
+            if shard.is_empty() {
+                assert!(Arc::ptr_eq(shard, empty_pending_shard()));
+            }
+        }
+
+        // 3. Repeated pushes for the same ID share a single shard Arc<str> allocation in `order`.
+        seq += 1;
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": seq,
+                "actions": [{"kind": "set", "sequence": seq, "id": "shrink-151", "fields": {"Transparency": 0.5}}]
+            }))
+            .unwrap();
+        let reuse_shard_idx = PendingSets::shard_index("shrink-151");
+        let (shard_key, _) = store.pending_sets.shards[reuse_shard_idx]
+            .get_key_value("shrink-151")
+            .unwrap();
+        let back_entry = store.pending_sets.order.back().unwrap().back().unwrap();
+        assert_eq!(back_entry.1.as_ref(), "shrink-151");
+        assert!(Arc::ptr_eq(shard_key, &back_entry.1));
+
+        let single_shard_idx = PendingSets::shard_index("shrink-152");
+        let single_queue = store.pending_sets.shards[single_shard_idx]
+            .get("shrink-152")
+            .unwrap();
+        assert_eq!(single_queue.len, 1);
+        assert!(
+            single_queue.chunks[0].capacity() < PENDING_ID_CHUNK_SIZE,
+            "single-entry PendingIdQueue first chunk capacity ({}) should stay below {}",
+            single_queue.chunks[0].capacity(),
+            PENDING_ID_CHUNK_SIZE
+        );
+    }
+
+    #[test]
+    fn pending_sets_preserve_compact_shared_payloads_metadata_revisions_and_same_delta_order() {
+        use crate::packed_properties::CompactSharedProperty;
+        use crate::shared_payload::SharedPayload;
+        use serde_json::json;
+
+        let light = crate::lightweight::enabled();
+        let script_payload =
+            SharedPayload::from_raw("return 'deferred-shared-script' ".repeat(16).into_bytes());
+        let asset_payload = SharedPayload::from_raw("asset-blob-".repeat(40).into_bytes());
+        let resolver_text = "resolver-dedup-shared-text-".repeat(16);
+        let resolver_payload = SharedPayload::from_raw(resolver_text.as_bytes().to_vec());
+        let resolver = |raw: &[u8]| (raw == resolver_text.as_bytes()).then(|| Arc::clone(&resolver_payload));
+
+        let mut store = WorldStore::from_snapshot(&json!({
+            "version": 1,
+            "sequence": 0,
+            "nodes": [{"id": "root", "class_name": "Folder", "properties": {}}]
+        }))
+        .unwrap();
+
+        // 1. Two deferred set actions in one delta envelope (seq 1 and seq 2) before "delayed" is created,
+        //    plus a resolver-backed string for cross-delta create flush.
+        let deferred = json!({
+            "version": 1,
+            "delta": true,
+            "sequence": 2,
+            "actions": [
+                {
+                    "kind": "set",
+                    "sequence": 1,
+                    "id": "delayed",
+                    "fields": {
+                        "Parent": "root",
+                        "Source": null,
+                        "SoundId": null,
+                        "CFrame": [1.0, 2.0, 3.0],
+                        "Anchored": true,
+                        "Value": resolver_text,
+                        "AttributesReplicate": null
+                    },
+                    "attribute_snapshot": {"attributes": {"CustomAttr": 42}, "attributes_known": true}
+                },
+                {
+                    "kind": "set",
+                    "sequence": 2,
+                    "id": "delayed",
+                    "fields": {
+                        "Transparency": 0.25,
+                        "Tags": null
+                    },
+                    "tag_snapshot": {"collection_tags": ["Tagged"], "collection_tags_known": true}
+                }
+            ]
+        });
+        let bindings = [
+            CompactSharedProperty {
+                action_index: 0,
+                property: "Source".into(),
+                payload: Arc::clone(&script_payload),
+                force_bytes: false,
+            },
+            CompactSharedProperty {
+                action_index: 0,
+                property: "SoundId".into(),
+                payload: Arc::clone(&asset_payload),
+                force_bytes: false,
+            },
+        ];
+        store
+            .apply_compact_delta(&deferred, Some(&resolver), &bindings)
+            .unwrap();
+        assert_eq!(store.pending_sets.total, 2);
+
+        // 2. Binary AttributesReplicate and Tags WITHOUT explicit attribute_snapshot / tag_snapshot.
+        let mut attr_blob = Vec::new();
+        attr_blob.extend_from_slice(&1u32.to_le_bytes()); // count = 1
+        attr_blob.extend_from_slice(&3u32.to_le_bytes()); // name len = 3
+        attr_blob.extend_from_slice(b"Lvl");
+        attr_blob.push(4); // i32 attribute kind
+        attr_blob.extend_from_slice(&7i32.to_le_bytes());
+        let tags_blob = b"TagA\0TagB".to_vec();
+        let binary_meta_deferred = json!({
+            "version": 1,
+            "delta": true,
+            "sequence": 3,
+            "actions": [{
+                "kind": "set",
+                "sequence": 3,
+                "id": "binary-meta",
+                "fields": {
+                    "AttributesReplicate": null,
+                    "Tags": null,
+                    "Value": resolver_text
+                }
+            }]
+        });
+        let binary_bindings = [
+            CompactSharedProperty {
+                action_index: 0,
+                property: "AttributesReplicate".into(),
+                payload: SharedPayload::from_raw(attr_blob),
+                force_bytes: true,
+            },
+            CompactSharedProperty {
+                action_index: 0,
+                property: "Tags".into(),
+                payload: SharedPayload::from_raw(tags_blob),
+                force_bytes: true,
+            },
+        ];
+        store
+            .apply_compact_delta(&binary_meta_deferred, None, &binary_bindings)
+            .unwrap();
+
+        // Deferred action containing ONLY a lightweight-omitted field must not panic on compact bindings
+        // and skips enqueueing in lightweight mode.
+        let asset_only = json!({
+            "version": 1,
+            "delta": true,
+            "sequence": 4,
+            "actions": [{
+                "kind": "set",
+                "sequence": 4,
+                "id": "asset-only",
+                "fields": {"TextureID": null}
+            }]
+        });
+        let asset_only_bindings = [CompactSharedProperty {
+            action_index: 0,
+            property: "TextureID".into(),
+            payload: Arc::clone(&asset_payload),
+            force_bytes: false,
+        }];
+        store
+            .apply_compact_delta(&asset_only, None, &asset_only_bindings)
+            .unwrap();
+        assert_eq!(store.pending_sets.contains("asset-only"), !light);
+
+        // 3. Same delta: action 0 (seq 5) creates "delayed" and action 1 (seq 6) sets newer CFrame,
+        //    plus create "binary-meta" (seq 7), plus same-delta defer (seq 8) -> create (seq 9)
+        //    exercising SharedPayloadResolver dedup during create flush.
+        let create_and_update = json!({
+            "version": 1,
+            "delta": true,
+            "sequence": 9,
+            "actions": [
+                {
+                    "kind": "create",
+                    "sequence": 5,
+                    "id": "delayed",
+                    "node": {
+                        "id": "delayed",
+                        "class_name": "Script",
+                        "properties": {"CFrame": [0.0, 0.0, 0.0]},
+                        "received_creation_complete": true
+                    }
+                },
+                {
+                    "kind": "set",
+                    "sequence": 6,
+                    "id": "delayed",
+                    "fields": {"CFrame": [9.0, 8.0, 7.0]}
+                },
+                {
+                    "kind": "create",
+                    "sequence": 7,
+                    "id": "binary-meta",
+                    "node": {
+                        "id": "binary-meta",
+                        "class_name": "Part",
+                        "properties": {},
+                        "received_creation_complete": true
+                    }
+                },
+                {
+                    "kind": "set",
+                    "sequence": 8,
+                    "id": "same-delta-shared",
+                    "fields": {"Value": resolver_text}
+                },
+                {
+                    "kind": "create",
+                    "sequence": 9,
+                    "id": "same-delta-shared",
+                    "node": {
+                        "id": "same-delta-shared",
+                        "class_name": "StringValue",
+                        "properties": {}
+                    }
+                }
+            ]
+        });
+        store
+            .apply_delta_with_shared(&create_and_update, Some(&resolver))
+            .unwrap();
+        assert!(!store.pending_sets.contains("delayed"));
+        assert!(!store.pending_sets.contains("binary-meta"));
+        assert!(!store.pending_sets.contains("same-delta-shared"));
+
+        let record = store.data.get("delayed").unwrap();
+        let mut retained_script = false;
+        let mut retained_resolver_cross = false;
+        record.properties.for_each_shared_payload(|p| {
+            retained_script |= Arc::ptr_eq(p, &script_payload);
+            retained_resolver_cross |= Arc::ptr_eq(p, &resolver_payload);
+        });
+        assert!(retained_script, "replayed compact shared payload must retain original Arc");
+        assert!(
+            retained_resolver_cross,
+            "cross-delta create flush must pass shared resolver for SharedPayload dedup"
+        );
+        let mut retained_resolver_same = false;
+        store
+            .data
+            .get("same-delta-shared")
+            .unwrap()
+            .properties
+            .for_each_shared_payload(|p| {
+                retained_resolver_same |= Arc::ptr_eq(p, &resolver_payload);
+            });
+        assert!(
+            retained_resolver_same,
+            "same-delta create flush must pass shared resolver for SharedPayload dedup"
+        );
+        assert_eq!(
+            store.get_property("delayed", "Source"),
+            Some(json!("return 'deferred-shared-script' ".repeat(16)))
+        );
+        assert_eq!(
+            store.get_property("delayed", "SoundId"),
+            (!light).then(|| json!("asset-blob-".repeat(40)))
+        );
+        assert_eq!(store.get_property("delayed", "Anchored"), Some(json!(true)));
+        assert_eq!(store.get_property("delayed", "Transparency"), Some(json!(0.25)));
+        assert_eq!(
+            store.get_property("delayed", "CFrame"),
+            Some(json!([9.0, 8.0, 7.0])),
+            "newer same-delta set must not be clobbered by older deferred set"
+        );
+
+        let view = store.view();
+        let handle = view.read_only_node("delayed").unwrap();
+        assert_eq!(handle.parent(), ReadOnlyField::Value("root"));
+        assert_eq!(handle.metadata_field("property_revisions", "Parent"), Some(json!(1)));
+        assert_eq!(handle.metadata_field("property_revisions", "Anchored"), Some(json!(1)));
+        assert_eq!(handle.metadata_field("property_revisions", "CFrame"), Some(json!(6)));
+        assert_eq!(handle.metadata_field("attributes", "CustomAttr"), Some(json!(42)));
+        assert_eq!(handle.record_field("collection_tags"), Some(json!(["Tagged"])));
+
+        let binary_handle = view.read_only_node("binary-meta").unwrap();
+        assert_eq!(binary_handle.metadata_field("attributes", "Lvl"), Some(json!(7)));
+        assert_eq!(
+            binary_handle.record_field("attributes_known"),
+            Some(json!(true))
+        );
+        assert_eq!(
+            binary_handle.record_field("collection_tags"),
+            Some(json!(["TagA", "TagB"]))
+        );
+        assert_eq!(
+            binary_handle.record_field("collection_tags_known"),
+            Some(json!(true))
+        );
+
+        // 4. Defer with SharedPayloadResolver (both large string and $bytes_hex), verify placeholder
+        //    Null is stored while pending, and create via apply_delta (shared: None) preserving Arc dedup.
+        let cross_bytes: Vec<u8> = (0..160u8).map(|i| i ^ 0x5a).collect();
+        let cross_hex: String = cross_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let cross_hex_payload = SharedPayload::from_raw(cross_bytes.clone());
+        let cross_resolver = |raw: &[u8]| {
+            if raw == resolver_text.as_bytes() {
+                Some(Arc::clone(&resolver_payload))
+            } else if raw == cross_bytes.as_slice() {
+                Some(Arc::clone(&cross_hex_payload))
+            } else {
+                None
+            }
+        };
+        store
+            .apply_delta_with_shared(
+                &json!({
+                    "version": 1,
+                    "delta": true,
+                    "sequence": 10,
+                    "actions": [{
+                        "kind": "set",
+                        "sequence": 10,
+                        "id": "defer-resolved",
+                        "fields": {
+                            "Value": resolver_text,
+                            "Blob": {"$bytes_hex": cross_hex}
+                        }
+                    }]
+                }),
+                Some(&cross_resolver),
+            )
+            .unwrap();
+        let defer_shard = &store.pending_sets.shards[PendingSets::shard_index("defer-resolved")];
+        let queued = defer_shard.get("defer-resolved").unwrap();
+        let queued_entry = queued.chunks.front().unwrap().front().unwrap();
+        assert_eq!(queued_entry.fields.get("Value"), Some(&Value::Null));
+        assert_eq!(queued_entry.fields.get("Blob"), Some(&Value::Null));
+
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 11,
+                "actions": [{
+                    "kind": "create",
+                    "sequence": 11,
+                    "id": "defer-resolved",
+                    "node": {"id": "defer-resolved", "class_name": "StringValue", "properties": {}}
+                }]
+            }))
+            .unwrap();
+        let mut got_text_arc = false;
+        let mut got_hex_arc = false;
+        store
+            .data
+            .get("defer-resolved")
+            .unwrap()
+            .properties
+            .for_each_shared_payload(|p| {
+                got_text_arc |= Arc::ptr_eq(p, &resolver_payload);
+                got_hex_arc |= Arc::ptr_eq(p, &cross_hex_payload);
+            });
+        assert!(
+            got_text_arc && got_hex_arc,
+            "deferred SharedPayloadResolver hits must survive create with shared: None"
+        );
+        assert_eq!(store.get_property("defer-resolved", "Value"), Some(json!(resolver_text)));
+    }
+
+    #[test]
+    fn remove_clears_pending_sets_and_keeps_unrelated_cow_shared() {
+        use serde_json::json;
+
+        let mut store = WorldStore::from_snapshot(&json!({
+            "version": 1,
+            "sequence": 0,
+            "nodes": [{"id": "live", "class_name": "Part", "properties": {}}]
+        }))
+        .unwrap();
+
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 1,
+                "actions": [{"kind": "set", "sequence": 1, "id": "ghost", "fields": {"Transparency": 0.75}}]
+            }))
+            .unwrap();
+        assert!(store.pending_sets.contains("ghost"));
+
+        // Removing an unrelated live node must not clone pending_sets.
+        let cloned = store.clone();
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 2,
+                "actions": [{"kind": "remove", "sequence": 2, "id": "live"}]
+            }))
+            .unwrap();
+        assert!(Arc::ptr_eq(&store.pending_sets, &cloned.pending_sets));
+        drop(cloned);
+
+        // Removing the uncreated "ghost" clears its pending set so a later create stays clean.
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 3,
+                "actions": [{"kind": "remove", "sequence": 3, "id": "ghost"}]
+            }))
+            .unwrap();
+        assert!(!store.pending_sets.contains("ghost"));
+        assert_eq!(store.pending_sets.total, 0);
+
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 4,
+                "actions": [{
+                    "kind": "create",
+                    "sequence": 4,
+                    "id": "ghost",
+                    "node": {"id": "ghost", "class_name": "Part", "properties": {}}
+                }]
+            }))
+            .unwrap();
+        assert_eq!(store.get_property("ghost", "Transparency"), None);
+    }
+
+    #[test]
+    fn deferred_malformed_set_rejects_atomically_without_poisoning_create() {
+        use serde_json::json;
+
+        let mut store = WorldStore::from_snapshot(&json!({
+            "version": 1,
+            "sequence": 0,
+            "nodes": [{"id": "live", "class_name": "Part", "properties": {}}]
+        }))
+        .unwrap();
+
+        // Pre-seed one valid deferred set so rollback also verifies PtrEq.
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 1,
+                "actions": [{
+                    "kind": "set",
+                    "sequence": 1,
+                    "id": "target",
+                    "fields": {"Anchored": true, "Parent": "future-root"}
+                }]
+            }))
+            .unwrap();
+        let before = store.clone();
+
+        // Malformed Parent (numeric) must fail before entering pending_sets.
+        assert!(store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 2,
+                "actions": [{"kind": "set", "sequence": 2, "id": "target", "fields": {"Parent": 123}}]
+            }))
+            .is_err());
+        assert!(Arc::ptr_eq(&store.pending_sets, &before.pending_sets));
+
+        // Malformed Name (object) must fail before entering pending_sets.
+        assert!(store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 2,
+                "actions": [{"kind": "set", "sequence": 2, "id": "target", "fields": {"Name": {}}}]
+            }))
+            .is_err());
+        assert!(Arc::ptr_eq(&store.pending_sets, &before.pending_sets));
+
+        // Over-depth (>96) JSON property must fail before entering pending_sets.
+        let mut deep = json!(1);
+        for _ in 0..100 {
+            deep = json!({"nested": deep});
+        }
+        assert!(store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 2,
+                "actions": [{"kind": "set", "sequence": 2, "id": "target", "fields": {"Deep": deep}}]
+            }))
+            .is_err());
+        assert!(Arc::ptr_eq(&store.pending_sets, &before.pending_sets));
+
+        // Malformed property_revisions inside deferred attribute_snapshot / tag_snapshot must fail
+        // before entering pending_sets.
+        assert!(store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 2,
+                "actions": [{
+                    "kind": "set",
+                    "sequence": 2,
+                    "id": "target",
+                    "fields": {"CFrame": [1.0, 2.0, 3.0]},
+                    "attribute_snapshot": {"property_revisions": 123}
+                }]
+            }))
+            .is_err());
+        assert!(Arc::ptr_eq(&store.pending_sets, &before.pending_sets));
+
+        assert!(store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 2,
+                "actions": [{
+                    "kind": "set",
+                    "sequence": 2,
+                    "id": "target",
+                    "fields": {"CFrame": [1.0, 2.0, 3.0]},
+                    "tag_snapshot": {"property_revisions": "bad"}
+                }]
+            }))
+            .is_err());
+        assert!(Arc::ptr_eq(&store.pending_sets, &before.pending_sets));
+        drop(before);
+
+        // Subsequent valid create for "target" succeeds cleanly with the earlier valid set.
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 2,
+                "actions": [{
+                    "kind": "create",
+                    "sequence": 2,
+                    "id": "target",
+                    "node": {"id": "target", "class_name": "Part", "properties": {}}
+                }]
+            }))
+            .unwrap();
+        assert_eq!(store.get_property("target", "Anchored"), Some(json!(true)));
+        assert_eq!(
+            store.view().read_only_node("target").unwrap().parent(),
+            ReadOnlyField::Value("future-root")
+        );
+        assert!(!store.pending_sets.contains("target"));
     }
 }

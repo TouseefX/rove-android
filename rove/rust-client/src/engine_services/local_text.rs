@@ -98,7 +98,30 @@ impl FontCache {
 pub struct LocalTextBackend {
     content_root: PathBuf,
     fonts: Mutex<FontCache>,
+    /// Faces measured when the requested one lacks a glyph, each loaded on first need
+    /// (`Some(None)` once a load failed).
+    fallbacks: Mutex<Vec<(&'static str, Option<Option<Font>>)>>,
 }
+
+/// Installed faces covering what Roblox's default faces lack: Latin, Greek and
+/// Cyrillic extras, the scripts Roblox ships Noto faces for, then emoji.
+/// The family measured when a requested one is not installed or will not load.
+const DEFAULT_FAMILY: &str = "rbxasset://fonts/families/SourceSansPro.json";
+
+const FALLBACK_FONTS: &[&str] = &[
+    "BuilderSans-Regular.otf",
+    "Arimo-Regular.ttf",
+    "NotoNaskhArabicUI-Regular.ttf",
+    "NotoSansDevanagariUI-Regular.ttf",
+    "NotoSansBengaliUI-Regular.ttf",
+    "NotoSansThaiUI-Regular.ttf",
+    "NotoSansGeorgian-Regular.ttf",
+    "NotoSansKhmerUI-Regular.ttf",
+    "NotoSansMyanmarUI-Regular.ttf",
+    "NotoSansSinhalaUI-Regular.ttf",
+    "TwemojiMozilla.ttf",
+    "RobloxEmoji.ttf",
+];
 
 /// Discover installed content without consulting another user's profile.
 /// The explicit environment override also works on Linux and test runners.
@@ -158,6 +181,7 @@ impl LocalTextBackend {
         Self {
             content_root: content_root.into(),
             fonts: Mutex::new(FontCache::default()),
+            fallbacks: Mutex::new(FALLBACK_FONTS.iter().map(|file| (*file, None)).collect()),
         }
     }
 
@@ -234,6 +258,39 @@ impl LocalTextBackend {
         Err("Installed Roblox font face is unavailable".into())
     }
 
+    /// The face to measure with. Roblox downloads cloud fonts (Gotham and
+    /// other rbxassetid faces) on demand; when one isn't installed here, use
+    /// the nearest installed face of the family, then Source Sans, so reading
+    /// TextBounds gives a size instead of an error.
+    fn installed_face_path(
+        &self,
+        family_name: &str,
+        faces: &[FontFace],
+        weight: u16,
+        italic: bool,
+    ) -> Result<PathBuf, String> {
+        if let Some(face) = select_font_face(faces, weight, italic) {
+            if let Ok(path) = self.font_path(family_name, face) {
+                return Ok(path);
+            }
+        }
+        let mut ranked: Vec<&FontFace> = faces.iter().collect();
+        ranked.sort_by_key(|f| (f.italic != italic, f.weight.abs_diff(weight)));
+        for face in ranked {
+            if let Ok(path) = self.font_path(family_name, face) {
+                return Ok(path);
+            }
+        }
+        if family_name != "Source Sans Pro" {
+            if let Ok((name, fallback, _)) =
+                self.family_data("rbxasset://fonts/families/SourceSansPro.json")
+            {
+                return self.installed_face_path(&name, &fallback, weight, italic);
+            }
+        }
+        Err("Installed Roblox font face is unavailable".into())
+    }
+
     fn load_font(&self, path: &Path) -> Result<LoadedFont, String> {
         let metadata =
             fs::metadata(path).map_err(|_| "Installed Roblox font face is unavailable")?;
@@ -269,7 +326,32 @@ impl LocalTextBackend {
     }
 
     fn measure(&self, spec: &FontSpec, text: &str) -> Result<f64, String> {
-        super::text_shaping::advance(&spec.loaded.font, text, spec.size)
+        let mut fallback = |cluster: &str| self.fallback_width(cluster, spec.size);
+        super::text_shaping::advance_with_fallback(&spec.loaded.font, text, spec.size, &mut fallback)
+    }
+
+    /// A cluster the requested face lacks, measured in the first installed fallback
+    /// face that has it (loaded only when a glyph is missing).
+    fn fallback_width(&self, cluster: &str, size: f64) -> Option<f64> {
+        let mut fallbacks = self.fallbacks.lock().ok()?;
+        for (file, slot) in fallbacks.iter_mut() {
+            if slot.is_none() {
+                let font = self
+                    .checked_local_path(&format!("fonts/{file}"))
+                    .and_then(|path| read_bounded(&path, MAX_FONT_BYTES))
+                    .ok()
+                    .filter(|raw| validate_font_bytes(raw).is_ok())
+                    .and_then(|raw| Font::new(raw, 0))
+                    .filter(|font| font.units_per_em() != 0);
+                *slot = Some(font);
+            }
+            if let Some(Some(font)) = slot {
+                if let Ok(width) = super::text_shaping::advance(font, cluster, size) {
+                    return Some(width);
+                }
+            }
+        }
+        None
     }
 
     fn bounds(&self, request: &Value) -> Result<Value, String> {
@@ -281,7 +363,9 @@ impl LocalTextBackend {
             return Err("Invalid text measurement parameters".into());
         }
         let base_size = finite_number(request.get("size"))
-            .filter(|n| (1.0..=1000.0).contains(n))
+            // TextService:GetTextSize measures any positive size on Roblox
+            // (2000 works); metrics scale linearly, so a high bound is cheap.
+            .filter(|n| *n > 0.0 && *n <= 100_000.0)
             .ok_or("Invalid text measurement parameters")?;
         // GUI TextScaled scales the entire styled line, including explicit
         // rich-text sizes. Keep original run sizes intact until shaping.
@@ -298,7 +382,8 @@ impl LocalTextBackend {
         let line_spacing = match request.get("line_height") {
             None => 1.0,
             value => finite_number(value)
-                .filter(|n| (1.0..=3.0).contains(n))
+                // Roblox keeps LineHeight in 0..=3 (0 and 0.5 are valid).
+                .filter(|n| (0.0..=3.0).contains(n))
                 .ok_or("Invalid text line height")?,
         };
         if request.get("rich_text").and_then(Value::as_bool) == Some(true) {
@@ -590,7 +675,7 @@ impl LocalTextBackend {
                 Some(v) => finite_number(Some(v)).ok_or("Invalid text run size scale")?,
                 None => 1.0,
             };
-            if !(1.0..=1000.0).contains(&run_size) || !(0.5..=1.0).contains(&scale) {
+            if !(run_size > 0.0 && run_size <= 100_000.0) || !(0.5..=1.0).contains(&scale) {
                 return Err("Invalid text run size".into());
             }
             let effective_size = run_size * scale * layout_scale;
@@ -599,12 +684,21 @@ impl LocalTextBackend {
                 return Err("Text measurement font variant limit exceeded".into());
             }
             if !families.contains_key(family) {
-                families.insert(family.to_owned(), self.family_data(family)?);
+                // Roblox never fails a measurement over a font it can't load: it
+                // measures in its default face (Pls Donate's families aren't installed).
+                let data = self
+                    .family_data(family)
+                    .or_else(|_| self.family_data(DEFAULT_FAMILY))?;
+                families.insert(family.to_owned(), data);
             }
             let (family_name, faces, _) = &families[family];
-            let face =
-                select_font_face(&faces, weight, italic).ok_or("Font face is unavailable")?;
-            let path = self.font_path(&family_name, face)?;
+            let path = match self.installed_face_path(family_name, faces, weight, italic) {
+                Ok(path) if self.load_font(&path).is_ok() => path,
+                _ => {
+                    let (name, faces, _) = self.family_data(DEFAULT_FAMILY)?;
+                    self.installed_face_path(&name, &faces, weight, italic)?
+                }
+            };
             let loaded = if let Some(loaded) = loaded_fonts.get(&path) {
                 loaded.clone()
             } else {

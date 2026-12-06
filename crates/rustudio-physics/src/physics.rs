@@ -1281,6 +1281,9 @@ pub struct Physics {
     /// RUSTUDIO_SOLVER=studio: the connector descriptions of the last frame and what
     /// each was read from (physics_joints.rs `studio_constraints`).
     pub(super) sj_cache: Option<joints::SjCache>,
+    /// Reused per-step scratch for `studio_constraints` (avoids per-frame allocs).
+    pub(super) sj_dirty: Vec<usize>,
+    pub(super) sj_upsert: Vec<usize>,
     /// How far a fixed collider may lag its part's CFrame (studs, rotation):
     /// exact on the server, FOLLOWER_EPS_* in the client world.
     pub(super) follower_eps: (f32, f32),
@@ -1546,6 +1549,8 @@ impl Physics {
             external: HashSet::default(),
             dyn_version: 0,
             sj_cache: None,
+            sj_dirty: Vec::new(),
+            sj_upsert: Vec::new(),
             follower_eps: (1e-5, 1e-9),
             fresh: None,
             queued: HashSet::default(),

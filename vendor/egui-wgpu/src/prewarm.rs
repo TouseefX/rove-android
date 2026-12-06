@@ -25,6 +25,20 @@ struct Pool {
 }
 
 static POOL: Mutex<Pool> = Mutex::new(Pool { ready: Vec::new(), making: Vec::new(), served: Vec::new() });
+static CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Stop prewarming: the GPU device is lost. Background `create_texture` /
+/// `queue.submit` on a lost device panics in wgpu, and a texture made now can
+/// never be drawn with.
+pub fn cancel() {
+    CANCELLED.store(true, std::sync::atomic::Ordering::Release);
+    let gone: Vec<_> = pool().ready.drain(..).map(|(_, t)| t).collect();
+    drop_later(gone);
+}
+
+fn cancelled() -> bool {
+    CANCELLED.load(std::sync::atomic::Ordering::Acquire)
+}
 
 fn pool() -> std::sync::MutexGuard<'static, Pool> {
     POOL.lock().unwrap_or_else(|e| e.into_inner())
@@ -42,6 +56,9 @@ pub fn prewarm_once(device: &wgpu::Device, queue: &wgpu::Queue, key: Key) {
 }
 
 fn prewarm_inner(device: &wgpu::Device, queue: &wgpu::Queue, key: Key, once: bool) {
+    if cancelled() {
+        return;
+    }
     {
         let mut p = pool();
         if p.making.contains(&key) || p.ready.iter().any(|(k, _)| *k == key) || (once && p.served.contains(&key)) {
@@ -51,41 +68,58 @@ fn prewarm_inner(device: &wgpu::Device, queue: &wgpu::Queue, key: Key, once: boo
     }
     let (device, queue) = (device.clone(), queue.clone());
     let spawned = std::thread::Builder::new().name("gpu-prewarm".into()).spawn(move || {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("prewarmed"),
-            size: wgpu::Extent3d { width: key.width, height: key.height, depth_or_array_layers: 1 },
-            mip_level_count: key.mip_levels,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: key.format,
-            usage: key.usage | wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("prewarm clear") });
-        for level in 0..key.mip_levels {
-            let view = texture.create_view(&wgpu::TextureViewDescriptor {
-                base_mip_level: level,
-                mip_level_count: Some(1),
-                ..Default::default()
-            });
-            enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("prewarm clear"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
+        if cancelled() {
+            pool().making.retain(|k| *k != key);
+            return;
         }
-        queue.submit([enc.finish()]);
+        // Device loss can land between the check above and `queue.submit`;
+        // wgpu panics on a lost device, and a background prewarm must never
+        // take the process down or leave `making` stuck with `key`.
+        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("prewarmed"),
+                size: wgpu::Extent3d { width: key.width, height: key.height, depth_or_array_layers: 1 },
+                mip_level_count: key.mip_levels,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: key.format,
+                usage: key.usage | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("prewarm clear") });
+            for level in 0..key.mip_levels {
+                let view = texture.create_view(&wgpu::TextureViewDescriptor {
+                    base_mip_level: level,
+                    mip_level_count: Some(1),
+                    ..Default::default()
+                });
+                enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("prewarm clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
+            queue.submit([enc.finish()]);
+            texture
+        }));
         let mut p = pool();
         p.making.retain(|k| *k != key);
-        p.ready.push((key, texture));
+        if let Ok(texture) = made {
+            if cancelled() {
+                drop(p);
+                drop_later(vec![texture]);
+            } else {
+                p.ready.push((key, texture));
+            }
+        }
     });
     if spawned.is_err() {
         pool().making.retain(|k| *k != key);
@@ -94,6 +128,9 @@ fn prewarm_inner(device: &wgpu::Device, queue: &wgpu::Queue, key: Key, once: boo
 
 /// A made texture for `key`, if one is ready.
 pub fn take(key: Key) -> Option<wgpu::Texture> {
+    if cancelled() {
+        return None;
+    }
     let mut p = pool();
     let i = p.ready.iter().position(|(k, _)| *k == key)?;
     if !p.served.contains(&key) {

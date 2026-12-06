@@ -76,8 +76,9 @@ impl Write for DeadlineStream {
 // USSI downloads versioned API dumps through HttpService. Keep a clear upper
 // bound, but allow the multi-megabyte documents its serializer needs.
 const HTTP_RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
-const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
-const WEBSOCKET_CONNECT_TIMEOUT: Duration = HTTP_REQUEST_TIMEOUT;
+// Codeberg, where UniversalSynSaveInstance and its helpers live, often takes 30-40 s.
+const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const WEBSOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const WEBSOCKET_POLL_BUDGET: Duration = Duration::from_millis(2);
 const HTTP_TRACE_LIMIT: u64 = 1024 * 1024;
 const HTTP_TRACE_LINE_LIMIT: usize = 4096;
@@ -374,6 +375,7 @@ fn websocket_url(raw: &str, base: Option<&url::Url>) -> Result<url::Url, String>
     }
     Ok(url)
 }
+#[allow(dead_code)]
 fn connect_socket(raw: &str) -> Result<Socket, String> {
     connect_socket_with_timeout(raw, WEBSOCKET_CONNECT_TIMEOUT)
 }
@@ -600,19 +602,39 @@ fn operation_with_ws_timeout(v: Value, websocket_timeout: Duration) -> Result<Va
             if !["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].contains(&method) {
                 return Err("unsupported HTTP method".into());
             }
-            let agent = ureq::AgentBuilder::new()
-                .timeout(HTTP_REQUEST_TIMEOUT)
-                .redirects(3)
-                .build();
+            static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+            let agent = AGENT.get_or_init(|| {
+                ureq::AgentBuilder::new()
+                    .timeout(HTTP_REQUEST_TIMEOUT)
+                    .redirects(3)
+                    .build()
+            });
             let mut request = agent
                 .request(method, url)
-                .set("User-Agent", headless_luau::EXECUTOR_USER_AGENT);
+                // game:HttpGet/HttpPost go through Roblox's HTTP stack on a real
+                // client; `request` names the executor (Luarmor checks both).
+                .set(
+                    "User-Agent",
+                    if v["RobloxHeaders"].as_bool() == Some(true) && v["Identify"].as_bool() != Some(true) {
+                        "Roblox/WinInet"
+                    } else {
+                        headless_luau::EXECUTOR_USER_AGENT
+                    },
+                );
             if let Some(headers) = v["Headers"].as_object() {
                 if headers.len() > 64 {
                     return Err("too many HTTP headers".into());
                 }
+                let identify = v["Identify"].as_bool() == Some(true);
                 for (key, value) in headers {
                     let value = value.as_str().ok_or("header value must be text")?;
+                    if identify
+                        && [crate::executor_identity::USER_IDENTIFIER_HEADER, crate::executor_identity::FINGERPRINT_HEADER]
+                            .iter()
+                            .any(|name| key.eq_ignore_ascii_case(name))
+                    {
+                        continue;
+                    }
                     if key.len() + value.len() > 8192
                         || key.contains(['\r', '\n'])
                         || value.contains(['\r', '\n'])
@@ -621,6 +643,20 @@ fn operation_with_ws_timeout(v: Value, websocket_timeout: Duration) -> Result<Va
                     }
                     request = request.set(key, value);
                 }
+            }
+            // game:HttpGet/HttpPost and request() carry Roblox-Game-Id and
+            // Roblox-Session-Id (Luarmor's executor guide asks for both on both).
+            if v["RobloxHeaders"].as_bool() == Some(true) {
+                if let Some((session, game)) = crate::session_control::roblox_headers() {
+                    request = request.set("Roblox-Session-Id", &session).set("Roblox-Game-Id", &game);
+                }
+            }
+            // UNC `request` identification headers, set after the script's
+            // own headers so a script cannot replace them.
+            if v["Identify"].as_bool() == Some(true) {
+                request = request
+                    .set(crate::executor_identity::USER_IDENTIFIER_HEADER, crate::executor_identity::user_identifier())
+                    .set(crate::executor_identity::FINGERPRINT_HEADER, crate::executor_identity::fingerprint());
             }
             let trace = if method == "GET" {
                 response_trace_config()
@@ -720,7 +756,11 @@ fn operation_with_ws_timeout(v: Value, websocket_timeout: Duration) -> Result<Va
                 sockets().lock().map_err(|_| "socket pool lock failed")?
             };
             if v["operation"] == "close" {
-                if let Some(mut socket) = pool.sockets.remove(&id) {
+                let socket = pool.sockets.remove(&id);
+                // Release the global pool lock before closing the stream so
+                // blocking TLS/TCP close I/O cannot stall other WebSockets.
+                drop(pool);
+                if let Some(mut socket) = socket {
                     let _ = socket.close(None);
                 }
                 return Ok(json!({"closed":true}));

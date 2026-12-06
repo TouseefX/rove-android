@@ -88,11 +88,7 @@ unsafe extern "C-unwind" fn useratom(_l: *mut mlua::ffi::lua_State, s: *const st
 /// strings made earlier get their atom when it's first asked for).
 pub(super) fn install_atoms(lua: &Lua) {
     LazyLock::force(&ATOMS);
-    unsafe {
-        let _ = lua.exec_raw::<()>((), |l| {
-            (*mlua::ffi::lua_callbacks(l)).useratom = Some(useratom);
-        });
-    }
+    let _ = lua.set_useratom_hook(useratom);
 }
 
 // ------------------------------------------------------------ routes
@@ -703,7 +699,8 @@ unsafe fn fast_index(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> std
             }
         };
         let slot = slot_key(l, 9);
-        let lua = Lua::get_or_init_from_ptr(l);
+        let lua_owned = unsafe { Lua::get_or_init_from_ptr(l) };
+        let lua = &lua_owned;
         // (mlua's current thread: the caller, as in its own callbacks)
         lua.with_current_state(l, || {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -817,7 +814,8 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
         }
         let Some(&key) = ATOMS.names.get(atom as usize) else { return -1 };
         let slot = slot_key(l, 9);
-        let lua = Lua::get_or_init_from_ptr(l);
+        let lua_owned = unsafe { Lua::get_or_init_from_ptr(l) };
+        let lua = &lua_owned;
         // (mlua's current thread: the caller, as in its own callbacks)
         lua.with_current_state(l, || {
             if matches!(key, "Parent" | "Brightness") && !domains::route_check_on() {
@@ -955,7 +953,8 @@ unsafe fn fast_namecall(
             return -1;
         }
         let Some(&name) = ATOMS.names.get(atom as usize) else { return -1 };
-        let lua = Lua::get_or_init_from_ptr(l);
+        let lua_owned = unsafe { Lua::get_or_init_from_ptr(l) };
+        let lua = &lua_owned;
         let check_routes = domains::route_check_on();
         // These methods read native data first. An IsA boolean and an
         // empty array can be pushed without switching mlua's current
