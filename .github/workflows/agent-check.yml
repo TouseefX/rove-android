@@ -35,6 +35,21 @@ on:
         required: false
         default: "live"
         type: string
+      skip_check:
+        description: "Manual dispatch only: skip step 7 cargo check"
+        required: false
+        default: false
+        type: boolean
+      skip_vm:
+        description: "Manual dispatch only: skip rustudio-vm tests inside step 8"
+        required: false
+        default: false
+        type: boolean
+      bridge_filter:
+        description: "Test filter for default-luaur engine bridge tests"
+        required: false
+        default: "bridge_"
+        type: string
 
 permissions:
   contents: read
@@ -50,6 +65,9 @@ env:
   TEST_PACKAGE: ${{ inputs.test_package || 'rustudio-render' }}
   TEST_FILTER: ${{ inputs.test_filter || 'skin::' }}
   FEATURES: ${{ inputs.features || 'live' }}
+  SKIP_CHECK: ${{ inputs.skip_check || false }}
+  SKIP_VM: ${{ inputs.skip_vm || false }}
+  BRIDGE_FILTER: ${{ inputs.bridge_filter || 'bridge_' }}
 
 jobs:
   check:
@@ -119,6 +137,10 @@ jobs:
           PY
       - name: Check
         run: |
+          if [ "$SKIP_CHECK" = "true" ]; then
+            echo "Skipping Check (manual dispatch)"
+            exit 0
+          fi
           fail() {
             python3 /tmp/report_failure.py "$1" "$2"
             exit 1
@@ -134,6 +156,7 @@ jobs:
           fi
       - name: Dual-backend VM facade checks
         run: |
+          if [ "$SKIP_VM" != "true" ]; then
           timeout --signal=KILL 600 cargo test --locked -p rustudio-vm -- --nocapture --test-threads=1 > /tmp/vm-mlua-test.log 2>&1 \
             || { python3 /tmp/report_failure.py "rustudio-vm facade tests (mlua)" /tmp/vm-mlua-test.log; python3 -c 'import re; ls = [re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", l) for l in open("/tmp/vm-mlua-test.log", errors="replace").read().splitlines()]; ix = next((i for i, l in enumerate(ls) if "LUAU_ASSERT" in l or "panicked" in l or "assertion" in l or "FAILED" in l or "engine_embedded" in l), max(0, len(ls) - 60)); sel = [l.replace("%", "%25").replace("\r", "%0D") for l in ls[max(0, ix - 30):ix + 80]]; print("::error title=mlua vm failure context::" + "%0A".join(sel))'; exit 1; }
           tail -5 /tmp/vm-mlua-test.log
@@ -166,6 +189,7 @@ jobs:
           RUSTUDIO_BRIDGE_TRACE=1 RUSTUDIO_VM=luaur timeout --signal=KILL 600 cargo test --locked -p rustudio-vm -- --nocapture --test-threads=1 > /tmp/vm-luaur-test.log 2>&1 \
             || { python3 /tmp/report_failure.py "rustudio-vm facade tests (luaur)" /tmp/vm-luaur-test.log; python3 -c 'import re; ls = [re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", l) for l in open("/tmp/vm-luaur-test.log", errors="replace").read().splitlines()]; ix = next((i for i, l in enumerate(ls) if "LUAU_ASSERT" in l or "panicked" in l or "assertion" in l or "FAILED" in l or "engine_embedded" in l), max(0, len(ls) - 60)); sel = [l.replace("%", "%25").replace("\r", "%0D") for l in ls[max(0, ix - 30):ix + 80]]; print("::error title=luaur vm failure context::" + "%0A".join(sel))'; python3 /tmp/gdb_vm.py; exit 1; }
           tail -5 /tmp/vm-luaur-test.log
+          fi
           if echo " $PACKAGES " | grep -q " rustudio-engine "; then
             cargo check --locked -p rustudio-engine --features default-luaur --lib > /tmp/luaur-check.log 2>&1 \
               || { python3 /tmp/report_failure.py "default-luaur engine check" /tmp/luaur-check.log; exit 1; }
@@ -212,8 +236,8 @@ jobs:
               except Exception as e:
                   note("gdb unavailable", [str(e)])
           PY
-            RUSTUDIO_BRIDGE_TRACE=1 RUST_BACKTRACE=1 RUSTUDIO_VM=luaur timeout --signal=KILL 900 cargo test --locked -p rustudio-engine --features default-luaur --lib bridge_ -- --nocapture --test-threads=1 > /tmp/luaur-engine-test.log 2>&1 \
-              || { python3 /tmp/report_failure.py "default-luaur engine bridge_" /tmp/luaur-engine-test.log; python3 /tmp/bridge_diag.py; exit 1; }
+            RUSTUDIO_BRIDGE_TRACE=1 RUST_BACKTRACE=1 RUSTUDIO_VM=luaur timeout --signal=KILL 900 cargo test --locked -p rustudio-engine --features default-luaur --lib "$BRIDGE_FILTER" -- --nocapture --test-threads=1 > /tmp/luaur-engine-test.log 2>&1 \
+              || { python3 /tmp/report_failure.py "default-luaur engine $BRIDGE_FILTER" /tmp/luaur-engine-test.log; python3 /tmp/bridge_diag.py; exit 1; }
           fi
       - name: Ordered server sound event regression
         run: |

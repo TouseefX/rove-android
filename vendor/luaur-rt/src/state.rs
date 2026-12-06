@@ -31,12 +31,6 @@ use crate::error::{Error, Result};
 use crate::sync::{MaybeSend, MaybeSync, NotSync, XRc, XWeak, NOT_SYNC};
 use crate::sys::*;
 use crate::value::Value;
-#[cfg(feature = "native-codegen")]
-use luaur_code_gen::records::base_code_gen_context::BaseCodeGenContext;
-#[cfg(feature = "native-codegen")]
-use luaur_code_gen::records::code_allocation_data::CodeAllocationData;
-#[cfg(feature = "native-codegen")]
-use luaur_code_gen::records::standalone_code_gen_context::StandaloneCodeGenContext;
 
 // Re-export the GC-control types here so they live at `luaur_rt::state::{..}`,
 // matching mlua's `mlua::state::{GcMode, GcIncParams, GcGenParams}` path.
@@ -137,30 +131,6 @@ pub unsafe fn enter_raw_state(state: *mut lua_State) -> Option<RawStateGuard> {
     Some(RawStateGuard { inner, prev })
 }
 
-/// Native JIT is opt-in (`native-codegen`): pinned `luaur-code-gen` a74ad6a7
-/// miscompiles math builtins (`get_native_context_offset` matches an unbound
-/// `LBF_MATH_ACOS` pattern for every bfid, so all `INVOKE_LIBM` call `acos`;
-/// `math.deg` computes `rad`; `math.log` uses stale bfids and stores tag 0/nil).
-/// Default builds run `--!native` on the interpreter, which is exact.
-/// luaur's `BaseCodeGenContext` has `pub fn drop(&mut self)` (deallocating
-/// `gate_allocation_data`, the `<luau gate>` allocated by `initHeaderFunctions`)
-/// but no `impl Drop` wired to it, so `on_close_state`'s `drop_in_place` drops
-/// `CodeAllocator` with that one allocation still live. Deallocate the gate first
-/// (idempotently), then run luaur's own `on_close_state`.
-#[cfg(feature = "native-codegen")]
-unsafe extern "C" fn close_codegen_state(l: *mut lua_State) {
-    unsafe {
-        let ctx = (*(*l).global).ecb.context as *mut StandaloneCodeGenContext;
-        if !ctx.is_null() {
-            BaseCodeGenContext::drop(&mut (*ctx).base);
-            (*ctx).base.gate_allocation_data = CodeAllocationData::default();
-        }
-        // Call luaur's close hook directly: `ecb.close` here IS this shim, so
-        // reading and calling `ecb.close` would recurse until stack overflow.
-        luaur_code_gen::functions::on_close_state::on_close_state_export(l);
-    }
-}
-
 impl Drop for LuaInner {
     fn drop(&mut self) {
         if self.owned && !self.state.is_null() {
@@ -188,8 +158,9 @@ impl Drop for LuaInner {
             // capture the key now, while the state is still valid.
             let mem_key = unsafe { crate::memory::memory_key(self.state) };
             unsafe {
-                // `close_state` invokes `global.ecb.close` (`close_codegen_state`
-                // above) *after* `luaC_freeall` frees every Proto's native module
+                // `close_state` invokes `global.ecb.close` (luaur's
+                // `on_close_state`, which drops `BaseCodeGenContext` incl. its
+                // gate) *after* `luaC_freeall` frees every Proto's native module
                 // ref. Calling `luau_codegen_destroy` before `lua_close` dropped
                 // `CodeAllocator` while Protos (and the gate) were still live,
                 // tripping `CODEGEN_ASSERT(live_allocations == 0)` -> `int 3`.
@@ -318,20 +289,16 @@ impl Lua {
     }
 
     fn from_owned_state(state: *mut lua_State) -> Lua {
-        #[cfg(feature = "native-codegen")]
         if !state.is_null()
             && luaur_code_gen::functions::luau_codegen_supported::luau_codegen_supported() != 0
         {
             // Match mlua's `luau-jit` (`RawLua::new`): one codegen context per
             // VM; chunks opt in per load via `CodeGen_OnlyNativeModules`.
+            // `initialize_execution_callbacks` installs `on_close_state`, which
+            // drops `BaseCodeGenContext` (deallocating its gate allocation).
             // `is_supported()` is false on Android (`is_unwind_supported`), so
             // Android stays on the interpreter unless luaur enables unwind there.
             luaur_code_gen::functions::luau_codegen_create::luau_codegen_create(state);
-            unsafe {
-                if !(*(*state).global).ecb.context.is_null() {
-                    (*(*state).global).ecb.close = Some(close_codegen_state);
-                }
-            }
         }
         let inner = XRc::new(LuaInner::new(state, true));
         if !state.is_null() {
