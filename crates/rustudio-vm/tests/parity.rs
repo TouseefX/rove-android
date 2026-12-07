@@ -1223,3 +1223,26 @@ fn luaur_runs_cpp_binary_in_script_environment() {
         .set_environment(env).into_function().unwrap();
     assert_eq!(f.call::<i64>(()).unwrap(), 42);
 }
+
+#[test]
+fn raw_stack_value_reads_the_supplied_coroutine_stack() {
+    for backend in [Backend::Mlua, Backend::Luaur] {
+        let lua = Lua::new_with_backend(backend);
+        let f = lua.create_function(|lua, ()| {
+            lua.with_raw_state(|state| unsafe {
+                let main = ffi::lua_mainthread(state);
+                ffi::lua_pushinteger(state, 12345);
+                let value = lua.with_current_state(main, || lua.raw_stack_value(state, -1));
+                ffi::lua_pop(state, 1);
+                match value? {
+                    Value::Integer(n) => Ok(n),
+                    Value::Number(n) => Ok(n as i64),
+                    other => Err(Error::runtime(format!("wrong stack value: {other:?}"))),
+                }
+            })
+        }).unwrap();
+        lua.globals().set("check_stack", f).unwrap();
+        let result: i64 = lua.load("local c = coroutine.create(check_stack) local ok, v = coroutine.resume(c) assert(ok, v) return v").eval().unwrap();
+        assert_eq!(result, 12345, "{backend:?}");
+    }
+}

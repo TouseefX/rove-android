@@ -395,18 +395,18 @@ fn decode(module: &Module, multiplier: u8) -> Result<Vec<(usize, u8)>> {
             let word = proto.code[pc];
             let op = (word as u8).wrapping_mul(multiplier) as usize;
             let meta = ops.get(op).ok_or(FormatError("unknown-bytecode-opcode"))?;
-            require(
-                module.version >= minimum_version(meta.name)
-                    && !matches!(
-                        meta.name,
-                        "NEWCLASS"
-                            | "CONSTRUCT"
-                            | "FINCONSTRUCT"
-                            | "GETPRIVATEFIELD"
-                            | "SETPRIVATEFIELD"
-                    ),
-                "opcode-outside-supported-version",
-            )?;
+            require(module.version >= minimum_version(meta.name), "opcode-outside-supported-version")?;
+            // These newer class instructions are not implemented by either
+            // pinned backend. Report which one was seen without dumping any
+            // script bytes or identifiers to the log.
+            match meta.name {
+                "NEWCLASS" => return Err(FormatError("unsupported-opcode-NEWCLASS")),
+                "CONSTRUCT" => return Err(FormatError("unsupported-opcode-CONSTRUCT")),
+                "FINCONSTRUCT" => return Err(FormatError("unsupported-opcode-FINCONSTRUCT")),
+                "GETPRIVATEFIELD" => return Err(FormatError("unsupported-opcode-GETPRIVATEFIELD")),
+                "SETPRIVATEFIELD" => return Err(FormatError("unsupported-opcode-SETPRIVATEFIELD")),
+                _ => {}
+            }
             require(
                 meta.words <= proto.code.len() - pc,
                 "missing-auxiliary-word",
@@ -569,7 +569,7 @@ pub fn normalize(data: &[u8], requested: Option<u8>) -> Result<Normalized> {
 
 /// Additional compatibility checks for the pinned experimental luaur VM.
 /// Like `normalize`, this is neither authentication nor a full VM verifier.
-/// `FASTPCALL` is rejected only when present, not merely because of the
+/// `FASTPCALL` is adapted only when present, not merely because of the
 /// bytecode version. The pinned luaur loader also lacks the double-vector
 /// constant reader even though its tag enum declares that constant.
 #[cfg(feature = "experimental-luaur")]
@@ -751,6 +751,7 @@ mod tests {
         .is_err());
         assert!(decode(&module(vec![op("CAPTURE"), op("RETURN")]), 1).is_err());
         assert!(decode(&module(vec![op("GETGLOBAL")]), 1).is_err());
+        assert_eq!(decode(&module(vec![op("NEWCLASS")]), 1).unwrap_err().reason(), "unsupported-opcode-NEWCLASS");
     }
     #[test]
     fn varint_overflow_is_rejected() {

@@ -670,7 +670,9 @@ impl Lua {
     /// `state` must belong to this VM and `idx` must be a valid stack index.
     pub unsafe fn raw_stack_value(&self, state: *mut ffi::lua_State, idx: std::ffi::c_int) -> Result<Value> {
         let _g = self.enter();
-        match self {
+        // The raw API accepts an explicit thread. It may differ from the
+        // currently installed thread (e.g. nested coroutine callbacks).
+        unsafe { self.with_current_state(state, || match self {
             Lua::Mlua(m) => m
                 .exec_raw_lua(|raw| unsafe { raw.rs_stack_value(idx) })
                 .map(Value::from_mlua)
@@ -678,7 +680,7 @@ impl Lua {
             Lua::Luaur(l) => luaur_rt::value_from_stack(l, idx)
                 .map(Value::from_luaur)
                 .map_err(Error::from),
-        }
+        }) }
     }
 
     /// VM-unique key for a raw state belonging to this VM (main `lua_State*`).
