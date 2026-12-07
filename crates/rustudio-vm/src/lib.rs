@@ -102,6 +102,12 @@ pub fn luaur_exception_status(payload: &(dyn std::any::Any + Send)) -> Option<i3
         .map(|e| e.getStatus())
 }
 
+/// Status and throw site of an exception, without dereferencing its VM.
+pub fn luaur_exception_origin(payload: &(dyn std::any::Any + Send)) -> Option<(i32, &'static std::panic::Location<'static>)> {
+    payload.downcast_ref::<luaur_vm::records::lua_exception::lua_exception>()
+        .map(|e| (e.getStatus(), e.origin()))
+}
+
 #[cfg(test)]
 mod exception_diagnostics_tests {
     #[test]
@@ -110,6 +116,10 @@ mod exception_diagnostics_tests {
             std::ptr::null_mut(), 2,
         );
         assert_eq!(super::luaur_exception_status(&exception), Some(2));
+        let (status, origin) = super::luaur_exception_origin(&exception).unwrap();
+        assert_eq!(status, 2);
+        assert!(origin.file().ends_with("lib.rs"));
         assert_eq!(super::luaur_exception_status(&"unrelated panic"), None);
+        assert!(super::luaur_exception_origin(&"unrelated panic").is_none());
     }
 }
