@@ -515,6 +515,9 @@ pub struct Gui {
     vf_walked: HashMap<Ref, Option<egui::TextureId>>,
     vf_live: HashSet<Ref>,
     images: HashMap<String, Img>,
+    /// Hidden and disabled GUI images awaiting bounded background preparation.
+    image_warm_queue: std::collections::VecDeque<Ref>,
+    image_warm_set: HashSet<Ref>,
     /// Images being decoded off the main thread (`texture`), the channel
     /// their pixels come back on, and decoded ones waiting for their upload.
     images_decoding: HashSet<String>,
@@ -2166,6 +2169,39 @@ impl Gui {
         match self.images.get(id)? {
             Img::Ready(..) => Some(Ok(())),
             Img::Failed => Some(Err("not decoded or unavailable".into())),
+        }
+    }
+
+    /// Queue an ImageLabel/ImageButton irrespective of visibility. This only
+    /// prepares assets; it never walks, renders or registers GUI input hits.
+    fn queue_image_warm(&mut self, d: &Document, r: Ref) {
+        if d.dom.get_by_ref(r).is_some_and(|i| matches!(i.class.as_str(), "ImageLabel" | "ImageButton"))
+            && self.image_warm_set.insert(r)
+        {
+            self.image_warm_queue.push_back(r);
+        }
+    }
+
+    /// A small round-robin budget avoids a large hidden UI monopolising the
+    /// frame or network. Pending fetches are revisited as assets arrive.
+    fn warm_gui_images(&mut self, ctx: &egui::Context, store: &mut AssetStore,
+        doc_dir: Option<&std::path::Path>, d: &Document)
+    {
+        let count = self.image_warm_queue.len().min(4);
+        for _ in 0..count {
+            let Some(r) = self.image_warm_queue.pop_front() else { break };
+            self.image_warm_set.remove(&r);
+            if !d.dom.get_by_ref(r).is_some_and(|i| matches!(i.class.as_str(), "ImageLabel" | "ImageButton")) { continue; }
+            let id = text_prop(d, r, "Image");
+            if id.is_empty() || !store.allows(&id) { continue; }
+            // Background readiness must not invalidate an unrelated visible GUI
+            // root's render cache. The visible walk has its own loading flag.
+            let saved = self.no_cache;
+            let ready = self.texture(ctx, store, doc_dir, &id).is_some();
+            self.no_cache = saved;
+            if !ready && !matches!(self.images.get(&id), Some(Img::Failed)) {
+                self.queue_image_warm(d, r);
+            }
         }
     }
 

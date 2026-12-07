@@ -149,6 +149,23 @@ impl Gui {
         let _p = rustudio_core::bench::scope("gui_roots");
         let marks = d.marks_for(doc::Reader::Gui);
         self.cache_marks(d, &marks);
+        // Consume the same incremental marks used by the GUI root cache. A
+        // full reset seeds hidden images too; later replication, script clones,
+        // and Image property changes enter the queue without a per-frame scan.
+        match &marks {
+            doc::Marks::Some(changes) if d.id == self.roots_doc => {
+                for mark in changes {
+                    if let doc::Mark::Prop(r, name) = *mark {
+                        if name.as_str() == "Image" { self.queue_image_warm(d, r); }
+                    }
+                }
+            }
+            _ => {
+                self.image_warm_queue.clear();
+                self.image_warm_set.clear();
+                for i in d.dom.descendants() { self.queue_image_warm(d, i.referent()); }
+            }
+        }
         let ws = d.workspace();
         let layer = |d: &Document, r: Ref| {
             d.dom
@@ -179,6 +196,7 @@ impl Gui {
                 for m in marks {
                     let doc::Mark::Tree(t) = m else { continue };
                     for r in d.subtree(t) {
+                        self.queue_image_warm(d, r);
                         let adorn = d.dom.get_by_ref(r).is_some_and(|i| {
                             doc::is_a(&i.class, "HandleAdornment") || doc::is_a(&i.class, "HandlesBase")
                         });
@@ -845,6 +863,7 @@ impl Gui {
         }
         if inp.roots == Roots::View {
             self.preload_faces(ctx, inp.store, inp.doc);
+            self.warm_gui_images(ctx, inp.store, inp.doc_dir, inp.doc);
         }
         self.fx_frame(inp.doc);
         if (inp.playing && inp.roots == Roots::View) || inp.roots == Roots::CoreGui {
@@ -3629,6 +3648,29 @@ mod surface_spec_tests {
     use super::*;
     use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
     use rbx_dom_weak::{ustr, InstanceBuilder};
+
+    #[test]
+    fn gui_image_prewarm_tracks_hidden_and_dynamic_images_without_hits() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let screen = doc.dom.insert(root, InstanceBuilder::new("ScreenGui").with_property("Enabled", false));
+        let image = doc.dom.insert(screen, InstanceBuilder::new("ImageLabel").with_property("Visible", false));
+        let mut gui = Gui::default();
+        gui.sync_roots(&mut doc);
+        assert!(gui.image_warm_set.contains(&image));
+        assert!(gui.hits.is_empty());
+        gui.image_warm_queue.clear(); gui.image_warm_set.clear();
+        let nested = doc.dom.insert(screen, InstanceBuilder::new("Folder"));
+        let added = doc.dom.insert(nested, InstanceBuilder::new("ImageButton"));
+        doc.mark_tree(nested);
+        gui.sync_roots(&mut doc);
+        assert!(gui.image_warm_set.contains(&added));
+        gui.image_warm_queue.clear(); gui.image_warm_set.clear();
+        doc.mark_prop(image, ustr("Image"));
+        gui.sync_roots(&mut doc);
+        assert!(gui.image_warm_set.contains(&image));
+        assert!(gui.hits.is_empty());
+    }
 
     #[test]
     fn play_core_screen_guis_draw_and_hit_above_game_display_orders() {

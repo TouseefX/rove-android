@@ -823,9 +823,13 @@ impl Live {
     fn attribute_snapshot(&mut self, doc: &mut Document, r: Ref, snapshot: &J, conv: &mut ValueConverter, stats: &mut ApplyStats) {
         if doc.class_of(r).as_deref() == Some("Workspace") && self.workspace_attribute_reports < 12 {
             self.workspace_attribute_reports += 1;
-            log::info!("join: Workspace attribute snapshot known={} count={}",
-                snapshot.get("attributes_known").and_then(J::as_bool) == Some(true),
-                snapshot.get("attributes").and_then(J::as_object).map_or(0, |v| v.len()));
+            let state = match snapshot.get("attributes_known").and_then(J::as_bool) {
+                Some(true) => "known", Some(false) => "unknown", None => "not provided",
+            };
+            let loading_flag = snapshot.get("attributes").and_then(J::as_object)
+                .and_then(|v| v.get("ServerLoaded")).and_then(J::as_bool);
+            log::info!("join: Workspace attribute snapshot state={} count={} loading_flag={:?}",
+                state, snapshot.get("attributes").and_then(J::as_object).map_or(0, |v| v.len()), loading_flag);
         }
         if snapshot.get("attributes_known").and_then(J::as_bool) != Some(true) { return; }
         let Some(values) = snapshot.get("attributes").and_then(J::as_object) else { return };
@@ -864,6 +868,11 @@ impl Live {
         if update.get("known").and_then(J::as_bool) != Some(true) { return; }
         let Some(name) = update.get("name").and_then(J::as_str).filter(|s| !s.is_empty() && s.len() <= 100) else { return };
         let Some(value) = update.get("value") else { return };
+        // This flag is the loading gate in the user-supplied place. Do not log
+        // any other attribute names or values from a live game session.
+        if doc.class_of(r).as_deref() == Some("Workspace") && name == "ServerLoaded" {
+            log::info!("join: Workspace loading flag update bool={:?}", value.as_bool());
+        }
         let value = if value.is_null() { None } else {
             let Ok(value) = conv.attribute(value) else { return };
             Some(value)
