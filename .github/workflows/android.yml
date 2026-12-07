@@ -186,7 +186,7 @@ jobs:
 
       - name: Install xbuild
         if: steps.xbuild-cache.outputs.cache-hit != 'true'
-        run: cargo install --git https://github.com/rust-mobile/xbuild --rev "$XBUILD_REV" xbuild
+        run: cargo install --force --git https://github.com/rust-mobile/xbuild --rev "$XBUILD_REV" xbuild
 
       # Save immediately after a successful install, so a later APK failure
       # does not discard the binary. Never cache a failed installation.
