@@ -130,6 +130,10 @@ fn parse_bounded(data: &[u8], maximum: usize) -> Result<Module> {
         end: data.len(),
     };
     let version = r.byte()?;
+    // Official Luau 0.746 uses experimental version 100 when its class
+    // compiler flag is enabled. It can emit CONSTRUCT/FINCONSTRUCT even for
+    // ordinary table-call syntax, so distinguish it from unknown versions.
+    require(version != 100, "unsupported-experimental-bytecode-version-100")?;
     let types = r.byte()?;
     require(
         matches!(version, 6 | 9 | 13 | 14) && (1..=3).contains(&types),
@@ -740,6 +744,17 @@ mod tests {
         assert!(decode(&module(vec![op("GETGLOBAL")]), 1).is_err());
         assert_eq!(decode(&module(vec![op("NEWCLASS")]), 1).unwrap_err().reason(), "unsupported-opcode-NEWCLASS");
     }
+    #[test]
+    fn experimental_class_bytecode_version_is_identified_before_loading() {
+        assert_eq!(
+            match normalize_live_script(&[100, 3], Some(203)) {
+                Ok(_) => panic!("experimental bytecode must not reach the VM"),
+                Err(error) => error.reason(),
+            },
+            "unsupported-experimental-bytecode-version-100"
+        );
+    }
+
     #[test]
     fn varint_overflow_is_rejected() {
         for (bits, data) in [(32, vec![255; 5]), (64, vec![255; 10])] {

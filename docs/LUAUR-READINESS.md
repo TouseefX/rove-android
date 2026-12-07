@@ -159,3 +159,28 @@ This is a small host demonstration, **not** an Android app option, live game,
 or working luaur backend. A diagnostic scratch swap of the actual game engine
 still produced 1,807 errors, including missing ffi APIs, userdata traits and
 object APIs; many are cascading and the scratch swap is not a game build.
+
+## Construct and optimized protected-call follow-up
+
+A Luau 0.746 (`12a6ba75883272c79b66b59815efef4c574196f6`)
+`luau-compile -O1 --fflags=DebugLuauUserDefinedClasses=true` probe of
+`local function f(t) return t.a end; return f { a = 42, b = "test" }`
+emits both `CONSTRUCT` and `FINCONSTRUCT`, despite defining no class; its
+bytecode version is 100. This does not establish whether Roblox currently
+sends such bytecode. Android rejects version 100 explicitly rather than
+running instructions it cannot validate.
+
+`CONSTRUCT` clones a table template from a typed feedback slot when the
+callee is not a class; class values additionally require class-specific
+matching and object creation. `FINCONSTRUCT` falls through to CALL for a
+non-object, but can skip it for constructed objects. Accepting either opcode
+requires validated feedback-slot references, correct loader and interpreter
+semantics, and tests; replacing them with NOPs is not correct.
+
+The pinned luaur `FASTPCALL` implementation currently selects only Luau's
+normal-call fallback. The optimized path additionally needs cached builtin
+closures kept alive by GC, synthetic protected call frames, error handlers,
+and continuation/unwind handling for returns, errors and yields. Merely
+turning on `LuauCompileFastpcall` does not implement that runtime path. Do not
+advertise it as optimized until those parts and native-code fallback are
+implemented and tested.
