@@ -1199,3 +1199,27 @@ fn raw_ffi_outside_exec_raw_routes_to_owning_backend() {
         }
     }
 }
+
+#[test]
+fn luaur_runs_cpp_binary_in_script_environment() {
+    // A C++ Luau compiler fixture, loaded through the same facade used by
+    // the game, with a per-script safe environment and a Rust host callback.
+    let lua = Lua::new_with_backend(Backend::Luaur);
+    let bit32: Table = lua.globals().get("bit32").unwrap();
+    let env = lua.create_table().unwrap();
+    env.set("bit32", bit32).unwrap();
+    env.set_safeenv(true);
+    let bytes = include_bytes!("../../rustudio-join/tests/fixtures/luau-v9/calculation.luac");
+    let f = lua.load(&bytes[..]).set_mode(ChunkMode::Binary)
+        .set_environment(env).into_function().unwrap();
+    assert_eq!(f.call::<f64>((4.0, 5.0)).unwrap(), 4670.0);
+
+    let cpp = Compiler::for_backend(Backend::Mlua).set_optimization_level(1);
+    let binary = cpp.compile("return host(6, 7)").unwrap();
+    let env = lua.create_table().unwrap();
+    env.set("host", lua.create_function(|_, (a, b): (i64, i64)| Ok(a * b)).unwrap()).unwrap();
+    env.set_safeenv(true);
+    let f = lua.load(&binary).set_mode(ChunkMode::Binary)
+        .set_environment(env).into_function().unwrap();
+    assert_eq!(f.call::<i64>(()).unwrap(), 42);
+}

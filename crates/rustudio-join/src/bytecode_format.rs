@@ -575,22 +575,29 @@ pub fn normalize(data: &[u8], requested: Option<u8>) -> Result<Normalized> {
 #[cfg(feature = "experimental-luaur")]
 pub(crate) fn normalize_for_luaur(data: &[u8]) -> Result<Normalized> {
     let normalized = normalize(data, None)?;
-    let module = parse(&normalized.bytes)?;
+    validate_luaur_bytecode(&normalized.bytes)?;
+    Ok(normalized)
+}
+
+/// Check compatibility of already-normalized bytecode with the pinned luaur VM.
+///
+/// This is not authentication or a complete verifier: callers must establish
+/// provenance before loading, just as they do for the C++ backend. The larger
+/// bound also permits authenticated bundled CoreScript modules.
+pub fn validate_luaur_bytecode(data: &[u8]) -> Result<()> {
+    let module = parse_bounded(data, 32 * 1024 * 1024)?;
     require(
         module.prototypes.iter().all(|p| p.constants.iter().all(|c| c.tag != 11)),
         "unsupported-luaur-vector-constant",
     )?;
     let first_unsupported = catalogue().iter().position(|op| op.name == "FASTPCALL")
         .expect("pinned Luau 745 opcode catalogue");
-    // luaur cd667b6c defines executable opcodes 0..=88. Refuse to use
-    // this policy if the vendored C++ catalogue ever changes its ordering.
     require(first_unsupported == 89, "luaur-opcode-catalogue-mismatch")?;
     let instructions = decode(&module, 1)?;
     require(
         instructions.iter().all(|&(_, op)| usize::from(op) < first_unsupported),
         "unsupported-luaur-opcode",
-    )?;
-    Ok(normalized)
+    )
 }
 
 /// For authenticated replicated scripts, still subject to a finite size bound.
@@ -688,6 +695,18 @@ mod tests {
         assert!(normalize_live_script(&large, Some(1)).is_ok());
         large.resize(crate::program_check::MAX_LIVE_SCRIPT_BYTES + 1, 0);
         assert_eq!(normalize_live_script(&large, Some(1)).err().unwrap().reason(), "invalid-bytecode-size");
+    }
+
+    #[test]
+    fn luaur_compatibility_checks_actual_instructions_not_just_version() {
+        let v13 = include_bytes!("../tests/fixtures/luaur-v13-v14/c1_pcall.v13.bc");
+        let v14 = include_bytes!("../tests/fixtures/luaur-v13-v14/c1_pcall.v14.bc");
+        let player_module = include_bytes!("../../../rove/vendor/roblox-player-scripts-745/bytecode-v6/StarterPlayerScripts/PlayerModule.module/CommonUtils/FlagUtil.lua.luac");
+        assert!(validate_luaur_bytecode(player_module).is_ok());
+        assert!(validate_luaur_bytecode(CALC).is_ok());
+        assert!(validate_luaur_bytecode(v13).is_ok());
+        assert_eq!(validate_luaur_bytecode(v14).unwrap_err().reason(), "unsupported-luaur-opcode");
+        assert!(validate_luaur_bytecode(&CALC[..2]).is_err());
     }
 
     #[test]

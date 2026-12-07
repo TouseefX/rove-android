@@ -8872,9 +8872,7 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
     // A module from Studio's data model patch (CorePackages, RobloxGui's
     // Modules): Roblox's own bytecode.
     if let Some(b) = core {
-        if lua.backend() == mlua::Backend::Luaur {
-            return Err(rt_err(format!("{name}: precompiled Roblox CoreScripts require the C++ Luau VM (RUSTUDIO_VM=mlua)")));
-        }
+        check_luaur_binary(lua, &b, &name)?;
         return lua.load(&b[..]).set_mode(mlua::chunk::ChunkMode::Binary)
             .set_name(place_chunk_name(&name))
             .set_environment(env)
@@ -8893,13 +8891,11 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
             match text {
                 Some(text) => source = text.to_owned(),
                 None => {
-                    if lua.backend() == mlua::Backend::Luaur {
-                        return Err(rt_err(format!("{name}: replicated Roblox bytecode requires the C++ Luau VM (RUSTUDIO_VM=mlua)")));
-                    }
                     let bytes = cached_verified_live_script(&raw, session_code).map_err(|failure| {
                         note_live_script_rejection(lua, &failure);
                         rt_err(format!("{name}: replicated bytecode rejected ({})", failure.reason))
                     })?;
+                    check_luaur_binary(lua, &bytes, &name)?;
                     if session_code && bytes.len() < 256 {
                         note_short_session_script(lua);
                     }
@@ -8951,6 +8947,17 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
     result
 }
 
+/// Reject instructions the pinned luaur dispatch cannot execute. Bytecode
+/// must already have passed the applicable provenance/authentication policy;
+/// this structural compatibility check is not a security verifier.
+fn check_luaur_binary(lua: &Lua, bytes: &[u8], name: &str) -> mlua::Result<()> {
+    if lua.backend() == mlua::Backend::Luaur {
+        rustudio_join::bytecode_format::validate_luaur_bytecode(bytes)
+            .map_err(|e| rt_err(format!("{name}: luaur bytecode compatibility check failed ({})", e.reason())))?;
+    }
+    Ok(())
+}
+
 /// Starts the CoreScript `name` of Studio's data model patch
 /// (`PatchRoot.CoreScripts`, core_scripts.rs) as a CoreScript instance under
 /// `parent` (none: parentless, as the engine's own StarterScript), at the
@@ -8985,6 +8992,7 @@ pub(crate) fn start_core_script(lua: &Lua, name: &str, parent: Ref) -> mlua::Res
         (r, code, full, args)
     };
     let env = crate::globals_parity::new_privileged_env(lua, Some(inst_value(lua, r)?))?;
+    check_luaur_binary(lua, &code, &full)?;
     let f = lua.load(&code[..]).set_mode(mlua::chunk::ChunkMode::Binary).set_name(format!("={full}")).set_environment(env).into_function()?;
     let th = domains::assets_cloud::scene::create_thread(lua, f)?;
     security::set(&th, security::CORE);
@@ -9839,6 +9847,21 @@ mod tests {
     // Its opcode is multiplied by 227, inverse of the network decoder's 203.
     fn short_session_fixture() -> Vec<u8> {
         vec![13, 3, 0, 0, 1, 18, 1, 0, 0, 0, 0, 0, 1, 130, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    }
+
+    #[test]
+    fn luaur_executes_verified_short_session_bytecode() {
+        let raw = short_session_fixture();
+        assert!(verified_live_script(&raw, false).is_err());
+        let prepared = cached_verified_live_script(&raw, true).unwrap();
+        let lua = Lua::new_with_backend(mlua::Backend::Luaur);
+        check_luaur_binary(&lua, &prepared, "session fixture").unwrap();
+        let env = lua.create_table().unwrap();
+        env.set_safeenv(true);
+        let f = lua.load(&prepared[..]).set_mode(mlua::chunk::ChunkMode::Binary)
+            .set_environment(env).into_function().unwrap();
+        f.call::<()>(()).unwrap();
+        assert!(check_luaur_binary(&lua, &prepared[..2], "bad fixture").is_err());
     }
 
     #[test]

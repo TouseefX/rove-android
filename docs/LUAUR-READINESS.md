@@ -1,5 +1,10 @@
 # luaur integration assessment
 
+> Historical assessment: the current app has a dual-backend facade and pins
+> luaur revision `33afd7b2`. The live bytecode path now permits compatible
+> authenticated bytecode on luaur; it has not yet been validated in a live
+> Android session. Details below describe the older experimental revision.
+
 Checked against `TouseefX/luaur` branch `arena/09aba5f3-luaur`, commit
 `cd667b6cf1bce8a03e82dfbaadc555ba804ada04`. This supersedes the earlier
 assessment of `3af25ce`, which only accepted bytecode up to version 11.
