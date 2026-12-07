@@ -4176,6 +4176,9 @@ fn newindex_routed(
         "Name" => {
             let s = match &value {
                 Value::String(s) => lua_text(s),
+                // Both backends can represent integral Luau numbers as
+                // Value::Integer. They must follow the same coercion as Number.
+                Value::Integer(n) => n.to_string(),
                 Value::Number(n) => n.to_string(),
                 _ => return Err(bad_assign("Name", "string", &value)),
             };
