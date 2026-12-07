@@ -1246,3 +1246,17 @@ fn raw_stack_value_reads_the_supplied_coroutine_stack() {
         assert_eq!(result, 12345, "{backend:?}");
     }
 }
+
+#[test]
+fn luau_0746_fastpcall_binary_executes_on_both_backends_without_rewriting() {
+    // Original Luau 0.746 compiler output, with actual FASTPCALL instructions.
+    // The fixture exercises pcall, xpcall, errors, multiple returns and yields.
+    let bytes = include_bytes!("fixtures/fastpcall_semantics.v14.bc");
+    assert_eq!(bytes[0], 14);
+    for backend in [Backend::Mlua, Backend::Luaur] {
+        let lua = Lua::new_with_backend(backend);
+        let result: String = lua.load(&bytes[..]).set_mode(ChunkMode::Binary)
+            .set_name("=fastpcall_fixture").eval().unwrap();
+        assert_eq!(result, "fastpcall-ok", "{backend:?}");
+    }
+}

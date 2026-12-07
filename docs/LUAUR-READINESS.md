@@ -1,6 +1,6 @@
 > **Update:** The Android runtime now has an opt-in luaur live-bytecode path.
-> It rewrites structurally validated FASTPCALL hints to full-word NOPs, using
-> the normal protected-call fallback. The v13/v14 pcall fixture is executed
+> The pinned luaur interpreter executes structurally validated FASTPCALL hints
+> through the normal protected-call fallback (not the optimized fast path). The v13/v14 pcall fixture is executed
 > against the C++ oracle. Other unsupported opcodes remain rejected; this is
 > not complete VM/host parity, Android live verification, or an FPS result.
 > The historical investigation below predates this adapter and may describe
