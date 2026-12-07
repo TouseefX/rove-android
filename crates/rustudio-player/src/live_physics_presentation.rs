@@ -14,9 +14,14 @@ const IDLE: Duration = Duration::from_secs(1);
 const MAX_TRACKS: usize = 2048;
 const MAX_SAMPLES: usize = 8;
 const TELEPORT: f32 = 12.0;
+// Prediction is visual only and deliberately short. Cap both time and speed
+// so a delayed or bursty worker publication cannot project a rig far away.
+const PREDICT_MAX: Duration = Duration::from_millis(80);
+const PREDICT_MIN_INTERVAL: Duration = Duration::from_millis(20);
+const PREDICT_MAX_SPEED: f32 = 32.0;
 
 #[derive(Clone, Copy)]
-struct Sample { at: Instant, xf: Xform }
+struct Sample { at: Instant, xf: Xform, received: bool }
 
 struct Track { samples: VecDeque<Sample> }
 
@@ -30,8 +35,8 @@ fn valid(xf: Xform) -> bool {
 impl Track {
     fn new(at: Instant, old: Xform, new: Xform) -> Self {
         let mut samples = VecDeque::new();
-        samples.push_back(Sample { at: at.checked_sub(DELAY).unwrap_or(at), xf: old });
-        samples.push_back(Sample { at, xf: new });
+        samples.push_back(Sample { at: at.checked_sub(DELAY).unwrap_or(at), xf: old, received: false });
+        samples.push_back(Sample { at, xf: new, received: true });
         Self { samples }
     }
 
@@ -41,7 +46,7 @@ impl Track {
         if (last.xf.pos - new.pos).length() > TELEPORT
             || at.saturating_duration_since(last.at) > IDLE {
             self.samples.clear();
-            self.samples.push_back(Sample { at, xf: new });
+            self.samples.push_back(Sample { at, xf: new, received: true });
             return;
         }
         if at <= last.at {
@@ -56,11 +61,11 @@ impl Track {
             *self = Self::new(at, old, new);
             return;
         }
-        self.samples.push_back(Sample { at, xf: new });
+        self.samples.push_back(Sample { at, xf: new, received: true });
         while self.samples.len() > MAX_SAMPLES { self.samples.pop_front(); }
     }
 
-    fn sample(&mut self, now: Instant) -> Option<Xform> {
+    fn sample(&mut self, now: Instant, predict: bool) -> Option<Xform> {
         let last = *self.samples.back()?;
         if now.saturating_duration_since(last.at) > IDLE { return None; }
         let render_at = now.checked_sub(DELAY).unwrap_or(now);
@@ -69,7 +74,16 @@ impl Track {
         let Some(b) = self.samples.get(1).copied() else { return Some(a.xf) };
         let span = b.at.saturating_duration_since(a.at).as_secs_f32();
         if span <= f32::EPSILON { return Some(b.xf); }
-        let t = (render_at.saturating_duration_since(a.at).as_secs_f32() / span).clamp(0.0, 1.0);
+        let elapsed = render_at.saturating_duration_since(a.at).as_secs_f32();
+        if predict && render_at > b.at && a.received && b.received
+            && b.at.saturating_duration_since(a.at) >= PREDICT_MIN_INTERVAL {
+            let velocity = (b.xf.pos - a.xf.pos) / span;
+            let velocity = velocity.clamp_length_max(PREDICT_MAX_SPEED);
+            let dt = render_at.saturating_duration_since(b.at).min(PREDICT_MAX).as_secs_f32();
+            // Keep authoritative rotation; only predict short translational gaps.
+            return Some(Xform { pos: b.xf.pos + velocity * dt, rot: b.xf.rot });
+        }
+        let t = (elapsed / span).clamp(0.0, 1.0);
         let q0 = Quat::from_mat3(&a.xf.rot);
         let q1 = Quat::from_mat3(&b.xf.rot);
         Some(Xform { pos: a.xf.pos.lerp(b.xf.pos, t), rot: Mat3::from_quat(q0.slerp(q1, t).normalize()) })
@@ -147,7 +161,7 @@ impl PhysicsPresentation {
             let Some(last) = track.samples.back() else { return false };
             // A client-side write after replication must win immediately.
             if !last.xf.pos.abs_diff_eq(current.pos, 0.001) || !last.xf.rot.abs_diff_eq(current.rot, 0.001) { return false; }
-            let Some(xf) = track.sample(now) else { return false };
+            let Some(xf) = track.sample(now, model.is_some()) else { return false };
             // Include a zero-offset humanoid so the old tween never runs on
             // top of a live jitter buffer at the end of a segment.
             if model.is_some() || xf != current { out.push((part, model, xf)); }
@@ -180,12 +194,26 @@ mod tests {
         let t = Instant::now();
         let mut track = Track::new(t, at(0.0), at(1.0));
         track.push(t + Duration::from_millis(80), at(1.0), at(2.0));
-        let mid = track.sample(t + Duration::from_millis(140)).unwrap();
+        let mid = track.sample(t + Duration::from_millis(140), false).unwrap();
         assert!((mid.pos.x - 1.5).abs() < 0.001);
-        assert_eq!(track.sample(t + Duration::from_millis(300)).unwrap().pos.x, 2.0);
+        assert_eq!(track.sample(t + Duration::from_millis(300), false).unwrap().pos.x, 2.0);
         track.push(t + Duration::from_millis(310), at(2.0), at(50.0));
-        assert_eq!(track.sample(t + Duration::from_millis(310)).unwrap().pos.x, 50.0);
-        assert!(track.sample(t + Duration::from_secs(2)).is_none());
+        assert_eq!(track.sample(t + Duration::from_millis(310), true).unwrap().pos.x, 50.0);
+        assert!(track.sample(t + Duration::from_secs(2), true).is_none());
+    }
+    #[test]
+    fn prediction_is_bounded_and_only_uses_two_real_updates() {
+        let t = Instant::now();
+        let mut track = Track::new(t, at(0.0), at(1.0));
+        // The seed is an old document pose with an invented timestamp, not a
+        // measured network update. Never infer velocity from it.
+        assert_eq!(track.sample(t + Duration::from_millis(150), true).unwrap().pos.x, 1.0);
+        track.push(t + Duration::from_millis(100), at(1.0), at(2.0));
+        assert!((track.sample(t + Duration::from_millis(250), true).unwrap().pos.x - 2.5).abs() < 0.001);
+        assert!((track.sample(t + Duration::from_millis(400), true).unwrap().pos.x - 2.8).abs() < 0.001);
+        assert_eq!(track.sample(t + Duration::from_millis(400), false).unwrap().pos.x, 2.0);
+        track.push(t + Duration::from_millis(410), at(2.0), at(50.0));
+        assert_eq!(track.sample(t + Duration::from_millis(600), true).unwrap().pos.x, 50.0);
     }
     #[test]
     fn received_parts_only_and_ownership_is_rechecked() {
