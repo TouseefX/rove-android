@@ -91,3 +91,25 @@ pub fn format_luau_number(n: f64) -> std::string::String {
     }
     n.to_string()
 }
+
+/// Recognize an uncaught luaur VM exception at a host panic boundary.
+/// Normal Lua exceptions are handled inside the VM; reaching a host boundary
+/// indicates a missing protected boundary. The VM/thread pointer in the
+/// payload may already be dead after unwinding, so only its status is read.
+pub fn luaur_exception_status(payload: &(dyn std::any::Any + Send)) -> Option<i32> {
+    payload
+        .downcast_ref::<luaur_vm::records::lua_exception::lua_exception>()
+        .map(|e| e.getStatus())
+}
+
+#[cfg(test)]
+mod exception_diagnostics_tests {
+    #[test]
+    fn distinguishes_vm_unwind_from_other_panic_payloads() {
+        let exception = luaur_vm::records::lua_exception::lua_exception::lua_exception(
+            std::ptr::null_mut(), 2,
+        );
+        assert_eq!(super::luaur_exception_status(&exception), Some(2));
+        assert_eq!(super::luaur_exception_status(&"unrelated panic"), None);
+    }
+}

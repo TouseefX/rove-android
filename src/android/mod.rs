@@ -316,6 +316,13 @@ pub fn run(app: AndroidApp) {
             std::process::exit(2);
         }
         Err(payload) => {
+            // luaur implements Lua exceptions using a typed Rust unwind. A
+            // normal one is caught inside the VM; one escaping to this top
+            // boundary is a crash, not an ordinary Lua error. Don't touch the
+            // exception's raw VM pointer: the VM may have been dropped.
+            if let Some(status) = mlua::luaur_exception_status(payload.as_ref()) {
+                log::error!("rustudio: uncaught luaur VM exception escaped to editor loop (status={status}); original Lua error may be in Output");
+            }
             let msg = payload
                 .downcast_ref::<&str>()
                 .map(|s| s.to_string())
