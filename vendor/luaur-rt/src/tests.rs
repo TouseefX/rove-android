@@ -512,3 +512,24 @@ fn async_coroutine_error_does_not_leak_parent_stack() {
         assert_eq!(unsafe { crate::sys::lua_gettop(state) }, initial);
     }
 }
+
+#[test]
+fn function_info_and_environment_leave_stack_balanced() {
+    let lua = Lua::new();
+    let f = lua.load("return function() return 42 end").eval::<crate::Function>().unwrap();
+    let c = lua.create_function(|_, ()| Ok(())).unwrap();
+    let state = lua.state();
+    let initial = unsafe { crate::sys::lua_gettop(state) };
+    for _ in 0..9000 {
+        assert_eq!(f.info().what, "Lua");
+        assert_eq!(unsafe { crate::sys::lua_gettop(state) }, initial, "Lua function info leaked");
+        assert_eq!(c.info().what, "C");
+        assert_eq!(unsafe { crate::sys::lua_gettop(state) }, initial, "C function info leaked");
+        let env = f.environment().unwrap();
+        assert_eq!(unsafe { crate::sys::lua_gettop(state) }, initial, "function environment leaked");
+        assert!(f.set_environment(env).unwrap());
+        assert_eq!(unsafe { crate::sys::lua_gettop(state) }, initial, "set_environment leaked");
+        assert!(c.environment().is_none());
+        assert_eq!(unsafe { crate::sys::lua_gettop(state) }, initial, "C environment leaked");
+    }
+}
