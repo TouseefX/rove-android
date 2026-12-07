@@ -1977,8 +1977,7 @@ impl Session {
             self.cursor = row.sequence;
             through = row.sequence;
             self.rows_applied += 1;
-            // Count protocol events, not arguments or instance IDs. Incoming
-            // server-to-client RemoteFunction callbacks are still unsupported.
+            // Count protocol events, not arguments, names of game remotes, or instance IDs.
             for event in &row.value.events {
                 let name = event.get("name").and_then(serde_json::Value::as_str).unwrap_or("unknown");
                 if matches!(name, "PlayingUpdatedFromServer" | "TimePositionUpdatedFromServer" | "playbackActionSync")
@@ -2031,8 +2030,8 @@ impl Session {
                 }
                 if matches!(name, "RemoteOnInvokeClient" | "OnClientEvent" | "RemoteOnInvokeSuccess" | "RemoteOnInvokeError") {
                     self.remote_events_seen = self.remote_events_seen.saturating_add(1);
-                    if self.remote_events_seen <= 3 && name == "RemoteOnInvokeClient" {
-                        log::warn!("session: server-to-client RemoteFunction callback is not yet supported");
+                    if self.remote_events_seen <= 3 || self.remote_events_seen.is_power_of_two() {
+                        log::info!("session: received {} server-to-client remote protocol event(s); latest kind={name}", self.remote_events_seen);
                     }
                 }
             }

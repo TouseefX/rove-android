@@ -232,6 +232,8 @@ pub struct Live {
     /// Names last received from the server; snapshots must not erase unrelated
     /// client-local attributes. Removed instances discard this bookkeeping.
     server_attributes: HashMap<Ref, HashSet<String>>,
+    /// Bounded, value-free diagnostics for live Workspace attribute replication.
+    workspace_attribute_reports: usize,
     /// `$ref`s resolved by the batch that made their target, for the report.
     refs_bound: usize,
     /// A snapshot-derived world needs an initial membership reconciliation.
@@ -258,6 +260,7 @@ impl Live {
             dangling_refs: std::collections::BTreeMap::new(),
             pending_refs: std::collections::BTreeMap::new(),
             server_attributes: HashMap::new(),
+            workspace_attribute_reports: 0,
             refs_bound: 0,
             teams_dirty: true,
             retain_removed: false,
@@ -280,6 +283,7 @@ impl Live {
             dangling_refs: std::collections::BTreeMap::new(),
             pending_refs: std::collections::BTreeMap::new(),
             server_attributes: HashMap::new(),
+            workspace_attribute_reports: 0,
             refs_bound: 0,
             teams_dirty: true,
             retain_removed: false,
@@ -817,11 +821,23 @@ impl Live {
 
     /// A bad/unknown snapshot cannot be treated as an authoritative empty map.
     fn attribute_snapshot(&mut self, doc: &mut Document, r: Ref, snapshot: &J, conv: &mut ValueConverter, stats: &mut ApplyStats) {
+        if doc.class_of(r).as_deref() == Some("Workspace") && self.workspace_attribute_reports < 12 {
+            self.workspace_attribute_reports += 1;
+            log::info!("join: Workspace attribute snapshot known={} count={}",
+                snapshot.get("attributes_known").and_then(J::as_bool) == Some(true),
+                snapshot.get("attributes").and_then(J::as_object).map_or(0, |v| v.len()));
+        }
         if snapshot.get("attributes_known").and_then(J::as_bool) != Some(true) { return; }
         let Some(values) = snapshot.get("attributes").and_then(J::as_object) else { return };
         let mut converted = Vec::with_capacity(values.len());
         for (name, value) in values {
-            let Ok(value) = conv.attribute(value) else { return };
+            let Ok(value) = conv.attribute(value) else {
+                if doc.class_of(r).as_deref() == Some("Workspace") && self.workspace_attribute_reports < 12 {
+                    self.workspace_attribute_reports += 1;
+                    log::warn!("join: Workspace attribute snapshot rejected: unsupported value");
+                }
+                return
+            };
             converted.push((name.clone(), value));
         }
         let incoming: HashSet<String> = converted.iter().map(|(name, _)| name.clone()).collect();
@@ -840,6 +856,11 @@ impl Live {
             stats.unknown_ids += 1; return;
         };
         let Some(update) = action.get("attribute_update") else { return };
+        if doc.class_of(r).as_deref() == Some("Workspace") && self.workspace_attribute_reports < 12 {
+            self.workspace_attribute_reports += 1;
+            log::info!("join: Workspace attribute update known={} value_present={}",
+                update.get("known").and_then(J::as_bool) == Some(true), update.get("value").is_some());
+        }
         if update.get("known").and_then(J::as_bool) != Some(true) { return; }
         let Some(name) = update.get("name").and_then(J::as_str).filter(|s| !s.is_empty() && s.len() <= 100) else { return };
         let Some(value) = update.get("value") else { return };
@@ -1280,6 +1301,29 @@ mod tests {
         assert_eq!(doc.find_named(ring, "Renamed"), Some(mesh));
         live.apply(&mut doc, &[json!({"kind":"set","id":"mesh","fields":{"Name":{"$bytes_hex":"4d657368"}}})], &mut conv);
         assert_eq!(doc.find_named(ring, "Mesh"), Some(mesh));
+    }
+
+    #[test]
+    fn workspace_server_loaded_attribute_survives_singleton_binding_and_updates() {
+        let mut doc = Document::new_place();
+        let workspace = doc.workspace().unwrap();
+        let mut live = Live::new();
+        let mut conv = ValueConverter::default();
+        live.apply(&mut doc, &[serde_json::json!({"kind":"create","id":"ws","node":{
+            "id":"ws","class_name":"Workspace","parent":null,"properties":{},
+            "attributes_known":true,"attributes":{"ServerLoaded":true}}})], &mut conv);
+        assert_eq!(live.referent("ws"), Some(workspace));
+        let get = |doc: &Document| match doc.prop(workspace, "Attributes") {
+            Some(Variant::Attributes(a)) => a.get("ServerLoaded").cloned(),
+            _ => None,
+        };
+        assert_eq!(get(&doc), Some(Variant::Bool(true)));
+        live.apply(&mut doc, &[serde_json::json!({"kind":"attribute","id":"ws",
+            "attribute_update":{"name":"ServerLoaded","known":true,"value":false}})], &mut conv);
+        assert_eq!(get(&doc), Some(Variant::Bool(false)));
+        live.apply(&mut doc, &[serde_json::json!({"kind":"attribute","id":"ws",
+            "attribute_update":{"name":"ServerLoaded","known":true,"value":true}})], &mut conv);
+        assert_eq!(get(&doc), Some(Variant::Bool(true)));
     }
 
     #[test]
