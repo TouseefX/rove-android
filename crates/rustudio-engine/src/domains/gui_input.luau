@@ -3464,7 +3464,12 @@ step_prompts = function()
     -- so that PromptHidden and hold-end notifications are delivered.
     if next(tracked.ProximityPrompt) == nil and next(shown_prompts) == nil then
         if G.prompt_idle_needs_context() then G.profile_step(27, prompt_context) end
-        G.profile_step(29, publish_prompts, empty_prompt_want)
+        -- A present service makes empty publication a no-op. Still run the
+        -- original lookup immediately if it is missing, so lazy creation and
+        -- replacement keep their existing timing.
+        if not G.prompt_idle_service_exists(game) then
+            G.profile_step(29, publish_prompts, empty_prompt_want)
+        end
         return
     end
     local char, root, camera = G.profile_step(27, prompt_context)

@@ -12343,7 +12343,7 @@ mod legacy_tests {
     }
 
     #[test]
-    fn gui_prompt_idle_publication_visits_service_every_step() {
+    fn gui_prompt_idle_publication_preserves_lazy_service_creation() {
         let rt = Runtime::new().unwrap();
         let mut w = World::new(Document::new_place(), RunMode::Client);
         w.side = Side::Client;
@@ -12363,7 +12363,8 @@ mod legacy_tests {
         let enabled_before = rustudio_core::bench::section_total("input_prompt_enabled").1;
         step.call::<()>(()).unwrap();
         step.call::<()>(()).unwrap();
-        assert_eq!(rustudio_core::bench::section_total("input_prompt_service").1 - services_before, 2);
+        assert_eq!(rustudio_core::bench::section_total("input_prompt_service").1 - services_before, 0,
+            "idle steps should skip the protected lookup while the service exists");
         assert_eq!(rustudio_core::bench::section_total("input_prompt_enabled").1 - enabled_before, 0,
             "an idle empty publication does not need to read Enabled");
         {

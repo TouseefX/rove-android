@@ -1332,6 +1332,19 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(d.find_child(d.dom.root_ref(), "Players").is_none())
         })?,
     )?;
+    // An idle publication only needs GetService's creation side effect. When
+    // a service already exists under this DataModel, avoid entering Luau's
+    // protected service/Parent lookup on every frame. A missing or replaced
+    // root takes the original path, preserving lazy creation and errors.
+    g.set(
+        "prompt_idle_service_exists",
+        lua.create_function(|lua, game: Value| {
+            let Some(root) = opt_inst(&game) else { return Ok(false) };
+            let w = world(lua)?;
+            let d = w.d();
+            Ok(root == d.dom.root_ref() && d.find_child(root, "ProximityPromptService").is_some())
+        })?,
+    )?;
     // Counter, not wall time: the live frame report divides this sum by
     // sample count. Never walk the tracked table to produce diagnostics.
     g.set(

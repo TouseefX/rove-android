@@ -407,3 +407,20 @@ jobs:
       # (libudev-dev: gilrs, the gamepad crate, links libudev on Linux)
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev
       - run: cargo check --workspace --all-targets
+
+  prompt-regression:
+    name: Prompt behavior (both VM backends)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_TEST_OPT_LEVEL: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev
+      - name: Prompt tests on luaur
+        run: RUSTUDIO_VM=luaur cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-engine --lib gui_prompt_ -- --test-threads=1
+      - name: Prompt tests on mlua
+        run: RUSTUDIO_VM=mlua cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-engine --lib gui_prompt_ -- --test-threads=1
