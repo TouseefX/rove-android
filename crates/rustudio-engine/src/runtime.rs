@@ -12283,6 +12283,52 @@ mod legacy_tests {
     }
 
     #[test]
+    fn gui_prompt_shown_reports_device_input_type() {
+        for (touch, expected) in [(false, "Keyboard"), (true, "Touch")] {
+            crate::touch_input::TEST_GAME_TOUCH.with(|c| c.set(Some(touch)));
+            let mut d = Document::new_place();
+            let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+            let player = d.dom.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+            d.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+            d.dom.insert(player, InstanceBuilder::new("PlayerGui"));
+            let ws = d.workspace().unwrap();
+            let camera = d.find_child(ws, "Camera").unwrap();
+            d.set_prop_live(ws, ustr("CurrentCamera"), Variant::Ref(camera));
+            let rt = Runtime::new().unwrap();
+            let mut w = World::new(d, RunMode::Play);
+            w.side = Side::Client;
+            w.input.view_size = [800.0, 600.0];
+            rt.enter(w);
+            rt.bind_globals().unwrap();
+            rt.lua.load(r#"
+                local player = game:GetService("Players").LocalPlayer
+                local character = Instance.new("Model", workspace)
+                local root = Instance.new("Part", character)
+                root.Name = "HumanoidRootPart"
+                player.Character = character
+                workspace.CurrentCamera.CFrame = CFrame.new(0, 0, 0)
+                local pps = game:GetService("ProximityPromptService")
+                pps.Enabled = true
+                seen_service, seen_prompt = nil, nil
+                pps.PromptShown:Connect(function(p, input) seen_service = input.Name end)
+                local holder = Instance.new("Part", workspace)
+                holder.CFrame = CFrame.new(0, 0, -5)
+                local prompt = Instance.new("ProximityPrompt", holder)
+                prompt.RequiresLineOfSight = false
+                prompt.MaxActivationDistance = 10
+                prompt.PromptShown:Connect(function(input) seen_prompt = input.Name end)
+            "#).exec().unwrap();
+            for _ in 0..3 { rt.step(1.0 / 60.0); }
+            let (service, prompt): (String, String) = rt.lua.load("return seen_service, seen_prompt").eval().unwrap();
+            assert_eq!(service, expected);
+            assert_eq!(prompt, expected);
+            let out = rt.leave().output;
+            assert!(!out.iter().any(|(level, _)| *level == Level::Error), "{out:?}");
+            crate::touch_input::TEST_GAME_TOUCH.with(|c| c.set(None));
+        }
+    }
+
+    #[test]
     fn live_sound_replication_queues_ordered_play_pause_and_resume() {
         let mut d = Document::new_place();
         let ws = d.workspace().unwrap();

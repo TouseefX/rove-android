@@ -3444,8 +3444,9 @@ local function publish_prompts(want)
     for p in want do
         if not shown_prompts[p] then
             shown_prompts[p] = true
-            if pps then fire(pps, "PromptShown", p, Enum.ProximityPromptInputType.Keyboard) end
-            fire(p, "PromptShown", Enum.ProximityPromptInputType.Keyboard)
+            local input_type = if G.prompt_uses_touch() then Enum.ProximityPromptInputType.Touch else Enum.ProximityPromptInputType.Keyboard
+            if pps then fire(pps, "PromptShown", p, input_type) end
+            fire(p, "PromptShown", input_type)
         end
     end
 end

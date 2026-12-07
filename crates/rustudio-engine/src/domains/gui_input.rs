@@ -1700,6 +1700,12 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(LObject { class, methods })
         })?,
     )?;
+    // Match the device input reported by UserInputService. The CoreScripts
+    // and custom prompt UIs use PromptShown's input type to choose controls.
+    g.set(
+        "prompt_uses_touch",
+        lua.create_function(|_, ()| Ok(crate::touch_input::game_touch()))?,
+    )?;
     // Studio's own proximity prompt UI (CoreScripts/ProximityPrompt.lua from
     // the Studio install), with its two CoreGui-only requires shimmed.
     g.set(
