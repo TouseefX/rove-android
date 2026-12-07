@@ -465,3 +465,50 @@ fn distinct_userdata_types_get_distinct_metatables() {
         .unwrap();
     assert_eq!((x.as_str(), y.as_str(), z.as_str()), ("meta:hello", "WithMethods!", "methods"));
 }
+
+#[test]
+fn coroutine_error_does_not_leak_parent_stack() {
+    let lua = Lua::new();
+    let state = lua.state();
+    let initial = unsafe { crate::sys::lua_gettop(state) };
+    for _ in 0..4500 {
+        let f = lua.load("return function(...) local a,b,c = ...; error('fail') end")
+            .eval::<crate::Function>().unwrap();
+        let thread = lua.create_thread(f).unwrap();
+        let err = thread.resume::<()>((1, 2, 3)).unwrap_err();
+        assert!(err.to_string().contains("fail"), "{err}");
+        assert_eq!(unsafe { crate::sys::lua_gettop(state) }, initial);
+    }
+}
+
+#[test]
+fn coroutine_resume_error_preserves_parent_stack() {
+    let lua = Lua::new();
+    let state = lua.state();
+    let initial = unsafe { crate::sys::lua_gettop(state) };
+    for _ in 0..100 {
+        let f = lua.load("return function(...) local a,b,c = ...; coroutine.yield(); return a,b,c end")
+            .eval::<crate::Function>().unwrap();
+        let thread = lua.create_thread(f).unwrap();
+        thread.resume::<()>((1, 2, 3)).unwrap();
+        let err = thread.resume_error::<()>("injected").unwrap_err();
+        assert!(err.to_string().contains("injected"), "{err}");
+        assert_eq!(unsafe { crate::sys::lua_gettop(state) }, initial);
+    }
+}
+
+#[cfg(feature = "async")]
+#[test]
+fn async_coroutine_error_does_not_leak_parent_stack() {
+    let lua = Lua::new();
+    let state = lua.state();
+    let initial = unsafe { crate::sys::lua_gettop(state) };
+    for _ in 0..100 {
+        let f = lua.load("return function(...) local a,b,c = ...; error('async fail') end")
+            .eval::<crate::Function>().unwrap();
+        let thread = lua.create_thread(f).unwrap();
+        let args = crate::MultiValue::from_vec(vec![crate::Value::Integer(1), crate::Value::Integer(2), crate::Value::Integer(3)]);
+        assert!(thread.resume_for_async(args).is_err());
+        assert_eq!(unsafe { crate::sys::lua_gettop(state) }, initial);
+    }
+}
