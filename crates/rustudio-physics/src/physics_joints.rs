@@ -515,6 +515,26 @@ pub(super) struct SjCache {
     deps: HashMap<Ref, Vec<u32>>,
 }
 
+/// Produce exactly the sorted unique index list used by the connector sync.
+/// A replicated part can generate many marks for the same dependent joints;
+/// when the list is long, compact duplicates before sorting. The scratch is
+/// reused and grows only to the current connector count.
+fn unique_dirty_indices(dirty: &mut Vec<usize>, seen: &mut Vec<u8>, count: usize) {
+    if dirty.len() > count && count > 0 {
+        seen.resize(count, 0);
+        seen.fill(0);
+        dirty.retain(|&i| {
+            let first = seen[i] == 0;
+            seen[i] = 1;
+            first
+        });
+    }
+    if dirty.len() > 1 {
+        dirty.sort_unstable();
+        dirty.dedup();
+    }
+}
+
 impl Physics {
     pub(super) fn studio_constraints(&mut self, doc: &Document, marks: doc::Marks) {
         if self.studio.is_none() {
@@ -654,10 +674,7 @@ impl Physics {
                         dirty.extend(v.iter().map(|&i| i as usize));
                     }
                 }
-                if dirty.len() > 1 {
-                    dirty.sort_unstable();
-                    dirty.dedup();
-                }
+                unique_dirty_indices(&mut dirty, &mut self.sj_seen, c.refs.len());
             }
         }
         let taken = self.sj_cache.take();
@@ -1215,6 +1232,23 @@ mod tests {
         let b = pos(&doc, bob);
         assert!(b.x.abs() < 0.05 && b.z.abs() < 0.05, "stays on the axis: {b:?}");
         assert!((b.y - 296.0).abs() < 0.2, "rests on the 4-stud limit: {b:?}");
+    }
+
+    #[test]
+    fn dirty_index_compaction_matches_sort_dedup() {
+        let mut scratch = Vec::new();
+        for count in [0, 1, 4, 305] {
+            for len in [0, 1, 50, 400, 4_000] {
+                if count == 0 && len > 0 { continue; }
+                let source: Vec<usize> = (0..len).map(|i| (i * 37 + i / 3) % count).collect();
+                let mut expected = source.clone();
+                expected.sort_unstable();
+                expected.dedup();
+                let mut actual = source;
+                unique_dirty_indices(&mut actual, &mut scratch, count);
+                assert_eq!(actual, expected, "{count} connectors, {len} marks");
+            }
+        }
     }
 
     #[test]
