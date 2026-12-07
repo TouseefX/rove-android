@@ -2342,7 +2342,7 @@ pub(crate) fn native_call(lua: &Lua, r: Ref, name: &str, atom: i32, args: &[NArg
             Some(Variant::Attributes(attributes)) => attributes.get(name),
             _ => None,
         };
-        if class == "Workspace" && name == "ServerLoaded" {
+        if !cfg!(feature = "public-release") && class == "Workspace" && name == "ServerLoaded" {
             trace_server_loaded(value);
         }
         rustudio_core::telemetry::touch(class, m);
@@ -5717,7 +5717,7 @@ fn call_method_routed(
                     _ => None,
                 }
             };
-            if n == "ServerLoaded" && world(lua).is_ok_and(|w| w.d().class_of(this).as_deref() == Some("Workspace")) {
+            if !cfg!(feature = "public-release") && n == "ServerLoaded" && world(lua).is_ok_and(|w| w.d().class_of(this).as_deref() == Some("Workspace")) {
                 trace_server_loaded(v.as_ref());
             }
             one(match v {
@@ -9264,7 +9264,7 @@ impl Runtime {
                 Err(e) => report(lua, &e),
             }
         }
-        if event == "OnClientEvent" {
+        if !cfg!(feature = "public-release") && event == "OnClientEvent" {
             static DELIVERIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let n = DELIVERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if n <= 3 || n.is_power_of_two() {

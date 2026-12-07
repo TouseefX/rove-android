@@ -21,6 +21,8 @@ doctest = false
 # src/join_window.rs. The APK is built with `--features live` (the workflow);
 # a build without it carries no QUIC stack.
 live = ["rustudio/live"]
+# Public APK: compile out diagnostic counters and verbose log calls.
+public-release = ["rustudio/public-release"]
 
 [target.'cfg(target_os = "android")'.dependencies]
 # `live` is passed down from this crate's own feature, so the APK's build flag

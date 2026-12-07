@@ -972,6 +972,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.set_app_data(GuiDestroyed::default());
     path2d::install(lua)?;
     let g = lua.create_table()?;
+    g.set("diagnostics_enabled", !cfg!(feature = "public-release"))?;
     // fire(inst, name, ...): queue an event the way the engine does.
     g.set(
         "fire",

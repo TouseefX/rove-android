@@ -4,6 +4,8 @@
 -- (checks/parity/gui_input.md). Loaded once per runtime after the library.
 local G = ...
 local fire, log = G.fire, G.log
+-- Public builds bypass the Rust timing callback on every input phase.
+local profile_step = if G.diagnostics_enabled then G.profile_step else function(_, f, ...) return f(...) end
 -- The current DataModel. The native helper sends changed roots since the
 -- last refresh, including when the editor replaces the whole document.
 local game = game
@@ -687,11 +689,11 @@ local function change_equipped_tool(tool)
 end
 local function step_tools()
     if not G.tool_watch_changed() then return end
-    local p = G.profile_step(21, local_player)
-    local char = G.profile_step(22, tool_character, p)
-    local tool = G.profile_step(23, find_equipped_tool, char)
+    local p = profile_step(21, local_player)
+    local char = profile_step(22, tool_character, p)
+    local tool = profile_step(23, find_equipped_tool, char)
     if tool ~= equipped_tool then
-        G.profile_step(24, change_equipped_tool, tool)
+        profile_step(24, change_equipped_tool, tool)
     end
     G.tool_watch_remember(p, char)
 end
@@ -2031,7 +2033,7 @@ local function step_styles()
         end
         changed_sheets[sheet] = true
         local rules, sheets, deps = {}, {}, {}
-        G.profile_step(3, collect_rules, sheet, rules, sheets, {}, deps)
+        profile_step(3, collect_rules, sheet, rules, sheets, {}, deps)
         local anchored, nested, states, pseudos, queries = false, false, false, false, false
         for i, e in rules do
             local r = e.rule
@@ -2133,7 +2135,7 @@ local function step_styles()
             local by_tag, by_name, by_cls = {}, {}, {}
             local inroot = {}
             sx.inroot = inroot
-            G.profile_step(4, function()
+            profile_step(4, function()
             local s_cls, s_name, s_tags = sx.cls, sx.name, sx.tags
             local function index(n, cn, nm)
                 inroot[n] = true
@@ -2204,7 +2206,7 @@ local function step_styles()
             end
             -- Matches per rule (nested rules match inside their parent's).
             local matched = {}
-            G.profile_step(5, function()
+            profile_step(5, function()
             for _, e in rules do
                 local r = e.rule
                 local active = true
@@ -2260,7 +2262,7 @@ local function step_styles()
             end)
             local tok = mm.tok
             if not tok then tok = {} mm.tok = tok end
-            G.profile_step(6, function()
+            profile_step(6, function()
             for _, e in mm.order do
                 local r = e.rule
                 local props = rule_props[r]
@@ -3427,12 +3429,12 @@ local function prompt_service_enabled(pps)
     return pps.Enabled
 end
 local function publish_prompts(want)
-    local pps = G.profile_step(30, prompt_publication_service)
+    local pps = profile_step(30, prompt_publication_service)
     -- Keep GetService's lazy creation/replacement semantics, but when there is
     -- nothing to show or hide, Enabled cannot affect any publication. Its
     -- Luau property lookup can be expensive in a large streamed world.
     if next(want) == nil and next(shown_prompts) == nil then return end
-    if pps and not G.profile_step(31, prompt_service_enabled, pps) then want = empty_prompt_want end
+    if pps and not profile_step(31, prompt_service_enabled, pps) then want = empty_prompt_want end
     for p in shown_prompts do
         if not want[p] then
             shown_prompts[p] = nil
@@ -3485,39 +3487,41 @@ end
 -- scopes distinguish startup, hold progression, context lookup, selection and
 -- publication; prompt_count counts tracked instances, not nearby prompts.
 step_prompts = function()
-    G.profile_step(25, start_prompt_uis)
-    G.profile_step(26, advance_prompt_holds)
-    G.prompt_count(prompt_count)
+    profile_step(25, start_prompt_uis)
+    profile_step(26, advance_prompt_holds)
+    if G.diagnostics_enabled then G.prompt_count(prompt_count) end
     -- There is nothing to select when neither tracked nor previously shown
     -- prompts exist. Still initialize UIs, advance holds and visit the prompt
     -- service: detached holds and lazy service creation must not be skipped.
     -- A shown prompt must go through the normal path even after its removal,
     -- so that PromptHidden and hold-end notifications are delivered.
     if next(tracked.ProximityPrompt) == nil and next(shown_prompts) == nil then
-        if G.prompt_idle_needs_context() then G.profile_step(27, prompt_context) end
+        if G.prompt_idle_needs_context() then profile_step(27, prompt_context) end
         -- A present service makes empty publication a no-op. Still run the
         -- original lookup immediately if it is missing, so lazy creation and
         -- replacement keep their existing timing.
         if not G.prompt_idle_service_exists(game) then
-            G.profile_step(29, publish_prompts, empty_prompt_want)
+            profile_step(29, publish_prompts, empty_prompt_want)
         end
         return
     end
-    local char, root, camera = G.profile_step(27, prompt_context)
-    local want = G.profile_step(28, select_prompts, char, root, camera)
-    G.profile_step(29, publish_prompts, want)
-    local ok, err = pcall(prompt_diagnostics, char, root, camera)
-    if not ok then log("warn", "Prompt diagnostic failed: " .. tostring(err)) end
+    local char, root, camera = profile_step(27, prompt_context)
+    local want = profile_step(28, select_prompts, char, root, camera)
+    profile_step(29, publish_prompts, want)
+    if G.diagnostics_enabled then
+        local ok, err = pcall(prompt_diagnostics, char, root, camera)
+        if not ok then log("warn", "Prompt diagnostic failed: " .. tostring(err)) end
+    end
 end
 if G.test_mode then
     -- The unoptimized path for a same-runtime synthetic comparison only.
     M.test_prompt_baseline = function()
-        G.profile_step(25, start_prompt_uis)
-        G.profile_step(26, advance_prompt_holds)
-        G.prompt_count(prompt_count)
-        local char, root, camera = G.profile_step(27, prompt_context)
-        local want = G.profile_step(28, select_prompts, char, root, camera, true)
-        G.profile_step(29, publish_prompts, want)
+        profile_step(25, start_prompt_uis)
+        profile_step(26, advance_prompt_holds)
+        if G.diagnostics_enabled then G.prompt_count(prompt_count) end
+        local char, root, camera = profile_step(27, prompt_context)
+        local want = profile_step(28, select_prompts, char, root, camera, true)
+        profile_step(29, publish_prompts, want)
     end
     M.test_prompt_candidate = step_prompts
 end
@@ -3569,26 +3573,26 @@ local function prune(dead)
 end
 
 local function step_all(dt)
-    G.profile_step(11, refresh_game)
+    profile_step(11, refresh_game)
     local dead = G.take_destroyed()
-    if dead then G.profile_step(1, prune, dead) end
-    G.profile_step(13, step_fx)
+    if dead then profile_step(1, prune, dead) end
+    profile_step(13, step_fx)
     if not G.is_client() then return end
     local edit = G.is_edit()
-    if not edit then G.profile_step(14, step_inspect) end
-    G.profile_step(15, start_tracking)
-    if not edit then G.profile_step(10, step_topbar) end
-    G.profile_step(9, step_focus)
-    if not edit then G.profile_step(16, step_tools) end
-    G.profile_step(17, step_pages, dt)
-    G.profile_step(18, step_drags)
-    G.profile_step(19, step_adorns)
-    G.profile_step(8, step_mouse)
+    if not edit then profile_step(14, step_inspect) end
+    profile_step(15, start_tracking)
+    if not edit then profile_step(10, step_topbar) end
+    profile_step(9, step_focus)
+    if not edit then profile_step(16, step_tools) end
+    profile_step(17, step_pages, dt)
+    profile_step(18, step_drags)
+    profile_step(19, step_adorns)
+    profile_step(8, step_mouse)
     if not edit then
-        G.profile_step(7, step_prompts)
-        G.profile_step(20, start_touch_buttons)
+        profile_step(7, step_prompts)
+        profile_step(20, start_touch_buttons)
     end
-    G.profile_step(2, step_styles)
+    profile_step(2, step_styles)
     return styles_dirty or next(style_changed) ~= nil or next(style_recheck) ~= nil
         or next(playing_fx) ~= nil
         or next(tweening) ~= nil

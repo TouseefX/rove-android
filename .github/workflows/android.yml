@@ -48,6 +48,12 @@ on:
         default: "release"
         type: choice
         options: [release, debug, both]
+      diagnostics:
+        description: "Diagnostic APK retains profiling and verbose logs; public APK compiles them out (warnings and crash reports remain)"
+        required: false
+        default: "diagnostic"
+        type: choice
+        options: [diagnostic, public]
       release_optimization:
         description: "Release build experiment: standard (thin LTO/default codegen units), thin LTO/1 unit, or fat LTO/1 unit"
         required: false
@@ -87,7 +93,9 @@ on:
         type: string
 
 concurrency:
-  group: android-${{ github.ref }}
+  # Public and diagnostic builds can run side by side; one must not cancel
+  # the other while a phone regression is being investigated.
+  group: android-${{ github.ref }}-${{ github.event_name }}-${{ github.event.inputs.diagnostics || 'diagnostic' }}
   cancel-in-progress: true
 
 env:
@@ -168,7 +176,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1-rust-all-crates
-          key: android-${{ matrix.arch }}-${{ matrix.profile }}-${{ matrix.profile == 'release' && github.event.inputs.release_optimization || 'standard' }}
+          key: android-${{ matrix.arch }}-${{ matrix.profile }}-${{ startsWith(github.ref, 'refs/tags/v') && 'public' || github.event.inputs.diagnostics || 'diagnostic' }}-${{ matrix.profile == 'release' && github.event.inputs.release_optimization || 'standard' }}
           cache-on-failure: true
           cache-all-crates: true
           cache-workspace-crates: true
@@ -244,6 +252,7 @@ jobs:
           # release profile is left as it is for desktop builds).
           CARGO_PROFILE_RELEASE_LTO: thin
           RELEASE_OPTIMIZATION: ${{ github.event.inputs.release_optimization || 'standard' }}
+          BUILD_KIND: ${{ startsWith(github.ref, 'refs/tags/v') && 'public' || github.event.inputs.diagnostics || 'diagnostic' }}
         run: |
           set -euo pipefail
           if [ "${{ matrix.profile }}" = "release" ]; then
@@ -265,7 +274,16 @@ jobs:
           # `--features live`: the player join (M2c) — rustudio-join's
           # WebTransport, HTTPS sign in and src/join_window.rs. Off by default
           # so a source build without it is unchanged.
-          args=(build -p rustudio-android --features live --platform android --arch "${{ matrix.arch }}" --format apk)
+          case "$BUILD_KIND" in
+            diagnostic) features=live ;;
+            public) features=live,public-release ;;
+            *) echo "Invalid diagnostics build kind: $BUILD_KIND" >&2; exit 1 ;;
+          esac
+          if [ "$BUILD_KIND" = public ] && [ "${{ matrix.profile }}" != release ]; then
+            echo "Public APK requires the release profile" >&2; exit 1
+          fi
+          echo "APK kind: $BUILD_KIND; Cargo features: $features"
+          args=(build -p rustudio-android --features "$features" --platform android --arch "${{ matrix.arch }}" --format apk)
           if [ "${{ matrix.profile }}" = "release" ]; then
             args+=(--release)
           else
@@ -344,7 +362,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: rustudio-${{ matrix.arch }}-${{ matrix.profile }}${{ matrix.profile == 'release' && github.event.inputs.release_optimization && github.event.inputs.release_optimization != 'standard' && format('-{0}', github.event.inputs.release_optimization) || '' }}.apk
+          name: rustudio-${{ matrix.arch }}-${{ matrix.profile }}-${{ startsWith(github.ref, 'refs/tags/v') && 'public' || github.event.inputs.diagnostics || 'diagnostic' }}${{ matrix.profile == 'release' && github.event.inputs.release_optimization && github.event.inputs.release_optimization != 'standard' && format('-{0}', github.event.inputs.release_optimization) || '' }}.apk
           path: dist/rustudio-${{ matrix.arch }}-${{ matrix.profile }}.apk
           if-no-files-found: error
           retention-days: 14
@@ -430,3 +448,9 @@ jobs:
         run: cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-live --lib workspace_server_loaded_attribute_ -- --test-threads=1
       - name: Remote physics presentation regressions
         run: cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-player --lib live_physics_presentation::tests -- --test-threads=1
+      - name: Public build preserves script-visible physics timing
+        run: cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-core --features public-release --lib public_release_removes_diagnostics -- --test-threads=1
+      - name: Public build prompt behavior on luaur
+        run: RUSTUDIO_VM=luaur cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-engine --features public-release --lib gui_prompt_selection_shows_hides_and_ends_holds -- --test-threads=1
+      - name: Public build prompt behavior on mlua
+        run: RUSTUDIO_VM=mlua cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-engine --features public-release --lib gui_prompt_selection_shows_hides_and_ends_holds -- --test-threads=1

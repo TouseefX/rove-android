@@ -617,7 +617,7 @@ impl Editor {
             self.error(format!("join: lost {dropped} world update batch(es); the live world is incomplete. Stop and retry the join."));
             return;
         }
-        if !self.join_win.cover_until_played
+        if !cfg!(feature = "public-release") && !self.join_win.cover_until_played
             && self.game.play.as_ref().is_some_and(|p| p.mode == rustudio_engine::runtime::RunMode::Client)
         {
             // Keep our own snapshots rather than draining benchmark totals.
@@ -1004,7 +1004,9 @@ impl Editor {
             }
             if let Some((counters, marker)) = step.completed {
                 drained_batches += 1;
-                self.join_win.live_frame_timing.observe_batch(step.published_at, Instant::now());
+                if !cfg!(feature = "public-release") {
+                    self.join_win.live_frame_timing.observe_batch(step.published_at, Instant::now());
+                }
                 if marker {
                     self.join_win.live_initial_tag = true;
                     initial_marker = true;
@@ -1030,7 +1032,9 @@ impl Editor {
             crate::live_remote::fail_active_invokes(&mut self.game, "Live RPC session ended or lost world updates");
         }
         self.join_win.live_applied += written;
-        self.join_win.live_frame_timing.observe_drain(drained_batches, drained_actions, drain_wall);
+        if !cfg!(feature = "public-release") {
+            self.join_win.live_frame_timing.observe_drain(drained_batches, drained_actions, drain_wall);
+        }
         // A marker-only step is a boundary, not an arriving world. It must
         // not install an empty document or restart the quiet-period timer.
         if drained_actions == 0 {

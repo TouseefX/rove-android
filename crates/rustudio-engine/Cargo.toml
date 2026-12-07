@@ -61,6 +61,7 @@ rapier3d = { version = "0.36", features = ["parallel", "profiler"] }
 # Compiles partial luaur bindings alongside mlua; it does not switch the VM.
 experimental-luaur = ["dep:luaur-rt", "dep:luaur-vm"]
 default-luaur = ["mlua/default-luaur"]
+public-release = ["rustudio-core/public-release"]
 
 [dev-dependencies]
 rove-client-core = { path = "../../rove/client-core" }
