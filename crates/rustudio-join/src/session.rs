@@ -2173,6 +2173,12 @@ impl Session {
             }
             return;
         }
+        self.prepare_property_ack();
+    }
+
+    /// Queue the next batch after observation or successful write completion.
+    fn prepare_property_ack(&mut self) {
+        let Some(view) = self.core.world_view() else { return };
         // One payload in flight at a time (`prepare` says `None` while one is),
         // and its id is kept: the transport is what says whether the write went,
         // and an ambiguous one must not be retried.
@@ -2209,6 +2215,8 @@ impl Session {
             if self.property_ack_errors.is_power_of_two() {
                 log::warn!("session: property acknowledgment errors={} while committing: {error}", self.property_ack_errors);
             }
+        } else if written {
+            self.prepare_property_ack();
         }
     }
 
@@ -2785,9 +2793,10 @@ pub async fn run(
                     .handover
                     .as_ref()
                     .and_then(|live_world| live_world.focus());
-                if session.refocus(from_editor) {
-                    flush_outbound(&mut session, &sender).await;
-                }
+                session.refocus(from_editor);
+                // A completed acknowledgment may have queued another batch;
+                // drain it even when no new packets or focus updates arrive.
+                flush_outbound(&mut session, &sender).await;
                 // Game RemoteEvents use the same received-schema encoder as
                 // rove. Reliable events go on 4/1, unreliable on the existing
                 // 4/3 datagram writer. Socket acceptance is not server receipt.
@@ -3777,6 +3786,37 @@ fn empty_world_view() -> rove_client_core::world::WorldView {
 mod worker_timing_tests {
     use super::WorkerTiming;
     use std::time::Duration;
+
+    #[test]
+    fn committed_ack_queues_newer_pending_receipt_without_another_packet() {
+        use rove_client_core::schema::{ClassDesc, PropertyDesc, Schema};
+        let schema = Schema {
+            version: 3, flags: 0, enums: vec![],
+            classes: vec![ClassDesc { id: 0, name: "Part".into(), properties: vec![0],
+                events: vec![], isr_properties: vec![], unknown_u16: 0 }],
+            properties: vec![PropertyDesc { id: 0, class: 0, name: "CFrame".into(),
+                type_id: 27, enum_id: None, lr_type: None }],
+            events: vec![], strings: vec![], names: vec![], lr_types: vec![],
+            parent_property_id: 1, decoded_bytes: 0,
+        };
+        let mut session = super::Session::new();
+        session.core = rove_client_core::session::SessionCore::with_schema(schema, 32, 65536).unwrap();
+        session.core.ingest(&[129, 0, 0, 0, 0, 0, 0, 0, 1, 0]).unwrap();
+        session.core.ingest(&[131, 2, 1, 7, 0, 0, 0, 0, 0, 255, 255, 0, 0]).unwrap();
+        let change = serde_json::json!({"id":"1:7", "property_index":0, "reset_version":false});
+        session.acknowledge_properties(std::slice::from_ref(&change));
+        assert_eq!(session.outbound.len(), 1);
+        session.outbound.clear(); // The first batch was handed to the transport.
+        session.acknowledge_properties(&[change]);
+        assert!(session.outbound.is_empty()); // A write is still in flight.
+        session.property_ack_written(true);
+        assert_eq!(session.outbound.len(), 1); // No new inbound packet required.
+        assert_eq!(session.outbound[0].payload(),
+            rove_client_core::replication_out::cframe_ack((1, 7), 0, Some(2), 0).unwrap());
+        session.outbound.clear();
+        session.property_ack_written(false);
+        assert!(session.outbound.is_empty()); // Ambiguous writes are never retried.
+    }
 
     #[test]
     fn observed_character_contacts_validate_current_player_and_listener() {

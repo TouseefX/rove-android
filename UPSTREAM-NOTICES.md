@@ -37,3 +37,12 @@ The terrain-water rebuild fix and regression test in
 `crates/rustudio-player/src/game_view.rs` are adapted from rustudio commit
 [`83b35c27`](https://github.com/rustudio-org/rustudio/commit/83b35c27)
 (rustudio contributors; GPL-3.0-only).
+
+## CFrame acknowledgement encoding
+
+The signed zigzag CFrame receipt version fix and regression strategy in
+`rove/client-core/src/property_acknowledgments.rs` are adapted from
+[alexkkork/rove pull request 14](https://github.com/alexkkork/rove/pull/14),
+head commit `612dfb379428`, distributed at that revision under Rove's MIT
+license. The queue-draining change is adapted to rustudio-join's own session
+architecture; the rest of the upstream PR is not imported.

@@ -1,7 +1,7 @@
 //! Session-local CFrame receipt acknowledgements with instance-generation and
 //! transport accounting. These receipts do not confirm server physics acceptance.
 use crate::{
-    replication_out::{guid, Guid},
+    replication_out::{encode_zigzag32, guid, Guid},
     schema::Schema,
     wire::WireError,
     world::WorldView,
@@ -343,19 +343,9 @@ fn encode_property_ack_item(
     item.extend_from_slice(&guid(Some(key))?);
     item.extend_from_slice(&property_id.to_le_bytes());
     item.push(1);
-    item.extend_from_slice(&encode_unsigned(version));
+    encode_zigzag32(version as i32, &mut item);
     item.extend_from_slice(&local_step.to_le_bytes());
     Ok(item)
-}
-
-fn encode_unsigned(mut value: u32) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(5);
-    while value >= 0x80 {
-        bytes.push((value as u8 & 0x7f) | 0x80);
-        value >>= 7;
-    }
-    bytes.push(value as u8);
-    bytes
 }
 
 #[cfg(test)]
@@ -426,7 +416,7 @@ mod tests {
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>(),
-            "830a01020000000300018001f000000000"
+            "830a01020000000300018002f000000000"
         );
         let world = world();
         let queue = PropertyAcknowledgments::new();
@@ -451,6 +441,30 @@ mod tests {
         assert_eq!(queue.report()["received_resets"], 1);
         assert_eq!(queue.report()["replies_sent"], 1);
         assert!(queue.prepare(&world.view()).unwrap().is_none());
+    }
+
+    #[test]
+    fn cframe_ack_versions_round_trip_across_teleports() {
+        let world = world();
+        let queue = PropertyAcknowledgments::new();
+        let decoder = crate::replication::ReplicationDecoder::new(schema());
+        for (index, (reset, expected_version)) in [(true, 0i64), (false, 1), (false, 2), (false, 3), (false, 4)].into_iter().enumerate() {
+            let step = 100 + index as u32 * 24;
+            queue.observe(&schema(), &world.view(), &[change("1:2", reset)], step).unwrap();
+            let prepared = queue.prepare(&world.view()).unwrap().unwrap();
+            let expected = crate::replication_out::cframe_ack((1, 2), 0, Some(expected_version as i32), step as i32).unwrap();
+            assert_eq!(prepared.payload(), expected);
+            let decoded = decoder.packet(prepared.payload()).unwrap();
+            assert_eq!(decoded.metadata, vec![json!({
+                "kind": "cframe_ack", "key": {"$ref": "1:2"}, "property_index": 0,
+                "version": expected_version, "ack_step": step as i32,
+            })]);
+            queue.commit(prepared.id(), true).unwrap();
+        }
+        for version in [0, 1, 127, 128, i32::MAX as u32, u32::MAX] {
+            assert_eq!(encode_property_ack((1, 2), 3, version, 240).unwrap(),
+                crate::replication_out::cframe_ack((1, 2), 3, Some(version as i32), 240).unwrap());
+        }
     }
 
     #[test]

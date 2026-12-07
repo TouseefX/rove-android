@@ -200,7 +200,7 @@ fn encode_varuint32(mut value: u32, out: &mut Vec<u8>) {
     out.push(value as u8);
 }
 
-fn encode_zigzag32(value: i32, out: &mut Vec<u8>) {
+pub(crate) fn encode_zigzag32(value: i32, out: &mut Vec<u8>) {
     let encoded = ((value << 1) ^ (value >> 31)) as u32;
     encode_varuint32(encoded, out);
 }
