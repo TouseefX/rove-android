@@ -9,7 +9,7 @@ name: Android
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, dev]
     # A v* tag (ci.yml's release) also gets the release APKs; path filters
     # don't apply to tag pushes.
     tags: ["v*"]
@@ -17,6 +17,7 @@ on:
       - "src/**"
       - "crates/**"
       - "vendor/**"
+      - "rove/**"
       - "assets/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -30,6 +31,7 @@ on:
       - "src/**"
       - "crates/**"
       - "vendor/**"
+      - "rove/**"
       - "assets/**"
       - "Cargo.toml"
       - "Cargo.lock"
