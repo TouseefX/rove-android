@@ -3451,6 +3451,36 @@ local function publish_prompts(want)
     end
 end
 
+-- Sample only occasionally, with aggregate counts and no instance names.
+local prompt_diag_steps = 0
+local function prompt_diagnostics(char, root, camera)
+    prompt_diag_steps += 1
+    if prompt_diag_steps ~= 1 and prompt_diag_steps % 180 ~= 0 then return end
+    local enabled, in_world, positioned, close, screen, visible = 0, 0, 0, 0, 0, 0
+    local origin = root and root.Position
+    for p in tracked.ProximityPrompt do
+        if p.Enabled then
+            enabled += 1
+            if p:IsDescendantOf(workspace) then
+                in_world += 1
+                local pos = prompt_pos(p)
+                if pos then
+                    positioned += 1
+                    if origin and (pos - origin).Magnitude <= p.MaxActivationDistance then
+                        close += 1
+                        if camera then
+                            local _, on_screen = camera:WorldToViewportPoint(pos)
+                            if on_screen then screen += 1 end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    for _ in shown_prompts do visible += 1 end
+    G.prompt_diagnostics(char ~= nil, root ~= nil, camera ~= nil, enabled, in_world, positioned, close, screen, visible)
+end
+
 -- Keep the existing tracking, selection and event ordering. These nested
 -- scopes distinguish startup, hold progression, context lookup, selection and
 -- publication; prompt_count counts tracked instances, not nearby prompts.
@@ -3476,6 +3506,8 @@ step_prompts = function()
     local char, root, camera = G.profile_step(27, prompt_context)
     local want = G.profile_step(28, select_prompts, char, root, camera)
     G.profile_step(29, publish_prompts, want)
+    local ok, err = pcall(prompt_diagnostics, char, root, camera)
+    if not ok then log("warn", "Prompt diagnostic failed: " .. tostring(err)) end
 end
 if G.test_mode then
     -- The unoptimized path for a same-runtime synthetic comparison only.

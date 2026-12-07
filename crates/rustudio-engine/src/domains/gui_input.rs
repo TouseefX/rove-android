@@ -1345,6 +1345,13 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(root == d.dom.root_ref() && d.find_child(root, "ProximityPromptService").is_some())
         })?,
     )?;
+    g.set(
+        "prompt_diagnostics",
+        lua.create_function(|_, (character, root, camera, enabled, world, positioned, close, screen, visible): (bool, bool, bool, u32, u32, u32, u32, u32, u32)| {
+            log::info!("Live prompt selection sample: character={character} root={root} camera={camera} enabled={enabled} in_workspace={world} positioned={positioned} in_range={close} on_screen={screen} shown={visible}");
+            Ok(())
+        })?,
+    )?;
     // Counter, not wall time: the live frame report divides this sum by
     // sample count. Never walk the tracked table to produce diagnostics.
     g.set(
@@ -1711,9 +1718,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "prompt_ui",
         lua.create_function(|lua, ()| {
-            let Some(dir) = rustudio_core::default_scripts::studio_dir() else { return Ok(Value::Nil) };
+            let Some(dir) = rustudio_core::default_scripts::studio_dir() else {
+                log::info!("Live prompt UI: Studio source root unavailable; no fallback UI loaded");
+                return Ok(Value::Nil)
+            };
             let path = dir.join("ExtraContent/scripts/CoreScripts/CoreScripts/ProximityPrompt.lua");
-            let Ok(mut src) = std::fs::read_to_string(&path) else { return Ok(Value::Nil) };
+            let Ok(mut src) = std::fs::read_to_string(&path) else {
+                log::info!("Live prompt UI: Studio prompt source unavailable; no fallback UI loaded");
+                return Ok(Value::Nil)
+            };
             let shims: [(&str, &str); 6] = [
                 ("local CoreGui = game:GetService(\"CoreGui\")\n", ""),
                 ("local CorePackages = game:GetService(\"CorePackages\")\n", ""),
@@ -1730,10 +1743,12 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             ];
             for (from, to) in shims {
                 if !src.contains(from) {
+                    log::info!("Live prompt UI: Studio source does not match fallback shims; no fallback UI loaded");
                     return Ok(Value::Nil);
                 }
                 src = src.replacen(from, to, 1);
             }
+            log::info!("Live prompt UI: Studio fallback source loaded");
             let f = lua.load(src).set_name("=CoreGui.RobloxGui.CoreScripts/ProximityPrompt").set_environment(crate::globals_parity::new_privileged_env(lua, None)?).into_function()?;
             Ok(Value::Function(f))
         })?,

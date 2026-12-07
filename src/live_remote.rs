@@ -363,7 +363,14 @@ impl Event {
     }
 
     fn deliver(&self, rt: &rustudio_engine::runtime::Runtime) {
-        if !rt.has(self.remote) { return; }
+        if !rt.has(self.remote) {
+            static MISSING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = MISSING.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 3 || n.is_power_of_two() {
+                log::warn!("Live remote runtime: {n} event(s) not delivered because the receiver was absent from the runtime");
+            }
+            return;
+        }
         rt.deliver_event(self.remote, "OnClientEvent", None, &self.args,
             &|r| rt.has(r).then_some(r));
         rt.dispatch();

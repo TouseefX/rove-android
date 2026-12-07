@@ -1987,6 +1987,16 @@ pub fn class_signals(lua: &Lua, classes: Vec<String>) -> mlua::Result<(Value, Va
     ))
 }
 
+// Bounded, narrowly scoped trace for the supplied place's loading gate.
+fn trace_server_loaded(value: Option<&Variant>) {
+    static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 3 || n.is_power_of_two() {
+        let state = match value { None => "absent", Some(Variant::Bool(true)) => "true", Some(Variant::Bool(false)) => "false", Some(_) => "non_boolean" };
+        log::info!("Live loading gate: Workspace ServerLoaded read {n} times, state={state}");
+    }
+}
+
 /// Whether `r` has a connection or a waiter on `event` (true when the
 /// signal tables are busy: then the fire is made and sorted out later).
 /// The events a part's touches fire (play.rs `fire_touches`, rig.rs
@@ -2332,6 +2342,9 @@ pub(crate) fn native_call(lua: &Lua, r: Ref, name: &str, atom: i32, args: &[NArg
             Some(Variant::Attributes(attributes)) => attributes.get(name),
             _ => None,
         };
+        if class == "Workspace" && name == "ServerLoaded" {
+            trace_server_loaded(value);
+        }
         rustudio_core::telemetry::touch(class, m);
         return Some(match value {
             None => Ok((Fv::V(Value::Nil), true)),
@@ -5704,6 +5717,9 @@ fn call_method_routed(
                     _ => None,
                 }
             };
+            if n == "ServerLoaded" && world(lua).is_ok_and(|w| w.d().class_of(this).as_deref() == Some("Workspace")) {
+                trace_server_loaded(v.as_ref());
+            }
             one(match v {
                 Some(v) => variant_to_lua(lua, &v, None)?,
                 None => Value::Nil,
@@ -6777,6 +6793,9 @@ impl Runtime {
                     };
                     (id, pending)
                 };
+                if name == "OnClientEvent" && !pending.is_empty() {
+                    log::info!("Live remote runtime: listener connected; scheduling {} buffered OnClientEvent(s)", pending.len());
+                }
                 if let Some(mut w) = lua.app_data_mut::<World>() {
                     w.conn_seq = id;
                     w.item_changed |= name == "ItemChanged";
@@ -9243,6 +9262,13 @@ impl Runtime {
             match import(lua, a, map) {
                 Ok(v) => vals.push(v),
                 Err(e) => report(lua, &e),
+            }
+        }
+        if event == "OnClientEvent" {
+            static DELIVERIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = DELIVERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 3 || n.is_power_of_two() {
+                log::info!("Live remote runtime: {n} OnClientEvent(s) reached runtime; listener_present={} (not confirmation of callback execution)", hears(lua, remote, event));
             }
         }
         // Roblox queues reliable RemoteEvent invocations arriving before any
