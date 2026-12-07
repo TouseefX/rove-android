@@ -46,3 +46,11 @@ The signed zigzag CFrame receipt version fix and regression strategy in
 head commit `612dfb379428`, distributed at that revision under Rove's MIT
 license. The queue-draining change is adapted to rustudio-join's own session
 architecture; the rest of the upstream PR is not imported.
+
+## Rove client-core updates
+
+Schema allocation bounds, acknowledgment pruning and child-list allocation in `rove/client-core` are
+adapted from alexkkork/rove commits `5b23d5e`, `16af6d0` and `a5803ad`; the lightweight
+animation-property retention fix and test come from `b048331`. These commits were
+published under the MIT license in effect at those revisions. See
+`rove/LICENSE-rove` for the original notice. They are not a full upstream sync.

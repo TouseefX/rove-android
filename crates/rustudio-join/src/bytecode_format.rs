@@ -574,30 +574,40 @@ pub fn normalize(data: &[u8], requested: Option<u8>) -> Result<Normalized> {
 /// constant reader even though its tag enum declares that constant.
 #[cfg(feature = "experimental-luaur")]
 pub(crate) fn normalize_for_luaur(data: &[u8]) -> Result<Normalized> {
-    let normalized = normalize(data, None)?;
-    validate_luaur_bytecode(&normalized.bytes)?;
+    let mut normalized = normalize(data, None)?;
+    normalized.bytes = prepare_luaur_bytecode(&normalized.bytes)?.into_owned();
     Ok(normalized)
 }
 
-/// Check compatibility of already-normalized bytecode with the pinned luaur VM.
+/// Prepare authenticated, already-normalized bytecode for the pinned luaur VM.
 ///
-/// This is not authentication or a complete verifier: callers must establish
-/// provenance before loading, just as they do for the C++ backend. The larger
-/// bound also permits authenticated bundled CoreScript modules.
-pub fn validate_luaur_bytecode(data: &[u8]) -> Result<()> {
+/// This is not authentication or a complete verifier. Luau 745 deliberately
+/// executes FASTPCALL's normal-call fallback when its fast path is disabled.
+/// Replacing that single-word optimization hint with NOP selects the same
+/// fallback on luaur, without moving code or changing branch offsets.
+pub fn prepare_luaur_bytecode(data: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
     let module = parse_bounded(data, 32 * 1024 * 1024)?;
     require(
         module.prototypes.iter().all(|p| p.constants.iter().all(|c| c.tag != 11)),
         "unsupported-luaur-vector-constant",
     )?;
-    let first_unsupported = catalogue().iter().position(|op| op.name == "FASTPCALL")
+    let ops = catalogue();
+    let fastpcall = ops.iter().position(|op| op.name == "FASTPCALL")
         .expect("pinned Luau 745 opcode catalogue");
-    require(first_unsupported == 89, "luaur-opcode-catalogue-mismatch")?;
+    require(fastpcall == 89 && ops.first().is_some_and(|op| op.name == "NOP"),
+        "luaur-opcode-catalogue-mismatch")?;
     let instructions = decode(&module, 1)?;
-    require(
-        instructions.iter().all(|&(_, op)| usize::from(op) < first_unsupported),
-        "unsupported-luaur-opcode",
-    )
+    require(instructions.iter().all(|&(_, op)| usize::from(op) <= fastpcall),
+        "unsupported-luaur-opcode")?;
+    let mut result = std::borrow::Cow::Borrowed(data);
+    for (offset, op) in instructions {
+        if usize::from(op) == fastpcall {
+            // luaur's NOP asserts the entire instruction word is zero, not
+            // merely its opcode byte; preserve the instruction's width.
+            result.to_mut()[offset..offset + 4].fill(0);
+        }
+    }
+    Ok(result)
 }
 
 /// For authenticated replicated scripts, still subject to a finite size bound.
@@ -702,11 +712,14 @@ mod tests {
         let v13 = include_bytes!("../tests/fixtures/luaur-v13-v14/c1_pcall.v13.bc");
         let v14 = include_bytes!("../tests/fixtures/luaur-v13-v14/c1_pcall.v14.bc");
         let player_module = include_bytes!("../../../rove/vendor/roblox-player-scripts-745/bytecode-v6/StarterPlayerScripts/PlayerModule.module/CommonUtils/FlagUtil.lua.luac");
-        assert!(validate_luaur_bytecode(player_module).is_ok());
-        assert!(validate_luaur_bytecode(CALC).is_ok());
-        assert!(validate_luaur_bytecode(v13).is_ok());
-        assert_eq!(validate_luaur_bytecode(v14).unwrap_err().reason(), "unsupported-luaur-opcode");
-        assert!(validate_luaur_bytecode(&CALC[..2]).is_err());
+        assert!(prepare_luaur_bytecode(player_module).is_ok());
+        assert!(prepare_luaur_bytecode(CALC).is_ok());
+        assert!(prepare_luaur_bytecode(v13).is_ok());
+        let transformed = prepare_luaur_bytecode(v14).unwrap();
+        assert_ne!(&transformed[..], &v14[..]);
+        assert_eq!(transformed.len(), v14.len());
+        assert!(prepare_luaur_bytecode(&transformed).is_ok());
+        assert!(prepare_luaur_bytecode(&CALC[..2]).is_err());
     }
 
     #[test]

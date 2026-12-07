@@ -14,6 +14,9 @@ use std::{
 
 const MAX_PACKET_BYTES: usize = 16_384;
 const DEFAULT_MAX_ENTRIES: usize = 100_000;
+// Expired version entries are swept periodically; pending receipts are still
+// checked against the current instance identity before every send.
+const PRUNE_EVERY: u32 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct VersionEntry {
@@ -44,6 +47,7 @@ struct State {
     changes_received: u64,
     changes_skipped: u64,
     observe_errors: u64,
+    observes_since_prune: u32,
     max_entries: usize,
     error: Option<&'static str>,
 }
@@ -98,7 +102,10 @@ impl PropertyAcknowledgments {
         if state.error.is_some() {
             return Ok(());
         }
-        prune(&mut state, view);
+        state.observes_since_prune += 1;
+        if state.observes_since_prune >= PRUNE_EVERY {
+            prune(&mut state, view);
+        }
         state.changes_received = state.changes_received.saturating_add(changes.len() as u64);
         for change in changes {
             let (token, identity, key, reset) = match eligible(schema, view, change) {
@@ -160,7 +167,7 @@ impl PropertyAcknowledgments {
         if state.error.is_some() || state.in_flight.is_some() || state.pending.is_empty() {
             return Ok(None);
         }
-        prune(&mut state, view);
+        prune_pending(&mut state, view);
         if state.pending.is_empty() {
             return Ok(None);
         }
@@ -303,10 +310,15 @@ fn parse_guid(id: &str) -> Result<Guid, WireError> {
 }
 
 fn prune(state: &mut State, view: &WorldView) {
+    state.observes_since_prune = 0;
     state.versions.retain(|(id, _), entry| {
         view.read_only_node(id)
             .is_some_and(|node| node.created_sequence() == entry.identity)
     });
+    prune_pending(state, view);
+}
+
+fn prune_pending(state: &mut State, view: &WorldView) {
     state.pending.retain(|(id, _), entry| {
         view.read_only_node(id)
             .is_some_and(|node| node.created_sequence() == entry.identity)
@@ -495,6 +507,23 @@ mod tests {
                 .to_string(),
             "Invalid property acknowledgment property"
         );
+    }
+
+    #[test]
+    fn recycled_ids_reset_versions_before_periodic_sweep() {
+        let mut world = world();
+        let queue = PropertyAcknowledgments::new();
+        queue.observe(&schema(), &world.view(), &[change("1:2", false)], 1).unwrap();
+        world.apply_delta(&json!({"version":1,"delta":true,"sequence":1,"actions":[
+            {"sequence":1,"kind":"remove","id":"1:2"}
+        ]})).unwrap();
+        assert!(queue.prepare(&world.view()).unwrap().is_none());
+        world.apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":[
+            {"sequence":2,"kind":"create","node":{"id":"1:2","class_name":"Part","parent":null,"properties":{}}}
+        ]})).unwrap();
+        queue.observe(&schema(), &world.view(), &[change("1:2", false)], 2).unwrap();
+        let prepared = queue.prepare(&world.view()).unwrap().unwrap();
+        assert_eq!(prepared.payload(), encode_property_ack((1, 2), 0, 1, 2).unwrap());
     }
 
     #[test]
