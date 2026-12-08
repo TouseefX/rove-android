@@ -260,7 +260,7 @@ pub struct World {
     /// queueing it. Kept after disconnect (a conservative superset of
     /// `is_listened`, including retired `AncestryChanged` handlers); removed
     /// with the instance in `collect`.
-    listened_events: rustc_hash::FxHashMap<Ref, Vec<rbx_dom_weak::Ustr>>,
+    listened_events: rustc_hash::FxHashMap<Ref, rustc_hash::FxHashSet<rbx_dom_weak::Ustr>>,
     /// Instances something ever connected to (or waited on) for a touch event
     /// (`TOUCH_EVENTS`): Studio gives such a part a TouchTransmitter and only then
     /// tests its overlaps; a Humanoid here wants its limbs' touches (Humanoid.Touched).
@@ -627,6 +627,21 @@ impl Signals {
     }
 }
 
+fn retire_ancestry(lua: &Lua) {
+    if !matches!(lua.try_app_data_ref::<World>(), Ok(Some(w)) if w.now.is_empty() && w.events.is_empty()) {
+        return;
+    }
+    if let Ok(Some(mut s)) = lua.try_app_data_mut::<Signals>() {
+        if s.destroyed_ancestry.is_empty() { return; }
+        for (r, (_, list)) in std::mem::take(&mut s.destroyed_ancestry) {
+            let key = (r, "AncestryChanged".to_string());
+            for conn in list {
+                s.forget_connection(&key, conn.owner);
+            }
+        }
+    }
+}
+
 fn prune_layout_listener(lua: &Lua, r: Ref) {
     if let Ok(mut w) = world(lua) {
         if (w.gui_listening.contains(&r) || w.layout_listening.contains(&r))
@@ -938,9 +953,7 @@ impl World {
     /// Mirrors `Signals::note_name`: a connection or waiter attached to `(r, name)`.
     pub(crate) fn note_event_name(&mut self, r: Ref, name: &str) {
         let names = self.listened_events.entry(r).or_default();
-        if !names.iter().any(|n| n.as_str() == name) {
-            names.push(ustr(name));
-        }
+        names.insert(ustr(name));
     }
 
     /// Whether any connection or waiter ever attached to `(r, name)` on this
@@ -8093,6 +8106,14 @@ impl Runtime {
 
     /// Runs deferred threads and queued signal fires until both are empty.
     pub fn dispatch(&self) {
+        let lua = &self.lua;
+        let queued = lua.try_app_data_ref::<World>().is_ok_and(|w| {
+            w.is_some_and(|w| !w.to_start.is_empty() || !w.now.is_empty() || !w.events.is_empty())
+        }) || lua.try_app_data_ref::<Sched>().is_ok_and(|s| s.is_some_and(|s| !s.deferred.is_empty()));
+        if !queued {
+            retire_ancestry(lua);
+            return;
+        }
         // Frame-wide total over every `dispatch` call (a frame makes three: inside
         // a step, after the render events, and at the step's end), with the call
         // count beside it. `dis_immediate` and `sig_flush` accumulate under all of
@@ -8110,7 +8131,6 @@ impl Runtime {
         let _outer = OutermostDispatch(outermost);
         let _all = outermost.then(|| rustudio_core::bench::scope("dis_all"));
         rustudio_core::bench::add("dis_calls", 1.0, 1);
-        let lua = &self.lua;
         for _ in 0..mech::MAX_DISPATCH_ROUNDS {
             let starting: Vec<Ref> = lua
                 .app_data_mut::<World>()
@@ -8146,14 +8166,7 @@ impl Runtime {
                     || lua.app_data_ref::<World>().is_some_and(|w| !w.to_start.is_empty())
             };
             if deferred.is_empty() && events.is_empty() && !more() {
-                if let Ok(mut s) = signals(lua) {
-                    for (r, (_, list)) in std::mem::take(&mut s.destroyed_ancestry) {
-                        let key = (r, "AncestryChanged".to_string());
-                        for conn in list {
-                            s.forget_connection(&key, conn.owner);
-                        }
-                    }
-                }
+                retire_ancestry(lua);
                 return;
             }
             let _sc = rustudio_core::bench::scope("dis_deferred");
