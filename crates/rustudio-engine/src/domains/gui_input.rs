@@ -1525,34 +1525,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(out)
         })?,
     )?;
-    // Cheap revision/state snapshot for skipping idle prune() and step_styles() frames.
     g.set(
         "style_state",
-        lua.create_function(|lua, ()| {
-            let _scope = rustudio_core::bench::scope("input_state");
-            use std::hash::{Hash, Hasher};
-            let (tree_rev, style_rev, vw, vh) = {
-                let w = world(lua)?;
-                let d = w.d();
-                (d.tree_revision, d.style_revision, w.input.view_size[0], w.input.view_size[1])
+        lua.create_function(|lua, states: bool| {
+            let (w, h) = {
+                let world = world(lua)?;
+                (world.input.view_size[0], world.input.view_size[1])
             };
-            let hover_sig = {
-                let sh = crate::gui::share();
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                sh.pressed.hash(&mut h);
-                sh.focus.hash(&mut h);
-                sh.hovered.len().hash(&mut h);
-                // Order-independent mix of hovered refs.
-                let mut x = 0u64;
-                for r in &sh.hovered {
-                    let mut rh = std::collections::hash_map::DefaultHasher::new();
-                    r.hash(&mut rh);
-                    x ^= rh.finish();
-                }
-                x.hash(&mut h);
-                (h.finish() & 0x001f_ffff_ffff_ffff) as i64
-            };
-            Ok((tree_rev as i64, style_rev as i64, vw as f64, vh as f64, hover_sig))
+            let hover = if states { compute_hover_sig().0 } else { 0 };
+            Ok((w as f64, h as f64, hover))
         })?,
     )?;
     g.set(

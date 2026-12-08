@@ -1891,7 +1891,7 @@ local function hidden_plugin_gui(inst)
     end
     return false
 end
-local function step_styles(w, h, hover_sig)
+local function step_styles()
     local watch = style_watch
     local links = tracked.StyleLink
     if next(links) == nil and next(watch.links) == nil then
@@ -1902,9 +1902,17 @@ local function step_styles(w, h, hover_sig)
     end
     local full, marks = G.style_marks()
     full = full or styles_dirty
-    local motion = get["GuiService.ReducedMotionEnabled"]()
-    local query_changed = w ~= watch.w or h ~= watch.h or motion ~= watch.motion
-    local focus = { focused or false, selected or false, gs_state.selected_core or false }
+    local query_changed = false
+    local w, h, hover_sig = G.style_state(watch.states == true)
+    if watch.queries then
+        local motion = get["GuiService.ReducedMotionEnabled"]()
+        query_changed = w ~= watch.w or h ~= watch.h or motion ~= watch.motion
+        watch.motion = motion
+    end
+    local focus = watch.states and { focused or false, selected or false, gs_state.selected_core or false } or watch.focus
+    if not (full or marks or next(style_changed) or next(style_recheck) or query_changed
+        or (watch.states and (hover_sig ~= watch.hover or focus[1] ~= watch.focus[1]
+        or focus[2] ~= watch.focus[2] or focus[3] ~= watch.focus[3]))) then return end
     local seeds, moved = {}, {}
     if watch.states then
         if hover_sig ~= watch.hover then
@@ -1918,7 +1926,7 @@ local function step_styles(w, h, hover_sig)
             end
         end
     end
-    watch.w, watch.h, watch.motion, watch.hover, watch.focus = w, h, motion, hover_sig, focus
+    watch.w, watch.h, watch.hover, watch.focus = w, h, hover_sig, focus
     for inst, frames in style_recheck do
         style_recheck[inst] = if frames > 1 then frames - 1 else nil
         for _, props in { style_targets[inst] or false, style_overridden[inst] or false } do
@@ -3542,8 +3550,7 @@ local function step_all(dt)
         G.profile_step(7, step_prompts)
         G.profile_step(20, start_touch_buttons)
     end
-    local _, _, vw, vh, hover_sig = G.style_state()
-    G.profile_step(2, step_styles, vw, vh, hover_sig)
+    G.profile_step(2, step_styles)
     return styles_dirty or next(style_changed) ~= nil or next(style_recheck) ~= nil
         or next(playing_fx) ~= nil
         or next(tweening) ~= nil
