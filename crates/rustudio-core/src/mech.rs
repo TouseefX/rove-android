@@ -642,7 +642,11 @@ pub fn service_class_for_name(name: &str) -> Option<&'static str> {
         "Run Service" => Some("RunService"),
         "Teleport Service" => Some("TeleportService"),
         "Script Context" => Some("ScriptContext"),
-        _ => DATAMODEL_SERVICES.iter().copied().find(|s| *s == name),
+        _ => {
+            static SERVICES: std::sync::LazyLock<rustc_hash::FxHashSet<&'static str>> =
+                std::sync::LazyLock::new(|| DATAMODEL_SERVICES.iter().copied().collect());
+            SERVICES.get(name).copied()
+        }
     }
 }
 

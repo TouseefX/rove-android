@@ -2101,21 +2101,12 @@ fn index_entry_fast(lua: &Lua, r: Ref, key: &str, atom: i32) -> (mlua::Result<Fv
         let class_u = i.class;
         let rt = routes::route(class_u, key, atom);
         let got = if rt.child_only {
-            // `inst.Child` (Studio: FindFirstChild after the
-            // member lookup misses): a stored non-reflected property of that
-            // name still wins, as in prop_get_plain; big child lists use
-            // the child index (find_named_child).
             let stored = rbx_dom_weak::Ustr::from_existing(key).is_some_and(|k| i.properties.contains_key(&k));
-            if stored || i.children().len() >= CHILD_INDEX_MIN {
+            if stored {
                 Got::Full(i.parent())
             } else {
                 let d = w.d();
-                let hide_core = d.dom.root_ref() == r && security::hides_core_services(lua);
-                match i.children().iter().copied().find(|c| {
-                    d.dom.get_by_ref(*c).is_some_and(|c| {
-                        c.name == key && !(hide_core && security::is_hidden_service_class(&c.class))
-                    })
-                }) {
+                match d.find_child_named_where(r, key, |child| !hidden_child(lua, d, r, child)) {
                     Some(c) => Got::Parent(c),
                     None => Got::Full(i.parent()),
                 }
@@ -2316,25 +2307,22 @@ pub(crate) fn native_call(lua: &Lua, r: Ref, name: &str, atom: i32, args: &[NArg
             _ => {}
         }
     }
-    if m == "FindFirstChild" && rt.method.core && instance.children().len() < CHILD_INDEX_MIN {
-        let child_name = str1()?;
-        if matches!(args.get(1), None | Some(NArg::Nil | NArg::Bool(false))) {
-            let is_root = w.d().dom.root_ref() == r;
-            let hide_core = is_root && security::hides_core_services(lua);
-            let child = instance.children().iter().copied().find(|c| {
-                w.d().dom.get_by_ref(*c).is_some_and(|i| {
-                    i.name == child_name && !(hide_core && security::is_hidden_service_class(&i.class))
-                })
-            });
-            // (`game:FindFirstChild("Run Service")`, a service by its
-            // Roblox name: find_named_child's alias, the slow way)
-            let aliased = child.is_none()
-                && mech::service_class_for_name(child_name).is_some()
-                && is_root;
-            if !aliased {
-                rustudio_core::telemetry::touch(class, name);
-                return Some(Ok((Fv::Inst(child.unwrap_or_else(Ref::none)), true)));
-            }
+    if rt.method.core && matches!(m, "FindFirstChild" | "FindFirstChildWhichIsA")
+        && matches!(args.get(1), None | Some(NArg::Nil | NArg::Bool(false)))
+    {
+        let key = str1()?;
+        let d = w.d();
+        let visible = |child| !hidden_child(lua, d, r, child);
+        let child = if m == "FindFirstChild" {
+            d.find_child_named_where(r, key, visible)
+        } else {
+            d.find_child_which_is_a(r, key, visible)
+        };
+        let aliased = m == "FindFirstChild" && child.is_none()
+            && d.dom.root_ref() == r && mech::service_class_for_name(key).is_some();
+        if !aliased {
+            rustudio_core::telemetry::touch(class, name);
+            return Some(Ok((Fv::Inst(child.unwrap_or_else(Ref::none)), true)));
         }
     }
     if m == "GetAttribute" && rt.method.core {
@@ -2378,7 +2366,7 @@ pub(crate) fn native_call(lua: &Lua, r: Ref, name: &str, atom: i32, args: &[NArg
                 _ => return None,
             };
             let found = if rec {
-                find_child(lua, r, |i| i.name == n, true)
+                find_descendant(lua, r, |i| i.name == n)
             } else {
                 find_named_child(lua, r, n)
             };
@@ -4801,40 +4789,22 @@ fn list(lua: &Lua, refs: Vec<Ref>) -> mlua::Result<Table> {
     Ok(t)
 }
 
-fn find_child(
+fn find_descendant(
     lua: &Lua,
     r: Ref,
     pred: impl Fn(&rbx_dom_weak::Instance) -> bool,
-    recursive: bool,
 ) -> mlua::Result<Option<Ref>> {
     let w = world(lua)?;
     let d = w.d();
-    let hide_core = d.dom.root_ref() == r && security::hides_core_services(lua);
-    Ok(if recursive {
-        if hide_core {
-            let Some(top) = d.dom.get_by_ref(r) else { return Ok(None) };
-            top.children().iter().copied().find_map(|c| {
-                let ci = d.dom.get_by_ref(c)?;
-                if security::is_hidden_service_class(&ci.class) {
-                    return None;
-                }
-                d.dom.descendants_of(c).find(|i| pred(i)).map(|i| i.referent())
-            })
-        } else {
-            d.dom
-                .descendants_of(r)
-                .filter(|i| i.referent() != r)
-                .find(|i| pred(i))
-                .map(|i| i.referent())
-        }
-    } else {
-        d.dom.get_by_ref(r).and_then(|i| {
-            i.children().iter().copied().find(|c| {
-                d.dom
-                    .get_by_ref(*c)
-                    .is_some_and(|ci| !(hide_core && security::is_hidden_service_class(&ci.class)) && pred(ci))
-            })
+    Ok(if d.dom.root_ref() == r && security::hides_core_services(lua) {
+        let Some(top) = d.dom.get_by_ref(r) else { return Ok(None) };
+        top.children().iter().copied().find_map(|c| {
+            let ci = d.dom.get_by_ref(c)?;
+            if security::is_hidden_service_class(&ci.class) { return None; }
+            d.dom.descendants_of(c).find(|i| pred(i)).map(|i| i.referent())
         })
+    } else {
+        d.dom.descendants_of(r).skip(1).find(|i| pred(i)).map(|i| i.referent())
     })
 }
 
@@ -4864,11 +4834,13 @@ fn find_named_child(lua: &Lua, r: Ref, name: &str) -> mlua::Result<Option<Ref>> 
     if let Some(c) = find_named_child_plain(lua, r, name)? {
         return Ok(Some(c));
     }
+    if world(lua)?.d().dom.root_ref() != r {
+        return Ok(None);
+    }
     let Some(service) = mech::service_class_for_name(name) else {
         return Ok(None);
     };
-    let is_game = world(lua)?.d().dom.root_ref() == r;
-    if !is_game || security::service_hidden(lua, service) {
+    if security::service_hidden(lua, service) {
         return Ok(None);
     }
     // (made if no script asked for it yet, as `game:GetService` does: the
@@ -4879,12 +4851,7 @@ fn find_named_child(lua: &Lua, r: Ref, name: &str) -> mlua::Result<Option<Ref>> 
 fn find_named_child_plain(lua: &Lua, r: Ref, name: &str) -> mlua::Result<Option<Ref>> {
     let w = world(lua)?;
     let d = w.d();
-    let found = d.find_child_named(r, name);
-    if found.is_some_and(|child| hidden_child(lua, d, r, child)) {
-        drop(w);
-        return find_child(lua, r, |i| i.name == name, false);
-    }
-    Ok(found)
+    Ok(d.find_child_named_where(r, name, |child| !hidden_child(lua, d, r, child)))
 }
 
 fn find_ancestor(
@@ -5579,7 +5546,7 @@ fn call_method_routed(
             let n = arg_str(&args, 1, "string")?;
             let rec = matches!(arg(&args, 2), Value::Boolean(true));
             let r = if rec {
-                find_child(lua, this, |i| i.name == n, rec)?
+                find_descendant(lua, this, |i| i.name == n)?
             } else {
                 find_named_child(lua, this, &n)?
             };
@@ -5594,22 +5561,16 @@ fn call_method_routed(
             let c = arg_str(&args, 1, "string")?;
             let rec = matches!(arg(&args, 2), Value::Boolean(true));
             let r = if rec {
-                find_child(lua, this, |i| doc::is_a(&i.class, &c), true)?
+                find_descendant(lua, this, |i| doc::is_a(&i.class, &c))?
             } else {
                 let w = world(lua)?;
-                let found = w.d().find_child_which_is_a(this, &c);
-                if found.is_some_and(|child| hidden_child(lua, w.d(), this, child)) {
-                    drop(w);
-                    find_child(lua, this, |i| doc::is_a(&i.class, &c), false)?
-                } else {
-                    found
-                }
+                w.d().find_child_which_is_a(this, &c, |child| !hidden_child(lua, w.d(), this, child))
             };
             one(opt_ref_value(lua, r)?)
         }
         "FindFirstDescendant" => {
             let n = arg_str(&args, 1, "string")?;
-            let r = find_child(lua, this, |i| i.name == n, true)?;
+            let r = find_descendant(lua, this, |i| i.name == n)?;
             one(opt_ref_value(lua, r)?)
         }
         "FindFirstAncestor" => {

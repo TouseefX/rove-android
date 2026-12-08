@@ -2797,7 +2797,9 @@ fn tag_and_service_events(lua: &Lua) -> mlua::Result<()> {
         let (mut svc_new, mut svc_gone) = (Vec::new(), Vec::new());
         let mut st = state(lua)?;
         let version = (root, d.tree_revision);
-        if w.listening.contains(&root) && st.services.as_ref().is_none_or(|(prev, _)| *prev != version) {
+        if (w.hears(root, "ServiceAdded") || w.hears(root, "ServiceRemoving"))
+            && st.services.as_ref().is_none_or(|(prev, _)| *prev != version)
+        {
             let api = rustudio_core::api::get();
             let now: HashSet<Ref> = d
                 .dom
@@ -2889,7 +2891,13 @@ pub fn on_fire(w: &World, r: Ref, name: &str, args: &[Value]) {
 }
 
 fn flush_item_changed(lua: &Lua) -> mlua::Result<()> {
-    let root = world(lua)?.d().dom.root_ref();
+    let (root, listening) = {
+        let w = world(lua)?;
+        (w.d().dom.root_ref(), w.item_changed)
+    };
+    if !listening && ITEM_CHANGED.with(|q| q.borrow().is_empty()) {
+        return Ok(());
+    }
     // Server and client share this thread: take only this DataModel's.
     let list: Vec<(Ref, String)> = ITEM_CHANGED.with(|q| {
         let mut q = q.borrow_mut();

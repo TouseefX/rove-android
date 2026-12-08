@@ -7,6 +7,7 @@ use std::io::Cursor;
 
 use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use glam::Vec3;
@@ -194,6 +195,11 @@ struct ChildBucket {
 }
 
 impl ChildBucket {
+    fn find(&self, mut allowed: impl FnMut(Ref) -> bool) -> Option<Ref> {
+        let (_, first) = self.first?;
+        if allowed(first) { Some(first) } else { self.rest.values().copied().find(|&r| allowed(r)) }
+    }
+
     fn insert(&mut self, rank: u64, r: Ref) {
         if let Some((first, _)) = self.first {
             if first < rank {
@@ -239,7 +245,9 @@ fn child_bases(class: Ustr, mut f: impl FnMut(Ustr)) {
         let mut bases = bases.borrow_mut();
         for &base in bases.entry(class).or_insert_with(|| {
             if let Some(c) = db().classes.get(class.as_str()) {
-                return db().superclasses_iter(c).map(|c| ustr(c.name)).collect();
+                return std::iter::once(class)
+                    .chain(db().superclasses_iter(c).filter(|c| c.name != class.as_str()).map(|c| ustr(c.name)))
+                    .collect();
             }
             let mut out = vec![class];
             if let Some(api) = crate::api::get() {
@@ -288,15 +296,32 @@ impl ChildLookups {
     fn invalidate(&mut self, p: Ref) {
         if let Some(old) = self.parents.remove(&p) {
             for child in old.entries.keys() {
-                self.locations.remove(child);
+                if self.locations.get(child) == Some(&p) { self.locations.remove(child); }
             }
         }
     }
 
     fn update(&mut self, dom: &WeakDom, r: Ref, tree: bool) {
-        let old = self.locations.remove(&r);
+        let old = self.locations.get(&r).copied();
+        let inst = dom.get_by_ref(r);
+        if !tree {
+            if let Some((parent, inst)) = old.zip(inst).filter(|(p, i)| *p == i.parent()) {
+                if let Some(index) = self.parents.get_mut(&parent) {
+                    if let Some((rank, name, _)) = index.entries.get_mut(&r) {
+                        if *name != inst.name {
+                            if let std::collections::hash_map::Entry::Occupied(mut e) = index.names.entry(std::mem::replace(name, inst.name.clone())) {
+                                if e.get_mut().remove(*rank) { e.remove(); }
+                            }
+                            index.names.entry(inst.name.clone()).or_default().insert(*rank, r);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        self.locations.remove(&r);
         let rank = old.and_then(|p| self.parents.get_mut(&p)?.remove(r));
-        let Some(inst) = dom.get_by_ref(r) else {
+        let Some(inst) = inst else {
             self.invalidate(r);
             return;
         };
@@ -315,7 +340,7 @@ impl ChildLookups {
 
 pub struct Document {
     pub dom: WeakDom,
-    child_lookups: RefCell<ChildLookups>,
+    child_lookups: RwLock<ChildLookups>,
     /// Removed instances wait here so undo can bring them back with the same refs.
     limbo: WeakDom,
     pub kind: DocKind,
@@ -1117,7 +1142,7 @@ impl Document {
         let s = name.as_str();
         if s == "Name" {
             self.tree_revision += 1;
-            self.child_lookups.get_mut().update(&self.dom, r, false);
+            self.child_lookups.get_mut().unwrap().update(&self.dom, r, false);
         }
         let mark = Mark::Prop(r, name);
         if matches!(s, "Name" | "Tags" | "Attributes" | "Selector" | "Priority" | "StyleSheet" | "Interactable")
@@ -1132,7 +1157,7 @@ impl Document {
     pub fn mark_tree(&mut self, r: Ref) {
         self.revision += 1;
         self.tree_revision += 1;
-        self.child_lookups.get_mut().update(&self.dom, r, true);
+        self.child_lookups.get_mut().unwrap().update(&self.dom, r, true);
         let mark = Mark::Tree(r);
         self.push_style_mark(mark);
         self.push_mark(mark);
@@ -1140,7 +1165,7 @@ impl Document {
 
     /// Everything may have changed: readers rebuild.
     pub fn mark_all(&mut self) {
-        *self.child_lookups.get_mut() = ChildLookups::default();
+        *self.child_lookups.get_mut().unwrap() = ChildLookups::default();
         self.journal.query = None;
         self.journal.styles = None;
         self.journal.prompts = None;
@@ -1681,7 +1706,13 @@ impl Document {
     fn lookup_child(&self, parent: Ref, find: impl FnOnce(&ChildLookup) -> Option<Ref>) -> Option<Ref> {
         let children = self.dom.get_by_ref(parent)?.children();
         if children.is_empty() { return None; }
-        let mut lookups = self.child_lookups.borrow_mut();
+        {
+            let lookups = self.child_lookups.read().unwrap();
+            if let Some(index) = lookups.parents.get(&parent).filter(|i| i.entries.len() == children.len()) {
+                return find(index);
+            }
+        }
+        let mut lookups = self.child_lookups.write().unwrap();
         if lookups.parents.get(&parent).is_none_or(|i| i.entries.len() != children.len()) {
             lookups.invalidate(parent);
             let mut index = ChildLookup::default();
@@ -1701,12 +1732,16 @@ impl Document {
         self.lookup_child(parent, |i| i.classes.get(&key)?.first.map(|(_, r)| r))
     }
 
-    pub fn find_child_which_is_a(&self, parent: Ref, class: &str) -> Option<Ref> {
-        self.lookup_child(parent, |i| i.bases.get(&Ustr::from_existing(class)?)?.first.map(|(_, r)| r))
+    pub fn find_child_which_is_a(&self, parent: Ref, class: &str, allowed: impl FnMut(Ref) -> bool) -> Option<Ref> {
+        self.lookup_child(parent, |i| i.bases.get(&Ustr::from_existing(class)?)?.find(allowed))
     }
 
     pub fn find_child_named(&self, parent: Ref, name: &str) -> Option<Ref> {
-        self.lookup_child(parent, |i| i.names.get(name)?.first.map(|(_, r)| r))
+        self.find_child_named_where(parent, name, |_| true)
+    }
+
+    pub fn find_child_named_where(&self, parent: Ref, name: &str, allowed: impl FnMut(Ref) -> bool) -> Option<Ref> {
+        self.lookup_child(parent, |i| i.names.get(name)?.find(allowed))
     }
 
     /// First descendant of `ancestor` with this name.
@@ -2655,6 +2690,39 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_lookups_preserve_order_across_mutations() {
+        let mut doc = Document::empty();
+        let root = doc.dom.root_ref();
+        let a = doc.dom.insert(root, InstanceBuilder::new("Folder"));
+        let b = doc.dom.insert(root, InstanceBuilder::new("Folder"));
+        let first = doc.dom.insert(a, InstanceBuilder::new("WedgePart").with_name("Shared"));
+        let second = doc.dom.insert(a, InstanceBuilder::new("Part").with_name("Shared"));
+        assert_eq!(doc.find_child_named(a, "Shared"), Some(first));
+        assert_eq!(doc.find_child(a, "Part"), Some(second));
+        assert_eq!(doc.find_child_which_is_a(a, "BasePart", |_| true), Some(first));
+        assert_eq!(doc.find_child_which_is_a(a, "BasePart", |r| r != first), Some(second));
+        assert_eq!(doc.find_child_which_is_a(a, "WedgePart", |_| true), Some(first));
+
+        doc.dom.get_by_ref_mut(first).unwrap().name = "Renamed".into();
+        doc.mark_prop(first, ustr("Name"));
+        assert_eq!(doc.find_child_named(a, "Shared"), Some(second));
+        assert_eq!(doc.find_child_named(a, "Renamed"), Some(first));
+
+        let third = doc.dom.insert(a, InstanceBuilder::new("Part").with_name("Shared"));
+        doc.mark_tree(third);
+        doc.dom.transfer_within(first, b);
+        doc.mark_tree(first);
+        assert_eq!(doc.find_child_which_is_a(a, "BasePart", |_| true), Some(second));
+        assert_eq!(doc.find_child_named(b, "Renamed"), Some(first));
+        assert_eq!(doc.find_child_named(a, "Renamed"), None);
+
+        doc.dom.destroy(second);
+        doc.mark_tree(second);
+        assert_eq!(doc.find_child(a, "Part"), Some(third));
+        assert_eq!(doc.find_child_named(a, "Shared"), Some(third));
+    }
 
     #[test]
     fn replicated_player_uses_player_constructor_zoom_defaults_when_omitted() {

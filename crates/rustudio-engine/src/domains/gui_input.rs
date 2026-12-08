@@ -106,8 +106,7 @@ impl ToolWatch {
     }
 
     fn named_child(d: &rustudio_core::doc::Document, parent: Option<Ref>, name: &str) -> Option<Ref> {
-        let parent = d.dom.get_by_ref(parent?)?;
-        parent.children().iter().copied().find(|r| d.dom.get_by_ref(*r).is_some_and(|i| i.name == name))
+        d.find_child_named(parent?, name)
     }
 
     fn capture(d: &rustudio_core::doc::Document, player: Option<Ref>, character: Option<Ref>) -> Self {
@@ -1014,9 +1013,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     return Ok((Value::Nil, Value::Nil));
                 }
                 let root = d.dom.root_ref();
-                let workspace = d.dom.get_by_ref(root).and_then(|r| {
-                    r.children().iter().copied().find(|child| d.class_of(*child).is_some_and(|class| class == "Workspace"))
-                });
+                let workspace = d.workspace();
                 (d.id, d.tree_revision, root, workspace)
             };
             let old = previous.filter(|(id, _, _, _)| *id == doc_id);
@@ -1514,8 +1511,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 if let Some(r) = sh.pressed { *now.entry(r).or_default() |= 2; }
                 now
             };
-            let changed: Vec<_> = now.iter().filter_map(|(&r, &state)| (last.remove(&r) != Some(state)).then_some(r))
-                .chain(last.keys().copied()).collect();
+            let mut changed: Vec<_> = now.iter().filter_map(|(&r, &state)| (last.remove(&r) != Some(state)).then_some(r)).collect();
+            changed.extend(last.keys().copied());
             std::mem::swap(&mut *last, &mut now);
             let out = lua.create_table_with_capacity(changed.len(), 0)?;
             for r in changed {
@@ -2124,7 +2121,7 @@ mod prompt_grid_tests {
     }
 
     #[test]
-    fn gui_prompt_grid_keeps_long_ranges_and_model_pivots_as_candidates() {
+    fn gui_prompt_grid_preserves_long_ranges_and_tracks_model_pivots() {
         let mut d = Document::new_place();
         let ws = d.workspace().unwrap();
         let part = d.dom.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", at(96.0, 0.0, 0.0)));
@@ -2139,6 +2136,14 @@ mod prompt_grid_tests {
         assert!(nearby.contains(&pivot));
 
         d.set_prop_live(long, ustr("MaxActivationDistance"), Variant::Float32(10.0));
+        grid.sync(&mut d, Some(ws));
+        assert_eq!(grid.nearby(Vec3::ZERO), [pivot]);
+
+        let model_part = d.dom.insert(model, InstanceBuilder::new("Part").with_property("CFrame", at(96.0, 0.0, 0.0)));
+        d.mark_tree(model_part);
+        grid.sync(&mut d, Some(ws));
+        assert!(grid.nearby(Vec3::ZERO).is_empty());
+        d.set_prop_live(model_part, ustr("CFrame"), Variant::CFrame(at(0.0, 0.0, 0.0)));
         grid.sync(&mut d, Some(ws));
         assert_eq!(grid.nearby(Vec3::ZERO), [pivot]);
     }
