@@ -1,7 +1,11 @@
 //! The open document: a Roblox DOM plus undo/redo, selection and the edit
 //! operations every panel and tool goes through.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::io::Cursor;
+
+use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -87,8 +91,6 @@ pub enum Reader {
     ClientJoints = 4,
     /// The SurfaceGuis / BillboardGuis under Workspace (crates/rustudio-engine/src/gui_input.rs).
     Gui = 5,
-    /// FindFirstChild's name index (crates/rustudio-engine/src/runtime.rs).
-    Children = 6,
     /// The lights under Workspace (crates/rustudio-render/src/lighting.rs).
     Lights = 7,
     /// The client DataModel's anchored parts its LocalScripts move
@@ -138,9 +140,10 @@ pub enum Reader {
     LiveRemotePresentation = 27,
     /// Replicated external rigid constraints presented with characters.
     LiveExternalAttachments = 28,
+    Prompts = 29,
 }
 
-const JOURNAL_READERS: usize = Reader::LiveExternalAttachments as usize + 1;
+const JOURNAL_READERS: usize = Reader::Prompts as usize + 1;
 
 /// What a reader gets back: everything changed (rebuild), or the new marks.
 pub enum Marks {
@@ -159,6 +162,8 @@ struct Journal {
     query: Option<Vec<Mark>>,
     /// Selector inputs can outlive the general journal between GUI steps.
     styles: Option<Vec<Mark>>,
+    prompts: Option<Vec<Mark>>,
+    tags: Option<Vec<Mark>>,
     /// Next sequence number each reader wants; None = hasn't read yet.
     read: [Option<u64>; JOURNAL_READERS],
     /// The joint graph's position (crates/rustudio-engine/src/domains/world_part.rs), read through
@@ -182,8 +187,135 @@ pub struct Command {
     display: Option<String>,
 }
 
+#[derive(Default)]
+struct ChildBucket {
+    first: Option<(u64, Ref)>,
+    rest: BTreeMap<u64, Ref>,
+}
+
+impl ChildBucket {
+    fn insert(&mut self, rank: u64, r: Ref) {
+        if let Some((first, _)) = self.first {
+            if first < rank {
+                self.rest.insert(rank, r);
+                return;
+            }
+            let (old_rank, old_ref) = self.first.unwrap();
+            self.rest.insert(old_rank, old_ref);
+        }
+        self.first = Some((rank, r));
+    }
+
+    fn remove(&mut self, rank: u64) -> bool {
+        if self.first.is_some_and(|(first, _)| first == rank) {
+            self.first = self.rest.pop_first();
+        } else {
+            self.rest.remove(&rank);
+        }
+        self.first.is_none()
+    }
+}
+
+#[derive(Default)]
+struct ChildLookups {
+    parents: FxHashMap<Ref, ChildLookup>,
+    locations: FxHashMap<Ref, Ref>,
+}
+
+#[derive(Default)]
+struct ChildLookup {
+    next_rank: u64,
+    entries: FxHashMap<Ref, (u64, String, Ustr)>,
+    names: FxHashMap<String, ChildBucket>,
+    classes: FxHashMap<Ustr, ChildBucket>,
+    bases: FxHashMap<Ustr, ChildBucket>,
+}
+
+fn child_bases(class: Ustr, mut f: impl FnMut(Ustr)) {
+    thread_local! {
+        static BASES: RefCell<FxHashMap<Ustr, Vec<Ustr>>> = Default::default();
+    }
+    BASES.with(|bases| {
+        let mut bases = bases.borrow_mut();
+        for &base in bases.entry(class).or_insert_with(|| {
+            if let Some(c) = db().classes.get(class.as_str()) {
+                return db().superclasses_iter(c).map(|c| ustr(c.name)).collect();
+            }
+            let mut out = vec![class];
+            if let Some(api) = crate::api::get() {
+                let mut cur = class.as_str();
+                while let Some(base) = api.classes.get(cur).and_then(|c| c.superclass.as_deref()) {
+                    out.push(ustr(base));
+                    cur = base;
+                }
+            }
+            out
+        }).iter() {
+            f(base);
+        }
+    });
+}
+
+impl ChildLookup {
+    fn remove(&mut self, r: Ref) -> Option<u64> {
+        fn remove<K: Eq + std::hash::Hash>(map: &mut FxHashMap<K, ChildBucket>, key: K, rank: u64) {
+            if let std::collections::hash_map::Entry::Occupied(mut e) = map.entry(key) {
+                if e.get_mut().remove(rank) { e.remove(); }
+            }
+        }
+        let (rank, name, class) = self.entries.remove(&r)?;
+        remove(&mut self.names, name, rank);
+        remove(&mut self.classes, class, rank);
+        child_bases(class, |base| remove(&mut self.bases, base, rank));
+        Some(rank)
+    }
+
+    fn insert(&mut self, inst: &rbx_dom_weak::Instance, rank: Option<u64>) {
+        let rank = rank.unwrap_or_else(|| {
+            self.next_rank += 1;
+            self.next_rank
+        });
+        let r = inst.referent();
+        let class = inst.class;
+        self.names.entry(inst.name.clone()).or_default().insert(rank, r);
+        self.classes.entry(class).or_default().insert(rank, r);
+        child_bases(class, |base| self.bases.entry(base).or_default().insert(rank, r));
+        self.entries.insert(r, (rank, inst.name.clone(), class));
+    }
+}
+
+impl ChildLookups {
+    fn invalidate(&mut self, p: Ref) {
+        if let Some(old) = self.parents.remove(&p) {
+            for child in old.entries.keys() {
+                self.locations.remove(child);
+            }
+        }
+    }
+
+    fn update(&mut self, dom: &WeakDom, r: Ref, tree: bool) {
+        let old = self.locations.remove(&r);
+        let rank = old.and_then(|p| self.parents.get_mut(&p)?.remove(r));
+        let Some(inst) = dom.get_by_ref(r) else {
+            self.invalidate(r);
+            return;
+        };
+        let p = inst.parent();
+        let Some(index) = self.parents.get_mut(&p) else { return };
+        let last = dom.get_by_ref(p).and_then(|i| i.children().last()) == Some(&r);
+        let same = old == Some(p);
+        if !same && !last {
+            self.invalidate(p);
+            return;
+        }
+        index.insert(inst, if same && !(tree && last) { rank } else { None });
+        self.locations.insert(r, p);
+    }
+}
+
 pub struct Document {
     pub dom: WeakDom,
+    child_lookups: RefCell<ChildLookups>,
     /// Removed instances wait here so undo can bring them back with the same refs.
     limbo: WeakDom,
     pub kind: DocKind,
@@ -929,6 +1061,7 @@ impl Document {
         }
         Document {
             dom,
+            child_lookups: Default::default(),
             limbo: limbo_dom(),
             kind,
             path,
@@ -952,6 +1085,8 @@ impl Document {
                 marks: Vec::new(),
                 query: None,
                 styles: None,
+                prompts: None,
+                tags: None,
                 read: [None; JOURNAL_READERS],
                 graph_pos: std::sync::atomic::AtomicU64::new(0),
             },
@@ -982,6 +1117,7 @@ impl Document {
         let s = name.as_str();
         if s == "Name" {
             self.tree_revision += 1;
+            self.child_lookups.get_mut().update(&self.dom, r, false);
         }
         let mark = Mark::Prop(r, name);
         if matches!(s, "Name" | "Tags" | "Attributes" | "Selector" | "Priority" | "StyleSheet" | "Interactable") {
@@ -994,6 +1130,7 @@ impl Document {
     pub fn mark_tree(&mut self, r: Ref) {
         self.revision += 1;
         self.tree_revision += 1;
+        self.child_lookups.get_mut().update(&self.dom, r, true);
         let mark = Mark::Tree(r);
         self.push_style_mark(mark);
         self.push_mark(mark);
@@ -1001,8 +1138,11 @@ impl Document {
 
     /// Everything may have changed: readers rebuild.
     pub fn mark_all(&mut self) {
+        *self.child_lookups.get_mut() = ChildLookups::default();
         self.journal.query = None;
         self.journal.styles = None;
+        self.journal.prompts = None;
+        self.journal.tags = None;
         self.style_revision += 1;
         self.reset_general_marks();
     }
@@ -1048,6 +1188,19 @@ impl Document {
                 }
             }
         }
+        let (prompts, tags) = match m {
+            Mark::Tree(_) => (true, true),
+            Mark::Prop(_, name) => (
+                matches!(name.as_str(), "Position" | "CFrame" | "Transform" | "MaxActivationDistance" | "PrimaryPart" | "WorldPivot" | "WorldPivotData" | "PivotOffset" | "Size"),
+                name == "Tags",
+            ),
+        };
+        for queue in [prompts.then_some(&mut j.prompts), tags.then_some(&mut j.tags)].into_iter().flatten() {
+            if let Some(marks) = queue {
+                if marks.len() >= mech::JOURNAL_READER_LAG { *queue = None; }
+                else { marks.push(m); }
+            }
+        }
         if j.marks.len() >= mech::JOURNAL_LIMIT {
             // General readers rebuild. Spatial queries still have their
             // relevant marks, including the one that overflowed this list.
@@ -1061,7 +1214,14 @@ impl Document {
     /// fell too far behind). Marks every reader has seen are dropped.
     pub fn marks_for(&mut self, reader: Reader) -> Marks {
         let j = &mut self.journal;
-        let out = if reader == Reader::Query {
+        let dedicated = match reader {
+            Reader::Prompts => Some(&mut j.prompts),
+            Reader::Tags => Some(&mut j.tags),
+            _ => None,
+        };
+        let out = if let Some(marks) = dedicated {
+            return marks.replace(Vec::new()).map_or(Marks::All, Marks::Some);
+        } else if reader == Reader::Query {
             j.query.replace(Vec::new()).map_or(Marks::All, Marks::Some)
         } else {
             match j.read[reader as usize] {
@@ -1516,12 +1676,35 @@ impl Document {
 
     // ---------------------------------------------------------------- queries
 
+    fn lookup_child(&self, parent: Ref, find: impl FnOnce(&ChildLookup) -> Option<Ref>) -> Option<Ref> {
+        let children = self.dom.get_by_ref(parent)?.children();
+        if children.is_empty() { return None; }
+        let mut lookups = self.child_lookups.borrow_mut();
+        if lookups.parents.get(&parent).is_none_or(|i| i.entries.len() != children.len()) {
+            lookups.invalidate(parent);
+            let mut index = ChildLookup::default();
+            for &r in children {
+                if let Some(inst) = self.dom.get_by_ref(r) {
+                    index.insert(inst, None);
+                    lookups.locations.insert(r, parent);
+                }
+            }
+            lookups.parents.insert(parent, index);
+        }
+        find(lookups.parents.get(&parent)?)
+    }
+
     pub fn find_child(&self, parent: Ref, class: &str) -> Option<Ref> {
-        let p = self.dom.get_by_ref(parent)?;
-        p.children()
-            .iter()
-            .copied()
-            .find(|c| self.dom.get_by_ref(*c).is_some_and(|i| i.class == class))
+        let key = Ustr::from_existing(class)?;
+        self.lookup_child(parent, |i| i.classes.get(&key)?.first.map(|(_, r)| r))
+    }
+
+    pub fn find_child_which_is_a(&self, parent: Ref, class: &str) -> Option<Ref> {
+        self.lookup_child(parent, |i| i.bases.get(&Ustr::from_existing(class)?)?.first.map(|(_, r)| r))
+    }
+
+    pub fn find_child_named(&self, parent: Ref, name: &str) -> Option<Ref> {
+        self.lookup_child(parent, |i| i.names.get(name)?.first.map(|(_, r)| r))
     }
 
     /// First descendant of `ancestor` with this name.
@@ -1851,6 +2034,18 @@ impl Document {
         }
         for c in &changes {
             self.mark_change(c);
+        }
+        if self.is_live_replica() {
+            // A live-join replica keeps no undo (doc_history.rs): the edit
+            // stays applied, and what it removed is freed, not kept in limbo.
+            for c in &changes {
+                if let Change::Remove { r, .. } = c {
+                    if self.limbo.get_by_ref(*r).is_some() {
+                        self.limbo.destroy(*r);
+                    }
+                }
+            }
+            return;
         }
         // What scripts changed since their last waypoint joins the
         // person's step (Studio: Ctrl+Z after a plugin's change and a
@@ -2951,6 +3146,30 @@ mod tests {
         assert!(!d.exists(roots[0]));
         d.redo();
         assert!(d.exists(roots[0]));
+    }
+
+    /// A live-join replica records nothing: earlier history is freed, script
+    /// and editor edits apply in place, removals don't wait in limbo.
+    #[test]
+    fn live_replica_records_no_history() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let p = d.insert(ws, new_part("P", 1, glam::Vec3::ZERO, glam::Vec3::ONE, [1, 2, 3]));
+        script_prop(&mut d, p, "Transparency", Variant::Float32(0.5));
+        d.set_live_replica(true);
+        assert!(d.is_live_replica());
+        assert_eq!(d.undo_len(), 0);
+        assert!(d.history_refs().is_empty());
+        assert!(!d.records_change(p));
+        script_prop(&mut d, p, "Transparency", Variant::Float32(0.25));
+        d.set_props("Transparency", vec![(p, ustr("Transparency"), Variant::Float32(0.75))], None);
+        assert_eq!(d.prop(p, "Transparency"), Some(Variant::Float32(0.75)));
+        assert_eq!(d.undo_len(), 0);
+        assert!(d.history_refs().is_empty());
+        assert_eq!(d.remove(&[p]), 1);
+        assert!(!d.exists(p));
+        assert!(d.limbo.get_by_ref(p).is_none(), "nothing waits for an undo");
+        assert!(d.undo().is_none());
     }
 
     #[test]

@@ -1014,11 +1014,9 @@ struct QPart {
 struct TagCache {
     doc_id: u64,
     valid: bool,
-    /// tag → (instances in tag-add order, membership). Removals only drop
-    /// from the set; the order list is compacted when read.
-    by_tag: HashMap<String, (Vec<Ref>, rustc_hash::FxHashSet<Ref>, bool)>,
-    /// instance → its tags as indexed.
-    of: rustc_hash::FxHashMap<Ref, Vec<String>>,
+    by_tag: HashMap<String, std::collections::BTreeMap<u64, Ref>>,
+    of: rustc_hash::FxHashMap<Ref, HashMap<String, u64>>,
+    sequence: u64,
 }
 
 fn tags_in(v: Option<&Variant>) -> Vec<String> {
@@ -1033,30 +1031,25 @@ fn tags_in(v: Option<&Variant>) -> Vec<String> {
 
 impl TagCache {
     fn set(&mut self, r: Ref, tags: Vec<String>) {
-        let old = self.of.remove(&r).unwrap_or_default();
-        if old == tags {
-            if !tags.is_empty() {
-                self.of.insert(r, tags);
-            }
-            return;
+        let mut old = self.of.remove(&r).unwrap_or_default();
+        let mut current = HashMap::new();
+        for tag in tags {
+            if current.contains_key(&tag) { continue; }
+            let order = old.remove(&tag).unwrap_or_else(|| {
+                self.sequence += 1;
+                self.by_tag.entry(tag.clone()).or_default().insert(self.sequence, r);
+                self.sequence
+            });
+            current.insert(tag, order);
         }
-        for t in &old {
-            if !tags.contains(t) {
-                if let Some(e) = self.by_tag.get_mut(t) {
-                    if e.1.remove(&r) {
-                        e.2 = true;
-                    }
-                }
-            }
-        }
-        for t in &tags {
-            let e = self.by_tag.entry(t.clone()).or_default();
-            if e.1.insert(r) {
-                e.0.push(r);
+        for (tag, order) in old {
+            if let std::collections::hash_map::Entry::Occupied(mut e) = self.by_tag.entry(tag) {
+                e.get_mut().remove(&order);
+                if e.get().is_empty() { e.remove(); }
             }
         }
-        if !tags.is_empty() {
-            self.of.insert(r, tags);
+        if !current.is_empty() {
+            self.of.insert(r, current);
         }
     }
 }
@@ -1077,8 +1070,7 @@ pub(super) fn tagged(lua: &Lua, tag: &str) -> mlua::Result<Vec<Ref>> {
     let marks = if c.doc_id != d.id || !c.valid { doc::Marks::All } else { marks };
     match marks {
         doc::Marks::All => {
-            c.by_tag.clear();
-            c.of.clear();
+            *c = TagCache::default();
             for i in d.dom.descendants() {
                 let t = tags_in(i.properties.get(&key));
                 if !t.is_empty() {
@@ -1089,10 +1081,12 @@ pub(super) fn tagged(lua: &Lua, tag: &str) -> mlua::Result<Vec<Ref>> {
             c.valid = true;
         }
         doc::Marks::Some(m) => {
+            let mut removed_tree = false;
             for mk in m {
                 match mk {
                     doc::Mark::Tree(r) => {
                         let inside = in_dm(r);
+                        removed_tree |= !d.exists(r);
                         for x in d.subtree(r) {
                             if inside {
                                 let t = d
@@ -1123,26 +1117,13 @@ pub(super) fn tagged(lua: &Lua, tag: &str) -> mlua::Result<Vec<Ref>> {
                     _ => {}
                 }
             }
+            if removed_tree {
+                let gone: Vec<_> = c.of.keys().copied().filter(|&r| !d.exists(r)).collect();
+                for r in gone { c.set(r, Vec::new()); }
+            }
         }
     }
-    let c = &mut *c;
-    Ok(match c.by_tag.get_mut(tag) {
-        Some(e) => {
-            // Drop instances freed or detached/destroyed out of the DataModel.
-            let (list, set, _) = e;
-            let of = &mut c.of;
-            list.retain(|r| {
-                let keep = set.contains(r) && d.dom.get_by_ref(*r).is_some() && in_dm(*r);
-                if !keep && set.remove(r) {
-                    of.remove(r);
-                }
-                keep
-            });
-            e.2 = false;
-            e.0.clone()
-        }
-        None => Vec::new(),
-    })
+    Ok(c.by_tag.get(tag).map(|refs| refs.values().copied().collect()).unwrap_or_default())
 }
 
 type TerrainQuery = (Ref, std::sync::Arc<rustudio_core::terrain::Voxels>, Option<([f32; 3], [f32; 3])>);

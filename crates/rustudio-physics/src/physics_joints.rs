@@ -521,6 +521,24 @@ impl Physics {
             return;
         }
         let Some(ws) = doc.workspace() else { return };
+        // Idle fast path (Android idle CPU): nothing in the journal, the same constraint
+        // set and bodies, and nothing read every frame (no volatile ends, no foreign
+        // movers, no seat welds): last frame's connectors stand as they are. Sleeping,
+        // anchored and not-locally-owned assemblies make no marks, so they cost nothing here.
+        if let (Some(c), doc::Marks::Some(ms)) = (&self.sj_cache, &marks) {
+            let seated = self.hums.by_model.values().any(|hb| matches!(hb.seat, Some((_, Some(_)))));
+            if ms.is_empty()
+                && c.volatile.is_empty()
+                && self.hums.foreign_descs.is_empty()
+                && !seated
+                && c.sig == (self.dyn_version, self.world.bodies.len(), self.world.colliders.len())
+                && c.known.len() == self.joint_cons.len() + self.ropes.len() + self.movers.len()
+                && self.joint_cons.iter().chain(self.ropes.iter()).chain(self.movers.keys()).all(|r| c.known.contains(r))
+            {
+                rustudio_core::bench::add("sj_idle_skips", 0.0, 1);
+                return;
+            }
+        }
         // Fast path: when the candidate count matches `known` and every candidate
         // is already known, the set is identical to last step's — no `seen` set or
         // `refs` vector needs to be allocated at all (the common frame).

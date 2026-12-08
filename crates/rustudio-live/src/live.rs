@@ -428,6 +428,10 @@ impl Live {
     pub fn apply(&mut self, doc: &mut Document, actions: &[J], conv: &mut ValueConverter) -> ApplyStats {
         let started = std::time::Instant::now();
         let mut stats = ApplyStats::default();
+        // A joined world is a game client's: it keeps no edit history, so
+        // neither the server's writes nor the client's own pile up as undo
+        // (doc_history.rs). Idempotent; frees anything recorded before.
+        doc.set_live_replica(true);
         for action in actions {
             stats.actions += 1;
             // Team is NotReplicated: changes to these instances can change
@@ -906,6 +910,12 @@ impl Live {
         };
         for d in &doomed {
             self.server_attributes.remove(d);
+            if !self.retain_removed {
+                // Destroyed below: nothing may keep answering to its ref
+                // (a streaming session made these maps grow without bound).
+                doc.replicated_peer.remove(d);
+                doc.live_template_scripts.remove(d);
+            }
             for name in ["Source", "Bytecode", "ScriptBytecode"] {
                 doc.live_received_code.remove(&(*d, ustr(name)));
             }
@@ -2218,6 +2228,27 @@ mod tests {
         let other = Document::empty();
         assert!(!live.matches(&other), "the same ref means nothing in another document");
         assert!(other.dom.get_by_ref(live.referent("3:1").unwrap()).is_none());
+    }
+
+    /// A live world keeps no edit history, and a destroyed instance leaves
+    /// nothing behind in the document's per-ref maps.
+    #[test]
+    fn a_live_world_keeps_no_history_and_forgets_destroyed_refs() {
+        let (mut doc, mut live) = empty_world();
+        let mut conv = ValueConverter::default();
+        live.apply(
+            &mut doc,
+            &[action(serde_json::json!({"sequence": 1, "kind": "create", "id": "3:1",
+                "node": {"id": "3:1", "class_name": "Part", "properties": {}}}))],
+            &mut conv,
+        );
+        assert!(doc.is_live_replica());
+        let r = live.referent("3:1").unwrap();
+        assert!(!doc.records_change(r));
+        assert!(doc.replicated_peer.contains_key(&r));
+        live.apply(&mut doc, &[action(serde_json::json!({"sequence": 2, "kind": "remove", "id": "3:1"}))], &mut conv);
+        assert!(!doc.replicated_peer.contains_key(&r));
+        assert!(doc.history_refs().is_empty());
     }
 
     #[test]

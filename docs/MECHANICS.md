@@ -356,6 +356,7 @@ now sit where Place A puts them (Attachment.WorldCFrame was missing).
 | Unpublished DataStores | GetDataStore errors "You must publish this place to the web to access DataStore." while PlaceId is 0 | Roblox Studio (offline Studio) Output on og.rbxl |
 | Local asset store | asset ids load from ~/.local/share/rustudio/assets/<id>[.ext] (RUSTUDIO_LOCAL_ASSETS) before downloading, read only | person's request (offline Studio serves its assets from there) |
 | Script budget | each side resumes waiting scripts for at most 6 ms per frame; the rest resume next frame; a single resume over 3 s errors with the script and line | estimated |
+| Live join drain | the editor applies the join worker's replication actions one at a time and starts none after 2 ms of wall time in a frame; the rest wait in the queue, in order, for the next frame (a batch's initial-world marker stays behind its last action); an action already started finishes with its runtime notifications, so one long action can overrun | estimated (`LIVE_DRAIN_BUDGET_US`) |
 | Replication | physics movement is copied without Changed events (as in Roblox); property ops are de-duplicated per frame; removals walk only the removed subtree | Roblox docs (Changed doesn't fire for physics); rest estimated |
 | Self-test perf check | opens og.rbxl (or RUSTUDIO_PERF_PLACE), Play for 10 s after a 3 s warm-up, records average and 1% low; passes at ≥ 60 fps average | person's request |
 
@@ -428,6 +429,7 @@ now sit where Place A puts them (Attachment.WorldCFrame was missing).
 | ViewportFrame | its parts (boxes; MeshParts thinned to ~3 000 triangles) drawn flat-shaded from its CurrentCamera with Ambient, LightColor and LightDirection, back to front | Roblox docs; shading estimated |
 | ScrollingFrame | CanvasSize, CanvasPosition (the wheel scrolls it 100 px per notch: ScrollWheelDeltaAmount, table at the top), scroll bar ScrollBarThickness / ScrollBarImageColor3 / Transparency, always clips | Roblox docs |
 | Input | MouseEnter / MouseLeave / MouseMoved, InputBegan / InputEnded (InputObject with UserInputType, UserInputState, Position) on every object under the mouse; the topmost button / TextBox / Active object takes the click: MouseButton1Down / Up / Click, MouseButton2…, Activated(input, 1); a click the GUI takes doesn't reach the world, and UserInputService.InputBegan gets gameProcessedEvent = true | Roblox docs |
+| ProximityPrompt broad phase | 32-stud cells; query the character's cell and its 26 neighbors. Ranges above 32 studs bypass the grid; models use their current pivot. Exact range, projection, line of sight, and exclusivity checks still apply. | rustudio Phase 1 tuning, not a Studio measurement |
 | Buttons | AutoButtonColor darkens the background 30% under the mouse and 50% while pressed | estimated |
 | TextBox | a click focuses it (Focused; caret blinks), typing edits Text, Backspace deletes, Enter → FocusLost(true), Escape or a click elsewhere → FocusLost(false); while one has the keyboard, keys don't reach the game or the camera | Roblox docs |
 | Selection | GuiService.SelectedObject gets a 2 px outline; arrow keys move it to NextSelectionUp/Down/Left/Right or the nearest Selectable button / TextBox that way; Enter activates it | Roblox docs; outline colour estimated |
@@ -473,6 +475,7 @@ now sit where Place A puts them (Attachment.WorldCFrame was missing).
 | Test runs | --screenshot, --self-test and --bench run inside a headless gamescope (RUSTUDIO_VISIBLE_TESTS=1 shows them) | person's request |
 | --bench | 3 s warm-up, then N s (default 10) without vsync at 1265×900; edit mode frames the whole place and turns the camera 36°/s | estimated |
 | Lighting checks | RUSTUDIO_NO_GRID=1 hides the editor grid (Studio's test views have none); RUSTUDIO_SHADE_DEBUG=normals, albedo or uv draws that instead of light; RUSTUDIO_LIGHT_DEBUG=1 prints the nearest lights sent to the shader | test harness |
+| Join diagnostics | RUSTUDIO_JOIN_DEBUG_DOM=1 prints the full-DataModel live join reports (services, Workspace parts, scripts, teams, written and refused properties); off by default because each report walks every instance | test harness |
 
 ## Round 12: engine (Place A playable, sounds, API gaps)
 

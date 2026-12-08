@@ -158,6 +158,9 @@ const LIVE_SETTLE_QUIET: Duration = Duration::from_millis(500);
 /// bypass the initial JoinData marker or the authenticated local Player.
 const LIVE_SETTLE_BOUND: Duration = Duration::from_secs(8);
 
+/// Stop starting replication actions after this much wall time in one frame.
+const LIVE_DRAIN_BUDGET: Duration = Duration::from_micros(rustudio_core::mech::LIVE_DRAIN_BUDGET_US);
+
 /// Give the default loading script time to animate away before the fallback.
 const LOADING_SCREEN_GRACE: Duration = Duration::from_secs(3);
 
@@ -396,7 +399,6 @@ pub struct JoinWindow {
     /// Main-thread work before Loaded; counts only local apply/replay time,
     /// not server streaming, rendering, or work on the join worker.
     live_apply_time: Duration,
-    live_replay_time: Duration,
     live_start_play_time: Duration,
     /// When `live` was last written to the console: one line a second, not one
     /// a frame.
@@ -407,6 +409,7 @@ pub struct JoinWindow {
     /// place.
     live_report_at: Option<Instant>,
     live_reported: bool,
+    debug_live_dom: bool,
     /// The live handover, kept here (and not on `Join`) so the editor can hold
     /// it after the join object is dropped: a stopped join still has a world.
     pub(crate) live_world: Option<rustudio_join::live_world::LiveWorld>,
@@ -483,11 +486,11 @@ impl JoinWindow {
             live: None,
             live_frame_timing: LiveFrameTiming::default(),
             live_apply_time: Duration::ZERO,
-            live_replay_time: Duration::ZERO,
             live_start_play_time: Duration::ZERO,
             live_logged_at: None,
             live_report_at: None,
             live_reported: false,
+            debug_live_dom: false,
             live_world: None,
             live_local: None,
             live_converter: Default::default(),
@@ -749,8 +752,8 @@ impl Editor {
                     timing.batch_age = Duration::ZERO;
                     timing.batch_age_max = Duration::ZERO;
                 }
-                if timing.drain_batches_max != 0 {
-                    log::info!("Live: worker-to-editor drain: peak {} batches/frame, {} actions/frame, apply+replay {:.1} ms/frame (independent maxima, excludes take)",
+                if timing.drain_batches_max != 0 || timing.drain_actions_max != 0 {
+                    log::info!("Live: worker-to-editor drain: peak {} completed batches/frame, {} actions/frame, {:.1} ms/frame (independent maxima, includes dequeue and replay)",
                         timing.drain_batches_max, timing.drain_actions_max, timing.drain_wall_max.as_secs_f64() * 1000.0);
                 }
                 timing.drain_batches_max = 0;
@@ -959,12 +962,10 @@ impl Editor {
             self.live_join_overlay();
             return;
         }
-        // Taken in one go rather than batched by hand: the queue is already in
-        // journal order, and `Live` handles a create whose parent has not
-        // arrived (`attach_waiting`).
+        let apply_started = Instant::now();
+        let deadline = apply_started + LIVE_DRAIN_BUDGET;
         let new_world = !self.join_win.installed;
-        let batches = live.take();
-        let drained_batches = batches.len();
+        let mut drained_batches = 0usize;
         let mut drained_actions = 0usize;
         // The editor's own `Live`, made once per session: it holds the id map
         // between rove's `scope:index` names and this document's refs, and a
@@ -976,86 +977,67 @@ impl Editor {
         let mut live_local = self.join_win.live_local.take().unwrap_or_default();
         let mut converter = std::mem::take(&mut self.join_win.live_converter);
         let mut written = 0usize;
-        let mut had_actions = false;
-        // Everything the batch did, for the client's own runtime: `Live` writes
-        // the document directly, and a document a runtime never hears about is
-        // one where a late `LocalScript` never starts and no `ChildAdded` ever
-        // fires.
-        let mut changes: Vec<rustudio_live::live::LiveChange> = Vec::new();
-        let apply_started = Instant::now();
+        let mut changes = Vec::new();
         let mut initial_marker = false;
-        for batch in batches {
-            drained_actions = drained_actions.saturating_add(batch.actions.len());
-            if let Some(published) = batch.published_at {
-                self.join_win.live_frame_timing.observe_batch(published, Instant::now());
+        while let Some(step) = live.take_replication_step(deadline) {
+            if let Some(action) = step.action {
+                drained_actions += 1;
+                // Capture a transform before this action overwrites it. Even
+                // across a frame split, use the original publication timestamp.
+                let part = (|| {
+                    if self.game.play.is_none()
+                        || action.get("kind").and_then(|v| v.as_str()) != Some("set")
+                        || action.get("fields")?.get("CFrame").is_none()
+                    {
+                        return None;
+                    }
+                    live_local.referent(action.get("id")?.as_str()?)
+                })();
+                let before = part.map(|part| self.game.live_physics_before(&[part]));
+                written += crate::live_remote::apply_replication_action(
+                    &mut self.game, &mut live_local, &mut converter,
+                    &mut self.join_win.live_remote_pending, &mut changes, &action,
+                );
+                if let Some(before) = before {
+                    self.game.live_physics_after(&before, step.published_at);
+                }
             }
-            had_actions |= !batch.actions.is_empty();
-            // Observe received part transforms at batch boundaries before they
-            // are overwritten. Do not delay the DataModel, signals or physics;
-            // only the renderer uses this bounded history. One batch has one
-            // worker-publication timestamp, not a server simulation timestamp.
-            let before = if self.game.play.is_some() && batch.published_at.is_some() {
-                let mut seen = std::collections::HashSet::new();
-                let parts: Vec<_> = batch.actions.iter().filter_map(|action| {
-                    if action.get("kind").and_then(|v| v.as_str()) != Some("set")
-                        || action.get("fields").and_then(|v| v.get("CFrame")).is_none() { return None; }
-                    let id = action.get("id")?.as_str()?;
-                    let part = live_local.referent(id)?;
-                    seen.insert(part).then_some(part)
-                }).collect();
-                self.game.live_physics_before(&parts)
-            } else { Vec::new() };
-            written += crate::live_remote::apply_ordered(
-                &mut self.game, &mut live_local, &mut converter,
-                &mut self.join_win.live_remote_pending, &mut changes, &batch.actions,
-            );
-            if let Some(at) = batch.published_at {
-                self.game.live_physics_after(&before, at);
+            if let Some((counters, marker)) = step.completed {
+                drained_batches += 1;
+                self.join_win.live_frame_timing.observe_batch(step.published_at, Instant::now());
+                if marker {
+                    self.join_win.live_initial_tag = true;
+                    initial_marker = true;
+                    log::info!("join: initial JoinData tag applied; dropped editor batches={} (later updates may still arrive)", live.dropped());
+                }
+                self.join_win.live = Some(counters);
             }
-            if batch.initial_world_tag {
-                self.join_win.live_initial_tag = true;
-                initial_marker = true;
-                log::info!("join: initial JoinData tag applied; dropped editor batches={} (later updates may still arrive)", live.dropped());
-            }
-            self.join_win.live = Some(batch.counters);
         }
+        let drain_wall = apply_started.elapsed();
         if !self.join_win.loaded {
-            self.join_win.live_apply_time += apply_started.elapsed();
+            self.join_win.live_apply_time += drain_wall;
             if initial_marker {
-                log::info!("Live load: initial marker at {} ms; editor apply {} ms ({} writes)",
+                log::info!("Live load: initial marker at {} ms; editor drain including replay {} ms ({} writes)",
                     self.join_win.started.map_or(0, |t| t.elapsed().as_millis()),
                     self.join_win.live_apply_time.as_millis(), self.join_win.live_applied + written);
             }
         }
         self.join_win.live_local = Some(live_local);
         self.join_win.live_converter = converter;
-        if rpc_unavailable {
+        // A disconnected worker can leave ordered RPC results in the queue.
+        // Deliver them before failing any remaining waiters.
+        if !self.join_win.running() && live.pending() == 0 {
             crate::live_remote::fail_active_invokes(&mut self.game, "Live RPC session ended or lost world updates");
         }
         self.join_win.live_applied += written;
-        // A marker-only batch is a boundary, not an arriving world. It must
+        self.join_win.live_frame_timing.observe_drain(drained_batches, drained_actions, drain_wall);
+        // A marker-only step is a boundary, not an arriving world. It must
         // not install an empty document or restart the quiet-period timer.
-        if !had_actions {
-            self.join_win.live_frame_timing.observe_drain(drained_batches, drained_actions, apply_started.elapsed());
+        if drained_actions == 0 {
             self.advance_live_handover();
             self.live_join_overlay();
             return;
         }
-        // **The client's runtime is told what its document did.** Play Solo's
-        // replication goes through `replicate::apply`, which is a `Runtime` call
-        // and fires every hierarchy signal on the way; a live join wrote the
-        // document behind the runtime's back, so a joined place's own scripts
-        // saw a world that never changed: no `ChildAdded` for the character's
-        // `Animate`/`Health`, none for a tool in the `Backpack`, none for a GUI
-        // in `PlayerGui`, and those scripts (all `LocalScript`s) were never
-        // started either. This is the bridge, and it only runs once a session is
-        // playing — before that there is no client runtime to tell.
-        if !changes.is_empty() && self.game.play.is_some() {
-            let replay_started = Instant::now();
-            crate::live_bridge::replay(&mut self.game, &changes);
-            if !self.join_win.loaded { self.join_win.live_replay_time += replay_started.elapsed(); }
-        }
-        self.join_win.live_frame_timing.observe_drain(drained_batches, drained_actions, apply_started.elapsed());
         // The two clocks the settle rule reads (`live_world_settled`): the last
         // burst, and the first one. Counted here rather than in `publish`,
         // because this is the frame the *editor* applied them on — the thing
@@ -1168,9 +1150,9 @@ impl Editor {
                 if self.game.with_live_client(|rt| rt.finish_loading()).is_some() {
                     self.join_win.loaded = true;
                     self.join_win.loading_guard_at = Some(Instant::now());
-                    log::info!("Live load: Loaded at {} ms; editor apply {} ms, replay {} ms, client startup {} ms (times can overlap other work)",
+                    log::info!("Live load: Loaded at {} ms; editor drain including replay {} ms, client startup {} ms (times can overlap other work)",
                         self.join_win.started.map_or(0, |t| t.elapsed().as_millis()),
-                        self.join_win.live_apply_time.as_millis(), self.join_win.live_replay_time.as_millis(),
+                        self.join_win.live_apply_time.as_millis(),
                         self.join_win.live_start_play_time.as_millis());
                     self.info("join: the world is loaded (DataModel.Loaded fired)");
                 }
@@ -1212,7 +1194,10 @@ impl Editor {
             return false;
         }
         let first_age = Some(first.elapsed());
-        let last_age = self.join_win.live_last_batch.map(|at| at.elapsed());
+        // A quiet frame is not a quiet stream if replication is still queued.
+        let last_age = self.join_win.live_last_batch
+            .filter(|_| self.join_win.live_world.as_ref().is_none_or(|live| live.pending() == 0))
+            .map(|at| at.elapsed());
         if first_age.is_some_and(|age| age >= LIVE_SETTLE_BOUND)
             || !last_age.is_some_and(|age| age >= LIVE_SETTLE_QUIET)
         {
@@ -1231,8 +1216,8 @@ impl Editor {
             })
         });
         live_settled(
-            Some(first.elapsed()),
-            self.join_win.live_last_batch.map(|at| at.elapsed()),
+            first_age,
+            last_age,
             initial_tag,
             local_player.is_some(),
             character,
@@ -1250,6 +1235,9 @@ impl Editor {
     /// first, because a DataModel with holes in it is almost always one
     /// property in one class.
     fn live_datamodel_report(&mut self) {
+        if !self.join_win.debug_live_dom {
+            return;
+        }
         // Everything is gathered into owned strings first, then printed: the
         // ledger lives inside `self.join_win` and `self.info` takes `&mut self`,
         // so a `&str` borrowed from the ledger would hold `self` immutably for
@@ -2495,8 +2483,8 @@ impl Editor {
         self.join_win.live = None;
         self.join_win.live_frame_timing = LiveFrameTiming::default();
         self.join_win.live_apply_time = Duration::ZERO;
-        self.join_win.live_replay_time = Duration::ZERO;
         self.join_win.live_start_play_time = Duration::ZERO;
+        self.join_win.debug_live_dom = std::env::var("RUSTUDIO_JOIN_DEBUG_DOM").as_deref() == Ok("1");
         self.join_win.live_logged_at = None;
         self.join_win.live_report_at = None;
         self.join_win.live_reported = false;

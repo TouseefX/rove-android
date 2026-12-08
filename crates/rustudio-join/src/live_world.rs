@@ -101,6 +101,21 @@ pub struct Batch {
     pub published_at: Option<std::time::Instant>,
 }
 
+struct QueuedBatch {
+    actions: std::collections::VecDeque<J>,
+    counters: Counters,
+    initial_world_tag: bool,
+    published_at: std::time::Instant,
+}
+
+/// One action and, when it finishes its batch, that batch's trailing metadata.
+/// A marker-only batch returns a step with no action.
+pub struct ReplicationStep {
+    pub action: Option<J>,
+    pub published_at: std::time::Instant,
+    pub completed: Option<(Counters, bool)>,
+}
+
 /// What the overlay shows about the session, as opposed to the world.
 #[derive(Clone, Debug, Default)]
 pub struct Counters {
@@ -330,7 +345,7 @@ struct LiveWorldInner {
     /// never be told about again. Bounded (see [`BATCH_BACKLOG`]) so a renderer
     /// that has stopped cannot grow it without limit — what is dropped is
     /// counted, and a non-zero count means the editor fell behind.
-    pending: Mutex<std::collections::VecDeque<Batch>>,
+    pending: Mutex<std::collections::VecDeque<QueuedBatch>>,
     /// Calls and events share a FIFO so reliable calls do not overtake events.
     remote_outgoing: Mutex<std::collections::VecDeque<(ClientRemote, usize)>>,
     /// Active coroutine tokens belong only to this handover/session.
@@ -452,11 +467,11 @@ impl LiveWorld {
                 queue.pop_front();
                 self.inner.dropped_batches.fetch_add(1, Ordering::Relaxed);
             }
-            queue.push_back(Batch {
-                actions,
+            queue.push_back(QueuedBatch {
+                actions: actions.into(),
                 counters: counters.clone(),
                 initial_world_tag,
-                published_at: Some(std::time::Instant::now()),
+                published_at: std::time::Instant::now(),
             });
         }
         self.set_counters(counters);
@@ -478,10 +493,35 @@ impl LiveWorld {
             Ok(queue) => queue,
             Err(poisoned) => poisoned.into_inner(),
         };
-        queue.drain(..).collect()
+        queue.drain(..).map(|batch| Batch {
+            actions: batch.actions.into(),
+            counters: batch.counters,
+            initial_world_tag: batch.initial_world_tag,
+            published_at: Some(batch.published_at),
+        }).collect()
     }
 
-    /// How many batches are waiting. Zero means the editor has caught up.
+    /// Take at most one action. Leave the unconsumed tail in the bounded FIFO
+    /// and deliver the batch boundary only with its last action (or by itself).
+    pub fn take_replication_step(&self, deadline: std::time::Instant) -> Option<ReplicationStep> {
+        let mut queue = self.inner.pending.lock().unwrap_or_else(|err| err.into_inner());
+        // Lock contention counts against the deadline. Also stop consuming if
+        // a producer dropped part of the stream since the frame's first check.
+        if std::time::Instant::now() >= deadline || self.dropped() != 0 {
+            return None;
+        }
+        let batch = queue.front_mut()?;
+        let action = batch.actions.pop_front();
+        let published_at = batch.published_at;
+        let completed = if batch.actions.is_empty() {
+            queue.pop_front().map(|batch| (batch.counters, batch.initial_world_tag))
+        } else {
+            None
+        };
+        Some(ReplicationStep { action, published_at, completed })
+    }
+
+    /// How many batches are waiting, including any partially consumed batch.
     pub fn pending(&self) -> usize {
         self.inner
             .pending
@@ -770,6 +810,38 @@ mod tests {
         assert!(batches[1].initial_world_tag);
         assert_eq!(batches[2].actions[0]["id"], "b");
         assert!(!batches[2].initial_world_tag);
+    }
+
+    #[test]
+    fn replication_deadline_preserves_a_partial_batch_and_its_marker() {
+        use std::time::{Duration, Instant};
+
+        let live = LiveWorld::new();
+        let expired = Instant::now();
+        let next = || live.take_replication_step(Instant::now() + Duration::from_secs(1));
+        live.publish_with_initial_tag(vec![create("a"), create("b")], counters(2), true);
+        assert!(live.take_replication_step(expired).is_none());
+
+        let first = next().unwrap();
+        assert_eq!(first.action.unwrap()["id"], "a");
+        assert!(first.completed.is_none());
+        assert_eq!(live.pending(), 1);
+        assert!(live.take_replication_step(expired).is_none());
+
+        live.publish_with_initial_tag(Vec::new(), counters(2), true);
+        live.publish(vec![create("c")], counters(3));
+        let last = next().unwrap();
+        assert_eq!(last.action.unwrap()["id"], "b");
+        assert_eq!(last.published_at, first.published_at);
+        let (counters, marker) = last.completed.unwrap();
+        assert_eq!(counters.instances, 2);
+        assert!(marker);
+
+        let marker_only = next().unwrap();
+        assert!(marker_only.action.is_none());
+        assert!(marker_only.completed.unwrap().1);
+        assert_eq!(next().unwrap().action.unwrap()["id"], "c");
+        assert!(next().is_none());
     }
 
     #[test]

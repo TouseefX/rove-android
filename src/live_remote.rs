@@ -207,6 +207,25 @@ pub(crate) fn fail_active_invokes(game: &mut crate::game::Game, reason: &'static
     });
 }
 
+/// Finish one replication action, including runtime notifications, before the
+/// editor can yield. Reuse the change buffer, but never carry changes across
+/// actions or frames on this path.
+pub(crate) fn apply_replication_action(
+    game: &mut crate::game::Game,
+    live: &mut rustudio_live::live::Live,
+    converter: &mut rustudio_live::snapshot::ValueConverter,
+    pending: &mut Pending,
+    changes: &mut Vec<rustudio_live::live::LiveChange>,
+    action: &Value,
+) -> usize {
+    let written = apply_ordered(game, live, converter, pending, changes, std::slice::from_ref(action));
+    if !changes.is_empty() && game.play.is_some() {
+        crate::live_bridge::replay(game, changes);
+    }
+    changes.clear();
+    written
+}
+
 /// Apply each interval through a remote event before dispatching it. `changes`
 /// also carries unsignalled changes from earlier batches in the same frame;
 /// the caller replays any remaining changes after the final batch.

@@ -490,6 +490,19 @@ fn env(name: &str) -> Option<String> {
     std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
 }
 
+fn resolve_pin_big(android: bool, env: Option<&str>) -> bool {
+    android && !env.is_some_and(|v| {
+        let v = v.trim();
+        v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")
+    })
+}
+
+/// Prefer the fast cores for the Android frame thread unless
+/// `RUSTUDIO_PIN_BIG=0` (`false`, `off`) explicitly disables pinning.
+pub fn pin_big() -> bool {
+    resolve_pin_big(cfg!(target_os = "android"), env("RUSTUDIO_PIN_BIG").as_deref())
+}
+
 /// The solver: `RUSTUDIO_SOLVER` (as before: unset/empty/studio, rapier,
 /// studio-nextgen; anything else studio with a note), then saved, then studio.
 pub fn resolve_solver(env: Option<&str>, saved: Option<&Value>) -> SolverKind {
@@ -987,6 +1000,17 @@ mod tests {
                     assert!(items.iter().any(|(id, _)| *id == d), "{key}: {d}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn big_core_pinning_defaults_on_only_on_android() {
+        assert!(!resolve_pin_big(false, None));
+        for value in [None, Some(""), Some("1"), Some("on")] {
+            assert!(resolve_pin_big(true, value));
+        }
+        for value in ["0", "false", " Off "] {
+            assert!(!resolve_pin_big(true, Some(value)));
         }
     }
 

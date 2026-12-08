@@ -2367,7 +2367,7 @@ pub(crate) fn native_call(lua: &Lua, r: Ref, name: &str, atom: i32, args: &[NArg
         }
         "FindFirstChildOfClass" => {
             let c = str1()?;
-            find_child(lua, r, |i| i.class == c, false).map(|f| (Fv::Inst(f.unwrap_or_else(Ref::none)), true))
+            find_class_child(lua, r, c).map(|f| (Fv::Inst(f.unwrap_or_else(Ref::none)), true))
         }
         "FindFirstAncestorOfClass" => {
             let c = str1()?;
@@ -4819,24 +4819,21 @@ fn find_child(
     })
 }
 
-/// Children by name for parents with many children (Place B's Workspace:
-/// FindFirstChild scanned thousands per call). Kept from the document's
-/// journal: a child added, moved in or renamed is added to its parent's
-/// lists; one that left is filtered out when looked up.
 /// Open debug.profilebegin markers per thread (by pointer), for the current
 /// resumption only: Studio's profiler stack doesn't survive a yield.
 #[derive(Default)]
 struct ProfileDepth(HashMap<usize, u32>);
 
-#[derive(Default)]
-struct ChildIndex {
-    doc_id: u64,
-    /// Parent → name → children that had that name there (maybe stale).
-    by_parent: HashMap<Ref, HashMap<String, Vec<Ref>>>,
+fn find_class_child(lua: &Lua, r: Ref, class: &str) -> mlua::Result<Option<Ref>> {
+    let w = world(lua)?;
+    let d = w.d();
+    Ok(d.find_child(r, class).filter(|&child| !hidden_child(lua, d, r, child)))
 }
 
-/// Parents with fewer children are just scanned.
-const CHILD_INDEX_MIN: usize = 64;
+fn hidden_child(lua: &Lua, d: &Document, parent: Ref, child: Ref) -> bool {
+    d.dom.root_ref() == parent && security::hides_core_services(lua)
+        && d.class_of(child).is_some_and(|class| security::is_hidden_service_class(&class))
+}
 
 /// A child of `r` by name (`inst.Name`, FindFirstChild, WaitForChild).
 /// The DataModel's services answer to the Name Roblox's instance has
@@ -4863,74 +4860,12 @@ fn find_named_child(lua: &Lua, r: Ref, name: &str) -> mlua::Result<Option<Ref>> 
 fn find_named_child_plain(lua: &Lua, r: Ref, name: &str) -> mlua::Result<Option<Ref>> {
     let w = world(lua)?;
     let d = w.d();
-    let Some(i) = d.dom.get_by_ref(r) else {
-        return Ok(None);
-    };
-    let hide_core = d.dom.root_ref() == r && security::hides_core_services(lua);
-    if i.children().len() < CHILD_INDEX_MIN {
-        return Ok(i.children().iter().copied().find(|c| {
-            d.dom
-                .get_by_ref(*c)
-                .is_some_and(|ci| ci.name == name && !(hide_core && security::is_hidden_service_class(&ci.class)))
-        }));
+    let found = d.find_child_named(r, name);
+    if found.is_some_and(|child| hidden_child(lua, d, r, child)) {
+        drop(w);
+        return find_child(lua, r, |i| i.name == name, false);
     }
-    drop(w);
-    let mut w = world(lua)?;
-    let marks = w.dm().marks_for(doc::Reader::Children);
-    let d = w.d();
-    let mut ix = lua
-        .app_data_mut::<ChildIndex>()
-        .ok_or_else(|| rt_err("child index missing"))?;
-    match marks {
-        doc::Marks::Some(m) if ix.doc_id == d.id => {
-            for mark in m {
-                let c = match mark {
-                    doc::Mark::Tree(c) => c,
-                    doc::Mark::Prop(c, n) if n == "Name" => c,
-                    _ => continue,
-                };
-                let Some(ci) = d.dom.get_by_ref(c) else { continue };
-                if let Some(names) = ix.by_parent.get_mut(&ci.parent()) {
-                    let list = names.entry(ci.name.clone()).or_default();
-                    if !list.contains(&c) {
-                        list.push(c);
-                    }
-                }
-            }
-        }
-        doc::Marks::Some(_) => {}
-        doc::Marks::All => ix.by_parent.clear(),
-    }
-    if ix.doc_id != d.id {
-        ix.doc_id = d.id;
-        ix.by_parent.clear();
-    }
-    let Some(i) = d.dom.get_by_ref(r) else {
-        return Ok(None);
-    };
-    let names = ix.by_parent.entry(r).or_insert_with(|| {
-        let mut m: HashMap<String, Vec<Ref>> = HashMap::with_capacity(i.children().len());
-        for c in i.children() {
-            if let Some(ci) = d.dom.get_by_ref(*c) {
-                m.entry(ci.name.clone()).or_default().push(*c);
-            }
-        }
-        m
-    });
-    let Some(list) = names.get_mut(name) else {
-        return Ok(None);
-    };
-    // Still here under that name; with several, the first in child order.
-    list.retain(|c| {
-        d.dom.get_by_ref(*c).is_some_and(|ci| {
-            ci.parent() == r && ci.name == name && !(hide_core && security::is_hidden_service_class(&ci.class))
-        })
-    });
-    Ok(match list.len() {
-        0 => None,
-        1 => Some(list[0]),
-        _ => i.children().iter().copied().find(|c| list.contains(c)),
-    })
+    Ok(found)
 }
 
 fn find_ancestor(
@@ -5044,9 +4979,12 @@ pub fn process_start() -> Instant {
 }
 
 fn model_pivot(w: &World, r: Ref) -> Xform {
+    document_model_pivot(w.d(), r)
+}
+
+pub(crate) fn document_model_pivot(d: &Document, r: Ref) -> Xform {
     // Roblox: the PrimaryPart's pivot (CFrame · PivotOffset), else the
     // model's own WorldPivotData, else the centre of its parts' bounds.
-    let d = w.d();
     if let Some(Variant::Ref(pp)) = d.prop(r, "PrimaryPart") {
         if let Some(Variant::CFrame(cf)) = d.prop(pp, "CFrame") {
             let off = match d.prop(pp, "PivotOffset") {
@@ -5271,6 +5209,8 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
     };
     // A destroyed MeshPart made from an EditableMesh leaves the link table.
     editable::forget_parts(std::iter::once(r).chain(order.iter().map(|x| x.0)));
+    // The GUI domain drops its references to exactly these (input_prune).
+    domains::gui_input::note_destroyed(lua, std::iter::once(r).chain(order.iter().map(|x| x.0)));
     // Connections go only when something in the subtree has any (a walk of
     // every connection in the DataModel otherwise: 125 us per Destroy in
     // Place E, 1.6 ms in a live Place A match, whose effect parts and
@@ -5628,13 +5568,24 @@ fn call_method_routed(
         }
         "FindFirstChildOfClass" => {
             let c = arg_str(&args, 1, "string")?;
-            let r = find_child(lua, this, |i| i.class == c.as_str(), false)?;
+            let r = find_class_child(lua, this, &c)?;
             one(opt_ref_value(lua, r)?)
         }
         "FindFirstChildWhichIsA" => {
             let c = arg_str(&args, 1, "string")?;
             let rec = matches!(arg(&args, 2), Value::Boolean(true));
-            let r = find_child(lua, this, |i| doc::is_a(&i.class, &c), rec)?;
+            let r = if rec {
+                find_child(lua, this, |i| doc::is_a(&i.class, &c), true)?
+            } else {
+                let w = world(lua)?;
+                let found = w.d().find_child_which_is_a(this, &c);
+                if found.is_some_and(|child| hidden_child(lua, w.d(), this, child)) {
+                    drop(w);
+                    find_child(lua, this, |i| doc::is_a(&i.class, &c), false)?
+                } else {
+                    found
+                }
+            };
             one(opt_ref_value(lua, r)?)
         }
         "FindFirstDescendant" => {
@@ -6495,7 +6446,6 @@ impl Runtime {
         sigs.set_metatable(Some(sig_mt)).map_err(|e| e.to_string())?;
         lua.set_app_data(Cache { weak: Some(weak), sigs: Some(sigs), ..Default::default() });
         lua.set_app_data(Budget { start: None, timed_out: false });
-        lua.set_app_data(ChildIndex::default());
         lua.set_app_data(ProfileDepth::default());
         security::install_thread_hook(&lua).map_err(|e| e.to_string())?;
         let callbacks = lua.interrupt_slot_ptr() as usize;
@@ -8040,11 +7990,6 @@ impl Runtime {
             s.waiters.retain(|(r, _), _| !gone.contains(r));
             s.remote_queue.retain(|(r, _), _| !gone.contains(r));
             s.remote_queue_warned.retain(|(r, _)| !gone.contains(r));
-        }
-        if let Some(mut ix) = lua.app_data_mut::<ChildIndex>() {
-            for r in &freed {
-                ix.by_parent.remove(r);
-            }
         }
         freed
     }

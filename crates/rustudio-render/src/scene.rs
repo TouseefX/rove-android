@@ -956,6 +956,10 @@ impl Scene {
                 self.changes.restyled.push(r);
             }
         }
+        // (`moved` is a set: one dirty mark per part per frame.) A move below 1e-5 in
+        // position and rotation leaves the matrix and draw buffer alone.
+        const MOVE_EPS: f32 = 1e-5;
+        let mut moved_skipped = 0u64;
         for r in moved.iter().copied() {
             if full.contains(&r) {
                 continue;
@@ -964,6 +968,10 @@ impl Scene {
                 continue;
             };
             let p = &mut self.parts[i];
+            if (xf.pos - p.xf.pos).abs().max_element() < MOVE_EPS && xf.rot.abs_diff_eq(p.xf.rot, MOVE_EPS) {
+                moved_skipped += 1;
+                continue;
+            }
             p.xf = xf;
             p.draw.xf = Xform {
                 pos: xf.pos + xf.rot * p.draw_offset,
@@ -972,6 +980,7 @@ impl Scene {
             self.bounds[i] = bound_of(p);
             self.changes.moved.push(r);
         }
+        rustudio_core::bench::add("ss_moved_skipped", moved_skipped as f64, 1);
         // Retain normal-frame allocations, but do not permanently hold a
         // huge table after an unusually large initial replication burst.
         fn recycle(mut set: HashSet<Ref>) -> HashSet<Ref> {
