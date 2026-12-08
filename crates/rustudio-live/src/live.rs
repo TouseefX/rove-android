@@ -1383,6 +1383,28 @@ mod tests {
         v
     }
 
+    /// Narrow synthetic microbenchmark: unresolved-reference scans only, not
+    /// a device join or a comparison with Roblox's engine.
+    #[test]
+    #[ignore]
+    fn benchmark_unresolved_refs_single_actions_vs_chunks() {
+        fn run(chunk: usize) -> (std::time::Duration, usize) {
+            let (mut doc, mut live) = empty_world();
+            let root = doc.dom.root_ref();
+            live.ids.insert("owner".to_owned(), root);
+            for i in 0..2_000 { live.hold_ref("owner", &format!("field{i}"), "not-yet-arrived"); }
+            let actions: Vec<_> = (0..2_048).map(|_| serde_json::json!({"kind":"benchmark-noop"})).collect();
+            let mut conv = ValueConverter::default();
+            let start = std::time::Instant::now();
+            for part in actions.chunks(chunk) { std::hint::black_box(live.apply(&mut doc, part, &mut conv)); }
+            (start.elapsed(), live.pending_refs.len())
+        }
+        let (one, pending_one) = run(1);
+        let (chunk, pending_chunk) = run(64);
+        assert_eq!((pending_one, pending_chunk), (2_000, 2_000));
+        println!("unresolved refs synthetic, 2048 actions and 2000 pending: one={one:?}, chunk64={chunk:?}");
+    }
+
     #[test]
     fn local_player_containers_bind_without_duplicates_and_keep_local_children() {
         use serde_json::json;

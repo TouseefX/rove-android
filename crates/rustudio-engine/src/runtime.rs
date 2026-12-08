@@ -12269,6 +12269,9 @@ mod legacy_tests {
                 return function() end
             end
         "#).exec().unwrap();
+        // The ordinary GUI step binds its cached game/workspace roots before
+        // invoking the prompt substep. Do the same before testing it directly.
+        rt.step(1.0 / 60.0);
         let module: Table = rt.lua.named_registry_value("rs_gui_input").unwrap();
         let step: Function = module.get("test_prompt_candidate").unwrap();
         step.call::<()>(()).unwrap();
