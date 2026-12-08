@@ -217,9 +217,8 @@ pub const EVENTS: &[(&str, &str)] = &[
 /// Per-Lua-state animation state.
 #[derive(Default)]
 struct AnimState {
-    frame: u64,
+    scanned: Option<(u64, u64)>,
     dirty: bool,
-    scanned: bool,
     motors: Vec<Ref>,
     iks: Vec<Ref>,
     ik: HashMap<Ref, anim_ik::IkState>,
@@ -548,16 +547,13 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
-/// Finds the Motors and IKControls (every 30 frames, or after a script
-/// touched one). Only what changed in the DataModel since the last look is
-/// visited (doc::ClassIndex), so this is cheap even when a script writes a
-/// Motor every frame.
+/// Updates Motors and IKControls from the document's change journal.
 fn rescan(lua: &Lua) -> mlua::Result<()> {
     let mut index = state(lua)
         .index
         .take()
         .unwrap_or_else(|| rustudio_core::doc::ClassIndex::new(rustudio_core::doc::Reader::Anim));
-    let (motors, iks) = {
+    let (motors, iks, version) = {
         let mut w = world(lua)?;
         let d = w.dm();
         index.update(d, |c| c == "Motor" || c == "IKControl");
@@ -571,7 +567,7 @@ fn rescan(lua: &Lua) -> mlua::Result<()> {
             }
         }
         let iks = anim_ik::by_priority(d, &iks);
-        (motors, iks)
+        (motors, iks, (d.id, d.tree_revision))
     };
     let mut s = state(lua);
     s.index = Some(index);
@@ -579,18 +575,28 @@ fn rescan(lua: &Lua) -> mlua::Result<()> {
     s.ik.retain(|k, _| iks.contains(k));
     s.iks = iks;
     s.dirty = false;
-    s.scanned = true;
+    s.scanned = Some(version);
     Ok(())
+}
+
+fn scan_version(lua: &Lua) -> mlua::Result<(u64, u64)> {
+    let w = world(lua)?;
+    Ok((w.d().id, w.d().tree_revision))
+}
+
+pub(super) fn needs_step(lua: &Lua) -> bool {
+    let Ok(version) = scan_version(lua) else { return false };
+    lua.app_data_ref::<AnimState>().is_none_or(|s| s.dirty || s.scanned != Some(version) || !s.motors.is_empty())
 }
 
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     if world(lua)?.mode == RunMode::Edit {
         return Ok(());
     }
+    let version = scan_version(lua)?;
     let need = {
-        let mut s = state(lua);
-        s.frame += 1;
-        !s.scanned || s.dirty || s.frame % 30 == 0
+        let s = state(lua);
+        s.scanned != Some(version) || s.dirty
     };
     if need {
         rescan(lua)?;
