@@ -7106,6 +7106,8 @@ mod tests {
         let mut doc = Document::new_place();
         let ws = doc.workspace().unwrap();
         doc.dom.get_by_ref_mut(ws).unwrap().name = "renamed-workspace".into();
+        // The raw DOM bypasses the lookup index; publish the rename.
+        doc.mark_prop(ws, rbx_dom_weak::ustr("Name"));
         let rt = Runtime::new().unwrap();
         rt.enter(World::new(doc, RunMode::Play));
         rt.bind_globals().unwrap();

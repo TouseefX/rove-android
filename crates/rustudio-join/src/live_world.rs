@@ -108,6 +108,13 @@ struct QueuedBatch {
     published_at: std::time::Instant,
 }
 
+/// A bounded, ordered prefix of one batch and its trailing metadata.
+pub struct ReplicationChunk {
+    pub actions: Vec<J>,
+    pub published_at: std::time::Instant,
+    pub completed: Option<(Counters, bool)>,
+}
+
 /// One action and, when it finishes its batch, that batch's trailing metadata.
 /// A marker-only batch returns a step with no action.
 pub struct ReplicationStep {
@@ -521,6 +528,22 @@ impl LiveWorld {
         Some(ReplicationStep { action, published_at, completed })
     }
 
+    /// Take a bounded prefix from one batch. A partially consumed batch retains
+    /// its timestamp and marker; no action or batch boundary is reordered.
+    pub fn take_replication_chunk(&self, deadline: std::time::Instant, limit: usize) -> Option<ReplicationChunk> {
+        if limit == 0 { return None; }
+        let mut queue = self.inner.pending.lock().unwrap_or_else(|err| err.into_inner());
+        if std::time::Instant::now() >= deadline || self.dropped() != 0 { return None; }
+        let batch = queue.front_mut()?;
+        let count = limit.min(batch.actions.len());
+        let actions = batch.actions.drain(..count).collect();
+        let published_at = batch.published_at;
+        let completed = if batch.actions.is_empty() {
+            queue.pop_front().map(|batch| (batch.counters, batch.initial_world_tag))
+        } else { None };
+        Some(ReplicationChunk { actions, published_at, completed })
+    }
+
     /// How many batches are waiting, including any partially consumed batch.
     pub fn pending(&self) -> usize {
         self.inner
@@ -842,6 +865,27 @@ mod tests {
         assert!(marker_only.completed.unwrap().1);
         assert_eq!(next().unwrap().action.unwrap()["id"], "c");
         assert!(next().is_none());
+    }
+
+    #[test]
+    fn bounded_chunks_preserve_order_partial_batches_and_markers() {
+        use std::time::{Duration, Instant};
+        let live = LiveWorld::new();
+        live.publish_with_initial_tag(vec![create("a"), create("b"), create("c")], counters(3), true);
+        live.publish_with_initial_tag(Vec::new(), counters(3), true);
+        let deadline = || Instant::now() + Duration::from_secs(1);
+        assert!(live.take_replication_chunk(deadline(), 0).is_none());
+        assert!(live.take_replication_chunk(Instant::now(), 2).is_none());
+        let a = live.take_replication_chunk(deadline(), 2).unwrap();
+        assert_eq!(a.actions.iter().map(|v| v["id"].as_str().unwrap()).collect::<Vec<_>>(), ["a", "b"]);
+        assert!(a.completed.is_none());
+        let b = live.take_replication_chunk(deadline(), 2).unwrap();
+        assert_eq!(b.actions[0]["id"], "c");
+        assert_eq!(a.published_at, b.published_at);
+        assert!(b.completed.unwrap().1);
+        let marker = live.take_replication_chunk(deadline(), 2).unwrap();
+        assert!(marker.actions.is_empty() && marker.completed.unwrap().1);
+        assert!(live.take_replication_chunk(deadline(), 2).is_none());
     }
 
     #[test]

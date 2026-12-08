@@ -963,7 +963,11 @@ impl Editor {
             return;
         }
         let apply_started = Instant::now();
-        let deadline = apply_started + LIVE_DRAIN_BUDGET;
+        // Loading must catch up with the server before the bounded FIFO fills.
+        // Keep frames responsive, but give the initial document more CPU than
+        // the steady-state play budget; a started chunk always finishes.
+        let budget = if self.game.play.is_none() { LIVE_DRAIN_BUDGET * 4 } else { LIVE_DRAIN_BUDGET };
+        let deadline = apply_started + budget;
         let new_world = !self.join_win.installed;
         let mut drained_batches = 0usize;
         let mut drained_actions = 0usize;
@@ -979,7 +983,35 @@ impl Editor {
         let mut written = 0usize;
         let mut changes = Vec::new();
         let mut initial_marker = false;
-        while let Some(step) = live.take_replication_step(deadline) {
+        loop {
+            if self.game.play.is_none() {
+                // `Live::apply` resolves outstanding refs and parents after
+                // every call. Feeding it one action makes initial loading scan
+                // the same pending sets tens of thousands of times. Coalesce a
+                // small prefix while no client runtime can observe intermediate
+                // writes. apply_ordered still flushes at remote-event barriers.
+                let Some(chunk) = live.take_replication_chunk(deadline, 64) else { break };
+                drained_actions += chunk.actions.len();
+                written += crate::live_remote::apply_ordered(
+                    &mut self.game, &mut live_local, &mut converter,
+                    &mut self.join_win.live_remote_pending, &mut changes, &chunk.actions,
+                );
+                changes.clear();
+                if let Some((counters, marker)) = chunk.completed {
+                    drained_batches += 1;
+                    if !cfg!(feature = "public-release") {
+                        self.join_win.live_frame_timing.observe_batch(chunk.published_at, Instant::now());
+                    }
+                    if marker {
+                        self.join_win.live_initial_tag = true;
+                        initial_marker = true;
+                        log::info!("join: initial JoinData tag applied; dropped editor batches={} (later updates may still arrive)", live.dropped());
+                    }
+                    self.join_win.live = Some(counters);
+                }
+                continue;
+            }
+            let Some(step) = live.take_replication_step(deadline) else { break };
             if let Some(action) = step.action {
                 drained_actions += 1;
                 // Capture a transform before this action overwrites it. Even
