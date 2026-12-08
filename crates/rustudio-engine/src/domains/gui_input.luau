@@ -80,6 +80,7 @@ end
 local tracked = { StyleLink = {}, InputContext = {}, ProximityPrompt = {}, HapticEffect = {}, Adorn = {} }
 local tracking = false
 local styles_dirty = true
+local style_changed, style_recheck = {}, {}
 local style_recheck_frames = 0
 __rs_styles_dirty = function()
     styles_dirty = true
