@@ -1392,13 +1392,14 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             if refs.is_empty() {
                 return Ok(None);
             }
-            let t = lua.create_table_with_capacity(refs.len(), 0)?;
+            let mut t: Option<Table> = None;
             for r in refs {
-                if let Ok(v) = inst_value(lua, r) {
-                    t.push(v)?;
+                if let Some(v) = cached_instance(lua, r) {
+                    if t.is_none() { t = Some(lua.create_table()?); }
+                    t.as_ref().unwrap().push(v)?;
                 }
             }
-            Ok(Some(t))
+            Ok(t)
         })?,
     )?;
     g.set(

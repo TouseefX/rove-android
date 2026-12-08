@@ -1113,6 +1113,12 @@ pub fn inst_value(lua: &Lua, r: Ref) -> mlua::Result<Value> {
     Ok(Value::UserData(u))
 }
 
+pub(crate) fn cached_instance(lua: &Lua, r: Ref) -> Option<Value> {
+    let cache = lua.app_data_ref::<Cache>()?;
+    let value = cache.weak.as_ref()?.raw_get::<Value>(*cache.slots.get(&r)?).ok()?;
+    (!value.is_nil()).then_some(value)
+}
+
 /// An Instance's userdata, or an `LObj` for engine objects that aren't
 /// Instances (Logger, EditableImage, EditableMesh…: Studio's typeof says
 /// "Object" for them).

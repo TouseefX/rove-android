@@ -1120,7 +1120,9 @@ impl Document {
             self.child_lookups.get_mut().update(&self.dom, r, false);
         }
         let mark = Mark::Prop(r, name);
-        if matches!(s, "Name" | "Tags" | "Attributes" | "Selector" | "Priority" | "StyleSheet" | "Interactable") {
+        if matches!(s, "Name" | "Tags" | "Attributes" | "Selector" | "Priority" | "StyleSheet" | "Interactable")
+            || (s == "Enabled" && self.class_of(r).is_some_and(|c| is_a(&c, "PluginGui")))
+        {
             self.push_style_mark(mark);
         }
         self.push_mark(mark);

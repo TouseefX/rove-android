@@ -2049,7 +2049,12 @@ local function step_styles()
                 end
             end
         end
-        mm = { rules = rules, sheets = sheets, anchored = anchored, deps = deps,
+        local order = table.clone(rules)
+        table.sort(order, function(a, b)
+            if a.priority ~= b.priority then return a.priority < b.priority end
+            return a.seq < b.seq
+        end)
+        mm = { rules = rules, order = order, sheets = sheets, anchored = anchored, deps = deps,
             nested = nested, states = states, pseudos = pseudos, queries = queries }
         sheet_memo[sheet] = mm
         return mm
@@ -2199,9 +2204,8 @@ local function step_styles()
             end
             -- Matches per rule (nested rules match inside their parent's).
             local matched = {}
-            local order = table.clone(rules)
             G.profile_step(5, function()
-            for _, e in order do
+            for _, e in rules do
                 local r = e.rule
                 local active = true
                 local q = e.query
@@ -2254,14 +2258,10 @@ local function step_styles()
                 matched[r] = m
             end
             end)
-            table.sort(order, function(a, b)
-                if a.priority ~= b.priority then return a.priority < b.priority end
-                return a.seq < b.seq
-            end)
             local tok = mm.tok
             if not tok then tok = {} mm.tok = tok end
             G.profile_step(6, function()
-            for _, e in order do
+            for _, e in mm.order do
                 local r = e.rule
                 local props = rule_props[r]
                 if props and next(props) then
