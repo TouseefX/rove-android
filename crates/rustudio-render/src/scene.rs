@@ -1840,6 +1840,17 @@ fn studio_avatar_mesh(rel: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    // A CFrame mark alone is not a movement: exercise the renderer with an
+    // actual position change, including when the original CFrame is defaulted.
+    fn move_test_part(doc: &mut Document, part: rbx_dom_weak::types::Ref) {
+        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3, Variant};
+        let mut cf = match doc.prop(part, "CFrame") {
+            Some(Variant::CFrame(cf)) => cf,
+            _ => CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity()),
+        };
+        cf.position.x += 1.0;
+        doc.set_prop_live(part, rbx_dom_weak::ustr("CFrame"), Variant::CFrame(cf));
+    }
     use super::*;
     use rbx_dom_weak::InstanceBuilder;
 
@@ -2018,6 +2029,7 @@ mod tests {
         assert_eq!(rustudio_core::bench::section_total("ss_dep_physics_skipped").0 - before, marks.len() as f64);
         // The same dependency still redraws for its pose and colour: joints,
         // fitted garments and R15 body colours must not become stale.
+        move_test_part(&mut doc, source);
         scene.apply(&doc, &[doc::Mark::Prop(source, ustr("CFrame"))]);
         let changes = scene.take_changes();
         assert!(changes.changed.contains(&dependent));
@@ -2061,6 +2073,7 @@ mod tests {
         assert!(skinned.deps.contains(&source));
         skinned.pose_deps.push(source);
         scene.insert(skinned);
+        move_test_part(&mut doc, source);
         scene.apply(&doc, &[doc::Mark::Prop(source, ustr("CFrame"))]);
         let changes = scene.take_changes();
         assert!(changes.moved.contains(&source));
@@ -2102,6 +2115,7 @@ mod tests {
             assert!(p.pose_deps.is_empty());
             assert!(p.deps.iter().filter(|d| parts.contains(d)).count() >= parts.len() - 1);
         }
+        for &part in &parts { move_test_part(&mut doc, part); }
         scene.apply(&doc, &marks);
         let changes = scene.take_changes();
         assert!(changes.changed.is_empty(), "moving colour-only siblings must not resolve draws");
@@ -2120,11 +2134,16 @@ mod tests {
         assert!(scene.index.contains_key(&first) && scene.index.contains_key(&second));
         scene.take_changes();
         let cframe = rbx_dom_weak::ustr("CFrame");
+        // An unchanged transform is intentionally suppressed.
+        scene.apply(&doc, &[doc::Mark::Prop(first, cframe)]);
+        assert!(scene.take_changes().moved.is_empty());
+        move_test_part(&mut doc, first);
         scene.apply(&doc, &[doc::Mark::Prop(first, cframe)]);
         assert_eq!(scene.take_changes().moved, vec![first]);
         let capacity = scene.scratch_moved.capacity();
         assert!(capacity > 0);
         assert!(scene.scratch_moved.is_empty());
+        move_test_part(&mut doc, second);
         scene.apply(&doc, &[doc::Mark::Prop(second, cframe)]);
         assert_eq!(scene.take_changes().moved, vec![second]);
         assert_eq!(scene.scratch_moved.capacity(), capacity);
@@ -2159,7 +2178,7 @@ mod tests {
         // Ownership is ignored only for drawing; motion must still update the
         // transform, and Name can change character meshes.
         doc.mark_prop(part, ustr("NetworkOwnerV3"));
-        doc.mark_prop(part, ustr("CFrame"));
+        move_test_part(&mut doc, part);
         scene.sync(&mut doc);
         assert_eq!(scene.take_changes().moved, vec![part]);
         doc.rename(part, "Head");

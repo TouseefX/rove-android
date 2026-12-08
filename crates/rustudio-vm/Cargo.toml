@@ -8,8 +8,8 @@ license.workspace = true
 [dependencies]
 mlua_c = { package = "mlua", version = "0.12", features = ["luau", "luau-jit"] }
 luaur-rt = { path = "../../vendor/luaur-rt" }
-luaur-vm = { git = "https://github.com/TouseefX/luaur.git", rev = "f9bd21b076da6153346ee43ecf01fdab7f7d2e7d" }
-luaur-common = { git = "https://github.com/TouseefX/luaur.git", rev = "f9bd21b076da6153346ee43ecf01fdab7f7d2e7d" }
+luaur-vm = { git = "https://github.com/TouseefX/luaur.git", rev = "dec0368906bf0b6fa5becb4df830eabc1bfe40d5" }
+luaur-common = { git = "https://github.com/TouseefX/luaur.git", rev = "dec0368906bf0b6fa5becb4df830eabc1bfe40d5" }
 either = "1"
 
 [features]
