@@ -2689,6 +2689,16 @@ impl Document {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prompt_service_reflection_defaults_match_engine() {
+        let mut d = super::Document::new_place();
+        let root = d.dom.root_ref();
+        let service = d.dom.insert(root, rbx_dom_weak::InstanceBuilder::new("ProximityPromptService"));
+        use rbx_dom_weak::types::Variant;
+        assert_eq!(d.prop(service, "Enabled"), Some(Variant::Bool(true)));
+        assert_eq!(d.prop(service, "MaxPromptsVisible"), Some(Variant::Int32(16)));
+        assert_eq!(d.prop(service, "MaxIndicatorsVisible"), Some(Variant::Int32(16)));
+    }
     use super::*;
 
     #[test]

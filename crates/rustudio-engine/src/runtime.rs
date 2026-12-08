@@ -12248,6 +12248,41 @@ mod legacy_tests {
     }
 
     #[test]
+    fn gui_prompt_ui_retries_when_the_source_arrives_late() {
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let player = d.dom.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+        d.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        d.dom.insert(player, InstanceBuilder::new("PlayerGui"));
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Client);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            attempts = 0
+            now = 0
+            __test_gui_input_glue.time = function() return now end
+            __test_gui_input_glue.prompt_ui = function()
+                attempts += 1
+                if attempts == 1 then return nil end
+                return function() end
+            end
+        "#).exec().unwrap();
+        let module: Table = rt.lua.named_registry_value("rs_gui_input").unwrap();
+        let step: Function = module.get("test_prompt_candidate").unwrap();
+        step.call::<()>(()).unwrap();
+        step.call::<()>(()).unwrap();
+        assert_eq!(rt.lua.load("return attempts").eval::<u32>().unwrap(), 1);
+        rt.lua.load("now = 5").exec().unwrap();
+        step.call::<()>(()).unwrap();
+        step.call::<()>(()).unwrap();
+        assert_eq!(rt.lua.load("return attempts").eval::<u32>().unwrap(), 2);
+        let out = rt.leave().output;
+        assert!(!out.iter().any(|(level, _)| *level == Level::Error), "{out:?}");
+    }
+
+    #[test]
     fn gui_prompt_selection_shows_hides_and_ends_holds() {
         let mut d = Document::new_place();
         let players = d.find_child(d.dom.root_ref(), "Players").unwrap();

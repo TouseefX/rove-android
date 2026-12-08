@@ -3304,6 +3304,8 @@ end
 local step_prompts
 do
 local prompt_ui_started = false
+local prompt_ui_retry_at = 0
+local prompt_ui_warned = false
 local function preferred_prompt(candidate, current)
     return not current or candidate.alignment > current.alignment
         or (candidate.alignment == current.alignment and candidate.order < current.order)
@@ -3329,12 +3331,19 @@ end
 local function start_prompt_uis()
     if not dialog_ui_started then start_dialog_ui() end
     if not prompt_ui_started and local_player() then
-        prompt_ui_started = true
+        local now = G.time()
+        if now < prompt_ui_retry_at then return end
+        -- CoreScripts or their source may not be ready on the first frame.
+        -- Avoid retrying filesystem reads every frame, but don't permanently
+        -- suppress the default UI after a transient missing source or error.
+        prompt_ui_retry_at = now + 5
         local ok, f = pcall(G.prompt_ui)
         if ok and f then
+            prompt_ui_started = true
             task.spawn(f)
-        elseif not ok then
-            log("warn", "ProximityPrompt UI: " .. tostring(f))
+        elseif not prompt_ui_warned then
+            prompt_ui_warned = true
+            log("warn", if ok then "ProximityPrompt UI unavailable; will retry" else "ProximityPrompt UI: " .. tostring(f) .. "; will retry")
         end
     end
 end
