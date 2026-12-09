@@ -142,8 +142,6 @@ pub enum RemoteKind {
     /// A live client's answer to a server's `InvokeClient` (`OnClientInvoke`):
     /// `(wire_request_id, ok)` on `RemoteMsg::inst`. Play Solo uses `Reply`.
     ClientReply(i32, bool),
-    /// Local live Tool parent change; not a RemoteEvent.
-    ToolParent(Ref),
 }
 
 /// A remote call waiting to be delivered to the other side.
@@ -3131,26 +3129,6 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
         }
         if old.is_some() && w.d().class_of(r).is_some_and(|c| doc::is_a(&c, "GuiBase2d") || doc::is_a(&c, "UIComponent")) {
             ext::invalidate_layout_parent(&mut w, old);
-        }
-        // A network client may reparent its own received Tool between its
-        // Backpack and character. Keep this in the same ordered outbox as
-        // remote calls, and never echo a parent received from the server.
-        if w.mode == RunMode::Client && pose == domains::world::part::EnterPose::Full
-            && w.d().replicated_peer.contains_key(&r)
-            && w.d().class_of(r).is_some_and(|c| c == "Tool")
-        {
-            let d = w.d();
-            let player = d.find_child(d.dom.root_ref(), "Players").and_then(|p| match d.prop(p, "LocalPlayer") {
-                Some(Variant::Ref(p)) if d.exists(p) => Some(p), _ => None,
-            });
-            let character = player.and_then(|p| match d.prop(p, "Character") {
-                Some(Variant::Ref(c)) if d.exists(c) => Some(c), _ => None,
-            });
-            let backpack = player.and_then(|p| d.find_child(p, "Backpack"));
-            let allowed = |p| Some(p) == character || Some(p) == backpack;
-            if allowed(old) && allowed(new_parent) {
-                w.outbox.push(RemoteMsg { inst: r, kind: RemoteKind::ToolParent(new_parent), args: Vec::new() });
-            }
         }
         w.dm().dom.transfer_within(r, new_parent);
         if new_parent.is_none() {
@@ -9884,38 +9862,6 @@ pub fn check_syntax(source: &str, name: &str) -> Option<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn live_tool_parent_outbox_ignores_replicated_and_foreign_moves() {
-        let mut d = Document::new_place();
-        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
-        let ws = d.workspace().unwrap();
-        let player = d.dom.insert(players, InstanceBuilder::new("Player"));
-        let backpack = d.dom.insert(player, InstanceBuilder::new("Backpack"));
-        let character = d.dom.insert(ws, InstanceBuilder::new("Model"));
-        let other = d.dom.insert(ws, InstanceBuilder::new("Model"));
-        let tool = d.dom.insert(backpack, InstanceBuilder::new("Tool"));
-        let local_tool = d.dom.insert(backpack, InstanceBuilder::new("Tool"));
-        d.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
-        d.set_prop_live(player, ustr("Character"), Variant::Ref(character));
-        d.replicated_peer.insert(tool, 1);
-        let rt = Runtime::new().unwrap();
-        let mut w = World::new(d, RunMode::Client);
-        w.side = Side::Client;
-        rt.enter(w);
-        set_parent(&rt.lua, tool, character).unwrap();
-        {
-            let mut w = rt.world_mut().unwrap();
-            assert_eq!(w.outbox.len(), 1);
-            assert!(matches!(&w.outbox[0].kind, RemoteKind::ToolParent(p) if *p == character));
-            w.outbox.clear();
-        }
-        set_parent_opts(&rt.lua, tool, backpack, true, true, domains::world::part::EnterPose::Replicated).unwrap();
-        assert!(rt.world_mut().unwrap().outbox.is_empty(), "server changes must not echo");
-        set_parent(&rt.lua, local_tool, character).unwrap();
-        set_parent(&rt.lua, tool, other).unwrap();
-        assert!(rt.world_mut().unwrap().outbox.is_empty(), "only owned replicated tools may be sent");
-    }
 
     #[test]
     fn core_error_hints_expose_only_fixed_categories() {
