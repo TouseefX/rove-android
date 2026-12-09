@@ -13459,6 +13459,30 @@ mod weld_offset_tests {
     }
 
     #[test]
+    fn client_bindables_dispatch_locally_without_network_outbox() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Client);
+        w.side = Side::Client;
+        w.has_peer = true;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.install_side().unwrap();
+        rt.lua.load(r#"
+            local event = Instance.new("BindableEvent")
+            _G.bindableResult = nil
+            event.Event:Connect(function(value) _G.bindableResult = value end)
+            event:Fire("local")
+            local fn = Instance.new("BindableFunction")
+            fn.OnInvoke = function(value) return value + 1 end
+            assert(fn:Invoke(41) == 42)
+        "#).exec().unwrap();
+        rt.dispatch();
+        let g: mlua::Table = rt.lua.globals().get("_G").unwrap();
+        assert_eq!(g.get::<String>("bindableResult").unwrap(), "local");
+        assert!(rt.world_mut().unwrap().outbox.is_empty(), "bindables must not use the network outbox");
+    }
+
+    #[test]
     fn invoke_waits_for_the_callback() {
         let out = run(|_| {}, r#"
             local bf = Instance.new("BindableFunction")

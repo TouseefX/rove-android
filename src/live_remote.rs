@@ -534,6 +534,12 @@ impl BufferedEvent {
     }
 }
 
+// Large games can emit hundreds of reliable events before the runtime exists.
+// Keep a hard byte budget and a count bound, but do not discard small startup
+// events merely because a busy join exceeds the old global 256-row limit.
+const STARTUP_EVENT_LIMIT: usize = 2048;
+const STARTUP_EVENT_BYTES: usize = 4 * 1024 * 1024;
+
 /// Startup buffer until the client's runtime exists. Reliable events are
 /// bounded globally; unreliable events are deliberately dropped before Play.
 #[derive(Default)]
@@ -557,7 +563,7 @@ impl Pending {
 
     fn push_buffered(&mut self, event: BufferedEvent) {
         let size = event.size();
-        if self.queue.len() >= 256 || self.bytes.saturating_add(size) > 4 * 1024 * 1024 {
+        if self.queue.len() >= STARTUP_EVENT_LIMIT || self.bytes.saturating_add(size) > STARTUP_EVENT_BYTES {
             self.dropped += 1;
             if self.dropped <= 3 { log::warn!("join: reliable event startup queue full ({} dropped)", self.dropped); }
             return;
@@ -1395,8 +1401,8 @@ mod tests {
         let large_tuple = json!([["\n".repeat(MAX_BYTES)]]);
         assert!(arguments(&large_tuple, &|_| None).is_ok());
         let encoded_size = large_tuple.to_string().len();
-        let fit = 4 * 1024 * 1024 / encoded_size;
-        assert!(fit < 256);
+        let fit = STARTUP_EVENT_BYTES / encoded_size;
+        assert!(fit < STARTUP_EVENT_LIMIT);
         for _ in 0..=fit {
             let event = Event { remote: Ref::new(), args: Vec::new(), size: 0, reliable: true };
             large_pending.send(&mut game, event, &large_tuple);
@@ -1404,6 +1410,20 @@ mod tests {
         assert_eq!(large_pending.queue.len(), fit);
         assert_eq!(large_pending.dropped, 1);
         assert_eq!(large_pending.bytes, fit * encoded_size);
+    }
+
+    #[test]
+    fn startup_event_burst_stays_bounded_without_old_256_event_drop() {
+        let mut pending = Pending::default();
+        for n in 0..=STARTUP_EVENT_LIMIT {
+            pending.push(Event { remote: Ref::new(), args: vec![Xfer::Num(n as f64)], size: 8, reliable: true });
+        }
+        assert_eq!(pending.queue.len(), STARTUP_EVENT_LIMIT);
+        assert_eq!(pending.dropped, 1);
+        assert_eq!(pending.bytes, STARTUP_EVENT_LIMIT * 8);
+        for (n, event) in pending.queue.iter().enumerate() {
+            assert!(matches!(event, BufferedEvent::Remote(Event { args, .. }) if matches!(args.as_slice(), [Xfer::Num(value)] if *value == n as f64)));
+        }
     }
 
     #[test]
