@@ -175,11 +175,15 @@ pub fn display_refresh_modes() -> Result<(f32, Option<f32>)> {
             "()[Landroid/view/Display$Mode;"
         ), &[]);
         let top = modes.ok().and_then(|v| v.l().ok()).and_then(|arr| {
-            let arr = unsafe { JObjectArray::from_raw(arr.into_raw()) };
-            let n = env.get_array_length(&arr).ok()?;
+            if arr.is_null() {
+                return None;
+            }
+            // getSupportedModes returns Display.Mode[], an Object[] subtype.
+            let arr = unsafe { JObjectArray::<JObject>::from_raw(env, arr.into_raw() as _) };
+            let n = arr.len(env).ok()?;
             let mut best: f32 = 0.0;
             for i in 0..n {
-                let m = env.get_object_array_element(&arr, i).ok()?;
+                let m = arr.get_element(env, i).ok()?;
                 if m.is_null() {
                     continue;
                 }
