@@ -1719,13 +1719,21 @@ mod tests {
         let handover = rustudio_join::live_world::LiveWorld::new();
         flush_outgoing_events(&mut game, &live, &handover);
         assert_eq!(handover.pending_remote_events(), 1, "gear activation handler queues its RemoteEvent");
-        game.with_live_client(|rt| {
-            rt.lua.load(r#"game:GetService("Players").LocalPlayer.Character.Humanoid:UnequipTools()"#).exec().unwrap();
-            rt.dispatch();
-        }).unwrap();
+        // The server can correct a locally equipped Tool back to Backpack.
+        // This must release the local weld and must not echo another parent
+        // write back to the server.
+        changes.clear();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"set","id":"1:4","fields":{"Parent":"1:3"}}),
+        ]);
+        crate::live_bridge::replay(&mut game, &changes);
         game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
-        assert_eq!(game.doc.dom.get_by_ref(tool).unwrap().parent(), bp, "second unequip returns tool to Backpack");
-        assert_ne!(game.doc.dom.get_by_ref(second_grip).map(|w| w.parent()), Some(arm), "second RightGrip removed from hand");
+        assert_eq!(game.doc.dom.get_by_ref(tool).unwrap().parent(), bp, "server correction returns tool to Backpack");
+        assert_ne!(game.doc.dom.get_by_ref(second_grip).map(|w| w.parent()), Some(arm), "server correction removes local RightGrip");
+        game.with_live_client(|rt| {
+            let w = rt.world_mut().unwrap();
+            assert!(!w.outbox.iter().any(|m| matches!(&m.kind, rustudio_engine::runtime::RemoteKind::ToolParent(_))), "server correction must not echo");
+        }).unwrap();
 
         // Server-initiated equip (replicated Parent change into character).
         changes.clear();

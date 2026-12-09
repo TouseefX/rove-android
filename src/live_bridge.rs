@@ -152,6 +152,7 @@ pub(crate) fn replay(game: &mut Game, changes: &[LiveChange]) {
                 LiveChange::Reparented { child, old, new } => {
                     if rt.has(child) && !departing.contains(&child) {
                         rt.notify_parent(child, old, new, vec![child]);
+                        rt.reconcile_received_tool_parent(child, old, new);
                         rt.start_scripts_in(child);
                     }
                 }

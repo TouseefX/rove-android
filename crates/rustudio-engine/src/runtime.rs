@@ -9815,6 +9815,26 @@ impl Runtime {
         }
     }
 
+    /// A received parent correction was already applied to the shared document.
+    /// Detach only client-created grips left on the old hand: server-owned
+    /// welds remain under server authority and must await their own removal.
+    pub fn reconcile_received_tool_parent(&self, tool: Ref, old: Ref, new: Ref) {
+        if old == new { return; }
+        let grips = match world(&self.lua) {
+            Ok(w) if w.d().dom.get_by_ref(tool).is_some_and(|i| i.parent() == new) => {
+                crate::tool_grip::ungripped_welds(w.d(), tool, old).into_iter()
+                    .filter(|weld| !w.d().replicated_peer.contains_key(weld))
+                    .collect::<Vec<_>>()
+            }
+            _ => return,
+        };
+        for grip in grips {
+            if let Err(error) = set_parent_opts(&self.lua, grip, Ref::none(), false, false, domains::world::part::EnterPose::Replicated) {
+                report(&self.lua, &error);
+            }
+        }
+    }
+
     /// Replay a streamed-out subtree already detached by the live bridge.
     /// Keep it available to callbacks and scripts holding Lua references, and
     /// let the usual orphan collector free it when it is no longer reachable.
@@ -9884,6 +9904,31 @@ pub fn check_syntax(source: &str, name: &str) -> Option<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_tool_parent_correction_removes_only_local_grips() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let character = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let _humanoid = d.dom.insert(character, InstanceBuilder::new("Humanoid"));
+        let hand = d.dom.insert(character, InstanceBuilder::new("Part").with_name("Right Arm"));
+        let backpack = d.dom.insert(ws, InstanceBuilder::new("Backpack"));
+        let tool = d.dom.insert(backpack, InstanceBuilder::new("Tool"));
+        let handle = d.dom.insert(tool, InstanceBuilder::new("Part").with_name("Handle"));
+        let make_grip = || InstanceBuilder::new("Weld").with_name("RightGrip").with_property("Part1", Variant::Ref(handle));
+        let local_grip = d.dom.insert(hand, make_grip());
+        let server_grip = d.dom.insert(hand, make_grip());
+        d.replicated_peer.insert(server_grip, 1);
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Client);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.reconcile_received_tool_parent(tool, character, backpack);
+        let w = rt.world_mut().unwrap();
+        assert_ne!(w.d().dom.get_by_ref(local_grip).map(|i| i.parent()), Some(hand));
+        assert_eq!(w.d().dom.get_by_ref(server_grip).map(|i| i.parent()), Some(hand));
+        assert!(w.outbox.is_empty(), "server correction must not be echoed");
+    }
 
     #[test]
     fn live_tool_parent_outbox_ignores_replicated_and_foreign_moves() {
