@@ -833,18 +833,24 @@ impl Live {
         }
         if snapshot.get("attributes_known").and_then(J::as_bool) != Some(true) { return; }
         let Some(values) = snapshot.get("attributes").and_then(J::as_object) else { return };
+        // A valid snapshot may contain a value type this client cannot yet
+        // represent. Apply the supported keys rather than losing an unrelated
+        // boolean (for example a game state flag). Keep unsupported keys in
+        // the incoming set so their last known local value is not mistaken for
+        // a server deletion. An invalid/unknown snapshot is still ignored.
+        let incoming: HashSet<String> = values.keys().cloned().collect();
         let mut converted = Vec::with_capacity(values.len());
         for (name, value) in values {
-            let Ok(value) = conv.attribute(value) else {
-                if doc.class_of(r).as_deref() == Some("Workspace") && self.workspace_attribute_reports < 12 {
-                    self.workspace_attribute_reports += 1;
-                    log::warn!("join: Workspace attribute snapshot rejected: unsupported value");
+            match conv.attribute(value) {
+                Ok(value) => converted.push((name.clone(), value)),
+                Err(_) => {
+                    if doc.class_of(r).as_deref() == Some("Workspace") && self.workspace_attribute_reports < 12 {
+                        self.workspace_attribute_reports += 1;
+                        log::warn!("join: Workspace attribute value unsupported; applying other known attributes");
+                    }
                 }
-                return
-            };
-            converted.push((name.clone(), value));
+            }
         }
-        let incoming: HashSet<String> = converted.iter().map(|(name, _)| name.clone()).collect();
         let old = self.server_attributes.remove(&r).unwrap_or_default();
         for name in old.difference(&incoming) {
             Self::write_attribute(doc, r, name, None, stats);
@@ -1367,6 +1373,29 @@ mod tests {
         live.apply(&mut doc, &[serde_json::json!({"kind":"attribute","id":"1:1",
             "attribute_update":{"name":"phase","known":true,"value":null}})], &mut conv);
         assert!(attrs(&doc).get("phase").is_none());
+    }
+
+    #[test]
+    fn supported_snapshot_attributes_survive_an_unsupported_neighbor() {
+        let (mut doc, mut live) = empty_world();
+        let mut conv = ValueConverter::default();
+        live.apply(&mut doc, &[serde_json::json!({"kind":"create","id":"1:1","node":{
+            "id":"1:1","class_name":"Folder","parent":null,"properties":{},
+            "attributes_known":true,"attributes":{"flag":false,"other":"old","gone":1}}})], &mut conv);
+        let r = live.referent("1:1").unwrap();
+        live.apply(&mut doc, &[serde_json::json!({"kind":"set","id":"1:1","fields":{},
+            "attribute_snapshot":{"attributes_known":true,"attributes":{
+                "flag":true,"other":{"$unsupported_type":42},
+                "pose":{"$cframe":{"position":[1,2,3],"rotation":[1,0,0,0,1,0,0,0,1]}}
+            }}})], &mut conv);
+        let attrs = match doc.prop(r, "Attributes") {
+            Some(Variant::Attributes(a)) => a,
+            _ => panic!("missing attributes"),
+        };
+        assert_eq!(attrs.get("flag"), Some(&Variant::Bool(true)));
+        assert_eq!(attrs.get("other"), Some(&Variant::String("old".into())));
+        assert!(attrs.get("gone").is_none());
+        assert!(matches!(attrs.get("pose"), Some(Variant::CFrame(_))));
     }
 
     fn empty_world() -> (Document, Live) {

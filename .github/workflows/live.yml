@@ -357,6 +357,8 @@ jobs:
           cargo test -p rustudio-engine --lib --locked live_tool_parent_outbox_ignores_replicated_and_foreign_moves -- --nocapture 2>&1 | tee out/live-tool-parent.log
           cargo test -p rustudio-join --lib --locked tool_parent_accepts_only_current_local_inventory -- --nocapture 2>&1 | tee out/live-tool-validation.log
           cargo test -p rustudio --features live --lib --locked live_tool_equip_unequip_hotbar_and_grip_follow_character -- --nocapture 2>&1 | tee out/live-tool-lifecycle.log
+          cargo test -p rustudio-live --lib --locked supported_snapshot_attributes_survive_an_unsupported_neighbor -- --nocapture 2>&1 | tee out/live-attribute-snapshot.log
+          cargo test -p rustudio --features live --lib --locked replicated_boolean_attribute_updates_are_visible_to_live_scripts -- --nocapture 2>&1 | tee out/live-attribute-boolean.log
           cargo test -p rustudio-engine --lib --locked gui_tool_tracking_observes_reparent_and_character_replacement -- --nocapture 2>&1 | tee out/gui-tool-tracking.log
           cargo test -p rustudio-engine --lib --locked tool_watch_invalidates_only_for_relevant_inputs -- --nocapture 2>&1 | tee out/gui-tool-watch.log
           cargo test -p rustudio-engine --lib --locked gui_tool_tracking_cache_benchmark -- --nocapture 2>&1 | tee out/gui-tool-bench.log

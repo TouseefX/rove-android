@@ -366,7 +366,7 @@ impl ValueConverter {
                             .map(|n| n as f32).ok_or("invalid attribute NumberRange");
                         Ok(Variant::NumberRange(rbx_dom_weak::types::NumberRange::new(n(&a[0])?, n(&a[1])?)))
                     }
-                    "$udim" | "$udim2" | "$color3" | "$vector2" | "$vector3" | "$number_sequence" | "$color_sequence" | "$rect" | "$bytes_hex" =>
+                    "$udim" | "$udim2" | "$color3" | "$vector2" | "$vector3" | "$cframe" | "$number_sequence" | "$color_sequence" | "$rect" | "$bytes_hex" =>
                         self.tagged(tag, inner, "attribute", "Instance"),
                     _ => Err("unsupported attribute type".into()),
                 }

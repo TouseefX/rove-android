@@ -1292,6 +1292,47 @@ mod tests {
     }
 
     #[test]
+    fn replicated_boolean_attribute_updates_are_visible_to_live_scripts() {
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_engine::runtime::RunMode;
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let storage = game.doc.find_child(game.doc.dom.root_ref(), "ReplicatedStorage").unwrap();
+        let script = game.doc.dom.insert(storage, InstanceBuilder::new("LocalScript")
+            .with_property("Source", r#"
+                local storage = game:GetService("ReplicatedStorage")
+                _G.flagEvents = {}
+                storage.ChildAdded:Connect(function(child)
+                    if child.Name == "RoundState" then
+                        child:GetAttributeChangedSignal("Active"):Connect(function()
+                            table.insert(_G.flagEvents, child:GetAttribute("Active"))
+                        end)
+                    end
+                end)
+            "#));
+        game.with_live_client(|rt| { rt.run_script(script); rt.dispatch(); }).unwrap();
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        let mut pending = Pending::default();
+        let mut changes = Vec::new();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"create","id":"1:1","node":{"id":"1:1","class_name":"ReplicatedStorage","parent":null,"properties":{}}}),
+            json!({"kind":"create","id":"1:2","node":{"id":"1:2","class_name":"Folder","name":"RoundState","parent":"1:1","properties":{},"attributes_known":true,"attributes":{"Active":false}}}),
+            json!({"kind":"attribute","id":"1:2","attribute_update":{"name":"Active","known":true,"value":true}}),
+            json!({"kind":"attribute","id":"1:2","attribute_update":{"name":"Active","known":true,"value":false}}),
+            json!({"kind":"attribute","id":"1:2","attribute_update":{"name":"Active","known":true,"value":true}}),
+        ]);
+        crate::live_bridge::replay(&mut game, &changes);
+        game.with_live_client(|rt| {
+            rt.lua.load(r#"
+                local state = game:GetService("ReplicatedStorage").RoundState
+                assert(state:GetAttribute("Active") == true)
+                assert(#_G.flagEvents == 3 and _G.flagEvents[1] == true and _G.flagEvents[2] == false and _G.flagEvents[3] == true)
+            "#).exec().unwrap();
+        }).unwrap();
+    }
+
+    #[test]
     fn streamed_out_instance_is_readable_in_removal_callback() {
         use rbx_dom_weak::{InstanceBuilder, types::Variant};
         use rustudio_engine::runtime::RunMode;
