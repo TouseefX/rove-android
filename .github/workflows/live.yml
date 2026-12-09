@@ -354,6 +354,7 @@ jobs:
           cargo test -p rustudio-player --lib --locked live_streamed_claim_watch_handles_structure_changes_and_late_owner -- --nocapture 2>&1 | tee out/live-stream-watch.log
           cargo test -p rustudio-player --lib --locked streamed_claim_scan_synthetic_benchmark -- --nocapture 2>&1 | tee out/live-stream-bench.log
           cargo test -p rustudio-engine --lib --locked classic_tool_grip_updates_right_grip_c1 -- --nocapture 2>&1 | tee out/classic-tool-grip.log
+          cargo test -p rustudio-engine --lib --locked live_tool_parent_outbox_ignores_replicated_and_foreign_moves -- --nocapture 2>&1 | tee out/live-tool-parent.log
           cargo test -p rustudio-engine --lib --locked gui_tool_tracking_observes_reparent_and_character_replacement -- --nocapture 2>&1 | tee out/gui-tool-tracking.log
           cargo test -p rustudio-engine --lib --locked tool_watch_invalidates_only_for_relevant_inputs -- --nocapture 2>&1 | tee out/gui-tool-watch.log
           cargo test -p rustudio-engine --lib --locked gui_tool_tracking_cache_benchmark -- --nocapture 2>&1 | tee out/gui-tool-bench.log

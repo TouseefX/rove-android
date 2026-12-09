@@ -66,6 +66,7 @@ pub(crate) enum ClientRemote {
     /// Ordered physics contacts, rechecked against the canonical session world.
     Contacts(Vec<ContactTransition>),
     CharacterAnimation(Vec<CharacterAnimation>),
+    ToolParent { tool: String, parent: String },
 }
 
 /// One locally played character Animator update. The session rechecks the
@@ -568,6 +569,10 @@ impl LiveWorld {
                 let values = serde_json::to_vec(&reply.values).map_err(|_| "invalid remote arguments")?.len();
                 values + reply.error.as_ref().map_or(0, |e| e.chars().take(4096).count())
             }
+            ClientRemote::ToolParent { tool, parent } => {
+                if tool.len() > 32 || parent.len() > 32 { return Err("invalid tool reference"); }
+                tool.len() + parent.len()
+            }
             ClientRemote::ResetCharacter(character) => {
                 if character.len() > 32 { return Err("invalid character reference"); }
                 character.len()
@@ -594,6 +599,10 @@ impl LiveWorld {
         }
         queue.push_back((message, bytes));
         Ok(())
+    }
+
+    pub fn queue_tool_parent(&self, tool: String, parent: String) -> Result<(), &'static str> {
+        self.queue_remote(ClientRemote::ToolParent { tool, parent })
     }
 
     pub fn queue_remote_event(&self, event: ServerEvent) -> Result<(), &'static str> {

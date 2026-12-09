@@ -536,6 +536,7 @@ pub struct Session {
     /// property's next version until the client confirms the one it sent, so a
     /// client that never acknowledges is a client the world stops moving for.
     property_acks: rove_client_core::property_acknowledgments::PropertyAcknowledgments,
+    client_property_versions: rove_client_core::client_properties::ClientPropertyVersions,
     /// Property-change records delivered to the ack path, including any that
     /// arrived before its schema or world view were available.
     pub property_changes_received: u64,
@@ -675,6 +676,7 @@ impl Session {
             focus_last_sent: None,
             focus_at: None,
             property_acks: rove_client_core::property_acknowledgments::PropertyAcknowledgments::new(),
+            client_property_versions: Default::default(),
             property_changes_received: 0,
             property_ack_errors: 0,
             property_acks_sent: 0,
@@ -2151,6 +2153,7 @@ impl Session {
         let (Some(schema), Some(view)) = (self.core.schema(), self.core.world_view()) else {
             return;
         };
+        self.client_property_versions.observe(schema, &view, changes);
         if let Err(error) = self
             .property_acks
             .observe(schema, &view, changes, self.rows_applied as u32)
@@ -3141,6 +3144,34 @@ async fn flush_remote_events(
                 };
                 if ok { sent += 1; } else { refused += 1; }
             }
+            crate::live_world::ClientRemote::ToolParent { tool, parent } => {
+                let encoded = (|| {
+                    if !handover.pinned_session_code() { return Err("session not authorized"); }
+                    let view = session.core.world_view().ok_or("world unavailable")?;
+                    let uid = session.account_user_id.ok_or("account unavailable")?;
+                    let mut players = session.player_ids.iter().filter(|id| {
+                        view.class_name(id) == Some("Player") && view.get_property(id, "UserId")
+                            .and_then(|v| v.as_f64()).is_some_and(|v| v as u64 == uid)
+                    });
+                    let player = players.next().ok_or("local player unavailable")?;
+                    if players.next().is_some() { return Err("ambiguous local player"); }
+                    validate_tool_parent(&view, player, &tool, &parent)?;
+                    let schema = session.core.schema().ok_or("schema unavailable")?;
+                    let version = session.client_property_versions.take(&tool, "Parent");
+                    rove_client_core::client_properties::encode_change(
+                        schema, &view, &tool, "Parent", &serde_json::json!({"$ref": parent}), version,
+                    ).map_err(|_| "tool parent encoding failed")
+                })();
+                match encoded {
+                    Ok(payload) => {
+                        if send_bounded(session, sender, 4, 1, &payload).await.is_ok() {
+                            sent += 1;
+                            log::info!("session: tool parent change written; server acceptance unconfirmed");
+                        } else { refused += 1; log::warn!("session: tool parent write failed"); }
+                    }
+                    Err(reason) => { refused += 1; log::warn!("session: tool parent change refused: {reason}"); },
+                }
+            }
             crate::live_world::ClientRemote::CharacterAnimation(updates) => {
                 for update in updates {
                     let encoded = (|| {
@@ -3706,6 +3737,22 @@ fn encode_character_animation(
         .map_err(|_| "animation signal encoding failed")
 }
 
+fn validate_tool_parent(view: &rove_client_core::world::WorldView, player: &str, tool: &str, parent: &str) -> Result<(), &'static str> {
+    if view.class_name(player) != Some("Player") || view.class_name(tool) != Some("Tool") {
+        return Err("player or received Tool unavailable");
+    }
+    let character = view.get_property(player, "Character")
+        .and_then(|v| v.get("$ref").and_then(|v| v.as_str()).map(str::to_owned))
+        .ok_or("character unavailable")?;
+    if view.class_name(&character) != Some("Model") { return Err("character unavailable"); }
+    let allowed = |id: &str| id == character ||
+        (view.class_name(id) == Some("Backpack") && view.parent(id) == Some(player));
+    if !allowed(parent) || !view.parent(tool).is_some_and(allowed) {
+        return Err("tool is not in local character or Backpack");
+    }
+    Ok(())
+}
+
 fn encode_menu_reset(view: &rove_client_core::world::WorldView, player: &str, character: &str) -> Result<Vec<u8>, &'static str> {
     if view.class_name(player) != Some("Player") || view.class_name(character) != Some("Model") {
         return Err("player or character unavailable");
@@ -3874,6 +3921,31 @@ mod worker_timing_tests {
         assert!(super::encode_character_animation(&schema, &view, "1:1", "1:5", &update).is_err());
         schema.events[0].arguments[1].type_id = 10;
         assert!(super::encode_character_animation(&schema, &view, "1:1", "1:3", &update).is_err());
+    }
+
+    #[test]
+    fn tool_parent_accepts_only_current_local_inventory() {
+        let store = rove_client_core::world::WorldStore::from_snapshot(&serde_json::json!({
+            "version": 1, "sequence": 0, "nodes": [
+                {"id":"1:1", "class_name":"Player", "parent":null, "properties":{"Character":{"$ref":"1:2"}}},
+                {"id":"1:2", "class_name":"Model", "parent":null, "properties":{}},
+                {"id":"1:3", "class_name":"Backpack", "parent":"1:1", "properties":{}},
+                {"id":"1:4", "class_name":"Tool", "parent":"1:3", "properties":{}},
+                {"id":"1:5", "class_name":"Player", "parent":null, "properties":{}},
+                {"id":"1:6", "class_name":"Backpack", "parent":"1:5", "properties":{}},
+                {"id":"1:7", "class_name":"Tool", "parent":"1:6", "properties":{}},
+                {"id":"1:8", "class_name":"Part", "parent":"1:3", "properties":{}},
+                {"id":"1:9", "class_name":"Model", "parent":null, "properties":{}},
+                {"id":"1:10", "class_name":"Tool", "parent":"1:2", "properties":{}}
+            ]
+        })).unwrap();
+        let view = store.view();
+        assert!(super::validate_tool_parent(&view, "1:1", "1:4", "1:2").is_ok());
+        assert!(super::validate_tool_parent(&view, "1:1", "1:10", "1:3").is_ok());
+        assert!(super::validate_tool_parent(&view, "1:1", "1:7", "1:2").is_err());
+        assert!(super::validate_tool_parent(&view, "1:1", "1:4", "1:6").is_err());
+        assert!(super::validate_tool_parent(&view, "1:1", "1:4", "1:9").is_err());
+        assert!(super::validate_tool_parent(&view, "1:1", "1:8", "1:2").is_err());
     }
 
     #[test]
