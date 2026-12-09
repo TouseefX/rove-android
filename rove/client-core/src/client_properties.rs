@@ -66,9 +66,19 @@ impl ClientPropertyVersions {
             ) else {
                 continue;
             };
-            let Some(property) = schema.properties.get(index as usize) else { continue };
+            let Ok(index) = usize::try_from(index) else { continue };
+            // Parent is the schema's special sentinel, not an entry in the
+            // ordinary property table. Tool Parent receipts still carry a
+            // version/reset header and must participate in the same ledger.
+            let property = if index == schema.parent_property_id {
+                "Parent"
+            } else if let Some(property) = schema.properties.get(index) {
+                property.name.as_str()
+            } else {
+                continue;
+            };
             let Some(class) = view.class_name(id) else { continue };
-            if !is_replicated(class, &property.name) {
+            if !is_replicated(class, property) {
                 continue;
             }
             if self.versions.len() >= MAX_TRACKED {
@@ -80,7 +90,7 @@ impl ClientPropertyVersions {
             let reset = change.get("reset_version").and_then(Value::as_bool) == Some(true);
             let entry = self
                 .versions
-                .entry((id.to_owned(), property.name.clone()))
+                .entry((id.to_owned(), property.to_owned()))
                 .or_insert(Version { version: 0, sent: false });
             entry.version = if reset { 0 } else { entry.version.wrapping_add(1) };
             entry.sent = false;
@@ -373,6 +383,23 @@ mod tests {
         assert_eq!(versions.take("1:20", "Sit"), None);
         versions.observe(&schema, &view, &[change(false)]);
         assert_eq!(versions.take("1:20", "Sit"), Some(3));
+    }
+
+    #[test]
+    fn tool_parent_receipts_track_special_schema_id_and_reset() {
+        let schema = schema();
+        let view = crate::world::WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
+            {"id":"1:20","class_name":"Humanoid","parent":null,"properties":{}},
+            {"id":"1:31","class_name":"Tool","parent":null,"properties":{}}
+        ]})).unwrap().view();
+        let mut versions = ClientPropertyVersions::default();
+        let receipt = |id, reset| json!({"id":id,"property_index":schema.parent_property_id,"reset_version":reset});
+        versions.observe(&schema, &view, &[receipt("1:31", true), receipt("1:31", false), receipt("1:20", false)]);
+        assert_eq!(versions.take("1:31", "Parent"), Some(1));
+        assert_eq!(versions.take("1:31", "Parent"), None);
+        assert_eq!(versions.take("1:20", "Parent"), None);
+        versions.observe(&schema, &view, &[receipt("1:31", true)]);
+        assert_eq!(versions.take("1:31", "Parent"), Some(0));
     }
 
     #[test]
