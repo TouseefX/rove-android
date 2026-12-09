@@ -108,15 +108,12 @@ fn protocol_sync_has_the_layout_rove_documents() {
 
     let packet = protocol_sync(join, Some(ticket), Some((13, 14))).unwrap();
     assert_eq!(&packet[..10], &[0x90, 0x01, 36, 0x00, 0x00, 0x00, 13, 14, 0x00, 0x00]);
-    // The five build words the 0.749 packet ends with (20 bytes), matching the
-    // `packet_hex` tail: 0.748's `a` had clear mask bits so it repeated `a` once
-    // (six words / 24 bytes); 0.749's `a = 0x6cb6_c89c` sets every mask bit.
+    // This build emits six words, repeating A for the first clear mask.
     assert_eq!(
-        &packet[packet.len() - 20..],
-        &[
-            0x9c, 0xc8, 0xb6, 0x6c, 0x5a, 0x07, 0xd2, 0x69, 0xab, 0x39, 0x81, 0xac, 0x76, 0xd0,
-            0x1e, 0xf1, 0x89, 0x62, 0x46, 0x5b
-        ][..]
+        &packet[packet.len() - 24..],
+        &[0xb3, 0xf7, 0xfd, 0xc2, 0xb3, 0xf7, 0xfd, 0xc2,
+          0xbe, 0x54, 0xff, 0xeb, 0x4f, 0x7f, 0x6a, 0xb7,
+          0x00, 0x07, 0xfd, 0x47, 0xa4, 0x9f, 0x4f, 0x84][..]
     );
     // The three ranges differ only in bytes 6..8: everything else is identical
     // for one join, which is what "the range is a header field" means.

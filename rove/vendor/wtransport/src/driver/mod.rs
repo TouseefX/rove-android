@@ -303,6 +303,17 @@ mod worker {
                 .expect_err("Worker must return an error");
 
             debug!("Ended with error: {:?}", error);
+            // The QUIC close below can otherwise hide the original HTTP/3
+            // reason from callers. Log only a code/length, never peer text.
+            match &error {
+                DriverError::ApplicationClosed(close) => tracing::warn!(
+                    "webtransport driver: peer session closed, code={}, reason_bytes={}",
+                    close.code(), close.reason().len()
+                ),
+                DriverError::Proto(code) => tracing::warn!("webtransport driver: HTTP/3 error {code:?}"),
+                DriverError::NotConnected => tracing::debug!("webtransport driver: connection ended"),
+            }
+
 
             match &error {
                 DriverError::ApplicationClosed(_) => {

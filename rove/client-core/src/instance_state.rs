@@ -1457,6 +1457,14 @@ impl Receiver {
         self.applied += prepared.stamps.len() as u64;
         self.stamps.extend(prepared.stamps);
     }
+    /// Whether the evidence permits sending legacy-PV instance-state records.
+    /// This does not apply to the separate character-root physics protocol.
+    pub fn legacy_pv_sendable(&self) -> bool {
+        self.legacy
+            && self.pv_format != Some(PvDecodeMode::AdaptiveStrict)
+            && !(self.pv_evidence.adaptive_only > 0 && self.pv_evidence.legacy_only == 0)
+    }
+
     pub fn report(&self) -> Value {
         json!({"packets_received":self.received,"packets_decoded":self.decoded,"packets_rejected":self.rejected,
             "packets_before_world":self.unavailable,"records_applied":self.applied,"unresolved_records":self.unresolved,

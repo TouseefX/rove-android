@@ -54,3 +54,16 @@ adapted from alexkkork/rove commits `5b23d5e`, `16af6d0` and `a5803ad`; the ligh
 animation-property retention fix and test come from `b048331`. These commits were
 published under the MIT license in effect at those revisions. See
 `rove/LICENSE-rove` for the original notice. They are not a full upstream sync.
+
+## Rove join compatibility updates (2026-12-09)
+
+Build-specific login values and reference vectors were updated using
+[alexkkork/rove commit 923eab4](https://github.com/alexkkork/rove/commit/923eab495fded4bb6e91ba7e7cebdbcba318e9bc).
+The reliable-ping channel correction follows the protocol findings in
+[7532452](https://github.com/alexkkork/rove/commit/7532452aaa1c618fa4f1d9bf5a3226c14e8b6493).
+The legacy-PV evidence check follows
+[9394ab9](https://github.com/alexkkork/rove/commit/9394ab9b042d332e93b75ca0a2f88f33a1847d03).
+Those commits' upstream repository license is PolyForm Noncommercial 1.0.0
+with additional attribution requirements, not the earlier MIT license. The
+project's maintainers must review compatibility and distribution permissions
+before releasing material derived from those revisions.
