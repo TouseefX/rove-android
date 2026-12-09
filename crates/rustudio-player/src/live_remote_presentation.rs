@@ -45,7 +45,12 @@ impl Motion {
         if target != self.target {
             self.from = self.pos;
             self.target = target;
-            self.duration = self.since_update.clamp(MIN_TWEEN, MAX_TWEEN);
+            // A full frame's dt is applied below. If an update arrives each
+            // frame and the duration is only one frame, the tween completes
+            // immediately (notably at 10 FPS), so every update appears as a
+            // snap. Give it at least two observed frames, within the existing
+            // lag bound, while retaining the normal fast-frame minimum.
+            self.duration = self.since_update.max(2.0 * dt).clamp(MIN_TWEEN, MAX_TWEEN);
             self.since_update = 0.0;
             self.elapsed = 0.0;
         }
@@ -182,6 +187,17 @@ mod tests {
         let reversed = Vec3::new(5.0, 0.0, 0.0);
         let after = m.step(reversed, 1.0 / 60.0);
         assert!(after.x < first.x && after.x > reversed.x);
+    }
+
+    #[test]
+    fn fallback_retargets_between_sparse_updates_at_ten_fps() {
+        let mut m = Motion::new(Ref::none(), Vec3::ZERO);
+        let first = m.step(Vec3::new(1.0, 0.0, 0.0), 0.1);
+        assert!((first.x - 0.5).abs() < 0.001, "first update must not jump to the target");
+        let second = m.step(Vec3::new(2.0, 0.0, 0.0), 0.1);
+        assert!(second.x > first.x && second.x < 2.0, "successive updates retain interpolation");
+        for _ in 0..10 { m.step(Vec3::new(2.0, 0.0, 0.0), 0.1); }
+        assert!(m.pos.abs_diff_eq(Vec3::new(2.0, 0.0, 0.0), 0.001));
     }
 
     #[test]
