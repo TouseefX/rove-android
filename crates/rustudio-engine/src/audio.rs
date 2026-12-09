@@ -172,7 +172,9 @@ fn decoded_pcm(bytes: &Arc<Vec<u8>>) -> Result<(u32, u16, Arc<Vec<f32>>, f64), S
     let rate = dec.sample_rate().get();
     let channels = dec.channels().get();
     let known = dec.total_duration().map(|d| d.as_secs_f64());
-    let samples: Vec<f32> = dec.convert_samples::<f32>().collect();
+    // (rodio 0.23's Decoder already hands out `f32` samples: `rodio::Sample`
+    // is `Float`.)
+    let samples: Vec<f32> = dec.collect();
     if samples.is_empty() {
         return Err(format!(
             "cannot decode sound ({} bytes, looks like {}): the stream has no audio frames",
@@ -269,7 +271,7 @@ impl Region {
 
 /// Puts `dec` at `t` seconds (exact seek, else by skipping samples); returns
 /// the interleaved sample index it now stands at.
-fn seek_to(dec: &mut Dec, t: f64) -> u64 {
+fn seek_to<S: Source + ?Sized>(dec: &mut S, t: f64) -> u64 {
     if t <= 0.0 {
         return 0;
     }
@@ -1619,18 +1621,18 @@ mod tests {
     fn audio_loop_source_respects_regions() {
         let bytes = wav(2.0, 8000);
         let make = |looped: bool, region: Region| {
-            let mut dec = decoder(&bytes).unwrap();
-            let per_sec = dec.sample_rate().get() as f64 * dec.channels().get() as f64;
+            let (rate, channels, pcm, _len) = decoded_pcm(&bytes).unwrap();
+            let per_sec = rate as f64 * channels as f64;
+            let mut inner = PcmReader { samples: pcm, rate, channels, at: 0 };
             let start = region.play_range().map_or(0.0, |r| r.0);
-            let pos = seek_to(&mut dec, start);
+            let pos = seek_to(&mut inner, start);
             let ctl = Arc::new(Ctl {
                 looped: AtomicBool::new(looped),
                 loops: AtomicU64::new(0),
             });
             (
                 LoopSource {
-                    inner: dec,
-                    bytes: bytes.clone(),
+                    inner,
                     ctl: ctl.clone(),
                     region,
                     pos,

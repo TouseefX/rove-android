@@ -9,7 +9,7 @@
 
 use std::sync::Mutex;
 
-use jni::objects::{JObject, JValue};
+use jni::objects::{JObject, JObjectArray, JValue};
 use jni::{Env, JavaVM, jni_sig, jni_str};
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -140,6 +140,89 @@ pub fn display_refresh_rate() -> Result<f32> {
         }
         env.call_method(&display, jni_str!("getRefreshRate"), jni_sig!("()F"), &[])?.f()
     })
+}
+
+/// The panel's highest mode in Hz (`Display.Mode.getRefreshRate` over
+/// `Display.getSupportedModes`), beside the current rate. `None` when the
+/// device cannot list modes (pre-23/the framework answers nothing).
+///
+/// The current rate alone is what a panel that switches answers: on a phone
+/// left at 60 it says 60 whether the panel can do 144 or not, so the Frame
+/// Rate Cap's offer is checked against this.
+pub fn display_refresh_modes() -> Result<(f32, Option<f32>)> {
+    with_activity(|env, activity| {
+        let display = if sdk_int() >= 30 {
+            env.call_method(activity, jni_str!("getDisplay"), jni_sig!(
+                "()Landroid/view/Display;"
+            ), &[])?.l()?
+        } else {
+            let wm = env.call_method(activity, jni_str!("getWindowManager"), jni_sig!(
+                "()Landroid/view/WindowManager;"
+            ), &[])?.l()?;
+            if wm.is_null() {
+                return Ok((0.0, None));
+            }
+            env.call_method(&wm, jni_str!("getDefaultDisplay"), jni_sig!(
+                "()Landroid/view/Display;"
+            ), &[])?.l()?
+        };
+        if display.is_null() {
+            return Ok((0.0, None));
+        }
+        let current = env.call_method(&display, jni_str!("getRefreshRate"), jni_sig!("()F"), &[])?.f()?;
+        // Display.getSupportedModes() -> Mode[]; Mode.getRefreshRate() -> F
+        let modes = env.call_method(&display, jni_str!("getSupportedModes"), jni_sig!(
+            "()[Landroid/view/Display$Mode;"
+        ), &[]);
+        let top = modes.ok().and_then(|v| v.l().ok()).and_then(|arr| {
+            let arr = unsafe { JObjectArray::from_raw(arr.into_raw()) };
+            let n = env.get_array_length(&arr).ok()?;
+            let mut best: f32 = 0.0;
+            for i in 0..n {
+                let m = env.get_object_array_element(&arr, i).ok()?;
+                if m.is_null() {
+                    continue;
+                }
+                if let Ok(hz) = env.call_method(&m, jni_str!("getRefreshRate"), jni_sig!("()F"), &[]).and_then(|v| v.f()) {
+                    if hz > best {
+                        best = hz;
+                    }
+                }
+            }
+            (best > 1.0).then_some(best)
+        });
+        Ok((current, top))
+    })
+}
+
+/// `Window.setFrameRate(rate)`: asks the compositor to draw this window at
+/// `rate` Hz (API 30+; `Surface.setFrameRate` otherwise). Android then picks
+/// the panel mode nearest it, so a 144 cap on a 144 Hz panel really is 144
+/// and a 60 cap on a 144 Hz panel keeps the phone at 60 (which is also what
+/// saves its battery). 0 is ignored.
+pub fn preferred_display_rate(rate: f32) {
+    if rate <= 0.0 {
+        return;
+    }
+    let _ = with_activity(|env, activity| {
+        if sdk_int() < 30 {
+            return Ok(());
+        }
+        // Window window = activity.getWindow()
+        let window = env.call_method(activity, jni_str!("getWindow"), jni_sig!(
+            "()Landroid/view/Window;"
+        ), &[])?.l()?;
+        if window.is_null() {
+            return Ok(());
+        }
+        env.call_method(
+            &window,
+            jni_str!("setFrameRate"),
+            jni_sig!("(F)V"),
+            &[JValue::Float(rate)],
+        )?;
+        Ok(())
+    });
 }
 
 /// `context.getSystemService(name)` (null when the device has none).

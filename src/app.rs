@@ -403,6 +403,10 @@ pub struct RustudioApp {
     /// CPU governor is told (src/android/perf_hint.rs).
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     refresh_hz: f32,
+    /// The panel's highest supported mode (0 = unknown) and the rate this
+    /// window last asked the compositor for (0 = never asked).
+    refresh_top_hz: f32,
+    asked_rate: f32,
     /// eframe's CPU time of the frame before (`eframe::Frame::info`, the
     /// wait for the display left out), kept by `ui` for `frame`: the
     /// governor's hint. None offscreen (src/offscreen.rs) and before the
@@ -794,6 +798,8 @@ impl RustudioApp {
             #[cfg(target_os = "android")]
             text_bar: Default::default(),
             refresh_hz: display_refresh_hz(),
+            refresh_top_hz: display_top_hz(),
+            asked_rate: 0.0,
             cpu_usage: None,
             play_cap: PlayCap::default(),
         }
@@ -813,6 +819,31 @@ fn display_refresh_hz() -> f32 {
             Ok(_) => 0.0,
             Err(e) => {
                 log::info!("display refresh rate unknown: {e}");
+                0.0
+            }
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        0.0
+    }
+}
+
+/// The panel's top mode (Android lists the display's modes; 0 elsewhere).
+fn display_top_hz() -> f32 {
+    #[cfg(target_os = "android")]
+    {
+        match crate::android::jni::display_refresh_modes() {
+            Ok((now, top)) => {
+                let top = top.unwrap_or(0.0);
+                log::info!(
+                    "display: now {now:.0} Hz, panel modes up to {}",
+                    if top > 1.0 { format!("{top:.0} Hz") } else { "unknown".to_string() }
+                );
+                top
+            }
+            Err(e) => {
+                log::info!("display modes unknown: {e}");
                 0.0
             }
         }
@@ -2839,6 +2870,28 @@ impl RustudioApp {
         // (Performance > Editor frame limit is native_loop.rs's pacing,
         // which the activity's eframe loop hasn't: vsync sets the rate on
         // a phone.)
+        // **The compositor's rate is the cap's**, not always the panel's
+        // top: Window.setFrameRate makes Android pick the mode nearest the
+        // rate asked for, so the Frame Rate Cap's 144 is drawn at 144 on a
+        // 144 Hz panel (and 60 is left at 60, which is the battery), and a
+        // cap above the panel tops out where the panel does.
+        #[cfg(target_os = "android")]
+        {
+            let cap = rustudio_core::rustudio_settings::game_cap_fps();
+            let top = if self.refresh_top_hz > 1.0 { self.refresh_top_hz } else { self.refresh_hz };
+            let want = if cap == 0 {
+                if top > 1.0 { top } else { 60.0 }
+            } else if top > 1.0 {
+                (cap as f32).min(top)
+            } else {
+                cap as f32
+            };
+            if (want - self.asked_rate).abs() > 0.5 {
+                self.asked_rate = want;
+                crate::android::jni::preferred_display_rate(want);
+                log::info!("display: asked the window for {want:.0} Hz (cap {}, panel top {top:.0})", if cap == 0 { "unlimited".to_string() } else { cap.to_string() });
+            }
+        }
         #[cfg(target_os = "android")]
         if let Some(cpu) = self.cpu_usage {
             let hz = if self.refresh_hz > 1.0 { self.refresh_hz } else { 60.0 };

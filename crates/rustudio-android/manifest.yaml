@@ -97,6 +97,17 @@ android:
           # keyboard's composed and swiped words; the activity itself stays
           # android.app.NativeActivity.
           window_soft_input_mode: adjustResize
+          # **A high-refresh panel is not kept at 60 Hz.**
+          #
+          # Android runs a variable-rate display at the rate the window
+          # asks for; without this attribute the framework leaves a 90/120/
+          # 144 Hz panel at 60 for an app that never asks, which is exactly
+          # the "144 does nothing" state: the Frame Rate Cap's 144 row was
+          # honoured by the game loop while the compositor kept drawing at
+          # 60. The per-frame ask (android/jni.rs's `preferred_display_rate`)
+          # is then the *cap* itself, or the panel's top mode when the cap
+          # is higher than the panel.
+          preferred_display_rate: highest
           meta_data:
             # NativeActivity calls this symbol of the library instead of
             # ANativeActivity_onCreate: crates/rustudio-android/src/lib.rs,

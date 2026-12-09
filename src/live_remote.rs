@@ -129,6 +129,7 @@ fn replicated_ancestor(
 /// A call stays yielded until a correlated server reply or an explicit failure.
 pub(crate) fn flush_outgoing_events(game: &mut crate::game::Game, live: &rustudio_live::live::Live, handover: &rustudio_join::live_world::LiveWorld) {
     use rustudio_engine::runtime::RemoteKind;
+    let doc = &game.doc;
     let (messages, active) = game.with_live_client(|rt| {
         let messages = rt.world_mut().map(|mut w| std::mem::take(&mut w.outbox)).unwrap_or_default();
         (messages, rt.active_invoke_ids())
@@ -138,13 +139,13 @@ pub(crate) fn flush_outgoing_events(game: &mut crate::game::Game, live: &rustudi
     let mut rejected = 0usize;
     for message in messages {
         let send = || -> Result<()> {
-            let node = live.id_of(message.inst).ok_or("remote receiver is not received")?.to_owned();
+            let node = replicated_ancestor(message.inst, live, doc).ok_or("remote receiver is not received")?;
             if message.args.len() > MAX_ARGS { return Err("remote tuple limit"); }
             let mut budget = MAX_ITEMS;
-            let arguments = message.args.iter().map(|v| outbound_value(v, live, &game.doc, 0, &mut budget)).collect::<Result<Vec<_>>>()?;
+            let arguments = message.args.iter().map(|v| outbound_value(v, live, doc, 0, &mut budget)).collect::<Result<Vec<_>>>()?;
             match &message.kind {
                 RemoteKind::Event => {
-                    let unreliable = match game.doc.class_of(message.inst).as_deref() {
+                    let unreliable = match doc.class_of(message.inst).as_deref() {
                         Some("RemoteEvent") => false,
                         Some("UnreliableRemoteEvent") => true,
                         _ => return Err("remote receiver has wrong class"),
@@ -152,13 +153,13 @@ pub(crate) fn flush_outgoing_events(game: &mut crate::game::Game, live: &rustudi
                     handover.queue_remote_event(rustudio_join::live_world::ServerEvent { node, arguments, unreliable })
                 }
                 RemoteKind::Invoke(id) => {
-                    if game.doc.class_of(message.inst).as_deref() != Some("RemoteFunction") {
+                    if doc.class_of(message.inst).as_deref() != Some("RemoteFunction") {
                         return Err("remote receiver has wrong class");
                     }
                     handover.queue_server_call(rustudio_join::live_world::ServerCall { node, request_id: *id, arguments })
                 }
                 RemoteKind::ClientReply(request_id, ok) => {
-                    if game.doc.class_of(message.inst).as_deref() != Some("RemoteFunction") {
+                    if doc.class_of(message.inst).as_deref() != Some("RemoteFunction") {
                         return Err("remote receiver has wrong class");
                     }
                     let (values, error) = if *ok {
@@ -278,6 +279,10 @@ pub(crate) fn apply_ordered(
     changes: &mut Vec<rustudio_live::live::LiveChange>,
     actions: &[Value],
 ) -> usize {
+    // The document is reached through the game (a separate & would alias the
+    // &mut used for replay); only outbound_value reads it, and it never sees
+    // the mutable half.
+    let doc = &game.doc;
     let _scope = rustudio_core::bench::scope("live_apply_ordered");
     // Only a running client can replay removal callbacks and collect detached
     // subtrees. Before handover the join document still uses eager removal.
