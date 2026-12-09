@@ -717,7 +717,6 @@ impl Game {
         // A forced state (ChangeState) replaces this frame's transition.
         let forced = forced_req.filter(|n| !states_off.contains(n)).and_then(|n| State::from_name(&n));
         let change = match forced {
-            Some(State::Dead) => None,
             Some(st) => {
                 // ChangeState swaps the state when it is called; the frame's
                 // step then runs on the new state (its update, Studio).

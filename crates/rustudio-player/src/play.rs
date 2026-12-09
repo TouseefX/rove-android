@@ -9506,6 +9506,24 @@ mod character_set_tests {
     }
 
     #[test]
+    fn live_forced_dead_enters_state_instead_of_discarding_request() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let ws = game.doc.workspace().unwrap();
+        let model = game.doc.dom.insert(ws, InstanceBuilder::new("Model"));
+        let root = game.doc.dom.insert(model, InstanceBuilder::new("Part").with_name("HumanoidRootPart")
+            .with_property("CFrame", Xform { pos: Vec3::new(0.0, 5.0, 0.0), rot: Mat3::IDENTITY }.to_cframe()));
+        let hum = game.doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let ch = game.character_at(model, rustudio_engine::rig::RigType::R6, hum, Vec3::new(0.0, 5.0, 0.0), 0.0);
+        game.play.as_mut().unwrap().character = Some(ch);
+        game.play.as_mut().unwrap().game.forced_state = Some("Dead".into());
+        let output = game.hum_pre(1.0 / 60.0);
+        assert!(matches!(output.state_change, Some((_, State::Dead))));
+        assert!(game.play.as_ref().unwrap().character.as_ref().unwrap().dead);
+        assert!(game.doc.exists(root));
+    }
+
+    #[test]
     fn live_repeated_move_to_replaces_target_and_fires_on_client() {
         let mut game = Game::new(None);
         game.start_play(RunMode::Client, &mut (), false, None);
