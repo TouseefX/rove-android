@@ -1,7 +1,8 @@
-//! Bounded, render-only history for received part and humanoid-root transforms.
+//! Bounded, render-only history for received non-humanoid part transforms.
 //! Samples use worker publication time (not a server clock), so this absorbs
 //! editor/network arrival jitter without changing the authoritative DataModel.
-//! Humanoid limbs share the root's position correction rather than moving apart.
+//! Humanoids use the single retargeted rig presentation instead: switching
+//! between two independent histories can show alternating old and new poses.
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -137,7 +138,12 @@ impl PhysicsPresentation {
         if before.is_empty() { return; }
         let (Some(ws), Some(owner)) = (doc.workspace(), doc.owner()) else { self.tracks.clear(); return };
         for &(part, old) in before {
-            if eligible(doc, part, local, ws, owner).is_none() { self.tracks.remove(&part); continue; }
+            // A remote humanoid is already controlled by RemotePresentation.
+            // Never start a second independent presentation history for its root.
+            if !matches!(eligible(doc, part, local, ws, owner), Some(None)) {
+                self.tracks.remove(&part);
+                continue;
+            }
             let Some(new) = frame(doc, part) else { self.tracks.remove(&part); continue };
             if !valid(old) || old == new { continue; }
             if let Some(track) = self.tracks.get_mut(&part) {
@@ -157,6 +163,7 @@ impl PhysicsPresentation {
         let mut out = Vec::new();
         self.tracks.retain(|&part, track| {
             let Some(model) = eligible(doc, part, local, ws, owner) else { return false };
+            if model.is_some() { return false; }
             let Some(current) = frame(doc, part) else { return false };
             let Some(last) = track.samples.back() else { return false };
             // A client-side write after replication must win immediately.
@@ -244,7 +251,7 @@ mod tests {
         assert!(presentation.tracks.is_empty(), "humanoid rigs use their shared offset");
     }
     #[test]
-    fn humanoid_root_uses_shared_model_offset() {
+    fn humanoid_root_is_left_to_single_rig_presenter() {
         use rbx_dom_weak::{ustr, InstanceBuilder};
         let mut doc = Document::new_place();
         let ws = doc.workspace().unwrap();
@@ -262,10 +269,8 @@ mod tests {
         let mut presentation = PhysicsPresentation::default();
         presentation.record(&doc, None, &[(root, at(0.0)), (limb, at(0.0))], t);
         let result = presentation.transforms(&doc, None, t + Duration::from_millis(50));
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].0, root);
-        assert_eq!(result[0].1, Some(model));
-        assert!((result[0].2.pos.x - 0.5).abs() < 0.001);
+        assert!(result.is_empty(), "humanoid roots and limbs must not have a second presenter");
+        assert!(presentation.tracks.is_empty());
         assert!(presentation.transforms(&doc, Some(model), t + Duration::from_millis(60)).is_empty());
     }
     #[test]
