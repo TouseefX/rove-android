@@ -50,7 +50,6 @@ struct State {
     observes_since_prune: u32,
     max_entries: usize,
     error: Option<&'static str>,
-    observes_since_prune: u32,
 }
 
 #[derive(Clone, Debug, Default)]
