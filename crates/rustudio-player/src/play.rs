@@ -9518,7 +9518,7 @@ mod character_set_tests {
         game.play.as_mut().unwrap().character = Some(ch);
         game.play.as_mut().unwrap().game.forced_state = Some("Dead".into());
         let output = game.hum_pre(1.0 / 60.0);
-        assert!(matches!(output.state_change, Some((_, State::Dead))));
+        assert!(matches!(output.state_change, Some((_, rustudio_core::body::State::Dead))));
         assert!(game.play.as_ref().unwrap().character.as_ref().unwrap().dead);
         assert!(game.doc.exists(root));
     }
