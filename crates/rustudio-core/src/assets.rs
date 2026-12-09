@@ -592,9 +592,47 @@ fn refused(id: u64) -> Option<String> {
     REFUSED.lock().ok()?.as_ref()?.get(&id).cloned()
 }
 
+/// Ids remembered as refused; the set is cleared whole when it fills, so a
+/// streamed place's asset count cannot grow it without bound.
+const REFUSED_MAX: usize = 8192;
+
 fn note_refused(id: u64, why: &str) {
     if let Ok(mut g) = REFUSED.lock() {
-        g.get_or_insert_with(HashMap::new).insert(id, why.to_string());
+        let m = g.get_or_insert_with(HashMap::new);
+        if m.len() >= REFUSED_MAX && !m.contains_key(&id) {
+            m.clear();
+        }
+        m.insert(id, why.to_string());
+    }
+}
+
+/// **A refusal is asked about once, not once per attempt.** The 2026-12-08
+/// capture shows 211 "User is not authorized to access Asset. (403)" lines for
+/// 113 ids in 42 minutes — every failed delivery a fresh permission question,
+/// on a phone whose network was also carrying a replication backlog. Under
+/// "not authorized" no retry changes the answer, so the next ask for that id
+/// gets this one, in the frame, for as long as the session lasts
+/// (`forget_refusals` empties it when a session arrives or changes).
+static DENIED: std::sync::LazyLock<Mutex<HashMap<u64, String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+const DENIED_MAX: usize = 8192;
+
+/// A refusal already known for `id` this session, if any.
+pub fn denied(id: u64) -> Option<String> {
+    DENIED.lock().ok()?.get(&id).cloned()
+}
+
+/// Records a failed delivery: a refusal is remembered for the session, a
+/// transient failure is left to its own backoff.
+fn note_failure(id: u64, error: &AssetDownloadError) {
+    if let AssetDownloadError::Refused(_) = error {
+        note_refused(id, &error.to_string());
+        if let Ok(mut m) = DENIED.lock() {
+            if m.len() >= DENIED_MAX && !m.contains_key(&id) {
+                m.clear();
+            }
+            m.insert(id, error.to_string());
+        }
     }
 }
 
@@ -602,6 +640,9 @@ fn note_refused(id: u64, why: &str) {
 pub fn forget_refusals() {
     if let Ok(mut g) = REFUSED.lock() {
         *g = None;
+    }
+    if let Ok(mut m) = DENIED.lock() {
+        m.clear();
     }
 }
 
@@ -1602,6 +1643,15 @@ impl AssetStore {
                 return Fetch::Unavailable(why);
             }
         }
+        // A refusal this session already got is the answer, without a download.
+        // Versioned asks are left alone: a version private to its place is worth
+        // the one attempt.
+        if a.version.is_none() {
+            if let Some(why) = denied(a.id) {
+                self.failed.insert(a, why.clone());
+                return Fetch::Unavailable(why);
+            }
+        }
         // The session check is still running: wait for it rather than
         // fail anonymously (most assets need the session).
         if self.client.is_none() && CHECKING.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1635,7 +1685,10 @@ impl AssetStore {
                         downloader.map(|d| move || d.download_asset_typed(a.id, a.version)),
                         || public_asset_typed(a.id),
                     )
-                    .map_err(|error| download_error(a.id, error))?;
+                    .map_err(|error| {
+                        note_failure(a.id, &error);
+                        download_error(a.id, error)
+                    })?;
                 crate::asset_cache::write_asset(a, &bytes).map_err(|e| e.to_string())?;
                 Ok(bytes)
             });

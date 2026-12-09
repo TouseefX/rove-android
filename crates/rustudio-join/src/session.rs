@@ -1373,11 +1373,17 @@ impl Session {
         if self.markers_queue.is_empty() {
             return;
         }
-        let readiness = rove_client_core::replication_out::MarkerReadiness {
-            client_scope_received: self.core.scope().is_some() || self.marker_gate_open_for_test,
-            initial_world_tag_received: self.initial_tag,
-        };
-        for reply in self.markers_queue.drain(readiness) {
+        // **Answered as soon as the packet is committed.** Holding replies until
+        // a client scope *and* the initial world tag (tag 13) both existed left
+        // the gate shut for a whole streamed session (capture 2026-12-08:
+        // `markers 1/1345`, one reply in 42 minutes), and a server that reads a
+        // queued marker as "this client has not placed the world" holds back the
+        // streaming and the remotes behind it. The marker echo is a liveness
+        // round trip, not a claim about the world, so it goes out in receive
+        // order. (`MarkerReadiness`/`drain` stay for the tests that pin the old
+        // two-fact gate.)
+        let _ = self.marker_gate_open_for_test;
+        for reply in self.markers_queue.drain_all() {
             self.outbound.push(Outbound::Reply(
                 REPLICATION_APPLICATION,
                 REPLICATION_CHANNEL,

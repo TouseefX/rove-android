@@ -409,6 +409,38 @@ pub struct RustudioApp {
     /// first frame.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     cpu_usage: Option<f32>,
+    /// The game's frame-rate cap (`rustudio_settings::game_cap_fps`): one game
+    /// step per cap period.
+    play_cap: PlayCap,
+}
+
+/// Holds whole cap periods back from the frame loop: a game capped at 60 steps
+/// at 60 Hz with a 1/60 s dt, not with more steps of shorter time.
+#[derive(Default)]
+struct PlayCap {
+    owed: f32,
+}
+
+impl PlayCap {
+    fn reset(&mut self) {
+        self.owed = 0.0;
+    }
+
+    fn accrue(&mut self, dt: f32, cap: u32) {
+        let period = 1.0 / cap.max(1) as f32;
+        self.owed += dt.max(0.0);
+        // The same hitch cap `step_play` applies: a long frame steps once with
+        // an honest dt instead of a burst of catch-up steps.
+        let max = period * (rustudio_core::mech::MAX_FRAME_DT / period).ceil().max(1.0);
+        self.owed = self.owed.min(max);
+    }
+
+    fn take(&mut self) -> Option<f32> {
+        if self.owed <= 0.000_1 {
+            return None;
+        }
+        Some(std::mem::take(&mut self.owed))
+    }
 }
 
 /// Studio's starting layout, from the placement table (src/panels.rs):
@@ -763,6 +795,7 @@ impl RustudioApp {
             text_bar: Default::default(),
             refresh_hz: display_refresh_hz(),
             cpu_usage: None,
+            play_cap: PlayCap::default(),
         }
     }
 }
@@ -2840,8 +2873,29 @@ impl RustudioApp {
             if ed.game.fixed_dt.is_some() && ed.harness.run.play_started.is_some() {
                 *ed.harness.run.play_game_time.get_or_insert(0.0) += step;
             }
-            let _p = rustudio_core::bench::scope("play_tick");
-            ed.play_tick(&ctx, step);
+            // **The frame-rate cap steps the game whole frames.** Roblox's Frame
+            // Rate Cap is the game's *step* rate, not a throttle on drawing: at
+            // 30 the DataModel steps 30 times a second with a 1/30 s dt, so
+            // time(), physics and animation run at true speed. A fixed-step
+            // replay keeps its own dt.
+            let capped = if ed.game.fixed_dt.is_none() {
+                rustudio_core::rustudio_settings::game_cap_fps()
+            } else {
+                0
+            };
+            if capped > 0 {
+                self.play_cap.accrue(step, capped);
+                if let Some(cap_step) = self.play_cap.take() {
+                    let _p = rustudio_core::bench::scope("play_tick");
+                    ed.play_tick(&ctx, cap_step);
+                }
+            } else {
+                self.play_cap.reset();
+                let _p = rustudio_core::bench::scope("play_tick");
+                ed.play_tick(&ctx, step);
+            }
+        } else {
+            self.play_cap.reset();
         }
         self.watchdog.stage("Play tick", "plugins");
         if ctx.input(|i| i.viewport().visible() != Some(false)) {

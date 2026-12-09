@@ -250,6 +250,8 @@ pub const OPTS: &[Opt] = &[
     Opt { key: "shadows", cat: "Performance", label: "Shadow quality", desc: "Reduced draws smaller sun shadow tiles. Off also disables local light shadows.", env: "RUSTUDIO_PERF_SHADOWS", kind: OptKind::Choice(&[("full", "Full"), ("reduced", "Reduced"), ("off", "Off")]) },
     Opt { key: "grass", cat: "Performance", label: "Grass detail", desc: "Reduced grows fewer blades over a shorter distance.", env: "RUSTUDIO_PERF_GRASS", kind: OptKind::Choice(&[("full", "Full"), ("reduced", "Reduced"), ("off", "Off")]) },
     Opt { key: "bloom", cat: "Performance", label: "Glow effects", desc: "Controls the bloom glow around bright surfaces.", env: "RUSTUDIO_PERF_BLOOM", kind: OptKind::Choice(&[("on", "On"), ("off", "Off")]) },
+    Opt { key: "game_fps_on", cat: "Performance", label: "Cap game frame rate", desc: "Caps a playing game, as the official client does. Uncapped, a phone builds frames no screen shows and charges them to the simulation (2026-12-08 capture: 4.9-28 fps).", env: "RUSTUDIO_GAME_FPS_ON", kind: OptKind::Choice(&[("on", "On"), ("off", "Off")]) },
+    Opt { key: "game_fps", cat: "Performance", label: "Game frame rate cap", desc: "The rate a playing game steps and draws at, like the official client's Frame Rate Cap (also a row in the in-game menu): 60, 90, 120, 144 - the rates phones present at.", env: "RUSTUDIO_GAME_FPS", kind: OptKind::Choice(GAME_FPS_CHOICES) },
     Opt { key: "fps", cat: "Performance", label: "Editor frame limit", desc: "Limits scheduled editor and playtest redraws. Input and window changes can redraw immediately.", env: "RUSTUDIO_PERF_FPS", kind: OptKind::Choice(FPS_PRESETS) },
     Opt { key: "present", cat: "Performance", label: "Presentation", desc: "Low latency shows each finished frame at the next screen refresh without waiting for one, like Studio, and paces redraws to the frame limit (the screen's refresh rate when Unlimited). Wait for vsync blocks each frame on the refresh. Applies after a restart.", env: "RUSTUDIO_PERF_PRESENT", kind: OptKind::Choice(&[("mailbox", "Low latency"), ("fifo", "Wait for vsync")]) },
     Opt { key: "idle", cat: "Performance", label: "Idle grass animation", desc: "Pauses grass animation redraws while the editor is idle.", env: "RUSTUDIO_PERF_IDLE", kind: OptKind::Choice(&[("animate", "Animate"), ("pause", "Pause when idle")]) },
@@ -958,6 +960,79 @@ pub const FPS_PRESETS: &[(&str, &str)] = &[
 pub fn fps_limit() -> Option<f32> {
     let v = env("RUSTUDIO_PERF_FPS").or_else(|| saved("fps")?.as_str().map(str::to_owned))?;
     parse_fps(&v)
+}
+
+pub const GAME_FPS_DEFAULT: &str = "60";
+/// The official client's Frame Rate Cap row: the rates phones present at (a
+/// 165 Hz panel is served by 144, a 48 Hz one by 60).
+pub const GAME_FPS_CHOICES: &[(&str, &str)] = &[
+    ("60", "60 FPS"),
+    ("90", "90 FPS"),
+    ("120", "120 FPS"),
+    ("144", "144 FPS"),
+];
+pub const GAME_FPS_DEFAULT_CAPPED: u32 = 60;
+
+/// The highest of the four a cap may be.
+pub fn game_fps_max() -> u32 {
+    GAME_FPS_CHOICES.last().and_then(|(k, _)| k.parse().ok()).unwrap_or(144)
+}
+
+/// The cap a panel actually presents at, of the four; a rate between two
+/// choices caps at the lower one, anything above the tallest at it.
+pub fn game_fps_nearest(rate: f64) -> u32 {
+    let mut best = GAME_FPS_DEFAULT_CAPPED;
+    for (key, _) in GAME_FPS_CHOICES {
+        let fps = key.parse::<f32>().unwrap_or(60.0) as f64;
+        if fps <= rate + 0.5 {
+            best = fps as u32;
+        }
+    }
+    best
+}
+
+/// The cap is on when nothing says otherwise: the official client caps a game,
+/// and the capture's 4.9-28 fps were frames no screen showed, charged to the
+/// simulation.
+fn game_cap_on_default() -> bool {
+    !std::env::var("RUSTUDIO_GAME_UNCAPPED").is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
+/// The game's frame-rate cap: RUSTUDIO_GAME_FPS, then saved `game_fps` (a rate
+/// or "off"), then `game_fps_on`, then on at 60. 0 means uncapped.
+pub fn game_cap_fps() -> u32 {
+    if let Ok(v) = std::env::var("RUSTUDIO_GAME_FPS") {
+        let t = v.trim();
+        if t.eq_ignore_ascii_case("unlimited") || t.eq_ignore_ascii_case("off") || t == "0" {
+            return 0;
+        }
+        if let Some(f) = parse_fps(t) {
+            return (f.round() as u32).clamp(1, game_fps_max());
+        }
+        return GAME_FPS_DEFAULT_CAPPED;
+    }
+    if let Some(v) = saved("game_fps") {
+        if let Some(s) = v.as_str() {
+            if s.trim().eq_ignore_ascii_case("off")
+                || s.trim().eq_ignore_ascii_case("unlimited")
+                || s == "0"
+            {
+                return 0;
+            }
+            if let Some(f) = parse_fps(s) {
+                return (f.round() as u32).clamp(1, game_fps_max());
+            }
+        } else if let Some(n) = v.as_u64() {
+            return if n == 0 { 0 } else { (n as u32).min(game_fps_max()) };
+        }
+    }
+    match saved("game_fps_on") {
+        Some(v) if v.as_bool() == Some(false) => return 0,
+        Some(v) if v.as_bool() == Some(true) => {}
+        _ if !game_cap_on_default() => return 0,
+        _ => {}
+    }
+    GAME_FPS_DEFAULT_CAPPED
 }
 
 /// "144", "144 FPS", "97.5" → frames per second; "unlimited", 0 or junk → None.

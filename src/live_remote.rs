@@ -20,7 +20,7 @@ type Result<T> = std::result::Result<T, &'static str>;
 
 /// Convert supported VM values without inventing wire IDs for local objects.
 /// Reject a whole tuple when any part cannot be represented faithfully.
-fn outbound_value(value: &Xfer, live: &rustudio_live::live::Live, depth: usize, budget: &mut usize) -> Result<Value> {
+fn outbound_value(value: &Xfer, live: &rustudio_live::live::Live, doc: &rustudio_core::doc::Document, depth: usize, budget: &mut usize) -> Result<Value> {
     if depth > MAX_DEPTH || *budget == 0 { return Err("remote value limit"); }
     *budget -= 1;
     use serde_json::json as j;
@@ -35,7 +35,9 @@ fn outbound_value(value: &Xfer, live: &rustudio_live::live::Live, depth: usize, 
         Xfer::Buffer(bytes) if bytes.len() <= MAX_BYTES => j!({"$buffer_hex": bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()}),
         // Roblox marshals instances the server does not know (client-only
         // parts, camera, PlayerGui-local objects) as nil, not a dropped call.
-        Xfer::Inst(r) => j!({"$ref": if r.is_none() { None } else { live.id_of(*r) }}),
+        Xfer::Inst(r) => j!({"$ref": if r.is_none() { None } else {
+            live.id_of(*r).or_else(|| replicated_ancestor(*r, live, doc))
+        }}),
         Xfer::EnumItem(e) => j!({"$enum":{"type":e.enum_type,"name":e.name,"value":e.value}}),
         Xfer::Ray(r) if r.origin.is_finite() && r.direction.is_finite() => j!({"$ray":[
             {"$vector3":[r.origin.x,r.origin.y,r.origin.z]},
@@ -65,7 +67,7 @@ fn outbound_value(value: &Xfer, live: &rustudio_live::live::Live, depth: usize, 
                     let i = *n as usize - 1;
                     if seen[i] { return Err("duplicate remote array key"); }
                     seen[i] = true;
-                    values[i] = outbound_value(item, live, depth + 1, budget)?;
+                    values[i] = outbound_value(item, live, doc, depth + 1, budget)?;
                 }
                 j!({"$remote_array":values})
             } else {
@@ -75,13 +77,52 @@ fn outbound_value(value: &Xfer, live: &rustudio_live::live::Live, depth: usize, 
                     let Xfer::Str(bytes) = key else { return Err("unsupported remote table key") };
                     let key = std::str::from_utf8(bytes).map_err(|_| "unsupported remote table key")?;
                     if !keys.insert(key) { return Err("duplicate remote table key"); }
-                    values.push(j!([key, outbound_value(item, live, depth + 1, budget)?]));
+                    values.push(j!([key, outbound_value(item, live, doc, depth + 1, budget)?]));
                 }
                 j!({"$remote_map":values})
             }
         }
         _ => return Err("unsupported remote datatype"),
     })
+}
+
+/// The wire id of the instance an argument names, found up the local tree when
+/// the ref itself has none.
+///
+/// **A replicated remote carries replicated arguments.** A gear passes its
+/// tool, the part it hit, the character a script names; a player event passes
+/// a Player. Those are local refs when Luau holds them, and the server knows
+/// them by the id the join layer recorded (`Document::replicated_peer`) or by
+/// the Player/Model they belong to. rove used to marshal such an argument as
+/// nil, which is what Roblox does only for what the server truly cannot see
+/// (the camera, a PlayerGui child).
+fn replicated_ancestor(
+    r: Ref,
+    live: &rustudio_live::live::Live,
+    doc: &rustudio_core::doc::Document,
+) -> Option<String> {
+    if let Some(id) = live.id_of(r) {
+        return Some(id.to_owned());
+    }
+    let mut at = doc.dom.get_by_ref(r).and_then(|i| i.parent());
+    let mut hops = 0;
+    while let Some(cur) = at {
+        if hops > 64 {
+            break;
+        }
+        hops += 1;
+        if let Some(id) = live.id_of(cur) {
+            // The first replicated ancestor is the character/tool/part the
+            // server sent; a plain parent chain would reach the DataModel.
+            if doc.replicated_peer.contains_key(&cur)
+                || doc.class_of(cur).is_some_and(|c| c == "Player" || c == "Model")
+            {
+                return Some(id.to_owned());
+            }
+        }
+        at = doc.dom.get_by_ref(cur).and_then(|i| i.parent());
+    }
+    None
 }
 
 /// Transfer client events and invocations to the session worker in VM order.
@@ -100,7 +141,7 @@ pub(crate) fn flush_outgoing_events(game: &mut crate::game::Game, live: &rustudi
             let node = live.id_of(message.inst).ok_or("remote receiver is not received")?.to_owned();
             if message.args.len() > MAX_ARGS { return Err("remote tuple limit"); }
             let mut budget = MAX_ITEMS;
-            let arguments = message.args.iter().map(|v| outbound_value(v, live, 0, &mut budget)).collect::<Result<Vec<_>>>()?;
+            let arguments = message.args.iter().map(|v| outbound_value(v, live, &game.doc, 0, &mut budget)).collect::<Result<Vec<_>>>()?;
             match &message.kind {
                 RemoteKind::Event => {
                     let unreliable = match game.doc.class_of(message.inst).as_deref() {
@@ -1103,22 +1144,22 @@ mod tests {
             &mut rustudio_live::snapshot::ValueConverter::default());
         let r = live.referent("1:9").unwrap();
         let mut budget = MAX_ITEMS;
-        assert_eq!(outbound_value(&Xfer::Inst(r), &live, 0, &mut budget).unwrap(), json!({"$ref":"1:9"}));
+        assert_eq!(outbound_value(&Xfer::Inst(r), &live, &doc, 0, &mut budget).unwrap(), json!({"$ref":"1:9"}));
         // Roblox marshals an instance the peer does not have as nil.
-        assert_eq!(outbound_value(&Xfer::Inst(Ref::new()), &live, 0, &mut budget).unwrap(), json!({"$ref":null}));
-        assert_eq!(outbound_value(&Xfer::Inst(Ref::none()), &live, 0, &mut budget).unwrap(), json!({"$ref":null}));
+        assert_eq!(outbound_value(&Xfer::Inst(Ref::new()), &live, &doc, 0, &mut budget).unwrap(), json!({"$ref":null}));
+        assert_eq!(outbound_value(&Xfer::Inst(Ref::none()), &live, &doc, 0, &mut budget).unwrap(), json!({"$ref":null}));
         let table = Xfer::Table(vec![(Xfer::Num(2.0), Xfer::Bool(false)), (Xfer::Num(1.0), Xfer::Bool(true))]);
-        assert_eq!(outbound_value(&table, &live, 0, &mut budget).unwrap(), json!({"$remote_array":[true,false]}));
-        assert!(outbound_value(&Xfer::Num(f64::NAN), &live, 0, &mut budget).is_err());
+        assert_eq!(outbound_value(&table, &live, &doc, 0, &mut budget).unwrap(), json!({"$remote_array":[true,false]}));
+        assert!(outbound_value(&Xfer::Num(f64::NAN), &live, &doc, 0, &mut budget).is_err());
         let frame = Xform { pos: Vec3::new(3.0, 4.0, 5.0), rot: glam::Mat3::from_cols(
             Vec3::new(0.0, 0.0, -1.0), Vec3::Y, Vec3::new(1.0, 0.0, 0.0)) };
-        let wire = outbound_value(&Xfer::CF(frame), &live, 0, &mut budget).unwrap();
+        let wire = outbound_value(&Xfer::CF(frame), &live, &doc, 0, &mut budget).unwrap();
         assert_eq!(wire, json!({"$cframe":{"position":[3.0,4.0,5.0],"rotation":[0.0,0.0,1.0,0.0,1.0,0.0,-1.0,0.0,0.0]}}));
         assert!(matches!(convert(&wire, &|_| None, 0), Ok(Xfer::CF(roundtrip)) if roundtrip == frame));
         let color = rbx_dom_weak::types::BrickColor::from_number(21).unwrap();
-        assert_eq!(outbound_value(&Xfer::Brick(color), &live, 0, &mut budget).unwrap(), json!({"$brickcolor":21}));
+        assert_eq!(outbound_value(&Xfer::Brick(color), &live, &doc, 0, &mut budget).unwrap(), json!({"$brickcolor":21}));
         let bad = Xform { pos: Vec3::splat(f32::NAN), ..frame };
-        assert!(outbound_value(&Xfer::CF(bad), &live, 0, &mut budget).is_err());
+        assert!(outbound_value(&Xfer::CF(bad), &live, &doc, 0, &mut budget).is_err());
     }
 
     #[test]
@@ -1433,10 +1474,11 @@ mod tests {
     #[test]
     fn enum_items_and_rays_round_trip_in_both_directions() {
         let live = rustudio_live::live::Live::new();
+        let doc = rustudio_core::doc::Document::new_place();
         let mut budget = MAX_ITEMS;
         // Roblox PartType: Ball = 0, Block = 1, Cylinder = 2.
         let item = LEnumItem::from_value("PartType", 2).expect("PartType.Cylinder in API dump");
-        let wire = outbound_value(&Xfer::EnumItem(item.clone()), &live, 0, &mut budget).unwrap();
+        let wire = outbound_value(&Xfer::EnumItem(item.clone()), &live, &doc, 0, &mut budget).unwrap();
         assert_eq!(wire, json!({"$enum":{"type":"PartType","name":"Cylinder","value":2}}));
         match convert(&wire, &|_| None, 0).unwrap() {
             Xfer::EnumItem(back) => assert_eq!(back, item),
@@ -1453,7 +1495,7 @@ mod tests {
             other => panic!("expected EnumItem, got {other:?}"),
         }
         let ray = LRay { origin: Vec3::new(1.0, 2.0, 3.0), direction: Vec3::new(0.0, -5.0, 0.5) };
-        let wire = outbound_value(&Xfer::Ray(ray), &live, 0, &mut budget).unwrap();
+        let wire = outbound_value(&Xfer::Ray(ray), &live, &doc, 0, &mut budget).unwrap();
         match convert(&wire, &|_| None, 0).unwrap() {
             Xfer::Ray(back) => assert_eq!(back, ray),
             other => panic!("expected Ray, got {other:?}"),
@@ -1506,7 +1548,7 @@ mod tests {
         let neon = LEnumItem::from_value("Material", 288).unwrap();
         let mut budget = MAX_ITEMS;
         assert_eq!(
-            outbound_value(&Xfer::EnumItem(neon), &live, 0, &mut budget).unwrap(),
+            outbound_value(&Xfer::EnumItem(neon), &live, &doc, 0, &mut budget).unwrap(),
             json!({"$enum":{"type":"Material","name":"Neon","value":288}}),
         );
         let _ = remote;
@@ -1518,6 +1560,7 @@ mod tests {
         let mut game = crate::game::Game::new(None);
         game.start_play(RunMode::Client, &mut (), false, None);
         let mut live = rustudio_live::live::Live::new();
+        let doc = rustudio_core::doc::Document::new_place();
         let mut converter = rustudio_live::snapshot::ValueConverter::default();
         let mut pending = Pending::default();
         let mut changes = Vec::new();

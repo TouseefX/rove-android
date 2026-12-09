@@ -512,9 +512,13 @@ impl LiveWorld {
     /// and deliver the batch boundary only with its last action (or by itself).
     pub fn take_replication_step(&self, deadline: std::time::Instant) -> Option<ReplicationStep> {
         let mut queue = self.inner.pending.lock().unwrap_or_else(|err| err.into_inner());
-        // Lock contention counts against the deadline. Also stop consuming if
-        // a producer dropped part of the stream since the frame's first check.
-        if std::time::Instant::now() >= deadline || self.dropped() != 0 {
+        // Lock contention counts against the deadline. **A drop is a counted
+        // loss, not an off switch**: gating here on `dropped() != 0` froze the
+        // drain for the rest of any session that overflowed once (capture
+        // 2026-12-08: 4096 batches waiting, minutes-old data, and no local
+        // character), because the producer had already discarded the oldest
+        // batches and nothing here would ever see zero again.
+        if std::time::Instant::now() >= deadline {
             return None;
         }
         let batch = queue.front_mut()?;
@@ -533,7 +537,7 @@ impl LiveWorld {
     pub fn take_replication_chunk(&self, deadline: std::time::Instant, limit: usize) -> Option<ReplicationChunk> {
         if limit == 0 { return None; }
         let mut queue = self.inner.pending.lock().unwrap_or_else(|err| err.into_inner());
-        if std::time::Instant::now() >= deadline || self.dropped() != 0 { return None; }
+        if std::time::Instant::now() >= deadline { return None; }
         let batch = queue.front_mut()?;
         let count = limit.min(batch.actions.len());
         let actions = batch.actions.drain(..count).collect();

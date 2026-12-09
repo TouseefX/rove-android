@@ -192,6 +192,8 @@ struct Asked {
     /// The settings the page showed (what a change starts from).
     settings: Option<MenuSettings>,
     fullscreen: Option<bool>,
+    /// A new Frame Rate Cap, as its setting key ("60", "90", "120", "144").
+    fps_cap: Option<&'static str>,
 }
 
 impl Game {
@@ -486,6 +488,14 @@ impl Game {
                 self.fullscreen = on;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
             }
+        }
+        // **The cap is the person's, not the place's.** Saved on this machine
+        // whatever `keep_game_settings` says: a game cannot set it, and Roblox's
+        // own row persists per device too.
+        if let Some(key) = asked.fps_cap {
+            rustudio_core::rustudio_settings::set_choice("game_fps", key, "60");
+            rustudio_core::rustudio_settings::flush();
+            log::info!("Settings: game frame rate cap set to {key}");
         }
         let keep = self.keep_game_settings;
         let Some(s) = self.play.as_mut() else { return };
@@ -1006,7 +1016,37 @@ impl Game {
             asked.fullscreen = Some(i == 0);
         }
         n += 1;
+        // **Frame Rate Cap**, the official client's row: the four rates phones
+        // present at, and the rate the *game steps* at here (app.rs's
+        // `PlayCap`), so time(), physics and animation run at true speed on a
+        // phone that cannot draw that fast.
+        let r = label(p, n, "Frame Rate Cap");
+        let choices: Vec<&str> = rustudio_core::rustudio_settings::GAME_FPS_CHOICES
+            .iter()
+            .map(|(_, shown)| *shown)
+            .collect();
+        let current = rustudio_core::rustudio_settings::game_cap_fps();
+        let current_index = rustudio_core::rustudio_settings::GAME_FPS_CHOICES
+            .iter()
+            .position(|(key, _)| game_cap_label_of(key) == game_cap_label(current))
+            .unwrap_or(0);
+        if let Some(i) = self.menu_selector(ui, p, r, w, "fpscap", &choices, current_index, interactive) {
+            asked.fps_cap = rustudio_core::rustudio_settings::GAME_FPS_CHOICES
+                .get(i)
+                .map(|(key, _)| *key);
+        }
+        n += 1;
         50.0 * n as f32
+    }
+
+    /// The "Frame Rate Cap" row's label for a cap in frames per second.
+    fn game_cap_label(fps: u32) -> String {
+        if fps == 0 { "Unlimited".to_string() } else { format!("{fps} FPS") }
+    }
+
+    /// The cap a GAME_FPS_CHOICES key means.
+    fn game_cap_label_of(key: &str) -> String {
+        game_cap_label(key.parse().unwrap_or(rustudio_core::rustudio_settings::GAME_FPS_DEFAULT_CAPPED))
     }
 
     /// Utility CreateNewSlider: Less / More arrows (32 wide) round `steps`
