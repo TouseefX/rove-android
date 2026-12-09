@@ -2,13 +2,24 @@
 
 The base upstream reference was **`alexkkork/rove` at `3c375c274696`**, with
 selected `d778554143ce27d4379bf4427401d9701abd6ff1` changes, and is now
-synchronized through **`0b908876475772dac5665ad7ad227d4c7899d052`** (including
+previously synchronized through **`0b908876475772dac5665ad7ad227d4c7899d052`** (including
 the Roblox **0.749** `BuildKeys` / packet-144 / packet-146 / ticket-checksum
 login fix for server close code 280, `Roblox-Place-Id` on asset delivery,
 `default_names` / `client_properties`, `created_sequence` receipt identity,
 `partition_point` shared-binding lookups, and 18 additional class constructor
 defaults). This remains a selective mirror, not a complete copy: the removals
 below and workspace-specific adaptations are deliberate.
+
+`client-core/src` and its vendored wtransport were three-way merged with
+upstream **`9394ab9b042d332e93b75ca0a2f88f33a1847d03`**, retaining Android
+adaptations and redacting raw unknown-capsule bytes from diagnostics. The
+reference login and ping files were also updated. This is not a full upstream
+copy: its headless host and other excluded components remain out of scope.
+CI and device validation are required before claiming compatibility.
+
+Upstream's license at this revision is reproduced in
+`LICENSE-rove-upstream-9394ab9`; earlier material's MIT notice is retained in
+`LICENSE-rove`. This update's distribution terms need maintainer review.
 
 Local adaptations retained on top of `0b9088764`:
 
