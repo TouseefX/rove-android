@@ -195,34 +195,41 @@ pub fn display_refresh_modes() -> Result<(f32, Option<f32>)> {
     })
 }
 
-/// `Window.setFrameRate(rate)`: asks the compositor to draw this window at
-/// `rate` Hz (API 30+; `Surface.setFrameRate` otherwise). Android then picks
-/// the panel mode nearest it, so a 144 cap on a 144 Hz panel really is 144
-/// and a 60 cap on a 144 Hz panel keeps the phone at 60 (which is also what
-/// saves its battery). 0 is ignored.
+/// Ask Android for a window refresh rate. The system may choose another mode;
+/// this is a preference, not a guarantee. Window attributes are updated on the
+/// Java main thread, as with the other window operations in this module.
 pub fn preferred_display_rate(rate: f32) {
-    if rate <= 0.0 {
+    if !rate.is_finite() || rate <= 0.0 {
         return;
     }
-    let _ = with_activity(|env, activity| {
-        if sdk_int() < 30 {
-            return Ok(());
+    let Some(app) = super::app() else {
+        log::warn!("display: no activity to request refresh rate");
+        return;
+    };
+    app.run_on_java_main_thread(Box::new(move || {
+        let result = with_activity(|env, activity| {
+            let window = env.call_method(activity, jni_str!("getWindow"), jni_sig!(
+                "()Landroid/view/Window;"
+            ), &[])?.l()?;
+            if window.is_null() {
+                return Ok(());
+            }
+            let params = env.call_method(&window, jni_str!("getAttributes"), jni_sig!(
+                "()Landroid/view/WindowManager$LayoutParams;"
+            ), &[])?.l()?;
+            if params.is_null() {
+                return Ok(());
+            }
+            env.set_field(&params, jni_str!("preferredRefreshRate"), jni_sig!("F"), JValue::Float(rate))?;
+            env.call_method(&window, jni_str!("setAttributes"), jni_sig!(
+                "(Landroid/view/WindowManager$LayoutParams;)V"
+            ), &[JValue::Object(&params)])?;
+            Ok(())
+        });
+        if let Err(e) = result {
+            log::warn!("display: refresh rate request failed: {e}");
         }
-        // Window window = activity.getWindow()
-        let window = env.call_method(activity, jni_str!("getWindow"), jni_sig!(
-            "()Landroid/view/Window;"
-        ), &[])?.l()?;
-        if window.is_null() {
-            return Ok(());
-        }
-        env.call_method(
-            &window,
-            jni_str!("setFrameRate"),
-            jni_sig!("(F)V"),
-            &[JValue::Float(rate)],
-        )?;
-        Ok(())
-    });
+    }));
 }
 
 /// `context.getSystemService(name)` (null when the device has none).

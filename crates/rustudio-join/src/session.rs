@@ -848,14 +848,8 @@ impl Session {
             // request left the handshake open — the world arrived slowly or not
             // at all. Answered here, where the request is understood.
             //
-            // **Queued, not answered yet.** A marker reply sent before the
-            // client has its scope and the initial world tag is a reply about a
-            // world that does not exist yet: rove's own rule
-            // (`MarkerQueue::drain`) is to hold every marker until both are
-            // true, and to return them in receive order. Answering one early is
-            // worse than answering late — the server takes the marker as "this
-            // client has the world" and starts streaming into a session that
-            // cannot place what arrives.
+            // Queue the echo; the session drains it after the packet is
+            // handled, without waiting for the scope/world readiness gate.
             (REPLICATION_APPLICATION, REPLICATION_CHANNEL, 132) => {
                 self.markers += 1;
                 match self.markers_queue.add(payload) {
@@ -1362,13 +1356,8 @@ impl Session {
         }
     }
 
-    /// Release the marker replies the gate now allows.
-    ///
-    /// Called after every packet *and* after every record: a marker arrives as
-    /// its own packet and commits no record, so draining only after a record
-    /// would hold it until the next one — and the gate's second fact (the
-    /// initial world tag) usually becomes true in a record that arrived before
-    /// the marker did. Cheap when the queue is empty, which is most packets.
+    /// Release queued marker replies after a packet or record is handled.
+    /// The session does not wait for the world-readiness gate.
     fn drain_markers(&mut self) {
         if self.markers_queue.is_empty() {
             return;

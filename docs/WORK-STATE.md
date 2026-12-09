@@ -1,5 +1,8 @@
 # Work state, 2026-12-09
 
+> **Draft:** claims about Roblox internals, timing, and symptom causes require
+> independent verification. The implementation is not device-verified.
+
 Branch `dev`, version 0.5.2 (the player live client: `crates/rustudio-live`,
 `crates/rustudio-join`, `src/live_bridge.rs`). Upstream
 `rustudio-org/rustudio` v0.10.2 is the same engine **without** live join — see
@@ -18,8 +21,8 @@ Branch `dev`, version 0.5.2 (the player live client: `crates/rustudio-live`,
   `PlayCap` stepping whole game frames.
 * Fast flags: `client_flags::set_override`/`overrides` + an in-game Fast
   Flags page; `client_flags` module wired into rustudio-core.
-* 144 Hz: `preferred_display_rate: highest` in the manifest and a per-frame
-  `Window.setFrameRate(min(cap, panel top))`; panel modes logged at start.
+* 144 Hz: Android window `preferredRefreshRate` request based on the cap and panel
+  modes; actual refresh rate requires on-device verification.
 * Remotes: instance arguments resolve to the nearest replicated ancestor.
 
 ## Next, in order

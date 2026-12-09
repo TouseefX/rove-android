@@ -1,5 +1,8 @@
 # How Roblox replicates other players' characters, and where rove's live client stands
 
+> **Draft:** claims about Roblox internals, timing, and symptom causes require
+> independent verification. The implementation is not device-verified.
+
 Read from the decompiled macOS Studio 2026 client
 (`github.com/kingdudely/Roblox-Studio-MacOS-2026`, `rbx/Interpolator.c`,
 `rbx/PhysicsReceiverS2.c`, `rbx/PhysicsSenderS2.c`, `rbx/NetworkOwnerJob.c`)
