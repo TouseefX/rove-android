@@ -3332,7 +3332,7 @@ fn publish_rpc_failure(session: &Session, call: &rove_client_core::rpc::ServerCa
 /// [`flush_outbound`]: its three clock words are *received, queued, written*, so
 /// the last one can only be sampled here, at the write. An unreliable request is
 /// answered with a datagram on its own announced wire id; a reliable one goes out
-/// on `(4, 3)` as before.
+/// on the replicator stream `(4, 1)`, not the datagram channel `(4, 3)`.
 ///
 /// Nothing is sent with an observation missing: the responder blocks the reply,
 /// counts why, and drops it. A reply the server accepts and then trusts is worse
@@ -3361,7 +3361,7 @@ async fn flush_pings(
                 session,
                 sender,
                 crate::ping::PING_APPLICATION,
-                crate::ping::PING_CHANNEL,
+                crate::ping::reply_channel(route),
                 prepared.payload(),
             )
             .await
@@ -3372,7 +3372,7 @@ async fn flush_pings(
                     sender,
                     connection,
                     crate::ping::PING_APPLICATION,
-                    crate::ping::PING_CHANNEL,
+                    crate::ping::reply_channel(route),
                     crate::ping::PING_WIRE_ID,
                     prepared.payload(),
                 )
