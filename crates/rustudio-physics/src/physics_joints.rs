@@ -535,6 +535,32 @@ fn unique_dirty_indices(dirty: &mut Vec<usize>, seen: &mut Vec<u8>, count: usize
     }
 }
 
+// Match WeakDom::descendants_of's breadth-first order, but only visit branches
+// containing a candidate. Streaming can add a connector every frame; scanning
+// the entire Workspace for each addition scales with unrelated instances.
+fn ordered_workspace_candidates(doc: &Document, ws: Ref, candidates: &HashSet<Ref>) -> Vec<Ref> {
+    let mut paths = HashSet::default();
+    for &candidate in candidates {
+        let mut current = candidate;
+        while let Some(instance) = doc.dom.get_by_ref(current) {
+            if !paths.insert(current) || current == ws {
+                break;
+            }
+            current = instance.parent();
+        }
+    }
+    let mut queue = std::collections::VecDeque::from([ws]);
+    let mut ordered = Vec::new();
+    while let Some(r) = queue.pop_front() {
+        let Some(instance) = doc.dom.get_by_ref(r) else { continue };
+        if candidates.contains(&r) {
+            ordered.push(r);
+        }
+        queue.extend(instance.children().iter().copied().filter(|child| paths.contains(child)));
+    }
+    ordered
+}
+
 impl Physics {
     pub(super) fn studio_constraints(&mut self, doc: &Document, marks: doc::Marks) {
         if self.studio.is_none() {
@@ -580,7 +606,7 @@ impl Physics {
                 refs.len() > c.known.len() || refs.iter().any(|r| !c.known.contains(r))
             });
             if new {
-                let ordered: Vec<Ref> = doc.dom.descendants_of(ws).map(|i| i.referent()).filter(|r| seen.contains(r)).collect();
+                let ordered = ordered_workspace_candidates(doc, ws, &seen);
                 // Constraints outside Workspace (a character's ragdoll sockets kept in a
                 // Model, a destroyed original) are no connectors: forgotten here, or every
                 // frame finds them "new" and walks the Workspace again (round HANG: the
@@ -1232,6 +1258,25 @@ mod tests {
         let b = pos(&doc, bob);
         assert!(b.x.abs() < 0.05 && b.z.abs() < 0.05, "stays on the axis: {b:?}");
         assert!((b.y - 296.0).abs() < 0.2, "rests on the 4-stud limit: {b:?}");
+    }
+
+    #[test]
+    fn ordered_workspace_candidates_matches_breadth_first_scan() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let a = doc.dom.insert(ws, InstanceBuilder::new("Folder"));
+        let b = doc.dom.insert(ws, InstanceBuilder::new("Folder"));
+        let a1 = doc.dom.insert(a, InstanceBuilder::new("Folder"));
+        let a2 = doc.dom.insert(a1, InstanceBuilder::new("HingeConstraint"));
+        let b1 = doc.dom.insert(b, InstanceBuilder::new("HingeConstraint"));
+        let outside = doc.dom.insert(doc.dom.root_ref(), InstanceBuilder::new("Folder"));
+        let external = doc.dom.insert(outside, InstanceBuilder::new("HingeConstraint"));
+        let missing = Ref::new();
+        for candidates in [vec![], vec![a2, b1], vec![a, a2, b, b1, external, missing], vec![ws, b1]] {
+            let candidates: HashSet<Ref> = candidates.into_iter().collect();
+            let expected: Vec<Ref> = doc.dom.descendants_of(ws).map(|i| i.referent()).filter(|r| candidates.contains(r)).collect();
+            assert_eq!(ordered_workspace_candidates(&doc, ws, &candidates), expected);
+        }
     }
 
     #[test]

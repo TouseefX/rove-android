@@ -350,6 +350,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test -p rustudio-player --lib --locked live_manual_character_replacement_delivers_lifecycle_before_humanoid -- --nocapture 2>&1 | tee out/character-replacement.log
+          cargo test -p rustudio-physics --lib --locked ordered_workspace_candidates_matches_breadth_first_scan -- --nocapture 2>&1 | tee out/constraint-order.log
           cargo test -p rustudio-player --lib --locked solo_death_still_schedules_and_creates_a_replacement -- --nocapture 2>&1 | tee out/solo-respawn.log
           cargo test -p rustudio-player --lib --locked live_streamed_claim_watch_handles_structure_changes_and_late_owner -- --nocapture 2>&1 | tee out/live-stream-watch.log
           cargo test -p rustudio-player --lib --locked streamed_claim_scan_synthetic_benchmark -- --nocapture 2>&1 | tee out/live-stream-bench.log
