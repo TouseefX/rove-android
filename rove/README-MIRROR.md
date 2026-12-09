@@ -89,3 +89,15 @@ Assertions in `client-core`'s tests that referenced removed paths were left in
 place rather than edited. `docs/LIVE-JOIN.md` describes the files used by the
 port; the exceptions above mean the mirror should not be assumed byte-identical
 without checking.
+
+## Upstream tracking (2026-12-09)
+
+`UPSTREAM-REVIEWED` records the latest upstream main revision inspected for
+network-critical changes. It **does not** assert the entire vendored tree is at
+that revision. Run `tools/check-rove-upstream.sh` to detect a newer main tip;
+`.github/workflows/rove-upstream-watch.yml` runs it on changes, on manual
+request, and daily once the workflow exists on the repository's default branch.
+GitHub scheduled runs do not execute from a workflow present only on `dev`.
+Review changes, upstream license terms, local Android adaptations and CI/device
+results before changing the reviewed SHA. The watch reports changes; it does
+not automatically merge or guarantee compatibility with current Roblox servers.
