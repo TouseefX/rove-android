@@ -36,7 +36,7 @@ fn outbound_value(value: &Xfer, live: &rustudio_live::live::Live, doc: &rustudio
         // Roblox marshals instances the server does not know (client-only
         // parts, camera, PlayerGui-local objects) as nil, not a dropped call.
         Xfer::Inst(r) => j!({"$ref": if r.is_none() { None } else {
-            live.id_of(*r).or_else(|| replicated_ancestor(*r, live, doc))
+            replicated_ancestor(*r, live, doc)
         }}),
         Xfer::EnumItem(e) => j!({"$enum":{"type":e.enum_type,"name":e.name,"value":e.value}}),
         Xfer::Ray(r) if r.origin.is_finite() && r.direction.is_finite() => j!({"$ray":[
@@ -104,7 +104,7 @@ fn replicated_ancestor(
     if let Some(id) = live.id_of(r) {
         return Some(id.to_owned());
     }
-    let mut at = doc.dom.get_by_ref(r).and_then(|i| i.parent());
+    let mut at = doc.dom.get_by_ref(r).map(|i| i.parent());
     let mut hops = 0;
     while let Some(cur) = at {
         if hops > 64 {
@@ -120,7 +120,7 @@ fn replicated_ancestor(
                 return Some(id.to_owned());
             }
         }
-        at = doc.dom.get_by_ref(cur).and_then(|i| i.parent());
+        at = doc.dom.get_by_ref(cur).map(|i| i.parent());
     }
     None
 }
@@ -129,12 +129,12 @@ fn replicated_ancestor(
 /// A call stays yielded until a correlated server reply or an explicit failure.
 pub(crate) fn flush_outgoing_events(game: &mut crate::game::Game, live: &rustudio_live::live::Live, handover: &rustudio_join::live_world::LiveWorld) {
     use rustudio_engine::runtime::RemoteKind;
-    let doc = &game.doc;
     let (messages, active) = game.with_live_client(|rt| {
         let messages = rt.world_mut().map(|mut w| std::mem::take(&mut w.outbox)).unwrap_or_default();
         (messages, rt.active_invoke_ids())
     }).unwrap_or_default();
     handover.set_active_invokes(active);
+    let doc = &game.doc;
     let mut failed_invokes = Vec::new();
     let mut rejected = 0usize;
     for message in messages {
@@ -279,10 +279,6 @@ pub(crate) fn apply_ordered(
     changes: &mut Vec<rustudio_live::live::LiveChange>,
     actions: &[Value],
 ) -> usize {
-    // The document is reached through the game (a separate & would alias the
-    // &mut used for replay); only outbound_value reads it, and it never sees
-    // the mutable half.
-    let doc = &game.doc;
     let _scope = rustudio_core::bench::scope("live_apply_ordered");
     // Only a running client can replay removal callbacks and collect detached
     // subtrees. Before handover the join document still uses eager removal.
