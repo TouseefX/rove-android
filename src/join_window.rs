@@ -161,6 +161,23 @@ const LIVE_SETTLE_BOUND: Duration = Duration::from_secs(8);
 /// Stop starting replication actions after this much wall time in one frame.
 const LIVE_DRAIN_BUDGET: Duration = Duration::from_micros(rustudio_core::mech::LIVE_DRAIN_BUDGET_US);
 
+/// Under sustained replication, a fixed per-frame budget loses throughput as
+/// frame rate falls. Give the ordered FIFO more time when it is backing up,
+/// with a cap so replication cannot take an entire frame. A started action is
+/// still allowed to finish after the deadline.
+fn live_drain_budget(playing: bool, pending_batches: usize) -> Duration {
+    if !playing {
+        return LIVE_DRAIN_BUDGET * 4;
+    }
+    let multiplier = match pending_batches {
+        0..=63 => 1,
+        64..=255 => 2,
+        256..=511 => 4,
+        _ => 6,
+    };
+    LIVE_DRAIN_BUDGET * multiplier
+}
+
 /// Give the default loading script time to animate away before the fallback.
 const LOADING_SCREEN_GRACE: Duration = Duration::from_secs(3);
 
@@ -966,7 +983,7 @@ impl Editor {
         // Loading must catch up with the server before the bounded FIFO fills.
         // Keep frames responsive, but give the initial document more CPU than
         // the steady-state play budget; a started chunk always finishes.
-        let budget = if self.game.play.is_none() { LIVE_DRAIN_BUDGET * 4 } else { LIVE_DRAIN_BUDGET };
+        let budget = live_drain_budget(self.game.play.is_some(), live.pending());
         let deadline = apply_started + budget;
         let new_world = !self.join_win.installed;
         let mut drained_batches = 0usize;
@@ -2729,6 +2746,18 @@ fn parse_wire_id(id: &str) -> Result<(u32, u32), ()> {
 
 #[cfg(test)]
 mod live_handover_tests {
+    #[test]
+    fn replication_budget_grows_with_backlog_and_is_bounded() {
+        use super::{live_drain_budget, LIVE_DRAIN_BUDGET};
+        assert_eq!(live_drain_budget(false, 0), LIVE_DRAIN_BUDGET * 4);
+        assert_eq!(live_drain_budget(true, 0), LIVE_DRAIN_BUDGET);
+        assert_eq!(live_drain_budget(true, 63), LIVE_DRAIN_BUDGET);
+        assert_eq!(live_drain_budget(true, 64), LIVE_DRAIN_BUDGET * 2);
+        assert_eq!(live_drain_budget(true, 256), LIVE_DRAIN_BUDGET * 4);
+        assert_eq!(live_drain_budget(true, 512), LIVE_DRAIN_BUDGET * 6);
+        assert_eq!(live_drain_budget(true, usize::MAX), LIVE_DRAIN_BUDGET * 6);
+    }
+
     #[test]
     fn frame_pacing_reports_wall_clock_intervals_and_resets() {
         use std::time::{Duration, Instant};
