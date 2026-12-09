@@ -1645,6 +1645,25 @@ mod tests {
             assert!(ev.iter().any(|s| s == "unequipped:true"), "{ev:?}");
         }).unwrap();
 
+        // Exercise the same local Tool a second time: classic gears can fail
+        // specifically after an unequip/re-equip cycle.
+        game.with_live_client(|rt| {
+            rt.lua.load(r#"local lp = game:GetService("Players").LocalPlayer; lp.Character.Humanoid:EquipTool(lp.Backpack.Lantern)"#).exec().unwrap();
+            rt.dispatch();
+        }).unwrap();
+        game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        assert_eq!(game.doc.dom.get_by_ref(tool).unwrap().parent(), model, "re-equipped tool returns to character");
+        assert!(game.play_hotbar()[0].2, "re-equipped tool highlighted");
+        let arm_pos = rustudio_render::scene::xform_of(&game.doc, arm).unwrap().pos;
+        let handle_pos = rustudio_render::scene::xform_of(&game.doc, handle).unwrap().pos;
+        assert!((handle_pos - arm_pos).length() < 4.0, "re-equipped handle follows hand: {handle_pos:?}");
+        game.with_live_client(|rt| {
+            rt.lua.load(r#"game:GetService("Players").LocalPlayer.Character.Humanoid:UnequipTools()"#).exec().unwrap();
+            rt.dispatch();
+        }).unwrap();
+        game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        assert_eq!(game.doc.dom.get_by_ref(tool).unwrap().parent(), bp, "second unequip returns tool to Backpack");
+
         // Server-initiated equip (replicated Parent change into character).
         changes.clear();
         apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
@@ -1667,8 +1686,8 @@ mod tests {
             let ev: Vec<String> = rt.lua.globals().get::<mlua::Table>("_G").unwrap()
                 .get::<mlua::Table>("events").unwrap()
                 .sequence_values::<String>().collect::<mlua::Result<Vec<_>>>().unwrap();
-            assert_eq!(ev.iter().filter(|s| s.as_str() == "equipped:true").count(), 2, "{ev:?}");
-            assert_eq!(ev.iter().filter(|s| s.as_str() == "unequipped:true").count(), 2, "{ev:?}");
+            assert_eq!(ev.iter().filter(|s| s.as_str() == "equipped:true").count(), 3, "{ev:?}");
+            assert_eq!(ev.iter().filter(|s| s.as_str() == "unequipped:true").count(), 3, "{ev:?}");
         }).unwrap();
     }
 
