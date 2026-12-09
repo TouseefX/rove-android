@@ -1579,6 +1579,7 @@ mod tests {
                 "Size":{"$vector3":[1,1,2]},
                 "CFrame":{"$cframe":{"position":[0,0,0],"rotation_id":2}}
             }}}),
+            json!({"kind":"create","id":"1:10","node":{"id":"1:10","class_name":"RemoteEvent","name":"UseGear","parent":"1:4","properties":{}}}),
             json!({"kind":"create","id":"1:6","node":{"id":"1:6","class_name":"Model","name":"Me","parent":null,"properties":{}}}),
             json!({"kind":"create","id":"1:7","node":{"id":"1:7","class_name":"Humanoid","parent":"1:6","properties":{"RigType":1}}}),
             json!({"kind":"create","id":"1:8","node":{"id":"1:8","class_name":"Part","name":"HumanoidRootPart","parent":"1:6","properties":{
@@ -1612,6 +1613,7 @@ mod tests {
                 tool.Equipped:Connect(function()
                     table.insert(_G.events, "equipped:" .. tostring(tool.Parent == lp.Character))
                 end)
+                tool.Activated:Connect(function() tool.UseGear:FireServer("use") end)
                 tool.Unequipped:Connect(function()
                     table.insert(_G.events, "unequipped:" .. tostring(tool.Parent == lp.Backpack))
                 end)
@@ -1662,6 +1664,16 @@ mod tests {
         let arm_pos = rustudio_render::scene::xform_of(&game.doc, arm).unwrap().pos;
         let handle_pos = rustudio_render::scene::xform_of(&game.doc, handle).unwrap().pos;
         assert!((handle_pos - arm_pos).length() < 4.0, "re-equipped handle follows hand: {handle_pos:?}");
+        // Activation is a local signal; a gear script may send an ordinary
+        // RemoteEvent in response. Verify that route without inventing an
+        // undocumented wire event for Tool.Activated itself.
+        game.with_live_client(|rt| {
+            rt.fire(tool, "Activated", vec![]);
+            rt.dispatch();
+        }).unwrap();
+        let handover = rustudio_join::live_world::LiveWorld::new();
+        flush_outgoing_events(&mut game, &live, &handover);
+        assert_eq!(handover.pending_remote_events(), 1, "gear activation handler queues its RemoteEvent");
         game.with_live_client(|rt| {
             rt.lua.load(r#"game:GetService("Players").LocalPlayer.Character.Humanoid:UnequipTools()"#).exec().unwrap();
             rt.dispatch();
