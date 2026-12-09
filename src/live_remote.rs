@@ -1581,7 +1581,7 @@ mod tests {
             }}}),
             json!({"kind":"create","id":"1:10","node":{"id":"1:10","class_name":"RemoteEvent","name":"UseGear","parent":"1:4","properties":{}}}),
             json!({"kind":"create","id":"1:6","node":{"id":"1:6","class_name":"Model","name":"Me","parent":null,"properties":{}}}),
-            json!({"kind":"create","id":"1:7","node":{"id":"1:7","class_name":"Humanoid","parent":"1:6","properties":{"RigType":1}}}),
+            json!({"kind":"create","id":"1:7","node":{"id":"1:7","class_name":"Humanoid","parent":"1:6","properties":{"RigType":0}}}),
             json!({"kind":"create","id":"1:8","node":{"id":"1:8","class_name":"Part","name":"HumanoidRootPart","parent":"1:6","properties":{
                 "Anchored":true,"CFrame":{"$cframe":{"position":[0,3,0],"rotation_id":2}}
             }}}),
@@ -1626,6 +1626,7 @@ mod tests {
         let handle = live.referent("1:5").unwrap();
         let arm = live.referent("1:9").unwrap();
         assert_eq!(game.doc.dom.get_by_ref(tool).unwrap().parent(), model, "tool parented into character on equip");
+        let first_grip = rustudio_engine::tool_grip::right_grip_of(&game.doc, tool).expect("classic R6 tool creates RightGrip");
         let hotbar = game.play_hotbar();
         assert_eq!(hotbar.len(), 1);
         assert_eq!(hotbar[0].0, "Lantern");
@@ -1643,6 +1644,7 @@ mod tests {
         game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
         let bp = live.referent("1:3").unwrap();
         assert_eq!(game.doc.dom.get_by_ref(tool).unwrap().parent(), bp, "unequipped tool returned to Backpack");
+        assert_ne!(game.doc.dom.get_by_ref(first_grip).map(|w| w.parent()), Some(arm), "old RightGrip removed from hand");
         assert!(!game.play_hotbar()[0].2, "hotbar no longer highlights it");
         game.with_live_client(|rt| {
             let ev: Vec<String> = rt.lua.globals().get::<mlua::Table>("_G").unwrap()
@@ -1660,6 +1662,8 @@ mod tests {
         }).unwrap();
         game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
         assert_eq!(game.doc.dom.get_by_ref(tool).unwrap().parent(), model, "re-equipped tool returns to character");
+        let second_grip = rustudio_engine::tool_grip::right_grip_of(&game.doc, tool).expect("classic R6 tool recreates RightGrip");
+        assert_ne!(first_grip, second_grip, "re-equip must not reuse the detached weld");
         assert!(game.play_hotbar()[0].2, "re-equipped tool highlighted");
         let arm_pos = rustudio_render::scene::xform_of(&game.doc, arm).unwrap().pos;
         let handle_pos = rustudio_render::scene::xform_of(&game.doc, handle).unwrap().pos;
@@ -1680,6 +1684,7 @@ mod tests {
         }).unwrap();
         game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
         assert_eq!(game.doc.dom.get_by_ref(tool).unwrap().parent(), bp, "second unequip returns tool to Backpack");
+        assert_ne!(game.doc.dom.get_by_ref(second_grip).map(|w| w.parent()), Some(arm), "second RightGrip removed from hand");
 
         // Server-initiated equip (replicated Parent change into character).
         changes.clear();
