@@ -67,6 +67,7 @@ pub(crate) enum ClientRemote {
     Contacts(Vec<ContactTransition>),
     CharacterAnimation(Vec<CharacterAnimation>),
     ToolParent { tool: String, parent: String },
+    HumanoidState { humanoid: String, root: String, state: u32 },
 }
 
 /// One locally played character Animator update. The session rechecks the
@@ -569,6 +570,10 @@ impl LiveWorld {
                 let values = serde_json::to_vec(&reply.values).map_err(|_| "invalid remote arguments")?.len();
                 values + reply.error.as_ref().map_or(0, |e| e.chars().take(4096).count())
             }
+            ClientRemote::HumanoidState { humanoid, root, .. } => {
+                if humanoid.len() > 32 || root.len() > 32 { return Err("invalid humanoid state reference"); }
+                humanoid.len() + root.len() + 4
+            }
             ClientRemote::ToolParent { tool, parent } => {
                 if tool.len() > 32 || parent.len() > 32 { return Err("invalid tool reference"); }
                 tool.len() + parent.len()
@@ -599,6 +604,11 @@ impl LiveWorld {
         }
         queue.push_back((message, bytes));
         Ok(())
+    }
+
+    /// A state transition observed while stepping our owned character.
+    pub fn queue_humanoid_state(&self, humanoid: String, root: String, state: u32) -> Result<(), &'static str> {
+        self.queue_remote(ClientRemote::HumanoidState { humanoid, root, state })
     }
 
     pub fn queue_tool_parent(&self, tool: String, parent: String) -> Result<(), &'static str> {
@@ -990,6 +1000,21 @@ mod tests {
         assert!(matches!(&live.take_client_remotes()[0], ClientRemote::Contacts(c) if c.len() == 1 && c[0].began));
         live.request_stop();
         assert!(live.queue_contacts(vec![ContactTransition { part: "1:2".into(), other: "1:3".into(), listener: "1:4".into(), began: false }]).is_err());
+    }
+
+    #[test]
+    fn humanoid_state_queue_is_session_local_and_ordered() {
+        let first = LiveWorld::new();
+        let other = LiveWorld::new();
+        first.queue_humanoid_state("1:3".into(), "1:4".into(), 8).unwrap();
+        first.queue_humanoid_state("1:3".into(), "1:4".into(), 15).unwrap();
+        assert!(first.queue_humanoid_state("x".repeat(33), "1:4".into(), 15).is_err());
+        assert!(other.take_client_remotes().is_empty());
+        let batch = first.take_client_remotes();
+        assert!(matches!(&batch[0], ClientRemote::HumanoidState { state: 8, .. }));
+        assert!(matches!(&batch[1], ClientRemote::HumanoidState { state: 15, .. }));
+        first.request_stop();
+        assert!(first.queue_humanoid_state("1:3".into(), "1:4".into(), 8).is_err());
     }
 
     #[test]

@@ -3144,6 +3144,34 @@ async fn flush_remote_events(
                 };
                 if ok { sent += 1; } else { refused += 1; }
             }
+            crate::live_world::ClientRemote::HumanoidState { humanoid, root, state } => {
+                let encoded = (|| {
+                    if !handover.pinned_session_code() { return Err("session not authorized"); }
+                    let view = session.core.world_view().ok_or("world unavailable")?;
+                    let uid = session.account_user_id.ok_or("account unavailable")?;
+                    let mut players = session.player_ids.iter().filter(|id| {
+                        view.class_name(id) == Some("Player") && view.get_property(id, "UserId")
+                            .and_then(|v| v.as_f64()).is_some_and(|v| v as u64 == uid)
+                    });
+                    let player = players.next().ok_or("local player unavailable")?;
+                    if players.next().is_some() { return Err("ambiguous local player"); }
+                    validate_character_state(&view, player, &humanoid, &root, state)?;
+                    let schema = session.core.schema().ok_or("schema unavailable")?;
+                    let version = session.client_property_versions.take(&humanoid, "NetworkHumanoidState");
+                    rove_client_core::client_properties::encode_change(
+                        schema, &view, &humanoid, "NetworkHumanoidState", &serde_json::json!(state), version,
+                    ).map_err(|_| "humanoid state encoding failed")
+                })();
+                match encoded {
+                    Ok(payload) => {
+                        if send_bounded(session, sender, 4, 1, &payload).await.is_ok() {
+                            sent += 1;
+                            log::info!("session: humanoid state {state} written; server acceptance unconfirmed");
+                        } else { refused += 1; log::warn!("session: humanoid state write failed"); }
+                    }
+                    Err(reason) => { refused += 1; log::warn!("session: humanoid state not sent: {reason}"); }
+                }
+            }
             crate::live_world::ClientRemote::ToolParent { tool, parent } => {
                 let encoded = (|| {
                     if !handover.pinned_session_code() { return Err("session not authorized"); }
@@ -3737,6 +3765,27 @@ fn encode_character_animation(
         .map_err(|_| "animation signal encoding failed")
 }
 
+/// The worker's canonical view, not the editor's older character, decides
+/// whether a locally observed transition still belongs to this player.
+fn validate_character_state(view: &rove_client_core::world::WorldView, player: &str, humanoid: &str, root: &str, state: u32) -> Result<(), &'static str> {
+    if state > 16 || view.class_name(player) != Some("Player") || view.class_name(humanoid) != Some("Humanoid") {
+        return Err("invalid humanoid state target");
+    }
+    let character = view.get_property(player, "Character")
+        .and_then(|v| v.get("$ref").and_then(|v| v.as_str()).map(str::to_owned))
+        .ok_or("character unavailable")?;
+    if view.class_name(&character) != Some("Model") || view.parent(humanoid) != Some(character.as_str())
+        || !view.class_name(root).is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart"))
+        || !received_descendant(view, root, &character) {
+        return Err("humanoid or root is not the current character");
+    }
+    // Do not echo a death already received from the authoritative server.
+    if state == 15 && view.get_property(humanoid, "Health").and_then(|v| v.as_f64()).is_some_and(|h| h <= 0.0) {
+        return Err("server already reported zero health");
+    }
+    Ok(())
+}
+
 fn validate_tool_parent(view: &rove_client_core::world::WorldView, player: &str, tool: &str, parent: &str) -> Result<(), &'static str> {
     if view.class_name(player) != Some("Player") || view.class_name(tool) != Some("Tool") {
         return Err("player or received Tool unavailable");
@@ -3946,6 +3995,25 @@ mod worker_timing_tests {
         assert!(super::validate_tool_parent(&view, "1:1", "1:4", "1:6").is_err());
         assert!(super::validate_tool_parent(&view, "1:1", "1:4", "1:9").is_err());
         assert!(super::validate_tool_parent(&view, "1:1", "1:8", "1:2").is_err());
+    }
+
+    #[test]
+    fn character_state_targets_only_current_character_and_does_not_echo_server_death() {
+        let store = rove_client_core::world::WorldStore::from_snapshot(&serde_json::json!({"version":1,"sequence":0,"nodes":[
+            {"id":"1:1","class_name":"Player","parent":null,"properties":{"Character":{"$ref":"1:2"}}},
+            {"id":"1:2","class_name":"Model","parent":null,"properties":{}},
+            {"id":"1:3","class_name":"Humanoid","parent":"1:2","properties":{"Health":100}},
+            {"id":"1:4","class_name":"Part","parent":"1:2","properties":{}},
+            {"id":"1:5","class_name":"Model","parent":null,"properties":{}},
+            {"id":"1:6","class_name":"Humanoid","parent":"1:5","properties":{}},
+            {"id":"1:7","class_name":"Humanoid","parent":"1:2","properties":{"Health":0}}
+        ]})).unwrap();
+        let view = store.view();
+        assert!(super::validate_character_state(&view, "1:1", "1:3", "1:4", 15).is_ok());
+        assert!(super::validate_character_state(&view, "1:1", "1:6", "1:4", 15).is_err());
+        assert!(super::validate_character_state(&view, "1:1", "1:3", "1:5", 15).is_err());
+        assert!(super::validate_character_state(&view, "1:1", "1:7", "1:4", 15).is_err());
+        assert!(super::validate_character_state(&view, "1:1", "1:3", "1:4", 99).is_err());
     }
 
     #[test]

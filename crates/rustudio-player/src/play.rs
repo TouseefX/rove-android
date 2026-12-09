@@ -6513,6 +6513,18 @@ impl Game {
             state_change = o.state_change;
             if let (Some((_, next)), Some(s)) = (state_change, self.play.as_mut()) {
                 s.state_log.push(next.enum_name().to_string());
+                // hum_out exists in client mode only when the locally owned
+                // character was stepped. Capture the root before a Dead
+                // transition clears the separately published pose.
+                if mode == RunMode::Client {
+                    if let (Some(ch), Some(item)) = (s.character.as_ref(), LEnumItem::from_name("HumanoidStateType", next.enum_name())) {
+                        if s.game.live_humanoid_states.len() < 128 {
+                            s.game.live_humanoid_states.push((o.humanoid, ch.rig.root, item.value));
+                        } else {
+                            log::warn!("Live: humanoid state transition buffer full");
+                        }
+                    }
+                }
             }
             seat_change = o.seat_change.take();
             move_event = o.move_event;

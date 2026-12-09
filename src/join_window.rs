@@ -938,6 +938,16 @@ impl Editor {
                 }
             }
         }
+        let states = self.game.play.as_mut().map(|s| std::mem::take(&mut s.game.live_humanoid_states)).unwrap_or_default();
+        for (humanoid, root, state) in states {
+            let queued = if rpc_unavailable { Err("live session unavailable") } else {
+                self.join_win.live_local.as_ref()
+                    .and_then(|local| local.id_of(humanoid).zip(local.id_of(root)))
+                    .ok_or("character state references are not replicated")
+                    .and_then(|(h, r)| live.queue_humanoid_state(h.to_owned(), r.to_owned(), state))
+            };
+            if let Err(reason) = queued { log::warn!("Live: humanoid state not queued: {reason}"); }
+        }
         let reset = self.game.play.as_mut().and_then(|s| s.game.live_reset_character.take());
         if let Some(character) = reset {
             let queued = if rpc_unavailable {

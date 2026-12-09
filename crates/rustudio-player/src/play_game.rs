@@ -195,6 +195,9 @@ pub struct GameState {
     /// TouchTransmitter: (character part, other part, listener, began).
     /// The join worker revalidates the received world before writing anything.
     pub live_contacts: Vec<(Ref, Ref, Ref, bool)>,
+    /// Solver transitions produced while the live client owned its character.
+    /// The worker checks that both refs still belong to the current character.
+    pub live_humanoid_states: Vec<(Ref, Ref, u32)>,
     pub leave_request: bool,
     /// Keys pressed since the last tick (a same-frame tap included), and
     /// whether a focused TextBox had the keys then (gameProcessedEvent).
