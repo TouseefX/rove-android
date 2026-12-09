@@ -1,30 +1,29 @@
-# What 0.10.2 (alexkkork/rove, = rustudio-org/rustudio) is, and what to take from it
+# Rustudio 0.10.2 and Rove: separate upstreams
 
-Checked in this session (2026-12-09). This matters because the two trees look
-alike and are not.
+Correction (2026-12-09): the earlier version of this note incorrectly claimed
+`alexkkork/rove` and `rustudio-org/rustudio` were the same project. They are
+separate repositories. Rove main at `9394ab9` is a live Roblox client with its
+own networking and runtime; rustudio 0.10.2 is the Studio/editor codebase.
+This branch contains integration of both, and must retain its Android live path.
 
-## The finding
+The current Rove repository's license is PolyForm Noncommercial 1.0.0 plus an
+attribution condition, unlike earlier MIT-licensed revisions. Review license
+compatibility and permissions before copying recent code. Facts about protocols
+and independently written compatibility fixes should be identified separately.
 
-`alexkkork/rove` and `rustudio-org/rustudio` are **one codebase** (v0.10.2):
-the same crates, the same desktop/server tools. This `dev` branch (0.5.2) is
-`TouseefX`'s tree: stock rustudio **plus a player live client** that neither
-upstream has.
+On 2026-12-09 Rove's release history describes session disconnects when reliable
+ping responses use an unreliable channel. This branch independently routes the
+reliable replies to application 4 channel 1 and datagrams to 4/3; it still needs
+on-device confirmation. Rove also reports issues with AdaptivePV and owned-part
+physics; this needs separate investigation in this branch.
 
-* 0.10.2 has **no player join**. There is no `crates/rustudio-live`, no
-  `crates/rustudio-join`, no `src/live_bridge.rs`. `crates/rustudio-net` is
-  Team Create only — its `matchmaker` posts to
-  `gamejoin.roblox.com/v1/team-create`, and its crate doc says so.
-  (`Play: the player joins after the server has run 77 ms` is Play Solo's
-  local join delay, not a network join.)
-* So the features this repo exists for — joining a place, other players'
-  characters, ragdolls, gears, server→client remotes, FFlags — live only
-  here.
+## Rustudio 0.10.2 port candidates
 
 The two histories are fully divergent (531 commits one way, 540 the other, no
 merge base), so "merge upstream" is not a thing that can happen; the useful
 operation is **read 0.10.2 and port specific fixes into this branch**.
 
-A copy of 0.10.2's source is at `/home/user/.cache/scratch/upstream-0.10.2`
+A consult-only copy of rustudio 0.10.2 is at `/home/user/.cache/scratch/upstream-0.10.2`
 (outside the snapshot; re-clone
 `git clone --depth 1 https://github.com/rustudio-org/rustudio`).
 

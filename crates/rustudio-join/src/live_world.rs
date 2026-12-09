@@ -143,10 +143,10 @@ pub struct Counters {
     pub sync_replies: usize,
     /// Journal rows the session has read.
     pub rows: usize,
-    /// Marker round-trips (`132` requests) and the replies written back. A
-    /// session with markers and no replies is one the server will throttle, and
-    /// the two numbers next to each other are how that is seen.
+    /// Marker requests received and replies moved to the outbound queue.
+    /// Queued replies are not confirmation of a successful network write.
     pub markers: usize,
+    pub marker_replies_queued: usize,
     /// The journal sequence acknowledged, and the retained record count. A
     /// session whose retained count climbs while `acked` stands still is one
     /// whose journal is about to refuse packets.
@@ -227,7 +227,7 @@ impl Counters {
     pub fn line(&self) -> String {
         let line = format!(
             "{} · {} pkt ({} rep) · {} inst · {} held→{} · {} refused · {} rows · \
-             acked {}/{} held · markers {}/{} · stream {}/{} {} · \
+             acked {}/{} held · markers {} received/{} queued · stream {}/{} {} · \
              dgram {}/{} on {} ch · acks {} · ping {}/{} ({} blocked) · sync {}/{} · phys {} · \
              focus {} · {} s · {}{}",
             if self.stage.is_empty() { "join" } else { &self.stage },
@@ -241,7 +241,7 @@ impl Counters {
             self.acked,
             self.journal,
             self.markers,
-            self.replies_sent,
+            self.marker_replies_queued,
             self.regions,
             self.focus_sent,
             if self.streaming_ready { "acked" } else { "no-ack" },

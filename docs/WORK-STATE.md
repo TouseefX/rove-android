@@ -4,15 +4,14 @@
 > independent verification. The implementation is not device-verified.
 
 Branch `dev`, version 0.5.2 (the player live client: `crates/rustudio-live`,
-`crates/rustudio-join`, `src/live_bridge.rs`). Upstream
-`rustudio-org/rustudio` v0.10.2 is the same engine **without** live join — see
-`docs/UPSTREAM-0.10.2.md`; it is a source of fixes, not a base.
+`crates/rustudio-join`, `src/live_bridge.rs`). `rustudio-org/rustudio` v0.10.2 is a separate editor upstream;
+`alexkkork/rove` is a different live-client project. See `docs/UPSTREAM-0.10.2.md`.
 
 ## Done on this branch (committed and pushed)
 
-* Replication markers answered as soon as their batch commits
-  (`drain_all`), instead of waiting for client scope + initial world tag:
-  the capture's `markers 1/1345`.
+* Marker readiness gating restored after finding that the old overlay compared
+  marker requests to total replies, not marker replies. The old `1/1345`
+  interpretation was invalid.
 * No permanent drain freeze when `dropped() != 0`: one backlog overflow froze
   the drain for a whole session.
 * Audio: decoded PCM cache (one decode per asset), `PcmReader`, loop = rewind.

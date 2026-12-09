@@ -388,9 +388,13 @@ fn a_marker_request_leaves_a_reply_for_the_network_loop() {
     );
     assert_eq!(session.markers, 1, "and counted");
 
-    // The session responds without waiting for the scope/world gate: the
-    // marker echo is drained after the packet is accepted.
-    assert_eq!(session.outbound_len(), 1, "marker is answered without the world gate");
+    // Until both readiness facts are present, the request remains queued.
+    assert_eq!(session.outbound_len(), 0);
+    session.open_marker_gate_for_test();
+    let second = [132u8, 5, 6, 7, 8];
+    assert!(session.feed_on(REPLICATION_APPLICATION, REPLICATION_CHANNEL, &second));
+    assert_eq!(session.outbound_len(), 2, "both replies leave the gate in order");
+    assert_eq!(session.outbound[1].payload(), &[131u8, 4, 5, 6, 7, 8, 0]);
     let reply = session.outbound[0].payload();
     assert_eq!(
         (session.outbound[0].application(), session.outbound[0].channel()),

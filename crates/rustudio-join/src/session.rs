@@ -344,7 +344,7 @@ pub struct Session {
     /// world tag. rove's own queue, ported rather than reimplemented: the order
     /// and the gate are both part of the handshake.
     markers_queue: rove_client_core::replication_out::MarkerQueue,
-    /// Marker replies actually written, as opposed to queued.
+    /// Marker replies moved into the outbound queue (not necessarily written).
     pub marker_replies: usize,
     /// The highest journal sequence acknowledged, and how many acknowledgments
     /// failed. The journal prunes behind the acknowledgment, so a session whose
@@ -848,8 +848,8 @@ impl Session {
             // request left the handshake open — the world arrived slowly or not
             // at all. Answered here, where the request is understood.
             //
-            // Queue the echo; the session drains it after the packet is
-            // handled, without waiting for the scope/world readiness gate.
+            // The echo waits until the client scope and initial world tag
+            // are present; the readiness gate preserves their ordering.
             (REPLICATION_APPLICATION, REPLICATION_CHANNEL, 132) => {
                 self.markers += 1;
                 match self.markers_queue.add(payload) {
@@ -1356,23 +1356,16 @@ impl Session {
         }
     }
 
-    /// Release queued marker replies after a packet or record is handled.
-    /// The session does not wait for the world-readiness gate.
+    /// Move queued marker replies to outbound once scope and initial tag exist.
     fn drain_markers(&mut self) {
         if self.markers_queue.is_empty() {
             return;
         }
-        // **Answered as soon as the packet is committed.** Holding replies until
-        // a client scope *and* the initial world tag (tag 13) both existed left
-        // the gate shut for a whole streamed session (capture 2026-12-08:
-        // `markers 1/1345`, one reply in 42 minutes), and a server that reads a
-        // queued marker as "this client has not placed the world" holds back the
-        // streaming and the remotes behind it. The marker echo is a liveness
-        // round trip, not a claim about the world, so it goes out in receive
-        // order. (`MarkerReadiness`/`drain` stay for the tests that pin the old
-        // two-fact gate.)
-        let _ = self.marker_gate_open_for_test;
-        for reply in self.markers_queue.drain_all() {
+        let readiness = rove_client_core::replication_out::MarkerReadiness {
+            client_scope_received: self.core.scope().is_some() || self.marker_gate_open_for_test,
+            initial_world_tag_received: self.initial_tag,
+        };
+        for reply in self.markers_queue.drain(readiness) {
             self.outbound.push(Outbound::Reply(
                 REPLICATION_APPLICATION,
                 REPLICATION_CHANNEL,
@@ -1756,6 +1749,7 @@ impl Session {
             // person the world is moving.
             rows: self.rows_applied as usize,
             markers: self.markers,
+            marker_replies_queued: self.marker_replies,
             acked: self.acknowledged_through,
             regions: self.regions,
             focus_sent: self.focus_sent,

@@ -64,7 +64,7 @@ received character. The visible limits:
 
 | Fix | File | Symptom in the 2026-12-08 capture |
 | --- | --- | --- |
-| Replication markers answered on commit | `rove/client-core/src/replication_out.rs` (`drain_all`), `crates/rustudio-join/src/session.rs` | `markers 1/1345` in 42 min; the server holds the stream |
+| Marker readiness gate and corrected diagnostics | `rove/client-core/src/replication_out.rs`, `crates/rustudio-join/src/session.rs` | Old `markers 1/1345` compared unrelated counters; it does not establish missing replies |
 | No permanent drain freeze after a drop | `crates/rustudio-join/src/live_world.rs` | 4096 batches queued, minutes-old data, no local character |
 | Decoded PCM cache + rewind loops | `crates/rustudio-engine/src/audio.rs` | one sound restarted 104× in 45 s, each a full decode |
 | Delivery refusal remembered per session | `crates/rustudio-core/src/assets.rs` | 211× 403 for 113 ids in 42 min |

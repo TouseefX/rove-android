@@ -173,13 +173,7 @@ impl MarkerQueue {
         self.pending.drain(..).collect()
     }
 
-    /// Drain every held reply, in receive order, whatever the readiness facts
-    /// say. A marker is a liveness round trip the server waits on before it
-    /// streams; holding the reply on facts a streamed place may never satisfy is
-    /// how a session ends up with 1 reply for 1,345 requests.
-    pub fn drain_all(&mut self) -> Vec<Vec<u8>> {
-        self.pending.drain(..).collect()
-    }
+
 }
 
 /// The exact evidence required before resuming the server's GameplayPaused flag.
