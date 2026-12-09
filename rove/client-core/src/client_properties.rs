@@ -351,6 +351,23 @@ mod tests {
     }
 
     #[test]
+    fn humanoid_network_state_property_packets_round_trip_and_track_versions() {
+        let (schema, view) = (schema(), view());
+        let decoder = crate::replication::ReplicationDecoder::new(schema.clone());
+        let mut versions = ClientPropertyVersions::default();
+        // Values are just wire integers here; whether a live server accepts
+        // any specific state transition must be tested separately.
+        for value in [3, 15] {
+            let bytes = encode_change(&schema, &view, "1:20", "NetworkHumanoidState", &json!(value), None).unwrap();
+            let decoded = decoder.packet(&bytes).unwrap();
+            assert_eq!(decoded.world_delta["actions"][0]["fields"]["NetworkHumanoidState"], json!(value));
+            versions.observe(&schema, &view, &decoded.property_changes);
+        }
+        assert_eq!(versions.take("1:20", "NetworkHumanoidState"), Some(2));
+        assert_eq!(versions.take("1:20", "NetworkHumanoidState"), None);
+    }
+
+    #[test]
     fn tool_parent_changes_carry_the_new_parent_guid() {
         let schema = schema();
         let view = crate::world::WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[

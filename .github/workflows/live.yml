@@ -356,6 +356,7 @@ jobs:
           cargo test -p rustudio-engine --lib --locked classic_tool_grip_updates_right_grip_c1 -- --nocapture 2>&1 | tee out/classic-tool-grip.log
           cargo test -p rustudio-engine --lib --locked live_tool_parent_outbox_ignores_replicated_and_foreign_moves -- --nocapture 2>&1 | tee out/live-tool-parent.log
           cargo test -p rove-client-core --lib --locked tool_parent_receipts_track_special_schema_id_and_reset -- --nocapture 2>&1 | tee out/live-tool-version.log
+          cargo test -p rove-client-core --lib --locked humanoid_network_state_property_packets_round_trip_and_track_versions -- --nocapture 2>&1 | tee out/live-humanoid-state-wire.log
           cargo test -p rustudio-engine --lib --locked server_tool_parent_correction_removes_only_local_grips -- --nocapture 2>&1 | tee out/live-tool-correction.log
           cargo test -p rustudio-join --lib --locked tool_parent_accepts_only_current_local_inventory -- --nocapture 2>&1 | tee out/live-tool-validation.log
           cargo test -p rustudio --features live --lib --locked live_tool_equip_unequip_hotbar_and_grip_follow_character -- --nocapture 2>&1 | tee out/live-tool-lifecycle.log
