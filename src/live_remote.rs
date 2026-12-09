@@ -280,8 +280,14 @@ pub(crate) fn apply_ordered(
         // if a later write in this batch changes Playing or the asset again.
         let sound_state = game.play.is_some() && kind == Some("set")
             && action.get("fields").is_some_and(|fields| fields.get("Playing").is_some() || fields.get("SoundId").is_some());
-        if !event && !client_invoke && !animation && !sound_event && !invoke_result && !attribute && !sound_state { continue; }
-        if attribute || sound_state {
+        // ValueBase.Changed carries the value, and handlers may also read it.
+        // Flush each received Value before the next action overwrites it. Do
+        // not require a resolved class here: the ValueBase may be created in
+        // the unprocessed prefix of this same batch.
+        let value_state = game.play.is_some() && kind == Some("set")
+            && action.get("fields").is_some_and(|fields| fields.get("Value").is_some());
+        if !event && !client_invoke && !animation && !sound_event && !invoke_result && !attribute && !sound_state && !value_state { continue; }
+        if attribute || sound_state || value_state {
             if start < index {
                 let stats = live.apply(&mut game.doc, &actions[start..index], converter);
                 written += stats.created + stats.properties + stats.removed;
@@ -1312,6 +1318,43 @@ mod tests {
                 assert(#_G.flagEvents == 3 and _G.flagEvents[1] == true and _G.flagEvents[2] == false and _G.flagEvents[3] == true)
             "#).exec().unwrap();
         }).unwrap();
+    }
+
+    #[test]
+    fn received_value_changes_reach_listeners_in_batch_order() {
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_engine::runtime::RunMode;
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let storage = game.doc.find_child(game.doc.dom.root_ref(), "ReplicatedStorage").unwrap();
+        let script = game.doc.dom.insert(storage, InstanceBuilder::new("LocalScript").with_property("Source", r#"
+            local storage = game:GetService("ReplicatedStorage")
+            _G.roundValues = {}
+            storage.ChildAdded:Connect(function(child)
+                if child.Name == "RoundStatus" then
+                    child.Changed:Connect(function(value)
+                        table.insert(_G.roundValues, value .. ":" .. child.Value)
+                    end)
+                end
+            end)
+        "#));
+        game.with_live_client(|rt| { rt.run_script(script); rt.dispatch(); }).unwrap();
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        let mut pending = Pending::default();
+        let mut changes = Vec::new();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"create","id":"1:1","node":{"id":"1:1","class_name":"ReplicatedStorage","parent":null,"properties":{}}}),
+            json!({"kind":"create","id":"1:2","node":{"id":"1:2","class_name":"StringValue","name":"RoundStatus","parent":"1:1","properties":{"Value":"lobby"}}}),
+            json!({"kind":"set","id":"1:2","fields":{"Value":"round"}}),
+            json!({"kind":"set","id":"1:2","fields":{"Value":"result"}}),
+        ]);
+        crate::live_bridge::replay(&mut game, &changes);
+        game.with_live_client(|rt| rt.lua.load(r#"
+            assert(#_G.roundValues == 2)
+            assert(_G.roundValues[1] == "round:round")
+            assert(_G.roundValues[2] == "result:result")
+        "#).exec().unwrap()).unwrap();
     }
 
     #[test]
