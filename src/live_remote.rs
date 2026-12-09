@@ -139,6 +139,11 @@ pub(crate) fn flush_outgoing_events(game: &mut crate::game::Game, live: &rustudi
     let mut rejected = 0usize;
     for message in messages {
         let send = || -> Result<()> {
+            if let RemoteKind::ToolParent(parent) = &message.kind {
+                let tool = live.id_of(message.inst).ok_or("tool is not replicated")?;
+                let parent = live.id_of(*parent).ok_or("tool parent is not replicated")?;
+                return handover.queue_tool_parent(tool.to_owned(), parent.to_owned());
+            }
             let node = replicated_ancestor(message.inst, live, doc).ok_or("remote receiver is not received")?;
             if message.args.len() > MAX_ARGS { return Err("remote tuple limit"); }
             let mut budget = MAX_ITEMS;
@@ -178,7 +183,7 @@ pub(crate) fn flush_outgoing_events(game: &mut crate::game::Game, live: &rustudi
                         node, request_id: *request_id, ok: *ok, values, error,
                     })
                 }
-                RemoteKind::Reply(..) => Err("unexpected local invoke reply in live client"),
+                RemoteKind::Reply(..) | RemoteKind::ToolParent(..) => Err("unexpected local message in remote encoder"),
             }
         };
         if let Err(reason) = send() {
