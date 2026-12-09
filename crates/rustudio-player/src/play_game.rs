@@ -1734,10 +1734,16 @@ impl Game {
         let Some(s) = self.play.as_ref() else { return Vec::new() };
         let cd = if s.mode == RunMode::Client { Some(&self.doc) } else { s.other_doc.as_ref() };
         let (Some(e), Some(cd)) = (s.game.client_tool.as_ref(), cd) else { return Vec::new() };
-        let grip = match cd.prop(e.tool, "Grip") {
-            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
-            _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
-        };
+        let grip = rustudio_engine::tool_grip::right_grip_of(cd, e.tool)
+            .and_then(|w| match cd.prop(w, "C1") {
+                Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
+                _ => None,
+            })
+            .or_else(|| match cd.prop(e.tool, "Grip") {
+                Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
+                _ => None,
+            })
+            .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
         let Some(hand) = self.grip_frame(pose) else { return Vec::new() };
         use rustudio_engine::ltypes::{cf_inv, cf_mul};
         let handle_xf = cf_mul(&hand, &cf_inv(&grip));
@@ -1826,13 +1832,16 @@ impl Game {
         if c0.rot.abs_diff_eq(Mat3::IDENTITY, 1e-4) {
             c0.rot = Mat3::from_rotation_x(-std::f32::consts::FRAC_PI_2);
         }
-        let grip = match d.prop(e.tool, "Grip") {
-            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
-            _ => Xform {
-                pos: Vec3::ZERO,
-                rot: Mat3::IDENTITY,
-            },
-        };
+        let grip = rustudio_engine::tool_grip::right_grip_of(d, e.tool)
+            .and_then(|w| match d.prop(w, "C1") {
+                Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
+                _ => None,
+            })
+            .or_else(|| match d.prop(e.tool, "Grip") {
+                Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
+                _ => None,
+            })
+            .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
         use rustudio_engine::ltypes::{cf_inv, cf_mul};
         let handle_xf = cf_mul(&cf_mul(&hand_xf, &c0), &cf_inv(&grip));
         e.offsets

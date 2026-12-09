@@ -136,6 +136,23 @@ pub fn ungripped_welds(d: &Document, r: Ref, old_parent: Ref) -> Vec<Ref> {
         .collect()
 }
 
+/// Find the RightGrip weld that holds this tool's Handle in its character.
+pub fn right_grip_of(d: &Document, tool: Ref) -> Option<Ref> {
+    let model = d.dom.get_by_ref(tool)?.parent();
+    if !d.class_of(model).is_some_and(|c| doc::is_a(&c, "Model")) { return None; }
+    let handle = d.find_child(tool, "Handle")?;
+    if !d.class_of(handle).is_some_and(|c| doc::is_a(&c, "BasePart")) { return None; }
+    let character = d.dom.get_by_ref(model)?;
+    let hum = character.children().iter().copied().find(|r| d.class_of(*r).is_some_and(|c| doc::is_a(&c, "Humanoid")))?;
+    let r15 = rustudio_render::scene::enum_u32(d.prop(hum, "RigType")).unwrap_or(0) != 0;
+    let hand_name = if r15 { "RightHand" } else { "Right Arm" };
+    let hand = character.children().iter().copied().find(|r| d.dom.get_by_ref(*r).is_some_and(|i| i.name == hand_name && doc::is_a(&i.class, "BasePart")))?;
+    d.dom.get_by_ref(hand)?.children().iter().copied().find(|r| {
+        d.dom.get_by_ref(*r).is_some_and(|i| i.name == "RightGrip" && doc::is_a(&i.class, "Weld"))
+            && matches!(d.prop(*r, "Part1"), Some(Variant::Ref(p)) if p == handle)
+    })
+}
+
 /// Play / Run start: loading the session's DataModel parents every Tool, so each Tool the
 /// place saved in a character-like Model in the Workspace (an NPC's sword) is gripped and
 /// its Handle's CanCollide is false before any script runs (the same
@@ -329,4 +346,27 @@ print("GRIP_OK")
         let o = out.join("\n");
         assert!(o.contains("GRIP_OK"), "{o}");
     }
+    #[test]
+    fn classic_tool_grip_updates_right_grip_c1() {
+        let out = run(
+            &format!("{RIG}{}", r#"
+local m = rig(false, workspace)
+local t = sword()
+t.Parent = m
+local weld = m["Right Arm"]:FindFirstChild("RightGrip")
+assert(weld, "missing RightGrip")
+t.Grip = CFrame.new(1, 2, 3)
+assert((weld.C1.Position - Vector3.new(1, 2, 3)).Magnitude < 1e-4, "Grip did not update C1")
+t.GripPos = Vector3.new(4, 5, 6)
+assert((weld.C1.Position - Vector3.new(4, 5, 6)).Magnitude < 1e-4, "GripPos did not update C1")
+weld.C1 = CFrame.new(7, 8, 9)
+assert((weld.C1.Position - Vector3.new(7, 8, 9)).Magnitude < 1e-4, "direct C1 edit lost")
+print("CLASSIC_GRIP_OK")
+"#),
+            RunMode::Play,
+        );
+        let o = out.join("\n");
+        assert!(o.contains("CLASSIC_GRIP_OK"), "{o}");
+    }
+
 }

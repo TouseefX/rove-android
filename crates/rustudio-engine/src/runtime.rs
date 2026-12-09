@@ -3697,7 +3697,24 @@ pub(crate) fn store_prop_arrived(lua: &Lua, r: Ref, name: &str, v: Variant) -> m
 
 /// `store_prop` by an interned name.
 fn store_prop_key(lua: &Lua, r: Ref, key: rbx_dom_weak::Ustr, v: Variant) -> mlua::Result<()> {
-    store_prop_in_world(lua, world(lua)?, r, key, v, true)
+    // Classic gear animates Tool.Grip while held. Keep the grip weld's C1
+    // in step; direct edits to RightGrip.C1 remain independently observable.
+    let grip = if key.as_str() == "Grip" {
+        if let Variant::CFrame(cf) = &v { Some(*cf) } else { None }
+    } else { None };
+    store_prop_in_world(lua, world(lua)?, r, key, v, true)?;
+    if let Some(cf) = grip {
+        let weld = {
+            let w = world(lua)?;
+            if w.d().class_of(r).is_some_and(|c| doc::is_a(&c, "Tool")) {
+                crate::tool_grip::right_grip_of(w.d(), r)
+            } else { None }
+        };
+        if let Some(weld) = weld {
+            store_prop_key(lua, weld, ustr("C1"), Variant::CFrame(cf))?;
+        }
+    }
+    Ok(())
 }
 
 fn store_prop_in_world(
