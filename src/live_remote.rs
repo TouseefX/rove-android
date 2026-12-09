@@ -86,43 +86,15 @@ fn outbound_value(value: &Xfer, live: &rustudio_live::live::Live, doc: &rustudio
     })
 }
 
-/// The wire id of the instance an argument names, found up the local tree when
-/// the ref itself has none.
-///
-/// **A replicated remote carries replicated arguments.** A gear passes its
-/// tool, the part it hit, the character a script names; a player event passes
-/// a Player. Those are local refs when Luau holds them, and the server knows
-/// them by the id the join layer recorded (`Document::replicated_peer`) or by
-/// the Player/Model they belong to. rove used to marshal such an argument as
-/// nil, which is what Roblox does only for what the server truly cannot see
-/// (the camera, a PlayerGui child).
+/// A wire reference must identify this exact instance. A client-only child of
+/// a replicated object is not the parent, and must marshal as nil (or fail
+/// when it is the RemoteEvent/RemoteFunction receiver).
 fn replicated_ancestor(
     r: Ref,
     live: &rustudio_live::live::Live,
-    doc: &rustudio_core::doc::Document,
+    _doc: &rustudio_core::doc::Document,
 ) -> Option<String> {
-    if let Some(id) = live.id_of(r) {
-        return Some(id.to_owned());
-    }
-    let mut at = doc.dom.get_by_ref(r).map(|i| i.parent());
-    let mut hops = 0;
-    while let Some(cur) = at {
-        if hops > 64 {
-            break;
-        }
-        hops += 1;
-        if let Some(id) = live.id_of(cur) {
-            // The first replicated ancestor is the character/tool/part the
-            // server sent; a plain parent chain would reach the DataModel.
-            if doc.replicated_peer.contains_key(&cur)
-                || doc.class_of(cur).is_some_and(|c| c == "Player" || c == "Model")
-            {
-                return Some(id.to_owned());
-            }
-        }
-        at = doc.dom.get_by_ref(cur).map(|i| i.parent());
-    }
-    None
+    live.id_of(r).map(str::to_owned)
 }
 
 /// Transfer client events and invocations to the session worker in VM order.
@@ -1157,6 +1129,10 @@ mod tests {
         let r = live.referent("1:9").unwrap();
         let mut budget = MAX_ITEMS;
         assert_eq!(outbound_value(&Xfer::Inst(r), &live, &doc, 0, &mut budget).unwrap(), json!({"$ref":"1:9"}));
+        // A local child must not be substituted with its replicated parent.
+        let child = doc.dom.insert(r, rbx_dom_weak::InstanceBuilder::new("Part"));
+        assert_eq!(outbound_value(&Xfer::Inst(child), &live, &doc, 0, &mut budget).unwrap(), json!({"$ref":null}));
+        assert_eq!(replicated_ancestor(child, &live, &doc), None);
         // Roblox marshals an instance the peer does not have as nil.
         assert_eq!(outbound_value(&Xfer::Inst(Ref::new()), &live, &doc, 0, &mut budget).unwrap(), json!({"$ref":null}));
         assert_eq!(outbound_value(&Xfer::Inst(Ref::none()), &live, &doc, 0, &mut budget).unwrap(), json!({"$ref":null}));
