@@ -17,7 +17,7 @@ pub mod property_acknowledgments;
 pub mod replication;
 pub mod shared_payload;
 pub mod received_store;
-mod received_attributes;
+pub mod received_attributes;
 mod received_tags;
 pub mod replication_out;
 pub mod request_tool_isr;

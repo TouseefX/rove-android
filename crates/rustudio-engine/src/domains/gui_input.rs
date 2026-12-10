@@ -1348,8 +1348,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     g.set(
         "prompt_diagnostics",
-        lua.create_function(|_, (character, root, camera, enabled, world, positioned, close, screen, visible): (bool, bool, bool, u32, u32, u32, u32, u32, u32)| {
-            log::info!("Live prompt selection sample: character={character} root={root} camera={camera} enabled={enabled} in_workspace={world} positioned={positioned} in_range={close} on_screen={screen} shown={visible}");
+        lua.create_function(|_, (character, root, camera, enabled, world, positioned, close, screen, visible, zero_range, max_act, min_dist, root_mag): (bool, bool, bool, u32, u32, u32, u32, u32, u32, u32, f64, f64, f64)| {
+            log::info!("Live prompt selection sample: character={character} root={root} camera={camera} enabled={enabled} in_workspace={world} positioned={positioned} in_range={close} on_screen={screen} shown={visible} zero_range={zero_range} max_act={max_act:.1} min_dist={min_dist:.1} root_mag={root_mag:.1}");
             Ok(())
         })?,
     )?;

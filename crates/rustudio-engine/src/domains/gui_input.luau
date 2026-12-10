@@ -3470,6 +3470,11 @@ local function prompt_diagnostics(char, root, camera)
     if prompt_diag_steps ~= 1 and prompt_diag_steps % 180 ~= 0 then return end
     local enabled, in_world, positioned, close, screen, visible = 0, 0, 0, 0, 0, 0
     local origin = root and root.Position
+    -- Range-shape counters (counts and distances only, no names or values):
+    -- zero_range exposes a stored/default activation distance of 0, min_dist
+    -- the closest tracked prompt to the character root, root_mag whether the
+    -- root itself sits at the world origin.
+    local zero_range, max_act, min_dist = 0, -1, -1
     for p in tracked.ProximityPrompt do
         if p.Enabled then
             enabled += 1
@@ -3478,7 +3483,12 @@ local function prompt_diagnostics(char, root, camera)
                 local pos = prompt_pos(p)
                 if pos then
                     positioned += 1
-                    if origin and (pos - origin).Magnitude <= p.MaxActivationDistance then
+                    local act = p.MaxActivationDistance
+                    if act > max_act then max_act = act end
+                    if act <= 0 then zero_range += 1 end
+                    local dist = origin and (pos - origin).Magnitude or -1
+                    if dist >= 0 and (min_dist < 0 or dist < min_dist) then min_dist = dist end
+                    if dist >= 0 and dist <= act then
                         close += 1
                         if camera then
                             local _, on_screen = camera:WorldToViewportPoint(pos)
@@ -3490,7 +3500,9 @@ local function prompt_diagnostics(char, root, camera)
         end
     end
     for _ in shown_prompts do visible += 1 end
-    G.prompt_diagnostics(char ~= nil, root ~= nil, camera ~= nil, enabled, in_world, positioned, close, screen, visible)
+    local root_mag = origin and origin.Magnitude or -1
+    G.prompt_diagnostics(char ~= nil, root ~= nil, camera ~= nil, enabled, in_world, positioned, close, screen, visible,
+        zero_range, max_act, min_dist, root_mag)
 end
 
 -- Keep the existing tracking, selection and event ordering. These nested

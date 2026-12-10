@@ -234,6 +234,9 @@ pub struct Live {
     server_attributes: HashMap<Ref, HashSet<String>>,
     /// Bounded, value-free diagnostics for live Workspace attribute replication.
     workspace_attribute_reports: usize,
+    /// Bounded, value-free diagnostics for attribute snapshots/updates on any
+    /// class (names and values are never logged).
+    attribute_reports: usize,
     /// `$ref`s resolved by the batch that made their target, for the report.
     refs_bound: usize,
     /// A snapshot-derived world needs an initial membership reconciliation.
@@ -261,6 +264,7 @@ impl Live {
             pending_refs: std::collections::BTreeMap::new(),
             server_attributes: HashMap::new(),
             workspace_attribute_reports: 0,
+            attribute_reports: 0,
             refs_bound: 0,
             teams_dirty: true,
             retain_removed: false,
@@ -284,6 +288,7 @@ impl Live {
             pending_refs: std::collections::BTreeMap::new(),
             server_attributes: world.server_attributes.clone(),
             workspace_attribute_reports: 0,
+            attribute_reports: 0,
             refs_bound: 0,
             teams_dirty: true,
             retain_removed: false,
@@ -623,6 +628,11 @@ impl Live {
                 if property == "Name" {
                     continue;
                 }
+                // Decoded into the attribute map below; never stored as a
+                // script-visible property.
+                if property == "AttributesReplicate" {
+                    continue;
+                }
                 match self.convert(property, class, value, conv) {
                     Ok(v) => values.push((property.clone(), v)),
                     // A reference into the same delta: the target is made by a
@@ -695,6 +705,11 @@ impl Live {
         };
         stats.sets += 1;
         for (property, value) in fields {
+            // Applied as the attribute map below (normalized actions carry
+            // `attribute_snapshot`; raw ones are decoded at the end of set).
+            if property == "AttributesReplicate" {
+                continue;
+            }
             if property == "Parent" {
                 if let Some(parent) = parent_id(value) {
                     self.reparent(doc, id, &parent, stats);
@@ -832,23 +847,46 @@ impl Live {
         }
         if let Some(snapshot) = action.get("attribute_snapshot") {
             self.attribute_snapshot(doc, r, snapshot, conv, stats);
+        } else if let Some(blob) = fields.get("AttributesReplicate") {
+            // A raw (un-normalized) set: decode the blob here so initial
+            // attributes still reach GetAttribute when normalization was
+            // unavailable. The normalized path is unchanged.
+            let snapshot = J::Object(rove_client_core::received_attributes::snapshot(blob));
+            self.attribute_snapshot(doc, r, &snapshot, conv, stats);
         }
     }
 
     /// A bad/unknown snapshot cannot be treated as an authoritative empty map.
     fn attribute_snapshot(&mut self, doc: &mut Document, r: Ref, snapshot: &J, conv: &mut ValueConverter, stats: &mut ApplyStats) {
+        // Normalized actions carry `attributes_known`; a raw create node (the
+        // documented no-normalizer fallback) still carries the wire blob as
+        // `properties.AttributesReplicate`. Decode the raw form here so
+        // initial attributes reach GetAttribute on either path.
+        let decoded = if snapshot.get("attributes_known").is_none() {
+            snapshot.get("properties").and_then(|p| p.get("AttributesReplicate"))
+                .map(|blob| J::Object(rove_client_core::received_attributes::snapshot(blob)))
+        } else { None };
+        let source = decoded.as_ref().unwrap_or(snapshot);
         if doc.class_of(r).as_deref() == Some("Workspace") && self.workspace_attribute_reports < 12 {
             self.workspace_attribute_reports += 1;
-            let state = match snapshot.get("attributes_known").and_then(J::as_bool) {
+            let state = match source.get("attributes_known").and_then(J::as_bool) {
                 Some(true) => "known", Some(false) => "unknown", None => "not provided",
             };
-            let loading_flag = snapshot.get("attributes").and_then(J::as_object)
+            let loading_flag = source.get("attributes").and_then(J::as_object)
                 .and_then(|v| v.get("ServerLoaded")).and_then(J::as_bool);
-            log::info!("join: Workspace attribute snapshot state={} count={} loading_flag={:?}",
-                state, snapshot.get("attributes").and_then(J::as_object).map_or(0, |v| v.len()), loading_flag);
+            let raw_blob = snapshot.get("properties").is_some_and(|p| p.get("AttributesReplicate").is_some());
+            log::info!("join: Workspace attribute snapshot state={} count={} loading_flag={:?} raw_blob={}",
+                state, source.get("attributes").and_then(J::as_object).map_or(0, |v| v.len()), loading_flag, raw_blob);
+        } else if source.get("attributes_known").and_then(J::as_bool) == Some(true)
+            && self.attribute_reports < 24
+        {
+            self.attribute_reports += 1;
+            log::info!("join: attribute snapshot class={} count={}",
+                doc.class_of(r).map_or("?", |c| c.as_str()),
+                source.get("attributes").and_then(J::as_object).map_or(0, |v| v.len()));
         }
-        if snapshot.get("attributes_known").and_then(J::as_bool) != Some(true) { return; }
-        let Some(values) = snapshot.get("attributes").and_then(J::as_object) else { return };
+        if source.get("attributes_known").and_then(J::as_bool) != Some(true) { return; }
+        let Some(values) = source.get("attributes").and_then(J::as_object) else { return };
         // A valid snapshot may contain a value type this client cannot yet
         // represent. Apply the supported keys rather than losing an unrelated
         // boolean (for example a game state flag). Keep unsupported keys in
@@ -882,10 +920,15 @@ impl Live {
             stats.unknown_ids += 1; return;
         };
         let Some(update) = action.get("attribute_update") else { return };
-        if doc.class_of(r).as_deref() == Some("Workspace") && self.workspace_attribute_reports < 12 {
-            self.workspace_attribute_reports += 1;
-            log::info!("join: Workspace attribute update known={} value_present={}",
-                update.get("known").and_then(J::as_bool) == Some(true), update.get("value").is_some());
+        let known = update.get("known").and_then(J::as_bool) == Some(true);
+        let value_present = update.get("value").is_some();
+        let name = update.get("name").and_then(J::as_str);
+        if self.attribute_reports < 24 {
+            self.attribute_reports += 1;
+            log::info!("join: attribute update class={} known={} value_present={} name_len={} gate={}",
+                doc.class_of(r).map_or("?", |c| c.as_str()), known, value_present,
+                name.map_or(0, |n| n.len()),
+                doc.class_of(r).as_deref() == Some("Workspace") && name == Some("ServerLoaded"));
         }
         if update.get("known").and_then(J::as_bool) != Some(true) { return; }
         let Some(name) = update.get("name").and_then(J::as_str).filter(|s| !s.is_empty() && s.len() <= 100) else { return };
@@ -1356,6 +1399,32 @@ mod tests {
         live.apply(&mut doc, &[serde_json::json!({"kind":"attribute","id":"ws",
             "attribute_update":{"name":"ServerLoaded","known":true,"value":true}})], &mut conv);
         assert_eq!(get(&doc), Some(Variant::Bool(true)));
+    }
+
+    #[test]
+    fn raw_attribute_blob_on_create_and_set_reaches_the_attribute_map() {
+        use rbx_dom_weak::{ustr, types::Variant};
+        let (mut doc, mut live) = empty_world();
+        let mut conv = ValueConverter::default();
+        // One attribute: name "a" (UTF-8 string "hey"). The raw wire shape has
+        // neither `attributes_known` on the node nor `attribute_snapshot` on
+        // the set — what a no-normalizer fallback produces.
+        let blob = serde_json::json!({"$bytes_hex":"0100000001000000610203000000686579"});
+        live.apply(&mut doc, &[serde_json::json!({"kind":"create","id":"1:1","node":{
+            "id":"1:1","class_name":"Folder","parent":null,
+            "properties":{"AttributesReplicate":blob}}})], &mut conv);
+        let r = live.referent("1:1").expect("the folder");
+        let attr = |doc: &Document| match doc.prop(r, "Attributes") {
+            Some(Variant::Attributes(a)) => a.get("a").cloned(),
+            _ => None,
+        };
+        assert_eq!(attr(&doc), Some(Variant::String("hey".into())));
+        assert!(doc.dom.get_by_ref(r).unwrap().properties.get(&ustr("AttributesReplicate")).is_none(),
+            "the blob is decoded, not stored as a script-visible property");
+        // An empty blob is a known empty map: it clears the previous value.
+        live.apply(&mut doc, &[serde_json::json!({"kind":"set","id":"1:1",
+            "fields":{"AttributesReplicate":{"$bytes_hex":""}}})], &mut conv);
+        assert_eq!(attr(&doc), None);
     }
 
     #[test]

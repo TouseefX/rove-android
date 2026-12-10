@@ -17,3 +17,61 @@ Historical comparison: user-supplied RCCService 2020 decompilation at b1a8d24a9f
 The 16:24 export has OnClientEvent deliveries both with and without a listener, later buffered listener deliveries, and aggregate outbound writes without refusals. Those observations do not establish which remote represents the panel or whether a callback executed. Workspace snapshots were logged as not provided and no relevant update was observed; absence in these logs is not proof the server never transmitted one. The later GUI-click diagnostics were not present in this export.
 
 Capture a new session on a known commit, identify the button and tap times, and include fresh GUI local-click, schema/listener, remote receipt/refusal and outbound logs. Compare a controlled server-side counter/acknowledgment if accessible. Distinguish an encoded transport write from server validation and script execution. For attributes capture whether the snapshot/update exists, target identity/order, and value type, without logging arbitrary private payloads. Current tests are synthetic; neither server acceptance nor Android device behavior is established by them.
+
+## 2026-12-10 follow-up (logs 21:28–21:31)
+
+Observed: server GUI and server-side click reception now work per the user.
+Prompts still never show: every recorded selection sample across sessions has
+`in_range=0 on_screen=0 shown=0` (even when `enabled=23 in_workspace=20
+positioned=20`). No historical export ever recorded a prompt in range.
+
+### Attributes
+
+* The globals packet (`129`) only lists top containers: `ReplicationDecoder::globals`
+  builds stub creates with empty `properties` and no `received_creation_complete`.
+  That is one of the two per-join `Workspace attribute snapshot state=not provided`
+  logs, and it is expected — not evidence about the wire.
+* The second log is the full Workspace create. `state=not provided` means the
+  normalizer saw neither an `AttributesReplicate` blob nor a fresh-complete node.
+  The new `normalize Workspace create blob=… complete=… compacted=… pre_has=…`
+  line records exactly which condition failed (value-free, bounded to 8/session).
+* Two Workspace item-21 updates arrived (`known=true value_present=true`) but no
+  `loading flag update` line followed, so they were not named `ServerLoaded` (or
+  carried no usable name). The update log now includes `class`, `name_len` and
+  `gate=` (true only for Workspace/ServerLoaded) so the next export settles this.
+* Historical RCC 2020: `ChangeAttributeItem::read` is instance id + name string
+  + serialized variant, matching this client's item-21 decode; initial attributes
+  ride the `AttributesReplicate` property (`Instance::get/setAttributesReplicate`).
+  `readChangedAttributeItem` skips updates whose target does not resolve.
+* Fix: `Live` now decodes `properties.AttributesReplicate` on raw creates and
+  `fields.AttributesReplicate` on raw sets (the documented no-normalizer
+  fallback), never stores the blob as a script-visible property, and logs a
+  bounded class-level snapshot line. Regression:
+  `raw_attribute_blob_on_create_and_set_reaches_the_attribute_map`.
+  If the next log shows `raw_blob=false`, the server did not send Workspace's
+  initial attributes in that create; `raw_blob=true` would have proven a client
+  decode gap (now fixed either way).
+
+### Prompts
+
+* Engine defaults are not the blocker: the bundled reflection database answers
+  `ProximityPrompt.MaxActivationDistance=10`, `Enabled=true`,
+  `RequiresLineOfSight=true` when a create omits them (API-stub defaults are not
+  consulted for this class). The 3×3×3-cell grid covers ±32 studs.
+* The eligibility test is `(prompt position − root.Position).Magnitude ≤
+  MaxActivationDistance`. The sample now also reports `zero_range` (prompts whose
+  activation distance reads ≤ 0), `max_act`, `min_dist` (closest tracked prompt
+  to the character root) and `root_mag` (root distance from the world origin).
+  Together they distinguish a stored/decoded zero range from a character-root or
+  prompt-position mismatch in the next export. Distances and counts only; no
+  names or payloads.
+* Client→server prompt input already exists (engine message → `PromptAction` →
+  session queue) but cannot be exercised until a prompt is shown. The 2020 tree
+  contains no ProximityPrompt server files, so that server's prompt-input path
+  remains unverified.
+
+### Remotes
+
+`OnClientEvent` receipts are buffered until a listener connects (`scheduling N
+buffered` lines) and aggregate client writes report `0 refused`. These remain
+delivery observations, not per-callback execution proof.
