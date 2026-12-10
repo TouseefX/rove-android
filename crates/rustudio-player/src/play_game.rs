@@ -1739,7 +1739,7 @@ impl Game {
                             for r in &removed { s.physics.skip.remove(r); }
                             s.physics.skip.extend(added.iter().copied());
                             if changed {
-                                s.physics.refresh(added.into_iter().chain(removed).collect());
+                                s.physics.refresh(added.into_iter().chain(removed));
                             }
                             if let Some(e) = s.game.equipped.as_mut() {
                                 e.offsets = offsets;
