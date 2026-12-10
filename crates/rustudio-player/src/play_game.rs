@@ -62,6 +62,18 @@ fn tool_handle(d: &Document, tool: Ref) -> Option<Ref> {
     })
 }
 
+/// Capture the currently received parts relative to the received Handle.
+/// Empty means the Handle or its pose is not ready; callers can retry when a
+/// streamed descendant arrives without firing another Equipped signal.
+fn tool_part_offsets(doc: &Document, tool: Ref) -> Vec<(Ref, Xform)> {
+    let Some(base) = tool_handle(doc, tool).and_then(|h| rustudio_render::scene::xform_of(doc, h)) else { return Vec::new() };
+    let inv = rustudio_engine::ltypes::cf_inv(&base);
+    doc.dom.descendants_of(tool).filter(|i| doc::is_a(&i.class, "BasePart"))
+        .filter_map(|i| rustudio_render::scene::xform_of(doc, i.referent())
+            .map(|x| (i.referent(), rustudio_engine::ltypes::cf_mul(&inv, &x))))
+        .collect()
+}
+
 struct Walk {
     target: Vec3,
     since: f64,
@@ -1484,8 +1496,9 @@ impl Game {
             None => Vec::new(),
         };
         if let Some(s) = self.play.as_mut() {
-            s.physics.skip.extend(parts.iter().copied());
-            s.physics.refresh(parts);
+            let captured: Vec<Ref> = offsets.iter().map(|(r, _)| *r).collect();
+            s.physics.skip.extend(captured.iter().copied());
+            s.physics.refresh(captured);
             s.game.equipped = Some(Equipped {
                 tool,
                 offsets,
@@ -1693,7 +1706,24 @@ impl Game {
             (None, None) => return,
             (Some(t), h) if Some(t) == h
                 && self.doc.exists(t)
-                && self.doc.dom.get_by_ref(t).is_some_and(|i| Some(i.parent()) == model) => return,
+                && self.doc.dom.get_by_ref(t).is_some_and(|i| Some(i.parent()) == model) => {
+                    // Streaming can deliver the Tool before its Handle. The
+                    // first adoption had no offsets; retry without synthesizing
+                    // another Equipped or fighting the server's Parent.
+                    if s.game.equipped.as_ref().is_some_and(|e| e.offsets.is_empty()) {
+                        let offsets = tool_part_offsets(&self.doc, t);
+                        if !offsets.is_empty() {
+                            let parts: Vec<_> = offsets.iter().map(|(r, _)| *r).collect();
+                            if let Some(s) = self.play.as_mut() {
+                                s.physics.skip.extend(parts.iter().copied());
+                                s.physics.refresh(parts);
+                                if let Some(e) = s.game.equipped.as_mut() { e.offsets = offsets; }
+                            }
+                            self.place_live_held_tools_now();
+                        }
+                    }
+                    return;
+                },
             _ => {}
         }
         if let Some(old) = self.play.as_mut().and_then(|s| s.game.equipped.take()) {
@@ -1707,18 +1737,8 @@ impl Game {
             }
         }
         if let Some(tool) = held {
-            let parts: Vec<Ref> = self.doc.dom.descendants_of(tool)
-                .filter(|i| doc::is_a(&i.class, "BasePart"))
-                .map(|i| i.referent()).collect();
-            let base = tool_handle(&self.doc, tool)
-                .and_then(|h| rustudio_render::scene::xform_of(&self.doc, h));
-            let offsets: Vec<(Ref, Xform)> = match base {
-                Some(b) => parts.iter().filter_map(|p| {
-                    rustudio_render::scene::xform_of(&self.doc, *p)
-                        .map(|x| (*p, rustudio_engine::ltypes::cf_mul(&rustudio_engine::ltypes::cf_inv(&b), &x)))
-                }).collect(),
-                None => Vec::new(),
-            };
+            let offsets = tool_part_offsets(&self.doc, tool);
+            let parts: Vec<Ref> = offsets.iter().map(|(r, _)| *r).collect();
             if let Some(s) = self.play.as_mut() {
                 s.physics.skip.extend(parts.iter().copied());
                 s.physics.refresh(parts);
@@ -3488,6 +3508,19 @@ mod tool_tests {
             let handle = d.dom.insert(tool, InstanceBuilder::new(class).with_name("Handle"));
             assert_eq!(tool_handle(&d, tool), Some(handle), "{class}");
         }
+    }
+
+    #[test]
+    fn streamed_handle_can_be_captured_after_tool_arrives() {
+        let mut d = doc::Document::new_place();
+        let tool = d.dom.insert(d.dom.root_ref(), InstanceBuilder::new("Tool"));
+        assert!(tool_part_offsets(&d, tool).is_empty());
+        let handle = d.dom.insert(tool, InstanceBuilder::new("Part").with_name("Handle")
+            .with_property("CFrame", rbx_dom_weak::types::CFrame::new(
+                rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0), rbx_dom_weak::types::Matrix3::identity())));
+        let offsets = tool_part_offsets(&d, tool);
+        assert_eq!(offsets.len(), 1);
+        assert_eq!(offsets[0].0, handle);
     }
 
     #[test]
