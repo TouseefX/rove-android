@@ -111,6 +111,13 @@ pub(crate) fn flush_outgoing_events(game: &mut crate::game::Game, live: &rustudi
     let mut rejected = 0usize;
     for message in messages {
         let send = || -> Result<()> {
+            // This is Rustudio's in-process Play Solo message, not a Roblox
+            // RemoteEvent payload. Never transmit the private marker as if it
+            // were a negotiated native prompt signal.
+            if matches!(&message.kind, RemoteKind::Event)
+                && rustudio_engine::runtime::domains::gui_input::is_engine_msg(&message.args) {
+                return Err("live ProximityPrompt engine-message forwarding is not implemented");
+            }
             if let RemoteKind::ToolParent(parent) = &message.kind {
                 let tool = live.id_of(message.inst).ok_or("tool is not replicated")?;
                 let parent = live.id_of(*parent).ok_or("tool parent is not replicated")?;

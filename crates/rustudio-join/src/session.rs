@@ -1895,7 +1895,7 @@ impl Session {
             match built {
                 Some(Ok(normalizer)) => {
                     if let Some(schema) = self.core.schema() {
-                        log_gui_button_schema(schema);
+                        log_native_input_schema(schema);
                     }
                     self.normalizer = Some(normalizer);
                 },
@@ -3267,7 +3267,13 @@ async fn flush_remote_events(
                         } else { log::warn!("session: character contact batch write failed"); }
                     }
                     Err(reason) => {
-                        log::debug!("session: contact batch refused: {reason}");
+                        // Bound the log while keeping the first refusal visible
+                        // on Android, where debug messages are usually absent.
+                        static REFUSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                        let n = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        if n.is_power_of_two() {
+                            log::warn!("session: contact batch refused ({n} batches): {reason}");
+                        }
                     }
                 }
             }
@@ -3774,23 +3780,24 @@ fn encode_character_animation(
         .map_err(|_| "animation signal encoding failed")
 }
 
-/// Schema metadata, not game payload: identify which native GUI button
-/// signals and listener counts this server actually advertised. This is not a
-/// packet send and does not imply that the server will accept one.
-fn log_gui_button_schema(schema: &rove_client_core::schema::Schema) {
-    let Some(class) = schema.classes.iter().find(|class| class.name == "GuiButton") else {
-        log::info!("session: GUI button schema unavailable");
-        return;
-    };
-    let events: Vec<_> = class.events.iter().filter_map(|&id| schema.events.get(id))
-        .take(64).map(|event| {
-            let types: Vec<_> = event.arguments.iter().map(|a| a.type_id.to_string()).collect();
-            format!("{}({})", event.name, types.join(","))
-        }).collect();
-    let properties: Vec<_> = class.properties.iter().filter_map(|&id| schema.properties.get(id))
-        .filter(|p| p.name.contains("ConnectionCount"))
-        .take(32).map(|p| format!("{}:{}", p.name, p.type_id)).collect();
-    log::info!("session: GUI button schema events=[{}] listener-properties=[{}]", events.join(";"), properties.join(";"));
+/// Schema metadata only: native GUI and world-interaction descriptors differ
+/// between server versions. No event payload or game-provided value is logged.
+fn log_native_input_schema(schema: &rove_client_core::schema::Schema) {
+    for name in ["GuiButton", "GuiObject", "ClickDetector", "ProximityPrompt"] {
+        let Some(class) = schema.classes.iter().find(|class| class.name == name) else {
+            log::info!("session: native input schema class={name} unavailable");
+            continue;
+        };
+        let events: Vec<_> = class.events.iter().filter_map(|&id| schema.events.get(id))
+            .take(64).map(|event| {
+                let types: Vec<_> = event.arguments.iter().map(|a| a.type_id.to_string()).collect();
+                format!("{}({})", event.name, types.join(","))
+            }).collect();
+        let properties: Vec<_> = class.properties.iter().filter_map(|&id| schema.properties.get(id))
+            .filter(|p| p.name.contains("ConnectionCount"))
+            .take(32).map(|p| format!("{}:{}", p.name, p.type_id)).collect();
+        log::info!("session: native input schema class={name} events=[{}] listener-properties=[{}]", events.join(";"), properties.join(";"));
+    }
 }
 
 /// The worker's canonical view, not the editor's older character, decides
