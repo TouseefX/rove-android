@@ -241,6 +241,62 @@ pub fn encode_new_instance(
     Ok(payload)
 }
 
+/// Encode a complete RightGrip, refusing incomplete or incompatible schemas.
+/// The caller must validate ownership and allocate a unique session GUID.
+pub fn encode_right_grip_new(
+    schema: &Schema, view: &WorldView, guid: &str, hand: &str, handle: &str,
+    c0: &Value, c1: &Value,
+) -> Result<Vec<u8>, RpcError> {
+    let class = schema.classes.iter().find(|c| c.name == "Weld")
+        .ok_or_else(|| RpcError::Invalid("Weld missing from schema".into()))?;
+    for (name, types) in [("Name", &[2u8, 49][..]), ("Part0", &[28, 69][..]),
+        ("Part1", &[28, 69][..]), ("C0", &[26, 27][..]), ("C1", &[26, 27][..])] {
+        if !class.properties.iter().any(|&id| schema.properties.get(id)
+            .is_some_and(|p| p.name == name && types.contains(&p.type_id))) {
+            return Err(RpcError::Invalid(format!("RightGrip requires Weld.{name}")));
+        }
+    }
+    if !view.contains(hand) || !view.contains(handle) {
+        return Err(RpcError::Invalid("RightGrip endpoints must be received".into()));
+    }
+    let properties = vec![
+        ("Name".into(), serde_json::json!("RightGrip")),
+        ("Part0".into(), serde_json::json!({"$ref":hand})),
+        ("Part1".into(), serde_json::json!({"$ref":handle})),
+        ("C0".into(), c0.clone()), ("C1".into(), c1.clone()),
+    ];
+    encode_new_instance(schema, view, guid, "Weld", &properties, hand)
+}
+
+/// Encode a tracked client-created grip's property before a server echo. The
+/// caller must validate that the GUID is an active locally-created RightGrip.
+pub fn encode_right_grip_change(
+    schema: &Schema, view: &WorldView, guid: &str, property: &str, value: &Value,
+    version: Option<u32>,
+) -> Result<Vec<u8>, RpcError> {
+    if !matches!(property, "C0" | "C1" | "Part0" | "Part1" | "Enabled") {
+        return Err(RpcError::Invalid("Unsupported RightGrip property".into()));
+    }
+    let id = schema.classes.iter().find(|c| c.name == "Weld")
+        .and_then(|c| c.properties.iter().copied().find(|&id|
+            schema.properties.get(id).is_some_and(|p| p.name == property)))
+        .filter(|&id| id < usize::from(u16::MAX) && id != schema.parent_property_id)
+        .ok_or_else(|| RpcError::Invalid("Weld property missing from schema".into()))?;
+    let type_id = schema.properties[id].type_id;
+    let body = if type_id == 27 {
+        crate::rpc::new_instance_value(schema, type_id, value, view)?.0
+    } else {
+        crate::rpc::typed_property_value(schema, type_id, value, view)?
+    };
+    let mut payload = vec![0x83, 0x03];
+    payload.extend(crate::rpc::encode_guid(guid)?);
+    payload.extend((id as u16).to_le_bytes());
+    push_version(&mut payload, version);
+    payload.extend(body);
+    payload.push(0);
+    Ok(payload)
+}
+
 /// Property types a new instance carries in its first list (the server's
 /// group 2: references and the other types it resolves after creation).
 fn first_list_type(type_id: u8) -> bool {
@@ -467,6 +523,17 @@ mod tests {
             ("Enabled".to_owned(), json!(true)),
         ];
         let payload = encode_new_instance(&schema, &view, "7:1", "Weld", &properties, "1:30").unwrap();
+        let safe = encode_right_grip_new(&schema, &view, "7:1", "1:30", "1:31", &properties[3].1, &properties[4].1).unwrap();
+        let tx = crate::replication::ReplicationDecoder::new(schema.clone()).packet(&safe).unwrap();
+        assert!(tx.world_delta.to_string().contains("RightGrip"));
+        let change = encode_right_grip_change(&schema, &view, "7:1", "C1", &properties[4].1, None).unwrap();
+        assert_eq!(&change[..10], &[0x83, 3, 7, 1, 0, 0, 0, 4, 0, 0]);
+        assert_eq!(change.last(), Some(&0));
+        assert!(encode_right_grip_change(&schema, &view, "7:1", "Name", &json!("Other"), None).is_err());
+        assert!(encode_right_grip_new(&schema, &view, "7:1", "1:30", "1:99", &properties[3].1, &properties[4].1).is_err());
+        let mut incomplete = schema.clone();
+        incomplete.classes[1].properties.retain(|&p| p != 4);
+        assert!(encode_right_grip_new(&incomplete, &view, "7:1", "1:30", "1:31", &properties[3].1, &properties[4].1).is_err());
         assert_eq!(&payload[..5], &[0x83, 2, 7, 1, 0]);
         let decoder = crate::replication::ReplicationDecoder::new(schema.clone());
         let tx = decoder.packet(&payload).unwrap();
