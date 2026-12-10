@@ -3012,7 +3012,16 @@ impl RustudioApp {
         // session ran. (M3; without the feature there is no live join.)
         #[cfg(feature = "live")]
         ed.live_join_frame();
-        {
+        // While the join cover obscures the editor and Play has not started,
+        // building a full GPU scene wastes memory and competes with applying
+        // the initial world. Scene's journal falls back to a full rebuild if
+        // its reader falls behind; the first live frame syncs before drawing.
+        #[cfg(feature = "live")]
+        let hidden_join_scene = crate::join_window::hide_live_bootstrap_scene(
+            ed.join_win.cover_until_played, ed.game.play.is_some(), ed.join_win.open);
+        #[cfg(not(feature = "live"))]
+        let hidden_join_scene = false;
+        if !hidden_join_scene {
             let _p = rustudio_core::bench::scope("scene_sync");
             ed.game.scene.sync(&mut ed.game.doc);
         }

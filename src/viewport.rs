@@ -559,6 +559,14 @@ impl Editor {
         // The part of the view on the panel (a slide takes the rest above it).
         let visible = rect.intersect(ui.clip_rect());
         self.game.viewport_rect = rect;
+        // The join cover is drawn over this viewport. Before live Play starts,
+        // avoid allocating mesh/texture resources for an invisible editor view.
+        // Once Play starts the normal path draws before the cover is released.
+        #[cfg(feature = "live")]
+        if crate::join_window::hide_live_bootstrap_scene(self.join_win.cover_until_played, self.game.play.is_some(), self.join_win.open) {
+            ui.allocate_rect(rect, Sense::hover());
+            return;
+        }
         rustudio_render::grass_temporal::tick(&mut self.game.cam, ui.ctx());
         let selector = Self::view_selector_rect(rect);
         let native_view_selector = self

@@ -158,6 +158,13 @@ const LIVE_SETTLE_QUIET: Duration = Duration::from_millis(500);
 /// bypass the initial JoinData marker or the authenticated local Player.
 const LIVE_SETTLE_BOUND: Duration = Duration::from_secs(8);
 
+/// The bootstrap cover fully obscures the editor viewport until live Play
+/// starts. Defer building/drawing that hidden scene, but never suppress the
+/// first live frame that hands the cover to CoreGui.
+pub(crate) fn hide_live_bootstrap_scene(cover: bool, playing: bool, report_open: bool) -> bool {
+    cover && !playing && !report_open
+}
+
 /// Stop starting replication actions after this much wall time in one frame.
 const LIVE_DRAIN_BUDGET: Duration = Duration::from_micros(rustudio_core::mech::LIVE_DRAIN_BUDGET_US);
 
@@ -2776,6 +2783,16 @@ fn parse_wire_id(id: &str) -> Result<(u32, u32), ()> {
 
 #[cfg(test)]
 mod live_handover_tests {
+    #[test]
+    fn bootstrap_scene_is_hidden_only_before_play() {
+        use super::hide_live_bootstrap_scene;
+        assert!(hide_live_bootstrap_scene(true, false, false));
+        assert!(!hide_live_bootstrap_scene(true, false, true));
+        assert!(!hide_live_bootstrap_scene(true, true, false));
+        assert!(!hide_live_bootstrap_scene(false, false, false));
+        assert!(!hide_live_bootstrap_scene(false, true, false));
+    }
+
     #[test]
     fn replication_budget_grows_with_backlog_and_is_bounded() {
         use super::{live_drain_budget, LIVE_DRAIN_BUDGET};

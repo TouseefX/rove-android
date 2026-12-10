@@ -58,7 +58,9 @@ pub fn gripped_tools(d: &Document, r: Ref, enters_ws: bool) -> Vec<GrippedTool> 
         tools.push(r);
     }
     if enters_ws {
-        tools.extend(d.dom.descendants_of(r).filter(|i| doc::is_a(&i.class, "Tool")).map(|i| i.referent()));
+        // descendants_of includes r itself. It was already added above when r
+        // is a Tool; adding it again repeats grip property writes on equip.
+        tools.extend(d.dom.descendants_of(r).skip(1).filter(|i| doc::is_a(&i.class, "Tool")).map(|i| i.referent()));
     }
     let child = |p: Ref, name: &str| {
         d.dom.get_by_ref(p)?.children().iter().copied().find(|c| d.dom.get_by_ref(*c).is_some_and(|i| i.name == name && doc::is_a(&i.class, "BasePart")))
@@ -263,6 +265,19 @@ print("R6", h6.CanCollide)
         assert!(o.contains("unequipped false"), "{o}");
         assert!(o.contains("script set true while held true"), "{o}");
         assert!(o.contains("R6 false"), "{o}");
+    }
+
+    #[test]
+    fn entering_workspace_processes_the_tool_once_and_still_finds_nested_tools() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let character = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        d.dom.insert(character, InstanceBuilder::new("Humanoid"));
+        d.dom.insert(character, InstanceBuilder::new("Part").with_name("Right Arm"));
+        let tool = d.dom.insert(character, InstanceBuilder::new("Tool"));
+        d.dom.insert(tool, InstanceBuilder::new("Part").with_name("Handle"));
+        assert_eq!(super::gripped_tools(&d, tool, true).len(), 1);
+        assert_eq!(super::gripped_tools(&d, character, true).len(), 1);
     }
 
     #[test]
