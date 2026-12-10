@@ -56,6 +56,24 @@ pub fn resident_mb() -> Option<u64> {
     Some(pages * page / (1024 * 1024))
 }
 
+/// Process memory categories reported by Linux. These are observations, not
+/// evidence of a particular allocation or of an Android low-memory kill.
+fn process_memory_line(status: &str) -> String {
+    let keys = ["RssAnon", "RssFile", "RssShmem", "VmSwap"];
+    let parts: Vec<String> = keys.iter().filter_map(|key| {
+        let value = status.lines().find_map(|line| {
+            let (name, rest) = line.split_once(':')?;
+            if name != *key { return None; }
+            let mut words = rest.split_whitespace();
+            let kib = words.next()?.parse::<u64>().ok()?;
+            if words.next()? != "kB" { return None; }
+            Some(kib / 1024)
+        })?;
+        Some(format!("{key} {value} MB"))
+    }).collect();
+    parts.join(", ")
+}
+
 /// The device's memory as `ActivityManager.getMemoryInfo` tells it, in MB.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DeviceMemory {
@@ -159,6 +177,10 @@ pub fn tick(doing: &str, detail: impl FnOnce() -> String) {
     if !detail.is_empty() {
         log::info!("memory: {detail}");
     }
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        let breakdown = process_memory_line(&status);
+        if !breakdown.is_empty() { log::info!("memory: process categories: {breakdown}"); }
+    }
 }
 
 /// The GPU allocator's account (wgpu's Vulkan backend sub-allocates
@@ -190,4 +212,16 @@ pub fn gpu_line(device: &egui_wgpu::wgpu::Device) -> String {
         report.blocks.len(),
         top.join(", ")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::process_memory_line;
+
+    #[test]
+    fn status_breakdown_reports_only_valid_memory_fields() {
+        let status = "Name:	app\nRssAnon:	2048 kB\nRssFile:	1024 kB\nRssShmem:	bad kB\nVmSwap:	3072 kB\n";
+        assert_eq!(process_memory_line(status), "RssAnon 2 MB, RssFile 1 MB, VmSwap 3 MB");
+        assert_eq!(process_memory_line("Name:	app\n"), "");
+    }
 }

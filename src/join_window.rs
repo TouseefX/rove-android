@@ -166,14 +166,25 @@ const LIVE_DRAIN_BUDGET: Duration = Duration::from_micros(rustudio_core::mech::L
 /// with a cap so replication cannot take an entire frame. A started action is
 /// still allowed to finish after the deadline.
 fn live_drain_budget(playing: bool, pending_batches: usize) -> Duration {
-    if !playing {
-        return LIVE_DRAIN_BUDGET * 4;
-    }
-    let multiplier = match pending_batches {
-        0..=63 => 1,
-        64..=255 => 2,
-        256..=511 => 4,
-        _ => 6,
+    // During the bootstrap the cover hides the world, so spend more of each
+    // frame on the ordered FIFO when it is behind. Otherwise a large JoinData
+    // can sit in memory for minutes while the network worker keeps producing.
+    // Keep a finite cap and preserve every action and marker; this is not a
+    // license to skip batches or declare the world loaded early.
+    let multiplier = if !playing {
+        match pending_batches {
+            0..=63 => 4,
+            64..=255 => 8,
+            256..=511 => 12,
+            _ => 16,
+        }
+    } else {
+        match pending_batches {
+            0..=63 => 1,
+            64..=255 => 4,
+            256..=511 => 8,
+            _ => 12,
+        }
     };
     LIVE_DRAIN_BUDGET * multiplier
 }
@@ -2771,10 +2782,13 @@ mod live_handover_tests {
         assert_eq!(live_drain_budget(false, 0), LIVE_DRAIN_BUDGET * 4);
         assert_eq!(live_drain_budget(true, 0), LIVE_DRAIN_BUDGET);
         assert_eq!(live_drain_budget(true, 63), LIVE_DRAIN_BUDGET);
-        assert_eq!(live_drain_budget(true, 64), LIVE_DRAIN_BUDGET * 2);
-        assert_eq!(live_drain_budget(true, 256), LIVE_DRAIN_BUDGET * 4);
-        assert_eq!(live_drain_budget(true, 512), LIVE_DRAIN_BUDGET * 6);
-        assert_eq!(live_drain_budget(true, usize::MAX), LIVE_DRAIN_BUDGET * 6);
+        assert_eq!(live_drain_budget(false, 64), LIVE_DRAIN_BUDGET * 8);
+        assert_eq!(live_drain_budget(false, 256), LIVE_DRAIN_BUDGET * 12);
+        assert_eq!(live_drain_budget(false, usize::MAX), LIVE_DRAIN_BUDGET * 16);
+        assert_eq!(live_drain_budget(true, 64), LIVE_DRAIN_BUDGET * 4);
+        assert_eq!(live_drain_budget(true, 256), LIVE_DRAIN_BUDGET * 8);
+        assert_eq!(live_drain_budget(true, 512), LIVE_DRAIN_BUDGET * 12);
+        assert_eq!(live_drain_budget(true, usize::MAX), LIVE_DRAIN_BUDGET * 12);
     }
 
     #[test]
