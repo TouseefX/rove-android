@@ -1540,10 +1540,10 @@ mod tests {
         let event = |reliable| Event { remote, args: vec![Xfer::Num(1.0)], size: 10, reliable };
         pending.push(event(false));
         assert_eq!(pending.queue.len(), 0);
-        for _ in 0..257 { pending.push(event(true)); }
-        assert_eq!(pending.queue.len(), 256);
+        for _ in 0..=STARTUP_EVENT_LIMIT { pending.push(event(true)); }
+        assert_eq!(pending.queue.len(), STARTUP_EVENT_LIMIT);
         assert_eq!(pending.dropped, 1);
-        assert_eq!(pending.bytes, 2560);
+        assert_eq!(pending.bytes, STARTUP_EVENT_LIMIT * 10);
     }
 
     #[test]
