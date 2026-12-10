@@ -315,6 +315,24 @@ pub(crate) fn apply_ordered(
         // the unprocessed prefix of this same batch.
         let value_state = game.play.is_some() && kind == Some("set")
             && action.get("fields").is_some_and(|fields| fields.get("Value").is_some());
+        // Instance events this client does not interpret: a server-side
+        // particle emit or an animation signal would land here as some other
+        // schema event name. Bounded (first 16, then powers of two) so a
+        // busy schema cannot flood the log; the name is a protocol event
+        // name, not game data.
+        if kind == Some("event") && !event && !client_invoke && !animation && !sound_event && !tool_event {
+            static SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 16 || n.is_power_of_two() {
+                let class = action.get("id").and_then(Value::as_str)
+                    .and_then(|id| live.referent(id))
+                    .and_then(|r| game.doc.class_of(r))
+                    .map(|c| c.as_str().to_owned())
+                    .unwrap_or_else(|| "unresolved".to_owned());
+                log::warn!("join: event action not interpreted class={class} name={} ({n} so far)",
+                    name.unwrap_or("?"));
+            }
+        }
         if !event && !client_invoke && !animation && !sound_event && !tool_event && !invoke_result && !attribute && !sound_state && !value_state { continue; }
         if attribute || sound_state || value_state {
             if start < index {
@@ -830,7 +848,16 @@ fn convert(value: &Value, resolve: &dyn Fn(&str) -> Option<Ref>, depth: usize) -
             let frame = rustudio_live::cframe::frame(data).ok_or("invalid remote CFrame")?;
             Ok(Xfer::CF(Xform::from_cframe(&frame)))
         }
-        _ => Err("unsupported remote datatype"),
+        _ => {
+            // The tag names a protocol datatype (safe to log); one refused
+            // value drops the whole remote argument, so say which kind.
+            static UNSUPPORTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = UNSUPPORTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                log::warn!("join: remote value has unsupported datatype tag={tag} ({n} so far)");
+            }
+            Err("unsupported remote datatype")
+        }
     }
 }
 

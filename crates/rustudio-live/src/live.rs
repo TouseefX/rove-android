@@ -201,6 +201,13 @@ pub struct Live {
     /// number: "{} refused" is a fault, `Part.Shape` refused 412 times is a
     /// thing to go and fix.
     refused_properties: std::collections::BTreeMap<String, usize>,
+    /// Per-class counts of replicated effect instances (ParticleEmitter and
+    /// friends), logged at powers of two so a join-heavy place still shows
+    /// when an emote's instances arrive.
+    effect_creates: std::collections::BTreeMap<String, u32>,
+    /// Bounded budget for `join: effect property …` lines (property names
+    /// are schema names; post-join sets on effect classes are rare).
+    effect_reports: usize,
     /// The same refusals, by **class**: the second question a report is read for
     /// ("one property in one class", or "everything about `Model`"), and the one
     /// the phone's log left unanswerable.
@@ -249,6 +256,11 @@ pub struct Live {
     peer: u64,
 }
 
+/// Classes the renderer simulates as world effects (rustudio-render's
+/// `effects::CLASSES`, plus the legacy effect classes games still parent):
+/// their replication is what a server-driven emote looks like from here.
+const EFFECT_CLASSES: [&str; 7] = ["ParticleEmitter", "Sparkles", "Beam", "Trail", "Fire", "Smoke", "Explosion"];
+
 impl Live {
     pub fn new() -> Live {
         Live {
@@ -258,6 +270,8 @@ impl Live {
             dropped_events: 0,
             written_properties: std::collections::BTreeMap::new(),
             refused_properties: std::collections::BTreeMap::new(),
+            effect_creates: std::collections::BTreeMap::new(),
+            effect_reports: 0,
             refused_class_totals: std::collections::BTreeMap::new(),
             refused_classes: std::collections::BTreeMap::new(),
             dangling_refs: std::collections::BTreeMap::new(),
@@ -282,6 +296,8 @@ impl Live {
             dropped_events: 0,
             written_properties: std::collections::BTreeMap::new(),
             refused_properties: std::collections::BTreeMap::new(),
+            effect_creates: std::collections::BTreeMap::new(),
+            effect_reports: 0,
             refused_class_totals: std::collections::BTreeMap::new(),
             refused_classes: std::collections::BTreeMap::new(),
             dangling_refs: std::collections::BTreeMap::new(),
@@ -604,6 +620,14 @@ impl Live {
             let instance = InstanceBuilder::new(class).with_name(name);
             let r = doc.dom.insert(parent_ref, instance);
             stats.created += 1;
+            if EFFECT_CLASSES.contains(&class) {
+                let n = self.effect_creates.entry(class.to_owned()).or_default();
+                *n += 1;
+                if n.is_power_of_two() {
+                    log::info!("join: effect create class={class} parent={} total={n}",
+                        doc.class_of(parent_ref).map_or("?", |c| c.as_str()));
+                }
+            }
             doc.mark_tree(r);
             stats.changes.push(LiveChange::Created { child: r, parent: parent_ref });
             if parent_ref != root_ref {
@@ -709,6 +733,11 @@ impl Live {
             // `attribute_snapshot`; raw ones are decoded at the end of set).
             if property == "AttributesReplicate" {
                 continue;
+            }
+            if EFFECT_CLASSES.contains(&class.as_str()) && self.effect_reports < 24 {
+                self.effect_reports += 1;
+                log::info!("join: effect property class={class} name={property} ({}/24)",
+                    self.effect_reports);
             }
             if property == "Parent" {
                 if let Some(parent) = parent_id(value) {

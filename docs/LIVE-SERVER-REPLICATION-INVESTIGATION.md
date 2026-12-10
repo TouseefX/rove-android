@@ -83,3 +83,57 @@ positioned=20`). No historical export ever recorded a prompt in range.
 `OnClientEvent` receipts are buffered until a listener connects (`scheduling N
 buffered` lines) and aggregate client writes report `0 refused`. These remain
 delivery observations, not per-callback execution proof.
+
+## 2026-12-11 follow-up (log 01:05)
+
+Confirmed working in `rustudio-logs-20261211-010529.txt`:
+
+* The full Workspace create carried its attribute blob this time:
+  `Workspace attribute snapshot state=known count=6 loading_flag=Some(true)
+  raw_blob=true`, and the loading gate read `ServerLoaded state=true`.
+  The earlier `state=not provided raw_blob=false` pair is the globals stub
+  plus a pre-complete create — both expected.
+* Prompts: first samples with `shown>0` ever recorded
+  (`in_range=2 on_screen=2 shown=1` at 01:05:26; `zero_range=0
+  max_act=10.0 min_dist=6.0`).
+
+Server emote ("The Strongest", fully server-side `Created`/`Destroyed`):
+
+* The emote's SFX (`rbxassetid://118574462245862`) started on the client at
+  01:04:48 and 01:04:56, and the instance counters churn in the same windows
+  (`+…437…+560 then −1010`; worker 10 s wall `creates=1540 removes=1502`) —
+  the server-created effect instances **do reach** the client's DataModel.
+* What is missing is what makes them visible:
+  - one-shot `ParticleEmitter:Emit(n)` from the server has **no inbound
+    wire path**: `rustudio-render/effects.rs` only drains the local
+    `REQUESTS` queue (its `f.server` mapping is Studio-Run, not live);
+  - `apply_ordered` silently `continue`s every `kind="event"` action whose
+    name is not `OnClientEvent` / `RemoteOnInvokeClient` / `OnCombinedUpdate`
+    / `PlayingUpdatedFromServer` / `Activated` — an emit or animation
+    signal would land there today;
+  - effect draws are skipped entirely while a texture asset is unresolved
+    (`texture_id → None → continue`);
+  - the `rbxassetid://0` animation failure is the game's own config
+    (`AssetID = "rbxassetid://0"`), not this client.
+* One remote was refused at 01:05:24 (`unsupported remote datatype`) — the
+  whole argument tuple was dropped.
+
+New diagnostics in this change (all bounded, value-free):
+
+* `join: event action not interpreted class=… name=…` (first 16, then
+  powers of two) — names the dropped schema events;
+* `join: remote value has unsupported datatype tag=…` (first 8, then
+  powers of two);
+* `join: effect create class=… parent=… total=…` (per-class powers of two)
+  and `join: effect property class=… name=… (n/24)` for
+  ParticleEmitter/Sparkles/Beam/Trail/Fire/Smoke/Explosion;
+* `asset cache: hits=… misses=… downloads=… failed=…` at powers of two —
+  proves whether a warm session re-downloads (misses≈downloads) or reads
+  the disk cache (hits dominate).
+
+Asset loading: downloads prefer the Studio login session's downloader
+(keeps `Roblox-Place-Id`), fall back to public asset delivery, and only
+*transient* errors back off — the join's 403 flood (`not approved for the
+requester` / `not authorized` / `archived`) is refused content, not
+throttling. The disk cache lives at `~/.cache/rustudio` (`RUSTUDIO_CACHE_DIR`
+overrides); the new counters report its hit rate directly.

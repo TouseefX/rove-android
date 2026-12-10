@@ -913,9 +913,30 @@ pub fn remote_cached(id: u64) -> Result<Arc<Vec<u8>>, String> {
     result
 }
 
+/// Cache effectiveness, reported value-free at powers of two: a session that
+/// re-downloads a warm cache shows `misses` climbing with `downloads`
+/// instead of `hits`.
+static CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CACHE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CACHE_DOWNLOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CACHE_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn cache_report(step: u64) {
+    if step > 0 && step.is_power_of_two() {
+        log::info!(
+            "asset cache: hits={} misses={} downloads={} failed={}",
+            CACHE_HITS.load(std::sync::atomic::Ordering::Relaxed),
+            CACHE_MISSES.load(std::sync::atomic::Ordering::Relaxed),
+            CACHE_DOWNLOADS.load(std::sync::atomic::Ordering::Relaxed),
+            CACHE_FAILED.load(std::sync::atomic::Ordering::Relaxed),
+        );
+    }
+}
+
 fn fetch_cached(id: u64, local: bool) -> Result<Arc<Vec<u8>>, String> {
     let a = AssetRef { id, version: None };
     if let Some(b) = crate::asset_cache::read(a) {
+        cache_report(CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
         return Ok(Arc::new(b));
     }
     // The upload ledger's source files first (the person's own uploads);
@@ -935,14 +956,26 @@ fn fetch_cached(id: u64, local: bool) -> Result<Arc<Vec<u8>>, String> {
     }
     let fetched = match refused(id) {
         Some(why) => Err(why),
-        None => download_shared(a, || {
-            if let Some(b) = crate::asset_cache::read(a) {
-                return Ok(b);
-            }
-            let b = download_asset_bytes(id)?;
-            write_cache(a, &b);
-            Ok(b)
-        }),
+        None => {
+            cache_report(CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
+            download_shared(a, || {
+                if let Some(b) = crate::asset_cache::read(a) {
+                    return Ok(b);
+                }
+                let b = match download_asset_bytes(id) {
+                    Ok(b) => {
+                        cache_report(CACHE_DOWNLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
+                        b
+                    }
+                    Err(e) => {
+                        CACHE_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return Err(e);
+                    }
+                };
+                write_cache(a, &b);
+                Ok(b)
+            })
+        }
     };
     match fetched {
         Ok(b) => Ok(b),
