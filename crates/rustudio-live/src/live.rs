@@ -1376,6 +1376,23 @@ mod tests {
     }
 
     #[test]
+    fn received_gui_button_listener_counts_are_preserved() {
+        let (mut doc, mut live) = empty_world();
+        let mut conv = ValueConverter::default();
+        let stats = live.apply(&mut doc, &[serde_json::json!({"kind":"create","id":"1:1","node":{
+            "id":"1:1","class_name":"TextButton","parent":null,
+            "properties":{"MouseButton1ClickConnectionCount":1,"MouseButton1DownConnectionCount":2}}})], &mut conv);
+        let button = live.referent("1:1").unwrap();
+        assert_eq!(stats.refused_values, 0);
+        assert_eq!(doc.prop(button, "MouseButton1ClickConnectionCount"), Some(Variant::Int32(1)));
+        assert_eq!(doc.prop(button, "MouseButton1DownConnectionCount"), Some(Variant::Int32(2)));
+        live.apply(&mut doc, &[serde_json::json!({"kind":"set","id":"1:1",
+            "fields":{"MouseButton1ClickConnectionCount":0}})], &mut conv);
+        assert_eq!(doc.prop(button, "MouseButton1ClickConnectionCount"), Some(Variant::Int32(0)));
+        assert!(conv.value("MouseButton1ClickConnectionCount", "TextButton", &serde_json::json!(1.5)).is_err());
+    }
+
+    #[test]
     fn snapshot_world_keeps_received_attributes_and_reconciles_later_updates() {
         let snapshot = crate::snapshot::parse(&serde_json::json!({"version":1,"sequence":0,"nodes":[
             {"id":"1:1","class_name":"Folder","parent":null,"properties":{},

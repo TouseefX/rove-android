@@ -1893,7 +1893,12 @@ impl Session {
                 .schema()
                 .map(rove_client_core::runtime_delta::RuntimeDeltaNormalizer::new);
             match built {
-                Some(Ok(normalizer)) => self.normalizer = Some(normalizer),
+                Some(Ok(normalizer)) => {
+                    if let Some(schema) = self.core.schema() {
+                        log_gui_button_schema(schema);
+                    }
+                    self.normalizer = Some(normalizer);
+                },
                 Some(Err(error)) => {
                     log::warn!("session: rove refused this schema's normalizer: {error}");
                 }
@@ -3767,6 +3772,25 @@ fn encode_character_animation(
     };
     rove_client_core::rpc::encode_reflected_signal(schema, view, &signal, &Default::default())
         .map_err(|_| "animation signal encoding failed")
+}
+
+/// Schema metadata, not game payload: identify which native GUI button
+/// signals and listener counts this server actually advertised. This is not a
+/// packet send and does not imply that the server will accept one.
+fn log_gui_button_schema(schema: &rove_client_core::schema::Schema) {
+    let Some(class) = schema.classes.iter().find(|class| class.name == "GuiButton") else {
+        log::info!("session: GUI button schema unavailable");
+        return;
+    };
+    let events: Vec<_> = class.events.iter().filter_map(|&id| schema.events.get(id))
+        .take(64).map(|event| {
+            let types: Vec<_> = event.arguments.iter().map(|a| a.type_id.to_string()).collect();
+            format!("{}({})", event.name, types.join(","))
+        }).collect();
+    let properties: Vec<_> = class.properties.iter().filter_map(|&id| schema.properties.get(id))
+        .filter(|p| p.name.contains("ConnectionCount"))
+        .take(32).map(|p| format!("{}:{}", p.name, p.type_id)).collect();
+    log::info!("session: GUI button schema events=[{}] listener-properties=[{}]", events.join(";"), properties.join(";"));
 }
 
 /// The worker's canonical view, not the editor's older character, decides

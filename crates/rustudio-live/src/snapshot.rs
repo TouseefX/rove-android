@@ -198,6 +198,18 @@ impl ValueConverter {
     /// bridge does not know is not a dead end either — `via_place_value` reads
     /// the payload as the property's declared type before anything is refused.
     pub fn value(&mut self, property: &str, class: &str, v: &J) -> Result<Variant, String> {
+        // Studio's GuiButton EventReplicator keeps these server listener
+        // counts in hidden integer properties absent from the public API dump.
+        // Preserve received evidence for the live event bridge; this alone
+        // does not send any button event back to the server.
+        if rustudio_core::doc::is_a(class, "GuiButton") && matches!(property,
+            "MouseButton1ClickConnectionCount" | "MouseButton1DownConnectionCount" |
+            "MouseButton1UpConnectionCount" | "MouseButton2ClickConnectionCount" |
+            "MouseButton2DownConnectionCount" | "MouseButton2UpConnectionCount") {
+            let count = v.as_i64().and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| format!("{property} wants a 32-bit integer"))?;
+            return Ok(Variant::Int32(count));
+        }
         // The live wire uses distinct Animator structs; do not parse them as
         // Studio's BinaryString slots or as ordinary script-visible properties.
         if class == "Animator" {
