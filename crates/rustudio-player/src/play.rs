@@ -4194,13 +4194,21 @@ impl Game {
         }
         // A live client has no in-process server to receive this Play Solo
         // forwarding. Its LocalScripts receive the GUI events above and can
-        // send RemoteEvents through the live transport. Do not invent a wire
-        // signal for this local-Play behavior.
+        // send RemoteEvents through the live transport. Replicated legacy
+        // button signals also go through the schema-validated native path.
         if self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client) {
             for event in buttons {
                 let GuiEvent::Fire(button, name, args) = event else { continue };
-                if !self.doc.replicated_peer.contains_key(&button)
-                    || !self.doc.class_of(button).is_some_and(|class| doc::is_a(&class, "GuiButton")) { continue; }
+                let replicated = self.doc.replicated_peer.contains_key(&button);
+                let is_button = self.doc.class_of(button).is_some_and(|class| doc::is_a(&class, "GuiButton"));
+                if name == "MouseButton1Click" {
+                    // Counts only: do not record the button's identity, text, or coordinates.
+                    static CLICKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                    if CLICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                        log::info!("live: GUI primary click produced; gui_button={is_button}; replicated={replicated}");
+                    }
+                }
+                if !replicated || !is_button { continue; }
                 let mut numbers = Vec::new();
                 let mut valid = true;
                 for arg in args {
