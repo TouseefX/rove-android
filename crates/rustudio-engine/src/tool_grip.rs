@@ -11,6 +11,7 @@ use rustudio_core::math::Xform;
 
 /// One Tool entering a character's hand in the Workspace.
 pub struct GrippedTool {
+    pub tool: Ref,
     pub hand: Ref,
     pub handle: Ref,
     pub c0: CFrame,
@@ -81,6 +82,7 @@ pub fn gripped_tools(d: &Document, r: Ref, enters_ws: bool) -> Vec<GrippedTool> 
             let handle = child(t, "Handle")?;
             let turn_off_collide = matches!(d.prop(handle, "CanCollide"), Some(Variant::Bool(true)) | None);
             Some(GrippedTool {
+                tool: t,
                 hand,
                 handle,
                 c0: grip_c0(d, hand),
@@ -131,7 +133,7 @@ pub fn ungripped_welds(d: &Document, r: Ref, old_parent: Ref) -> Vec<Ref> {
                 return false;
             }
             match d.prop(*c, "Part1") {
-                Some(Variant::Ref(p1)) => handle.is_some_and(|h| p1 == h) || p1.is_none(),
+                Some(Variant::Ref(p1)) => handle.is_some_and(|h| p1 == h),
                 _ => false,
             }
         })
@@ -381,6 +383,48 @@ print("GRIP_OK")
             let correct = d.dom.insert(hand, InstanceBuilder::new("Weld").with_name("RightGrip").with_property("Part1", Variant::Ref(handle)));
             assert_eq!(super::right_grip_of(&d, tool), Some(correct), "{class}");
         }
+    }
+
+    #[test]
+    fn unequip_only_removes_weld_for_matching_handle() {
+        use rbx_dom_weak::types::{Ref, Variant};
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        d.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let hand = d.dom.insert(model, InstanceBuilder::new("Part").with_name("Right Arm"));
+        let first = d.dom.insert(model, InstanceBuilder::new("Tool"));
+        let first_handle = d.dom.insert(first, InstanceBuilder::new("Part").with_name("Handle"));
+        let second = d.dom.insert(model, InstanceBuilder::new("Tool"));
+        let second_handle = d.dom.insert(second, InstanceBuilder::new("Part").with_name("Handle"));
+        let grip = |part| InstanceBuilder::new("Weld").with_name("RightGrip").with_property("Part1", Variant::Ref(part));
+        let first_grip = d.dom.insert(hand, grip(first_handle));
+        let second_grip = d.dom.insert(hand, grip(second_handle));
+        let unresolved = d.dom.insert(hand, grip(Ref::none()));
+        assert_eq!(super::ungripped_welds(&d, first, model), vec![first_grip]);
+        assert_eq!(super::ungripped_welds(&d, second, model), vec![second_grip]);
+        assert!(d.dom.get_by_ref(unresolved).is_some());
+    }
+
+    #[test]
+    fn grip_work_does_not_attach_tool_moved_by_immediate_listener() {
+        let out = run(
+            &format!("{RIG}{}", r#"
+local m = rig(false, workspace)
+local t, h = sword()
+t.Parent = game.ServerStorage
+t.AncestryChanged:Connect(function(_, parent)
+  if parent == m then t.Parent = game.ServerStorage end
+end)
+t.Parent = m
+assert(t.Parent == game.ServerStorage, "listener did not move tool")
+assert(m["Right Arm"]:FindFirstChild("RightGrip") == nil, "stale grip attached")
+assert(h.CanCollide, "stale grip disabled handle collision")
+print("REENTRANT_GRIP_OK")
+"#),
+            RunMode::Play,
+        );
+        assert!(out.join("\n").contains("REENTRANT_GRIP_OK"), "{out:?}");
     }
 
     #[test]

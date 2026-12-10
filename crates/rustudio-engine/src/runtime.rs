@@ -3239,7 +3239,17 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
             set_parent_opts(lua, weld, Ref::none(), replicate, false, domains::world::part::EnterPose::Full)?;
         }
     }
-    for g in gripped {
+    for candidate in gripped {
+        // Immediate hierarchy listeners can move the Tool or replace its Handle
+        // before this deferred grip work runs. Re-read the current hierarchy;
+        // never weld a stale Handle to a character the Tool has already left.
+        let current = {
+            let w = world(lua)?;
+            crate::tool_grip::gripped_tools(w.d(), candidate.tool, false)
+                .into_iter()
+                .find(|g| g.hand == candidate.hand && g.handle == candidate.handle)
+        };
+        let Some(g) = current else { continue };
         if g.turn_off_collide {
             store_prop(lua, g.handle, "CanCollide", Variant::Bool(false))?;
         }

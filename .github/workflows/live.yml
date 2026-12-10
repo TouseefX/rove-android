@@ -359,6 +359,8 @@ jobs:
           cargo test -p rustudio-player --lib --locked live_streamed_claim_watch_handles_structure_changes_and_late_owner -- --nocapture 2>&1 | tee out/live-stream-watch.log
           cargo test -p rustudio-player --lib --locked streamed_claim_scan_synthetic_benchmark -- --nocapture 2>&1 | tee out/live-stream-bench.log
           cargo test -p rustudio-engine --lib --locked right_grip_lookup_finds_named_basepart_not_class_named_handle -- --nocapture 2>&1 | tee out/right-grip-lookup.log
+          cargo test -p rustudio-engine --lib --locked unequip_only_removes_weld_for_matching_handle -- --nocapture 2>&1 | tee out/right-grip-isolation.log
+          cargo test -p rustudio-engine --lib --locked grip_work_does_not_attach_tool_moved_by_immediate_listener -- --nocapture 2>&1 | tee out/right-grip-reentrant.log
           cargo test -p rustudio-engine --lib --locked classic_tool_grip_updates_right_grip_c1 -- --nocapture 2>&1 | tee out/classic-tool-grip.log
           cargo test -p rustudio-engine --lib --locked live_tool_parent_outbox_ignores_replicated_and_foreign_moves -- --nocapture 2>&1 | tee out/live-tool-parent.log
           cargo test -p rove-client-core --lib --locked tool_parent_receipts_track_special_schema_id_and_reset -- --nocapture 2>&1 | tee out/live-tool-version.log
