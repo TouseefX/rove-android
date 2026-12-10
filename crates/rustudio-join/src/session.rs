@@ -3185,18 +3185,20 @@ async fn flush_remote_events(
                     let player = players.next().ok_or("local player unavailable")?;
                     if players.next().is_some() { return Err("ambiguous local player"); }
                     validate_tool_parent(&view, player, &tool, &parent)?;
+                    // A local Workspace default is not evidence of server mode.
+                    let authority = received_tool_authority(&view, player);
                     let schema = session.core.schema().ok_or("schema unavailable")?;
                     let version = session.client_property_versions.pending(&tool, "Parent");
                     rove_client_core::client_properties::encode_change(
                         schema, &view, &tool, "Parent", &serde_json::json!({"$ref": parent}), version,
-                    ).map(|payload| (payload, version)).map_err(|_| "tool parent encoding failed")
+                    ).map(|payload| (payload, version, authority)).map_err(|_| "tool parent encoding failed")
                 })();
                 match encoded {
-                    Ok((payload, version)) => {
+                    Ok((payload, version, authority)) => {
                         if send_bounded(session, sender, 4, 1, &payload).await.is_ok() {
                             session.client_property_versions.mark_written(&tool, "Parent", version);
                             sent += 1;
-                            log::info!("session: tool parent change written; server acceptance unconfirmed");
+                            log::info!("session: tool parent change written; received authority={authority}; server acceptance unconfirmed");
                         } else { refused += 1; log::warn!("session: tool parent write failed"); }
                     }
                     Err(reason) => { refused += 1; log::warn!("session: tool parent change refused: {reason}"); },
@@ -3788,6 +3790,28 @@ fn validate_character_state(view: &rove_client_core::world::WorldView, player: &
     Ok(())
 }
 
+/// Classify only the received mode; absent or unknown values remain unknown.
+fn received_tool_authority(view: &rove_client_core::world::WorldView, player: &str) -> &'static str {
+    let Some(character) = view.get_property(player, "Character")
+        .and_then(|v| v.get("$ref").and_then(|id| id.as_str()).map(str::to_owned)) else { return "unknown" };
+    let mut current = Some(character.as_str());
+    for _ in 0..128 {
+        let Some(id) = current else { break };
+        if view.class_name(id) == Some("Workspace") {
+            let Some(value) = view.get_property(id, "AuthorityMode") else { return "unknown" };
+            let number = value.as_i64().or_else(|| value.get("$enum")?.get("value")?.as_i64());
+            let name = value.as_str().or_else(|| value.get("$enum")?.get("name")?.as_str());
+            return match (number, name) {
+                (Some(0), _) | (None, Some("Server")) => "server",
+                (Some(1), _) | (None, Some("Automatic")) => "automatic",
+                _ => "unknown",
+            };
+        }
+        current = view.parent(id);
+    }
+    "unknown"
+}
+
 fn validate_tool_parent(view: &rove_client_core::world::WorldView, player: &str, tool: &str, parent: &str) -> Result<(), &'static str> {
     if view.class_name(player) != Some("Player") || view.class_name(tool) != Some("Tool") {
         return Err("player or received Tool unavailable");
@@ -3997,6 +4021,24 @@ mod worker_timing_tests {
         assert!(super::validate_tool_parent(&view, "1:1", "1:4", "1:6").is_err());
         assert!(super::validate_tool_parent(&view, "1:1", "1:4", "1:9").is_err());
         assert!(super::validate_tool_parent(&view, "1:1", "1:8", "1:2").is_err());
+    }
+
+    #[test]
+    fn tool_authority_diagnostics_only_use_received_workspace_mode() {
+        fn check(mode: Option<serde_json::Value>, expected: &str) {
+            let mut properties = serde_json::Map::new();
+            if let Some(mode) = mode { properties.insert("AuthorityMode".into(), mode); }
+            let store = rove_client_core::world::WorldStore::from_snapshot(&serde_json::json!({"version":1,"sequence":0,"nodes":[
+                {"id":"1:1","class_name":"Player","parent":null,"properties":{"Character":{"$ref":"1:2"}}},
+                {"id":"1:2","class_name":"Model","parent":"1:3","properties":{}},
+                {"id":"1:3","class_name":"Workspace","parent":null,"properties":properties}
+            ]})).unwrap();
+            assert_eq!(super::received_tool_authority(&store.view(), "1:1"), expected);
+        }
+        check(None, "unknown");
+        check(Some(serde_json::json!(0)), "server");
+        check(Some(serde_json::json!({"$enum":{"value":1,"name":"Automatic"}})), "automatic");
+        check(Some(serde_json::json!(17)), "unknown");
     }
 
     #[test]

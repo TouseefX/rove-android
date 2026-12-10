@@ -9831,6 +9831,22 @@ impl Runtime {
             }
             _ => return,
         };
+        if let Ok(w) = world(&self.lua) {
+            if w.d().class_of(tool).is_some_and(|class| rustudio_core::doc::is_a(&class, "Tool")) {
+                static TOOL_MOVES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                let n = TOOL_MOVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 64 {
+                    let category = |id| match w.d().class_of(id).as_deref() {
+                        Some("Backpack") => "backpack",
+                        Some("Model") => "model",
+                        None => "missing",
+                        _ => "other",
+                    };
+                    log::info!("live: received tool parent {} -> {}; local grips detached={}",
+                        category(old), category(new), grips.len());
+                }
+            }
+        }
         for grip in grips {
             if let Err(error) = set_parent_opts(&self.lua, grip, Ref::none(), false, false, domains::world::part::EnterPose::Replicated) {
                 report(&self.lua, &error);
