@@ -299,6 +299,7 @@ pub(crate) fn apply_ordered(
         let client_invoke = kind == Some("event") && name == Some("RemoteOnInvokeClient");
         let animation = kind == Some("event") && matches!(name, Some("OnCombinedUpdate" | "OnCombinedUpdate2"));
         let sound_event = kind == Some("event") && name == Some("PlayingUpdatedFromServer");
+        let tool_event = kind == Some("event") && matches!(name, Some("Activated" | "Deactivated"));
         let invoke_result = kind == Some("live_invoke_result");
         // During play, dispatch each received attribute at its position, before
         // later writes can overwrite the value observed by its signal handler.
@@ -314,7 +315,7 @@ pub(crate) fn apply_ordered(
         // the unprocessed prefix of this same batch.
         let value_state = game.play.is_some() && kind == Some("set")
             && action.get("fields").is_some_and(|fields| fields.get("Value").is_some());
-        if !event && !client_invoke && !animation && !sound_event && !invoke_result && !attribute && !sound_state && !value_state { continue; }
+        if !event && !client_invoke && !animation && !sound_event && !tool_event && !invoke_result && !attribute && !sound_state && !value_state { continue; }
         if attribute || sound_state || value_state {
             if start < index {
                 let stats = live.apply(&mut game.doc, &actions[start..index], converter);
@@ -357,6 +358,12 @@ pub(crate) fn apply_ordered(
             match SoundPlayingEvent::read(action, live, &game.doc) {
                 Ok(event) => pending.send_sound(game, event),
                 Err(reason) => pending.refuse(reason),
+            }
+        } else if tool_event {
+            // Other classes also use Activated. Only forward a received Tool
+            // with the exact zero-argument Tool event signature.
+            if let Some(event) = ToolEvent::read(action, live, &game.doc) {
+                pending.send_tool(game, event);
             }
         } else if invoke_result {
             finish_live_invoke(game, live, action);
@@ -527,15 +534,34 @@ impl SoundPlayingEvent {
     }
 }
 
-enum BufferedEvent { Remote(Event), ClientInvoke(ClientInvoke), Animation(AnimationEvent), Sound(SoundPlayingEvent) }
+/// Native server-to-client Tool signal. Never re-queues an outbound event.
+struct ToolEvent { tool: Ref, active: bool }
+impl ToolEvent {
+    fn read(action: &Value, live: &rustudio_live::live::Live, doc: &rustudio_core::doc::Document) -> Option<Self> {
+        let id = action.get("id")?.as_str()?;
+        let tool = live.referent(id).filter(|r| doc.exists(*r) && doc.replicated_peer.contains_key(r))?;
+        if doc.class_of(tool).as_deref() != Some("Tool") || !action.get("arguments")?.as_array()?.is_empty() { return None; }
+        let active = match action.get("name")?.as_str()? { "Activated" => true, "Deactivated" => false, _ => return None };
+        Some(Self { tool, active })
+    }
+    fn deliver(&self, rt: &rustudio_engine::runtime::Runtime) {
+        if rt.has(self.tool) {
+            rt.fire(self.tool, if self.active { "Activated" } else { "Deactivated" }, vec![]);
+            rt.dispatch();
+        }
+    }
+}
+
+enum BufferedEvent { Remote(Event), ClientInvoke(ClientInvoke), Animation(AnimationEvent), Sound(SoundPlayingEvent), Tool(ToolEvent) }
 impl BufferedEvent {
-    fn size(&self) -> usize { match self { Self::Remote(e) => e.size, Self::ClientInvoke(e) => e.size, Self::Animation(e) => e.size(), Self::Sound(_) => 32 } }
+    fn size(&self) -> usize { match self { Self::Remote(e) => e.size, Self::ClientInvoke(e) => e.size, Self::Animation(e) => e.size(), Self::Sound(_) | Self::Tool(_) => 32 } }
     fn deliver(&self, rt: &rustudio_engine::runtime::Runtime) {
         match self {
             Self::Remote(e) => e.deliver(rt),
             Self::ClientInvoke(e) => e.deliver(rt),
             Self::Animation(e) => e.deliver(rt),
             Self::Sound(e) => e.deliver(rt),
+            Self::Tool(e) => e.deliver(rt),
         }
     }
 }
@@ -587,6 +613,18 @@ impl Pending {
             event.deliver(rt);
         }).is_none() {
             self.push_buffered(BufferedEvent::Animation(event));
+        }
+    }
+
+    fn send_tool(&mut self, game: &mut crate::game::Game, event: ToolEvent) {
+        if game.with_live_client(|rt| {
+            while let Some(queued) = self.queue.pop_front() {
+                self.bytes -= queued.size();
+                queued.deliver(rt);
+            }
+            event.deliver(rt);
+        }).is_none() {
+            self.push_buffered(BufferedEvent::Tool(event));
         }
     }
 
@@ -1315,6 +1353,40 @@ mod tests {
         assert_eq!(game.doc.prop(observed, "Value"), Some(Variant::Float64(17.0)),
             "listener must see the pre-event value, not the final set");
         assert_eq!(pending.refused, 0);
+    }
+
+    #[test]
+    fn incoming_tool_signals_reach_listeners_in_order_without_echo() {
+        use rbx_dom_weak::{InstanceBuilder, types::Variant};
+        use rustudio_engine::runtime::RunMode;
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        live.apply(&mut game.doc, &[
+            json!({"kind":"create","id":"1:1","node":{"id":"1:1","class_name":"ReplicatedStorage","properties":{}}}),
+            json!({"kind":"create","id":"1:2","node":{"id":"1:2","class_name":"Tool","name":"Gear","parent":"1:1","properties":{}}}),
+        ], &mut converter);
+        let storage = live.referent("1:1").unwrap();
+        let observed = game.doc.dom.insert(storage, InstanceBuilder::new("StringValue")
+            .with_name("Observed").with_property("Value", "".to_owned()));
+        let script = game.doc.dom.insert(storage, InstanceBuilder::new("LocalScript").with_property("Source", r#"
+            local s = game:GetService("ReplicatedStorage")
+            s.Gear.Activated:Connect(function() s.Observed.Value ..= "A" end)
+            s.Gear.Deactivated:Connect(function() s.Observed.Value ..= "D" end)
+        "#));
+        game.with_live_client(|rt| { rt.run_script(script); rt.dispatch(); }).unwrap();
+        let mut pending = Pending::default();
+        let mut changes = Vec::new();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"event","id":"1:2","name":"Activated","arguments":[]}),
+            json!({"kind":"event","id":"1:2","name":"Deactivated","arguments":[]}),
+            json!({"kind":"event","id":"1:2","name":"Activated","arguments":[123]}),
+        ]);
+        assert_eq!(game.doc.prop(observed, "Value"), Some(Variant::String("AD".into())));
+        let handover = rustudio_join::live_world::LiveWorld::new();
+        flush_outgoing_events(&mut game, &live, &handover);
+        assert_eq!(handover.pending_remote_events(), 0);
     }
 
     #[test]

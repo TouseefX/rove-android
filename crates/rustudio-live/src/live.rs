@@ -483,9 +483,18 @@ impl Live {
             return;
         };
         if let Some(&old) = self.ids.get(id) {
-            if doc.dom.get_by_ref(old).is_some() {
-                // A repeated create for an instance still present is a no-op.
+            if let Some(existing) = doc.dom.get_by_ref(old) {
+                // A repeated ID must not insert a second instance. However a
+                // later full receipt may carry an authoritative attribute
+                // snapshot absent from the earlier placeholder. Do not lose it.
+                let same_class = action.get("node").and_then(|n| n.get("class_name"))
+                    .and_then(J::as_str).is_some_and(|class| existing.class.as_str() == class);
                 stats.duplicate_creates += 1;
+                if same_class {
+                    if let Some(node) = action.get("node") {
+                        self.attribute_snapshot(doc, old, node, conv, stats);
+                    }
+                }
                 return;
             }
             // Local destruction can leave the id map pointing at a dead ref.
@@ -1347,6 +1356,28 @@ mod tests {
         live.apply(&mut doc, &[serde_json::json!({"kind":"attribute","id":"ws",
             "attribute_update":{"name":"ServerLoaded","known":true,"value":true}})], &mut conv);
         assert_eq!(get(&doc), Some(Variant::Bool(true)));
+    }
+
+    #[test]
+    fn repeated_create_applies_authoritative_attribute_snapshot_without_duplicate() {
+        let (mut doc, mut live) = empty_world();
+        let mut conv = ValueConverter::default();
+        let create = |attrs: serde_json::Value| serde_json::json!({"kind":"create","id":"ws","node":{
+            "id":"ws","class_name":"Workspace","parent":null,"properties":{},
+            "attributes_known":true,"attributes":attrs}});
+        live.apply(&mut doc, &[create(serde_json::json!({}))], &mut conv);
+        let workspace = live.referent("ws").unwrap();
+        let stats = live.apply(&mut doc, &[create(serde_json::json!({"Ready":true}))], &mut conv);
+        assert_eq!(live.referent("ws"), Some(workspace));
+        assert_eq!(stats.duplicate_creates, 1);
+        let Some(Variant::Attributes(attrs)) = doc.prop(workspace, "Attributes") else { panic!("attributes missing") };
+        assert_eq!(attrs.get("Ready"), Some(&Variant::Bool(true)));
+        assert!(stats.changes.iter().any(|c| matches!(c, LiveChange::Attribute { instance, name } if *instance == workspace && name.as_str() == "Ready")));
+        // A different class may not overwrite the existing instance's state.
+        live.apply(&mut doc, &[serde_json::json!({"kind":"create","id":"ws","node":{
+            "id":"ws","class_name":"Folder","attributes_known":true,"attributes":{"Ready":false}}})], &mut conv);
+        let Some(Variant::Attributes(attrs)) = doc.prop(workspace, "Attributes") else { panic!("attributes missing") };
+        assert_eq!(attrs.get("Ready"), Some(&Variant::Bool(true)));
     }
 
     #[test]
