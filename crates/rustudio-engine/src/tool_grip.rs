@@ -140,8 +140,11 @@ pub fn ungripped_welds(d: &Document, r: Ref, old_parent: Ref) -> Vec<Ref> {
 pub fn right_grip_of(d: &Document, tool: Ref) -> Option<Ref> {
     let model = d.dom.get_by_ref(tool)?.parent();
     if !d.class_of(model).is_some_and(|c| doc::is_a(&c, "Model")) { return None; }
-    let handle = d.find_child(tool, "Handle")?;
-    if !d.class_of(handle).is_some_and(|c| doc::is_a(&c, "BasePart")) { return None; }
+    // `find_child` matches a class name, not an instance name. A Handle is
+    // normally a Part or MeshPart named "Handle", never a class "Handle".
+    let handle = d.find_child_named_where(tool, "Handle", |r| {
+        d.class_of(r).is_some_and(|c| doc::is_a(&c, "BasePart"))
+    })?;
     let character = d.dom.get_by_ref(model)?;
     let hum = character.children().iter().copied().find(|r| d.class_of(*r).is_some_and(|c| doc::is_a(&c, "Humanoid")))?;
     let r15 = rustudio_render::scene::enum_u32(d.prop(hum, "RigType")).unwrap_or(0) != 0;
@@ -346,6 +349,25 @@ print("GRIP_OK")
         let o = out.join("\n");
         assert!(o.contains("GRIP_OK"), "{o}");
     }
+    #[test]
+    fn right_grip_lookup_finds_named_basepart_not_class_named_handle() {
+        use rbx_dom_weak::types::Variant;
+        for class in ["Part", "MeshPart", "UnionOperation"] {
+            let mut d = Document::new_place();
+            let ws = d.workspace().unwrap();
+            let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+            d.dom.insert(model, InstanceBuilder::new("Humanoid"));
+            let hand = d.dom.insert(model, InstanceBuilder::new("Part").with_name("Right Arm"));
+            let tool = d.dom.insert(model, InstanceBuilder::new("Tool"));
+            d.dom.insert(tool, InstanceBuilder::new("Folder").with_name("Handle"));
+            let handle = d.dom.insert(tool, InstanceBuilder::new(class).with_name("Handle"));
+            let other = d.dom.insert(tool, InstanceBuilder::new("Part").with_name("Other"));
+            d.dom.insert(hand, InstanceBuilder::new("Weld").with_name("RightGrip").with_property("Part1", Variant::Ref(other)));
+            let correct = d.dom.insert(hand, InstanceBuilder::new("Weld").with_name("RightGrip").with_property("Part1", Variant::Ref(handle)));
+            assert_eq!(super::right_grip_of(&d, tool), Some(correct), "{class}");
+        }
+    }
+
     #[test]
     fn classic_tool_grip_updates_right_grip_c1() {
         let out = run(
