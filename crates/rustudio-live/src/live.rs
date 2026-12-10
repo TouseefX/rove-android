@@ -460,7 +460,14 @@ impl Live {
         }
         // A `$ref` whose target arrived in this batch, then a create that named
         // a parent which has now arrived.
-        self.bind_pending_refs(doc, &mut stats);
+        // A held reference can become resolvable only when a create binds a
+        // wire ID to a document instance. Set handles already-present targets
+        // immediately; remove clears its owners. Avoid scanning all pending
+        // references on every unrelated property/physics/event action, which
+        // is particularly costly once play processes actions one at a time.
+        if actions.iter().any(|a| a.get("kind").and_then(J::as_str) == Some("create")) {
+            self.bind_pending_refs(doc, &mut stats);
+        }
         self.attach_waiting(doc, &mut stats);
         if self.teams_dirty {
             reconcile_teams(doc, &mut stats);
@@ -1854,6 +1861,27 @@ mod tests {
         assert!(stats.properties >= 1, "the held property was written: {stats:?}");
         let part = live.referent("3:9").expect("the part");
         assert_eq!(doc.prop(model, "PrimaryPart"), Some(Variant::Ref(part)));
+    }
+
+    #[test]
+    fn pending_reference_survives_unrelated_sets_and_binds_on_create() {
+        let (mut doc, mut live) = empty_world();
+        let mut conv = ValueConverter::default();
+        live.apply(&mut doc, &[action(serde_json::json!({"kind":"create", "id":"3:1",
+            "node":{"id":"3:1", "class_name":"Model", "properties":{"Name":"M"}}}))], &mut conv);
+        live.apply(&mut doc, &[action(serde_json::json!({"kind":"set", "id":"3:1",
+            "fields":{"PrimaryPart":{"$ref":"3:9"}}}))], &mut conv);
+        for n in 0..32 {
+            live.apply(&mut doc, &[action(serde_json::json!({"kind":"set", "id":"3:1",
+                "fields":{"Name":format!("M{n}")}}))], &mut conv);
+        }
+        assert_eq!(live.refs_pending(), 1);
+        live.apply(&mut doc, &[action(serde_json::json!({"kind":"create", "id":"3:9",
+            "node":{"id":"3:9", "class_name":"Part", "parent":"3:1", "properties":{}}}))], &mut conv);
+        let model = live.referent("3:1").unwrap();
+        let target = live.referent("3:9").unwrap();
+        assert_eq!(doc.prop(model, "PrimaryPart"), Some(Variant::Ref(target)));
+        assert_eq!(live.refs_pending(), 0);
     }
 
     #[test]
