@@ -847,26 +847,22 @@ impl Live {
         }
         if let Some(snapshot) = action.get("attribute_snapshot") {
             self.attribute_snapshot(doc, r, snapshot, conv, stats);
-        } else if let Some(blob) = fields.get("AttributesReplicate") {
-            // A raw (un-normalized) set: decode the blob here so initial
-            // attributes still reach GetAttribute when normalization was
-            // unavailable. The normalized path is unchanged.
-            let snapshot = J::Object(rove_client_core::received_attributes::snapshot(blob));
-            self.attribute_snapshot(doc, r, &snapshot, conv, stats);
         }
+        // A raw set may still carry `fields.AttributesReplicate`: the session
+        // converts it to `attribute_snapshot` before publishing (see
+        // `inject_raw_attribute_blobs`), and the property loop above skips
+        // the raw key rather than decoding it a second time.
     }
 
     /// A bad/unknown snapshot cannot be treated as an authoritative empty map.
     fn attribute_snapshot(&mut self, doc: &mut Document, r: Ref, snapshot: &J, conv: &mut ValueConverter, stats: &mut ApplyStats) {
-        // Normalized actions carry `attributes_known`; a raw create node (the
-        // documented no-normalizer fallback) still carries the wire blob as
-        // `properties.AttributesReplicate`. Decode the raw form here so
-        // initial attributes reach GetAttribute on either path.
-        let decoded = if snapshot.get("attributes_known").is_none() {
-            snapshot.get("properties").and_then(|p| p.get("AttributesReplicate"))
-                .map(|blob| J::Object(rove_client_core::received_attributes::snapshot(blob)))
-        } else { None };
-        let source = decoded.as_ref().unwrap_or(snapshot);
+        // `snapshot` is a node's normalized keys (`attributes_known`) or a
+        // session-converted `attribute_snapshot`. A raw create still carrying
+        // `properties.AttributesReplicate` never reaches this map: the session
+        // converts it before publishing (`inject_raw_attribute_blobs`), and
+        // the property loops skip the raw key, so it can never become a
+        // script-visible property here either.
+        let source = snapshot;
         if doc.class_of(r).as_deref() == Some("Workspace") && self.workspace_attribute_reports < 12 {
             self.workspace_attribute_reports += 1;
             let state = match source.get("attributes_known").and_then(J::as_bool) {
@@ -1402,29 +1398,29 @@ mod tests {
     }
 
     #[test]
-    fn raw_attribute_blob_on_create_and_set_reaches_the_attribute_map() {
-        use rbx_dom_weak::{ustr, types::Variant};
+    fn raw_attribute_blob_property_is_skipped_and_never_stored() {
+        use rbx_dom_weak::ustr;
         let (mut doc, mut live) = empty_world();
         let mut conv = ValueConverter::default();
-        // One attribute: name "a" (UTF-8 string "hey"). The raw wire shape has
-        // neither `attributes_known` on the node nor `attribute_snapshot` on
-        // the set — what a no-normalizer fallback produces.
+        // One attribute's worth of wire bytes: name "a" (text "hey"). The raw
+        // wire shape has neither `attributes_known` on the node nor
+        // `attribute_snapshot` on the set — what a no-normalizer fallback
+        // produces. The session converts it (`inject_raw_attribute_blobs`);
+        // Live's contract is to never store the raw key as a property.
         let blob = serde_json::json!({"$bytes_hex":"0100000001000000610203000000686579"});
         live.apply(&mut doc, &[serde_json::json!({"kind":"create","id":"1:1","node":{
             "id":"1:1","class_name":"Folder","parent":null,
-            "properties":{"AttributesReplicate":blob}}})], &mut conv);
+            "properties":{"AttributesReplicate":blob.clone()}}})], &mut conv);
         let r = live.referent("1:1").expect("the folder");
-        let attr = |doc: &Document| match doc.prop(r, "Attributes") {
-            Some(Variant::Attributes(a)) => a.get("a").cloned(),
-            _ => None,
-        };
-        assert_eq!(attr(&doc), Some(Variant::String("hey".into())));
         assert!(doc.dom.get_by_ref(r).unwrap().properties.get(&ustr("AttributesReplicate")).is_none(),
-            "the blob is decoded, not stored as a script-visible property");
-        // An empty blob is a known empty map: it clears the previous value.
+            "the raw wire blob must not become a script-visible property");
+        assert!(live.server_attributes.get(&r).is_none(),
+            "without the session's conversion Live holds no decoded map for this node");
         live.apply(&mut doc, &[serde_json::json!({"kind":"set","id":"1:1",
-            "fields":{"AttributesReplicate":{"$bytes_hex":""}}})], &mut conv);
-        assert_eq!(attr(&doc), None);
+            "fields":{"AttributesReplicate":blob}})], &mut conv);
+        assert!(doc.dom.get_by_ref(r).unwrap().properties.get(&ustr("AttributesReplicate")).is_none(),
+            "the set path skips the raw key too — no property, no refuse-noise");
+        assert!(live.server_attributes.get(&r).is_none());
     }
 
     #[test]

@@ -382,7 +382,8 @@ jobs:
           cargo test -p rustudio --features live --lib --locked live_tool_equip_unequip_hotbar_and_grip_follow_character -- --nocapture 2>&1 | tee out/live-tool-lifecycle.log
           cargo test -p rustudio-live --lib --locked pending_reference_survives_unrelated_sets_and_binds_on_create -- --nocapture 2>&1 | tee out/live-pending-reference.log
           cargo test -p rustudio-live --lib --locked repeated_create_applies_authoritative_attribute_snapshot_without_duplicate -- --nocapture 2>&1 | tee out/live-repeat-attributes.log
-          cargo test -p rustudio-live --lib --locked raw_attribute_blob_on_create_and_set_reaches_the_attribute_map -- --nocapture 2>&1 | tee out/live-raw-attributes.log
+          cargo test -p rustudio-join --lib --locked raw_attribute_blobs_are_converted_to_normalized_keys -- --nocapture 2>&1 | tee out/raw-attributes-session.log
+          cargo test -p rustudio-live --lib --locked raw_attribute_blob_property_is_skipped_and_never_stored -- --nocapture 2>&1 | tee out/live-raw-attributes.log
           cargo test -p rustudio --features live --lib --locked incoming_tool_signals_reach_listeners_in_order_without_echo -- --nocapture 2>&1 | tee out/live-tool-incoming-signal.log
           cargo test -p rustudio-live --lib --locked supported_snapshot_attributes_survive_an_unsupported_neighbor -- --nocapture 2>&1 | tee out/live-attribute-snapshot.log
           cargo test -p rustudio-live --lib --locked received_gui_button_listener_counts_are_preserved -- --nocapture 2>&1 | tee out/live-gui-listeners.log

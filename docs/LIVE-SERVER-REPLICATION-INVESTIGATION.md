@@ -31,10 +31,13 @@ positioned=20`). No historical export ever recorded a prompt in range.
   builds stub creates with empty `properties` and no `received_creation_complete`.
   That is one of the two per-join `Workspace attribute snapshot state=not provided`
   logs, and it is expected — not evidence about the wire.
-* The second log is the full Workspace create. `state=not provided` means the
-  normalizer saw neither an `AttributesReplicate` blob nor a fresh-complete node.
-  The new `normalize Workspace create blob=… complete=… compacted=… pre_has=…`
-  line records exactly which condition failed (value-free, bounded to 8/session).
+* The second log is the full Workspace create. After the fix below,
+  `state=not provided` means the record as delivered carried no
+  `AttributesReplicate` blob at all (neither the normalizer nor the raw
+  fallback could find one); `state=known` means a blob existed and was
+  decoded. A per-create `normalize … complete=… pre_has=…` line was drafted
+  but not shipped: `rove-client-core` has no logger and gained no dependency
+  for a diagnostic the `state`/`raw_blob` pair now answers.
 * Two Workspace item-21 updates arrived (`known=true value_present=true`) but no
   `loading flag update` line followed, so they were not named `ServerLoaded` (or
   carried no usable name). The update log now includes `class`, `name_len` and
@@ -43,14 +46,19 @@ positioned=20`). No historical export ever recorded a prompt in range.
   + serialized variant, matching this client's item-21 decode; initial attributes
   ride the `AttributesReplicate` property (`Instance::get/setAttributesReplicate`).
   `readChangedAttributeItem` skips updates whose target does not resolve.
-* Fix: `Live` now decodes `properties.AttributesReplicate` on raw creates and
-  `fields.AttributesReplicate` on raw sets (the documented no-normalizer
-  fallback), never stores the blob as a script-visible property, and logs a
-  bounded class-level snapshot line. Regression:
-  `raw_attribute_blob_on_create_and_set_reaches_the_attribute_map`.
-  If the next log shows `raw_blob=false`, the server did not send Workspace's
-  initial attributes in that create; `raw_blob=true` would have proven a client
-  decode gap (now fixed either way).
+* Fix (two layers): the session converts raw wire blobs before publishing —
+  `inject_raw_attribute_blobs` decodes `properties.AttributesReplicate` on raw
+  creates into `attributes`/`attributes_known` and `fields.AttributesReplicate`
+  on raw sets into `attribute_snapshot`, never overwriting a normalizer
+  snapshot — while `Live` skips the raw key in both property loops so the blob
+  can never become a script-visible property. (The decode does not live in
+  `Live`: that crate depends on rove-client-core for tests only.) Regressions:
+  `raw_attribute_blobs_are_converted_to_normalized_keys` (session) and
+  `raw_attribute_blob_property_is_skipped_and_never_stored` (Live).
+  For the next export: `state=known raw_blob=true` = raw path with the blob,
+  `state=known raw_blob=false` = normalized/compacted path that found the
+  blob, `state=not provided raw_blob=false` = the create carried no blob —
+  the server did not send Workspace's initial attributes there.
 
 ### Prompts
 

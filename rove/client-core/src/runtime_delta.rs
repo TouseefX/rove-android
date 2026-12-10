@@ -57,8 +57,6 @@ pub struct RuntimeDeltaNormalizer {
     class_transform_flags: Arc<HashMap<String, u8>>,
     service_roots: Arc<ServiceRootMap>,
     datamodel_root: Arc<str>,
-    /// Bounded, value-free diagnostics for Workspace's initial attributes.
-    workspace_create_reports: usize,
 }
 
 fn build_transform_flags(index: &ClassPropertyTypeIndex) -> Arc<HashMap<String, u8>> {
@@ -119,7 +117,6 @@ impl RuntimeDeltaNormalizer {
             class_transform_flags,
             service_roots: Arc::new(HashMap::new()),
             datamodel_root: Arc::from("__world_snapshot_datamodel__"),
-            workspace_create_reports: 0,
         }
     }
 
@@ -161,7 +158,6 @@ impl RuntimeDeltaNormalizer {
             class_transform_flags: Arc::new(flags_map),
             service_roots: Arc::new(HashMap::new()),
             datamodel_root: Arc::from("__world_snapshot_datamodel__"),
-            workspace_create_reports: 0,
         })
     }
 
@@ -516,24 +512,6 @@ impl RuntimeDeltaNormalizer {
                         }
                     }
 
-                    if class_name == "Workspace" && self.workspace_create_reports < 8 {
-                        self.workspace_create_reports += 1;
-                        let raw_blob = if let Some(post_node) = &compacted_post_node {
-                            post_node.property("AttributesReplicate").is_some()
-                        } else {
-                            node.get("properties")
-                                .is_some_and(|p| p.get("AttributesReplicate").is_some())
-                        };
-                        let complete =
-                            node.get("received_creation_complete") == Some(&Value::Bool(true));
-                        log::info!(
-                            "join: normalize Workspace create blob={} complete={} compacted={} pre_has={}",
-                            raw_blob,
-                            complete,
-                            compacted_post_node.is_some(),
-                            pre_receipt_view.contains(node_id)
-                        );
-                    }
                     if compacted_post_node.is_some() {
                         compact_create_ids.push(node_id.to_owned());
                     } else {

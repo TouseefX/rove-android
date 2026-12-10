@@ -1965,6 +1965,12 @@ impl Session {
                     row.value.world_delta["actions"].as_array().cloned()
                 })
                 .unwrap_or_default();
+            // Raw actions (and any normalized record that retained the wire
+            // blob) still carry `AttributesReplicate`; convert it to the
+            // normalized keys the Live applies so GetAttribute sees initial
+            // attributes on either path. Never overwrites a snapshot the
+            // normaliser already produced.
+            inject_raw_attribute_blobs(&mut actions);
             let normalization_time = normalization_started.elapsed();
             self.worker_timing.normalize += normalization_time;
             self.worker_timing.normalize_max = self.worker_timing.normalize_max.max(normalization_time);
@@ -3453,6 +3459,46 @@ async fn flush_remote_events(
     }
 }
 
+/// Convert rove's raw attribute blobs into the normalized keys the Live
+/// applies: `properties.AttributesReplicate` on a create becomes
+/// `attributes`/`attributes_known`, `fields.AttributesReplicate` on a set
+/// becomes `attribute_snapshot`. Runs only where the wire still carries the
+/// blob (the no-normalizer fallback, or a record that retained it) and never
+/// over a snapshot the normaliser already produced.
+fn inject_raw_attribute_blobs(actions: &mut [serde_json::Value]) {
+    for action in actions.iter_mut() {
+        let Some(obj) = action.as_object_mut() else { continue };
+        match obj.get("kind").and_then(serde_json::Value::as_str) {
+            Some("create") => {
+                if obj.get("node").and_then(|n| n.get("attributes_known")).is_some() {
+                    continue;
+                }
+                let Some(blob) = obj.get("node")
+                    .and_then(|n| n.get("properties"))
+                    .and_then(|p| p.get("AttributesReplicate"))
+                    .map(|b| b.clone())
+                else { continue };
+                let decoded = rove_client_core::received_attributes::snapshot(&blob);
+                if let Some(node) = obj.get_mut("node").and_then(|n| n.as_object_mut()) {
+                    node.extend(decoded);
+                }
+            }
+            Some("set") => {
+                if obj.contains_key("attribute_snapshot") {
+                    continue;
+                }
+                let Some(blob) = obj.get("fields")
+                    .and_then(|f| f.get("AttributesReplicate"))
+                    .map(|b| b.clone())
+                else { continue };
+                let decoded = rove_client_core::received_attributes::snapshot(&blob);
+                obj.insert("attribute_snapshot".into(), serde_json::Value::Object(decoded));
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(feature = "transport")]
 fn publish_rpc_result(session: &Session, result: rove_client_core::rpc::RemoteResult) {
     if let Some(handover) = &session.handover {
@@ -4178,6 +4224,31 @@ mod worker_timing_tests {
         session.outbound.clear();
         session.property_ack_written(false);
         assert!(session.outbound.is_empty()); // Ambiguous writes are never retried.
+    }
+
+    #[test]
+    fn raw_attribute_blobs_are_converted_to_normalized_keys() {
+        use super::inject_raw_attribute_blobs;
+        // One attribute: name "a" (UTF-8 text "hey"), as the journal carries
+        // byte properties: a `$bytes_hex` object.
+        let blob = serde_json::json!({"$bytes_hex":"0100000001000000610203000000686579"});
+        let mut actions = vec![
+            serde_json::json!({"kind":"create","id":"1:10","node":{"class_name":"Workspace","id":"1:10",
+                "properties":{"AttributesReplicate":blob.clone()}}}),
+            serde_json::json!({"kind":"set","id":"1:11","fields":{"AttributesReplicate":blob.clone()}}),
+            serde_json::json!({"kind":"create","id":"1:12","node":{"class_name":"Folder","id":"1:12",
+                "attributes_known":true,"attributes":{}}}),
+        ];
+        inject_raw_attribute_blobs(&mut actions);
+        let node = actions[0].get("node").expect("node");
+        assert_eq!(node.get("attributes_known"), Some(&serde_json::json!(true)));
+        assert_eq!(node.pointer("/attributes/a"), Some(&serde_json::json!("hey")));
+        assert_eq!(actions[1].pointer("/attribute_snapshot/attributes_known"), Some(&serde_json::json!(true)));
+        assert_eq!(actions[1].pointer("/attribute_snapshot/attributes/a"), Some(&serde_json::json!("hey")));
+        // A record the normaliser already completed is left alone.
+        assert!(actions[2].get("attribute_snapshot").is_none());
+        assert_eq!(actions[2].pointer("/node/attributes_known"), Some(&serde_json::json!(true)));
+        assert_eq!(actions[2].pointer("/node/attributes"), Some(&serde_json::json!({})));
     }
 
     #[test]
