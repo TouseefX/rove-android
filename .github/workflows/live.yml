@@ -364,6 +364,7 @@ jobs:
           cargo test -p rove-client-core --lib --locked tool_parent_receipts_track_special_schema_id_and_reset -- --nocapture 2>&1 | tee out/live-tool-version.log
           cargo test -p rove-client-core --lib --locked property_version_is_consumed_only_after_a_successful_write -- --nocapture 2>&1 | tee out/live-property-version-write.log
           cargo test -p rove-client-core --lib --locked a_client_made_weld_encodes_as_a_new_instance_the_decoder_reads_back -- --nocapture 2>&1 | tee out/right-grip-wire.log
+          cargo test -p rove-client-core --lib --locked requested_tool_isr_round_trip_and_refusals -- --nocapture 2>&1 | tee out/requested-tool-isr.log
           cargo test -p rove-client-core --lib --locked humanoid_network_state_property_packets_round_trip_and_track_versions -- --nocapture 2>&1 | tee out/live-humanoid-state-wire.log
           cargo test -p rustudio-join --lib --locked humanoid_state_queue_is_session_local_and_ordered -- --nocapture 2>&1 | tee out/live-humanoid-state-queue.log
           cargo test -p rustudio-join --lib --locked character_state_targets_only_current_character_and_does_not_echo_server_death -- --nocapture 2>&1 | tee out/live-humanoid-state-validation.log

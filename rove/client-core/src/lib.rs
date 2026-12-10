@@ -20,6 +20,7 @@ pub mod received_store;
 mod received_attributes;
 mod received_tags;
 pub mod replication_out;
+pub mod request_tool_isr;
 pub mod rpc;
 pub mod runtime_delta;
 pub mod runtime_snapshot;
