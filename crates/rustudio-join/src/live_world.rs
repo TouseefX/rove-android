@@ -54,6 +54,9 @@ pub struct ContactTransition {
     pub began: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptAction { HoldBegan, HoldEnded, Triggered, TriggerEnded }
+
 #[derive(Debug, Clone)]
 pub(crate) enum ClientRemote {
     Event(ServerEvent),
@@ -65,6 +68,7 @@ pub(crate) enum ClientRemote {
     ResetCharacter(String),
     /// Ordered physics contacts, rechecked against the canonical session world.
     Contacts(Vec<ContactTransition>),
+    PromptAction { prompt: String, action: PromptAction },
     CharacterAnimation(Vec<CharacterAnimation>),
     ToolParent { tool: String, parent: String },
     HumanoidState { humanoid: String, root: String, state: u32 },
@@ -582,6 +586,10 @@ impl LiveWorld {
                 if character.len() > 32 { return Err("invalid character reference"); }
                 character.len()
             }
+            ClientRemote::PromptAction { prompt, .. } => {
+                if prompt.is_empty() || prompt.len() > 32 { return Err("invalid prompt reference"); }
+                prompt.len() + 1
+            }
             ClientRemote::Contacts(contacts) => {
                 if contacts.is_empty() || contacts.len() > 64 || contacts.iter().any(|c| {
                     c.part.len() > 32 || c.other.len() > 32 || c.listener.len() > 32
@@ -642,6 +650,12 @@ impl LiveWorld {
 
     /// Queue only observed physical transitions; the receiver validates them
     /// against the current session's player, character, and listener.
+    /// Only local prompt input causes this; the session checks the received
+    /// target, local player and negotiated descriptor before encoding.
+    pub fn queue_prompt_action(&self, prompt: String, action: PromptAction) -> Result<(), &'static str> {
+        self.queue_remote(ClientRemote::PromptAction { prompt, action })
+    }
+
     pub fn queue_contacts(&self, contacts: Vec<ContactTransition>) -> Result<(), &'static str> {
         self.queue_remote(ClientRemote::Contacts(contacts))
     }

@@ -3239,6 +3239,29 @@ async fn flush_remote_events(
                     }
                 }
             }
+            crate::live_world::ClientRemote::PromptAction { prompt, action } => {
+                let encoded = (|| {
+                    if !handover.pinned_session_code() { return Err("session not authorized"); }
+                    let schema = session.core.schema().ok_or("schema unavailable")?;
+                    let view = session.core.world_view().ok_or("world unavailable")?;
+                    let uid = session.account_user_id.ok_or("account unavailable")?;
+                    let mut players = session.player_ids.iter().filter(|id| {
+                        view.class_name(id) == Some("Player")
+                            && view.get_property(id, "UserId").and_then(|v| v.as_f64()) == Some(uid as f64)
+                    });
+                    let player = players.next().ok_or("local player unavailable")?;
+                    if players.next().is_some() { return Err("ambiguous local player"); }
+                    encode_prompt_action(schema, &view, player, &prompt, action)
+                })();
+                match encoded {
+                    Ok(payload) => {
+                        if send_bounded(session, sender, 4, 1, &payload).await.is_ok() {
+                            log::info!("session: native prompt action written; server acceptance unconfirmed");
+                        } else { log::warn!("session: native prompt action write failed"); }
+                    }
+                    Err(reason) => log::warn!("session: native prompt action refused: {reason}"),
+                }
+            }
             crate::live_world::ClientRemote::Contacts(contacts) => {
                 let payload = (|| {
                     if !handover.pinned_session_code() { return Err("session not authorized"); }
@@ -3780,6 +3803,46 @@ fn encode_character_animation(
         .map_err(|_| "animation signal encoding failed")
 }
 
+/// Send only the exact received native prompt event and current local Player.
+/// A schema match is not proof of server acceptance or full Studio parity.
+fn encode_prompt_action(
+    schema: &rove_client_core::schema::Schema,
+    view: &rove_client_core::world::WorldView,
+    player: &str,
+    prompt: &str,
+    action: crate::live_world::PromptAction,
+) -> Result<Vec<u8>, &'static str> {
+    if view.class_name(player) != Some("Player") || view.class_name(prompt) != Some("ProximityPrompt") {
+        return Err("prompt or player is not received");
+    }
+    let mut current = prompt;
+    let mut in_workspace = false;
+    for _ in 0..128 {
+        let Some(parent) = view.parent(current) else { break };
+        if view.class_name(parent) == Some("Workspace") { in_workspace = true; break; }
+        current = parent;
+    }
+    if !in_workspace { return Err("prompt is not in Workspace"); }
+    use crate::live_world::PromptAction;
+    let name = match action {
+        PromptAction::HoldBegan => "ButtonHoldBeganActionReplicated",
+        PromptAction::HoldEnded => "ButtonHoldEndedActionReplicated",
+        PromptAction::Triggered => "TriggeredActionReplicated",
+        PromptAction::TriggerEnded => "TriggerEndedActionReplicated",
+    };
+    let descriptors: Vec<_> = schema.events.iter().filter(|event| {
+        event.name == name && event.arguments.len() == 1 && event.arguments[0].type_id == 28
+            && schema.classes.get(event.class).is_some_and(|class| class.name == "ProximityPrompt" && class.events.contains(&event.id))
+    }).collect();
+    if descriptors.len() != 1 { return Err("prompt signature unavailable or ambiguous"); }
+    let signal = rove_client_core::rpc::ReflectedSignal {
+        node: prompt.to_owned(), name: name.to_owned(), argument_types: vec![28],
+        arguments: vec![serde_json::json!({"$ref": player})],
+    };
+    rove_client_core::rpc::encode_reflected_signal(schema, view, &signal, &Default::default())
+        .map_err(|_| "prompt encoding failed")
+}
+
 /// Schema metadata only: native GUI and world-interaction descriptors differ
 /// between server versions. No event payload or game-provided value is logged.
 fn log_native_input_schema(schema: &rove_client_core::schema::Schema) {
@@ -3987,6 +4050,34 @@ mod worker_timing_tests {
         assert!(encode_character_contacts(&view, "1:1", "1:3", &[contact("1:4", "1:3", "1:5", true)]).is_err(), "not local character");
         assert!(encode_character_contacts(&view, "1:1", "1:3", &[contact("1:3", "1:4", "1:7", true)]).is_err(), "wrong listener parent");
         assert!(encode_character_contacts(&view, "1:1", "1:3", &[contact("1:3", "1:6", "1:7", true)]).is_err(), "CanTouch false");
+    }
+
+    #[test]
+    fn prompt_action_requires_received_target_and_matching_schema() {
+        use rove_client_core::schema::{ClassDesc, EventArgument, EventDesc, Schema};
+        use super::encode_prompt_action;
+        use crate::live_world::PromptAction;
+        let mut schema = Schema { version: 3, flags: 0, enums: vec![], properties: vec![],
+            classes: vec![ClassDesc { id: 0, name: "ProximityPrompt".into(), properties: vec![], events: vec![0], isr_properties: vec![], unknown_u16: 0 }],
+            events: vec![EventDesc { id: 0, class: 0, name: "TriggeredActionReplicated".into(),
+                arguments: vec![EventArgument { type_id: 28, enum_id: 0 }] }],
+            strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
+        let store = rove_client_core::world::WorldStore::from_snapshot(&serde_json::json!({
+            "version":1, "sequence":0, "nodes":[
+                {"id":"1:1","class_name":"Player","parent":null,"properties":{}},
+                {"id":"1:2","class_name":"Workspace","parent":null,"properties":{}},
+                {"id":"1:3","class_name":"Part","parent":"1:2","properties":{}},
+                {"id":"1:4","class_name":"ProximityPrompt","parent":"1:3","properties":{}},
+                {"id":"1:5","class_name":"ProximityPrompt","parent":null,"properties":{}}
+            ]})).unwrap();
+        let view = store.view();
+        assert_eq!(encode_prompt_action(&schema, &view, "1:1", "1:4", PromptAction::Triggered).unwrap(),
+            vec![131,7,1,4,0,0,0,0,0,1,1,0,0,0,0]);
+        assert!(encode_prompt_action(&schema, &view, "1:1", "1:5", PromptAction::Triggered).is_err());
+        assert!(encode_prompt_action(&schema, &view, "1:3", "1:4", PromptAction::Triggered).is_err());
+        assert!(encode_prompt_action(&schema, &view, "1:1", "1:4", PromptAction::HoldBegan).is_err());
+        schema.events[0].arguments[0].type_id = 10;
+        assert!(encode_prompt_action(&schema, &view, "1:1", "1:4", PromptAction::Triggered).is_err());
     }
 
     #[test]

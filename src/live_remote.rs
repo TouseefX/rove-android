@@ -111,12 +111,23 @@ pub(crate) fn flush_outgoing_events(game: &mut crate::game::Game, live: &rustudi
     let mut rejected = 0usize;
     for message in messages {
         let send = || -> Result<()> {
-            // This is Rustudio's in-process Play Solo message, not a Roblox
-            // RemoteEvent payload. Never transmit the private marker as if it
-            // were a negotiated native prompt signal.
+            // Translate the local Play Solo message into a restricted native
+            // prompt action. The private marker itself never goes on the wire.
             if matches!(&message.kind, RemoteKind::Event)
                 && rustudio_engine::runtime::domains::gui_input::is_engine_msg(&message.args) {
-                return Err("live ProximityPrompt engine-message forwarding is not implemented");
+                use rustudio_join::live_world::PromptAction;
+                if doc.class_of(message.inst).as_deref() != Some("ProximityPrompt") || message.args.len() != 2 {
+                    return Err("invalid prompt engine message");
+                }
+                let action = match &message.args[1] {
+                    Xfer::Str(s) if s == b"PromptButtonHoldBegan" => PromptAction::HoldBegan,
+                    Xfer::Str(s) if s == b"PromptButtonHoldEnded" => PromptAction::HoldEnded,
+                    Xfer::Str(s) if s == b"Triggered" => PromptAction::Triggered,
+                    Xfer::Str(s) if s == b"TriggerEnded" => PromptAction::TriggerEnded,
+                    _ => return Err("unknown prompt action"),
+                };
+                let prompt = live.id_of(message.inst).ok_or("prompt is not replicated")?;
+                return handover.queue_prompt_action(prompt.to_owned(), action);
             }
             if let RemoteKind::ToolParent(parent) = &message.kind {
                 let tool = live.id_of(message.inst).ok_or("tool is not replicated")?;
