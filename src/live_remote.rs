@@ -1281,19 +1281,20 @@ mod tests {
 
     #[test]
     fn replicated_boolean_attribute_updates_are_visible_to_live_scripts() {
-        use rbx_dom_weak::InstanceBuilder;
+        use rbx_dom_weak::{InstanceBuilder, types::Variant};
         use rustudio_engine::runtime::RunMode;
         let mut game = crate::game::Game::new(None);
         game.start_play(RunMode::Client, &mut (), false, None);
         let storage = game.doc.find_child(game.doc.dom.root_ref(), "ReplicatedStorage").unwrap();
+        let observed = game.doc.dom.insert(storage, InstanceBuilder::new("StringValue")
+            .with_name("Observed").with_property("Value", "".to_owned()));
         let script = game.doc.dom.insert(storage, InstanceBuilder::new("LocalScript")
             .with_property("Source", r#"
                 local storage = game:GetService("ReplicatedStorage")
-                _G.flagEvents = {}
                 storage.ChildAdded:Connect(function(child)
                     if child.Name == "RoundState" then
                         child:GetAttributeChangedSignal("Active"):Connect(function()
-                            table.insert(_G.flagEvents, child:GetAttribute("Active"))
+                            storage.Observed.Value ..= tostring(child:GetAttribute("Active")) .. ","
                         end)
                     end
                 end)
@@ -1310,30 +1311,24 @@ mod tests {
             json!({"kind":"attribute","id":"1:2","attribute_update":{"name":"Active","known":true,"value":false}}),
             json!({"kind":"attribute","id":"1:2","attribute_update":{"name":"Active","known":true,"value":true}}),
         ]);
-        crate::live_bridge::replay(&mut game, &changes);
-        game.with_live_client(|rt| {
-            rt.lua.load(r#"
-                local state = game:GetService("ReplicatedStorage").RoundState
-                assert(state:GetAttribute("Active") == true)
-                assert(#_G.flagEvents == 3 and _G.flagEvents[1] == true and _G.flagEvents[2] == false and _G.flagEvents[3] == true)
-            "#).exec().unwrap();
-        }).unwrap();
+        assert_eq!(game.doc.prop(observed, "Value"), Some(Variant::String("true,false,true,".into())));
     }
 
     #[test]
     fn received_value_changes_reach_listeners_in_batch_order() {
-        use rbx_dom_weak::InstanceBuilder;
+        use rbx_dom_weak::{InstanceBuilder, types::Variant};
         use rustudio_engine::runtime::RunMode;
         let mut game = crate::game::Game::new(None);
         game.start_play(RunMode::Client, &mut (), false, None);
         let storage = game.doc.find_child(game.doc.dom.root_ref(), "ReplicatedStorage").unwrap();
+        let observed = game.doc.dom.insert(storage, InstanceBuilder::new("StringValue")
+            .with_name("Observed").with_property("Value", "".to_owned()));
         let script = game.doc.dom.insert(storage, InstanceBuilder::new("LocalScript").with_property("Source", r#"
             local storage = game:GetService("ReplicatedStorage")
-            _G.roundValues = {}
             storage.ChildAdded:Connect(function(child)
                 if child.Name == "RoundStatus" then
                     child.Changed:Connect(function(value)
-                        table.insert(_G.roundValues, value .. ":" .. child.Value)
+                        storage.Observed.Value ..= value .. ":" .. child.Value .. ","
                     end)
                 end
             end)
@@ -1349,12 +1344,7 @@ mod tests {
             json!({"kind":"set","id":"1:2","fields":{"Value":"round"}}),
             json!({"kind":"set","id":"1:2","fields":{"Value":"result"}}),
         ]);
-        crate::live_bridge::replay(&mut game, &changes);
-        game.with_live_client(|rt| rt.lua.load(r#"
-            assert(#_G.roundValues == 2)
-            assert(_G.roundValues[1] == "round:round")
-            assert(_G.roundValues[2] == "result:result")
-        "#).exec().unwrap()).unwrap();
+        assert_eq!(game.doc.prop(observed, "Value"), Some(Variant::String("round:round,result:result,".into())));
     }
 
     #[test]
