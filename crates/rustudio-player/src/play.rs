@@ -4197,6 +4197,26 @@ impl Game {
         // send RemoteEvents through the live transport. Do not invent a wire
         // signal for this local-Play behavior.
         if self.play.as_ref().is_some_and(|s| s.mode == RunMode::Client) {
+            for event in buttons {
+                let GuiEvent::Fire(button, name, args) = event else { continue };
+                if !self.doc.replicated_peer.contains_key(&button)
+                    || !self.doc.class_of(button).is_some_and(|class| doc::is_a(&class, "GuiButton")) { continue; }
+                let mut numbers = Vec::new();
+                let mut valid = true;
+                for arg in args {
+                    match arg {
+                        GuiArg::Num(n) if n.is_finite() && n >= i32::MIN as f64 && n <= i32::MAX as f64 => numbers.push(n as i32),
+                        _ => { valid = false; break; }
+                    }
+                }
+                if valid {
+                    if let Some(play) = self.play.as_mut() {
+                        if play.game.live_interactions.len() < 256 {
+                            play.game.live_interactions.push((button, name, numbers));
+                        }
+                    }
+                }
+            }
             return;
         }
         let Some(gui) = self.play.as_ref()
@@ -6884,7 +6904,7 @@ impl Game {
                     None => Default::default(),
                 };
             let server_buttons = gui_events.iter()
-                .filter(|event| matches!(event, GuiEvent::Fire(_, "MouseButton1Down" | "MouseButton1Click", _)))
+                .filter(|event| matches!(event, GuiEvent::Fire(_, "MouseButton1Down" | "MouseButton1Up" | "MouseButton1Click" | "MouseButton2Down" | "MouseButton2Up" | "MouseButton2Click", _)))
                 .cloned()
                 .collect();
             // The game's fingers and their gestures (touch screens).

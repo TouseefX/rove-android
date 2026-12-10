@@ -69,6 +69,7 @@ pub(crate) enum ClientRemote {
     /// Ordered physics contacts, rechecked against the canonical session world.
     Contacts(Vec<ContactTransition>),
     PromptAction { prompt: String, action: PromptAction },
+    NativeInteraction { target: String, action: String, coords: Vec<i32> },
     CharacterAnimation(Vec<CharacterAnimation>),
     ToolParent { tool: String, parent: String },
     HumanoidState { humanoid: String, root: String, state: u32 },
@@ -586,6 +587,14 @@ impl LiveWorld {
                 if character.len() > 32 { return Err("invalid character reference"); }
                 character.len()
             }
+            ClientRemote::NativeInteraction { target, action, coords } => {
+                if target.is_empty() || target.len() > 32 || coords.len() > 2 || !matches!(action.as_str(),
+                    "DetectorClick" | "MouseButton1Down" | "MouseButton1Up" | "MouseButton1Click" |
+                    "MouseButton2Down" | "MouseButton2Up" | "MouseButton2Click") {
+                    return Err("invalid native interaction");
+                }
+                target.len() + action.len() + coords.len() * 4
+            }
             ClientRemote::PromptAction { prompt, .. } => {
                 if prompt.is_empty() || prompt.len() > 32 { return Err("invalid prompt reference"); }
                 prompt.len() + 1
@@ -652,6 +661,10 @@ impl LiveWorld {
     /// against the current session's player, character, and listener.
     /// Only local prompt input causes this; the session checks the received
     /// target, local player and negotiated descriptor before encoding.
+    pub fn queue_native_interaction(&self, target: String, action: String, coords: Vec<i32>) -> Result<(), &'static str> {
+        self.queue_remote(ClientRemote::NativeInteraction { target, action, coords })
+    }
+
     pub fn queue_prompt_action(&self, prompt: String, action: PromptAction) -> Result<(), &'static str> {
         self.queue_remote(ClientRemote::PromptAction { prompt, action })
     }

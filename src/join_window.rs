@@ -938,6 +938,15 @@ impl Editor {
                 }
             }
         }
+        let interactions = self.game.play.as_mut().map(|s| std::mem::take(&mut s.game.live_interactions)).unwrap_or_default();
+        for (target, action, coords) in interactions {
+            let queued = if rpc_unavailable { Err("live session unavailable") } else {
+                self.join_win.live_local.as_ref().and_then(|local| local.id_of(target))
+                    .ok_or("interaction target is not replicated")
+                    .and_then(|id| live.queue_native_interaction(id.to_owned(), action.to_owned(), coords))
+            };
+            if let Err(reason) = queued { log::warn!("Live: native interaction not queued: {reason}"); }
+        }
         let states = self.game.play.as_mut().map(|s| std::mem::take(&mut s.game.live_humanoid_states)).unwrap_or_default();
         for (humanoid, root, state) in states {
             let queued = if rpc_unavailable { Err("live session unavailable") } else {

@@ -3239,6 +3239,29 @@ async fn flush_remote_events(
                     }
                 }
             }
+            crate::live_world::ClientRemote::NativeInteraction { target, action, coords } => {
+                let encoded = (|| {
+                    if !handover.pinned_session_code() { return Err("session not authorized"); }
+                    let schema = session.core.schema().ok_or("schema unavailable")?;
+                    let view = session.core.world_view().ok_or("world unavailable")?;
+                    let uid = session.account_user_id.ok_or("account unavailable")?;
+                    let mut players = session.player_ids.iter().filter(|id| {
+                        view.class_name(id) == Some("Player") && view.get_property(id, "UserId")
+                            .and_then(|v| v.as_f64()) == Some(uid as f64)
+                    });
+                    let player = players.next().ok_or("local player unavailable")?;
+                    if players.next().is_some() { return Err("ambiguous local player"); }
+                    encode_native_interaction(schema, &view, player, &target, &action, &coords)
+                })();
+                match encoded {
+                    Ok(payload) => {
+                        if send_bounded(session, sender, 4, 1, &payload).await.is_ok() {
+                            log::info!("session: native interaction written; server acceptance unconfirmed");
+                        } else { log::warn!("session: native interaction write failed"); }
+                    }
+                    Err(reason) => log::debug!("session: native interaction refused: {reason}"),
+                }
+            }
             crate::live_world::ClientRemote::PromptAction { prompt, action } => {
                 let encoded = (|| {
                     if !handover.pinned_session_code() { return Err("session not authorized"); }
@@ -3803,6 +3826,66 @@ fn encode_character_animation(
         .map_err(|_| "animation signal encoding failed")
 }
 
+/// Bounded native input: only server-created targets and the uniquely selected
+/// local player, with schema and ancestry rechecked on the session thread.
+fn encode_native_interaction(
+    schema: &rove_client_core::schema::Schema,
+    view: &rove_client_core::world::WorldView,
+    player: &str, target: &str, action: &str, coords: &[i32],
+) -> Result<Vec<u8>, &'static str> {
+    if view.class_name(player) != Some("Player") { return Err("local player unavailable"); }
+    let class = view.class_name(target).ok_or("target not received")?;
+    let (owner, name, types, arguments, parents) = if action == "DetectorClick" {
+        if class != "ClickDetector" || !coords.is_empty() { return Err("invalid detector action"); }
+        let mut current = target;
+        let mut in_workspace = false;
+        for _ in 0..128 {
+            let Some(parent) = view.parent(current) else { break };
+            if view.class_name(parent) == Some("Workspace") { in_workspace = true; break; }
+            current = parent;
+        }
+        if !in_workspace { return Err("detector not in Workspace"); }
+        ("ClickDetector", "MouseActionReplicated", vec![28, 10],
+            vec![serde_json::json!({"$ref":player}), serde_json::json!(0)], std::collections::HashMap::new())
+    } else {
+        if !matches!(class, "TextButton" | "ImageButton" | "GuiButton") { return Err("not a GUI button"); }
+        let (count, expected) = match action {
+            "MouseButton1Click" => ("MouseButton1ClickConnectionCount", 0),
+            "MouseButton1Down" => ("MouseButton1DownConnectionCount", 2),
+            "MouseButton1Up" => ("MouseButton1UpConnectionCount", 2),
+            "MouseButton2Click" => ("MouseButton2ClickConnectionCount", 0),
+            "MouseButton2Down" => ("MouseButton2DownConnectionCount", 2),
+            "MouseButton2Up" => ("MouseButton2UpConnectionCount", 2),
+            _ => return Err("unknown GUI action"),
+        };
+        if coords.len() != expected || view.get_property(target, count).and_then(|v| v.as_i64()).unwrap_or(0) <= 0 {
+            return Err("GUI listener not received");
+        }
+        let mut current = target;
+        let mut local_gui = false;
+        for _ in 0..128 {
+            let Some(parent) = view.parent(current) else { break };
+            if view.class_name(parent) == Some("PlayerGui") && view.parent(parent) == Some(player) {
+                local_gui = true; break;
+            }
+            current = parent;
+        }
+        if !local_gui { return Err("button not under local PlayerGui"); }
+        let mut parents = std::collections::HashMap::new();
+        if class != "GuiButton" { parents.insert(class.to_owned(), "GuiButton".to_owned()); }
+        ("GuiButton", action, vec![10; expected], coords.iter().map(|n| serde_json::json!(n)).collect(), parents)
+    };
+    let matching = schema.events.iter().filter(|event| event.name == name
+        && event.arguments.iter().map(|a| a.type_id).eq(types.iter().copied())
+        && schema.classes.get(event.class).is_some_and(|c| c.name == owner && c.events.contains(&event.id))).count();
+    if matching != 1 { return Err("native interaction signature unavailable or ambiguous"); }
+    let signal = rove_client_core::rpc::ReflectedSignal {
+        node: target.to_owned(), name: name.to_owned(), argument_types: types, arguments,
+    };
+    rove_client_core::rpc::encode_reflected_signal(schema, view, &signal, &parents)
+        .map_err(|_| "native interaction encoding failed")
+}
+
 /// Send only the exact received native prompt event and current local Player.
 /// A schema match is not proof of server acceptance or full Studio parity.
 fn encode_prompt_action(
@@ -4050,6 +4133,40 @@ mod worker_timing_tests {
         assert!(encode_character_contacts(&view, "1:1", "1:3", &[contact("1:4", "1:3", "1:5", true)]).is_err(), "not local character");
         assert!(encode_character_contacts(&view, "1:1", "1:3", &[contact("1:3", "1:4", "1:7", true)]).is_err(), "wrong listener parent");
         assert!(encode_character_contacts(&view, "1:1", "1:3", &[contact("1:3", "1:6", "1:7", true)]).is_err(), "CanTouch false");
+    }
+
+    #[test]
+    fn native_interactions_validate_listeners_targets_and_signatures() {
+        use rove_client_core::schema::{ClassDesc, EventArgument, EventDesc, Schema};
+        use super::encode_native_interaction;
+        let mut schema = Schema { version: 3, flags: 0, enums: vec![], properties: vec![],
+            classes: vec![
+                ClassDesc { id:0, name:"GuiButton".into(), properties:vec![], events:vec![0], isr_properties:vec![], unknown_u16:0 },
+                ClassDesc { id:1, name:"ClickDetector".into(), properties:vec![], events:vec![1], isr_properties:vec![], unknown_u16:0 }],
+            events: vec![
+                EventDesc { id:0, class:0, name:"MouseButton1Click".into(), arguments:vec![] },
+                EventDesc { id:1, class:1, name:"MouseActionReplicated".into(), arguments:vec![EventArgument { type_id:28, enum_id:0 }, EventArgument { type_id:10, enum_id:0 }] }],
+            strings:vec![], names:vec![], lr_types:vec![], parent_property_id:0, decoded_bytes:0 };
+        let store = rove_client_core::world::WorldStore::from_snapshot(&serde_json::json!({"version":1,"sequence":0,"nodes":[
+            {"id":"1:1","class_name":"Player","parent":null,"properties":{}},
+            {"id":"1:2","class_name":"PlayerGui","parent":"1:1","properties":{}},
+            {"id":"1:3","class_name":"TextButton","parent":"1:2","properties":{"MouseButton1ClickConnectionCount":1}},
+            {"id":"1:4","class_name":"TextButton","parent":"1:2","properties":{}},
+            {"id":"1:5","class_name":"Workspace","parent":null,"properties":{}},
+            {"id":"1:6","class_name":"Part","parent":"1:5","properties":{}},
+            {"id":"1:7","class_name":"ClickDetector","parent":"1:6","properties":{}},
+            {"id":"1:8","class_name":"Player","parent":null,"properties":{}}
+        ]})).unwrap();
+        let view = store.view();
+        assert_eq!(encode_native_interaction(&schema,&view,"1:1","1:3","MouseButton1Click",&[]).unwrap(),
+            vec![131,7,1,3,0,0,0,0,0,0]);
+        assert!(encode_native_interaction(&schema,&view,"1:1","1:4","MouseButton1Click",&[]).is_err());
+        assert!(encode_native_interaction(&schema,&view,"1:8","1:3","MouseButton1Click",&[]).is_err());
+        assert!(encode_native_interaction(&schema,&view,"1:1","1:3","MouseButton1Click",&[1]).is_err());
+        assert_eq!(encode_native_interaction(&schema,&view,"1:1","1:7","DetectorClick",&[]).unwrap(),
+            vec![131,7,1,7,0,0,0,1,0,1,1,0,0,0,0,0]);
+        schema.events[1].arguments[1].type_id = 11;
+        assert!(encode_native_interaction(&schema,&view,"1:1","1:7","DetectorClick",&[]).is_err());
     }
 
     #[test]

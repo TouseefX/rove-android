@@ -195,6 +195,8 @@ pub struct GameState {
     /// TouchTransmitter: (character part, other part, listener, began).
     /// The join worker revalidates the received world before writing anything.
     pub live_contacts: Vec<(Ref, Ref, Ref, bool)>,
+    /// Observed local input for received GUI buttons and ClickDetectors.
+    pub live_interactions: Vec<(Ref, &'static str, Vec<i32>)>,
     /// Solver transitions produced while the live client owned its character.
     /// The worker checks that both refs still belong to the current character.
     pub live_humanoid_states: Vec<(Ref, Ref, u32)>,
@@ -868,6 +870,15 @@ impl Game {
 
     /// Fires `event(player)` on the server instance and its client copy.
     fn fire_with_player(&mut self, server_target: Ref, event: &str) {
+        if self.play.as_ref().is_some_and(|p| p.mode == RunMode::Client)
+            && self.doc.replicated_peer.contains_key(&server_target) {
+            let name = match event { "MouseClick" => Some("DetectorClick"), _ => None };
+            if let (Some(name), Some(play)) = (name, self.play.as_mut()) {
+                if play.game.live_interactions.len() < 256 {
+                    play.game.live_interactions.push((server_target, name, vec![]));
+                }
+            }
+        }
         let Some(player) = self.play.as_ref().map(|p| p.player) else {
             return;
         };

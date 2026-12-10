@@ -93,6 +93,7 @@ jobs:
           cargo test -p rustudio-join --lib --locked observed_contacts -- --nocapture 2>&1 | tee /tmp/live-contact-queue.log
           cargo test -p rustudio-join --lib --locked observed_character_contacts_validate_current_player_and_listener -- --nocapture 2>&1 | tee /tmp/live-contact-validation.log
           cargo test -p rustudio-join --lib --locked prompt_action_requires_received_target_and_matching_schema -- --nocapture 2>&1 | tee /tmp/live-prompt-wire.log
+          cargo test -p rustudio-join --lib --locked native_interactions_validate_listeners_targets_and_signatures -- --nocapture 2>&1 | tee /tmp/live-native-interactions.log
           cargo test -p rustudio-join --lib --locked character_animation_uses_received_signature_and_rejects_stale_targets -- --nocapture 2>&1 | tee /tmp/live-animation-send.log
           cargo test -p rustudio-engine --lib --locked owner_updates_play_and_stop_on_another_animator -- --nocapture 2>&1 | tee /tmp/live-animation-owner.log
           cargo test -p rustudio-engine --lib --locked animation_clip_decode_jobs_are_per_vm_and_report_failure -- --nocapture 2>&1 | tee /tmp/live-animation-decode.log
