@@ -146,6 +146,8 @@ pub enum RemoteKind {
     ToolParent(Ref),
     /// Native Humanoid.ServerEquipTool for a received Workspace tool.
     ServerEquipTool(Ref),
+    /// Native Tool Activated / Deactivated for the locally equipped Tool.
+    ToolSignal(bool),
 }
 
 /// A remote call waiting to be delivered to the other side.
@@ -1010,6 +1012,22 @@ impl World {
         self.layout_content.remove(&r);
         self.listen_new.remove(&r);
         self.abs_laid.remove(&r);
+    }
+
+    /// Queue a native Tool action only for a received Tool in our character.
+    pub(crate) fn queue_live_tool_signal(&mut self, tool: Ref, active: bool) {
+        let d = self.d();
+        if self.mode != RunMode::Client || !d.replicated_peer.contains_key(&tool)
+            || d.class_of(tool).as_deref() != Some("Tool") { return; }
+        let player = d.find_child(d.dom.root_ref(), "Players").and_then(|ps| match d.prop(ps, "LocalPlayer") {
+            Some(Variant::Ref(p)) if d.exists(p) => Some(p), _ => None,
+        });
+        let character = player.and_then(|p| match d.prop(p, "Character") {
+            Some(Variant::Ref(c)) if d.exists(c) => Some(c), _ => None,
+        });
+        if character.is_some_and(|c| d.dom.get_by_ref(tool).is_some_and(|i| i.parent() == c)) {
+            self.outbox.push(RemoteMsg { inst: tool, kind: RemoteKind::ToolSignal(active), args: Vec::new() });
+        }
     }
 
     pub fn fire(&mut self, r: Ref, name: &str, args: Vec<Value>) {
@@ -7739,6 +7757,10 @@ impl Runtime {
         ext::warm_queries(&self.lua);
     }
 
+    pub fn queue_live_tool_signal(&self, tool: Ref, active: bool) {
+        if let Some(mut w) = self.lua.app_data_mut::<World>() { w.queue_live_tool_signal(tool, active); }
+    }
+
     pub fn fire(&self, r: Ref, name: &str, args: Vec<Value>) {
         if let Some(mut w) = self.lua.app_data_mut::<World>() {
             // A native frame step that follows this RunService event
@@ -9959,6 +9981,31 @@ mod tests {
         assert_ne!(w.d().dom.get_by_ref(local_grip).map(|i| i.parent()), Some(hand));
         assert_eq!(w.d().dom.get_by_ref(server_grip).map(|i| i.parent()), Some(hand));
         assert!(w.outbox.is_empty(), "server correction must not be echoed");
+    }
+
+    #[test]
+    fn live_tool_signal_queues_only_owned_received_equipped_tool() {
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let ws = d.workspace().unwrap();
+        let player = d.dom.insert(players, InstanceBuilder::new("Player"));
+        let character = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let backpack = d.dom.insert(player, InstanceBuilder::new("Backpack"));
+        let owned = d.dom.insert(character, InstanceBuilder::new("Tool"));
+        let local = d.dom.insert(character, InstanceBuilder::new("Tool"));
+        let stored = d.dom.insert(backpack, InstanceBuilder::new("Tool"));
+        d.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        d.set_prop_live(player, ustr("Character"), Variant::Ref(character));
+        d.replicated_peer.insert(owned, 1);
+        d.replicated_peer.insert(stored, 2);
+        let mut w = World::new(d, RunMode::Client);
+        w.queue_live_tool_signal(local, true);
+        w.queue_live_tool_signal(stored, true);
+        w.queue_live_tool_signal(owned, true);
+        w.queue_live_tool_signal(owned, false);
+        assert_eq!(w.outbox.len(), 2);
+        assert!(matches!(&w.outbox[0].kind, RemoteKind::ToolSignal(true)));
+        assert!(matches!(&w.outbox[1].kind, RemoteKind::ToolSignal(false)));
     }
 
     #[test]

@@ -1159,6 +1159,9 @@ impl Game {
         for (button, down) in input.buttons {
             if button == 1 {
                 if let Some(t) = equipped {
+                    // Queue in the same runtime outbox as Tool parent changes,
+                    // before local listeners can emit subsequent RemoteEvents.
+                    self.with_side(Side::Client, |rt, _, _| rt.queue_live_tool_signal(t, down));
                     self.fire_both(t, if down { "Activated" } else { "Deactivated" });
                 }
                 if let Some(t) = client_tool {

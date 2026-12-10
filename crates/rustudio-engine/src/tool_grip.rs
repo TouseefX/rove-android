@@ -19,19 +19,28 @@ pub struct GrippedTool {
     pub turn_off_collide: bool,
 }
 
-fn grip_c0(d: &Document, hand: Ref) -> CFrame {
-    let att = d.find_named(hand, "RightGripAttachment").and_then(|a| match d.prop(a, "CFrame") {
-        Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
-        _ => None,
-    });
-    let mut c0 = att.unwrap_or(Xform {
-        pos: Vec3::new(0.0, -1.0, 0.0),
-        rot: Mat3::IDENTITY,
-    });
-    if c0.rot.abs_diff_eq(Mat3::IDENTITY, 1e-4) {
-        c0.rot = Mat3::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+fn grip_c0(d: &Document, model: Ref, r15: bool) -> CFrame {
+    // The native R15 path looks for an Attachment by name throughout the
+    // character, checking direct children before recursing into each subtree.
+    // R6 always uses the legacy frame, even if an attachment happens to exist.
+    if r15 {
+        let mut stack = vec![model];
+        while let Some(parent) = stack.pop() {
+            let Some(inst) = d.dom.get_by_ref(parent) else { continue };
+            for &child in inst.children() {
+                if d.dom.get_by_ref(child).is_some_and(|i| {
+                    i.name == "RightGripAttachment" && doc::is_a(&i.class, "Attachment")
+                }) {
+                    if let Some(Variant::CFrame(cf)) = d.prop(child, "CFrame") { return cf; }
+                }
+            }
+            stack.extend(inst.children().iter().rev().copied());
+        }
     }
-    c0.to_cframe()
+    Xform {
+        pos: Vec3::new(0.0, if r15 { -0.2 } else { -1.0 }, 0.0),
+        rot: Mat3::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+    }.to_cframe()
 }
 
 fn grip_c1(d: &Document, tool: Ref) -> CFrame {
@@ -85,7 +94,7 @@ pub fn gripped_tools(d: &Document, r: Ref, enters_ws: bool) -> Vec<GrippedTool> 
                 tool: t,
                 hand,
                 handle,
-                c0: grip_c0(d, hand),
+                c0: grip_c0(d, model, r15),
                 c1: grip_c1(d, t),
                 turn_off_collide,
             })
@@ -354,7 +363,7 @@ local rg = m.RightHand:FindFirstChild("RightGrip")
 assert(rg and rg:IsA("Weld"), "missing RightGrip on equip")
 assert(rg.Part0 == m.RightHand and rg.Part1 == h, "wrong RightGrip parts")
 assert((rg.C0.Position - Vector3.new(0, -0.15, 0)).Magnitude < 1e-4, tostring(rg.C0))
-assert(rg.C0.LookVector:FuzzyEq(Vector3.new(0, -1, 0), 1e-3), tostring(rg.C0.LookVector))
+assert(rg.C0.LookVector:FuzzyEq(Vector3.new(0, 0, -1), 1e-3), tostring(rg.C0.LookVector))
 assert((rg.C1.Position - Vector3.new(0.1, 0.2, 0.3)).Magnitude < 1e-4, tostring(rg.C1))
 t.Parent = game.ServerStorage
 assert(m.RightHand:FindFirstChild("RightGrip") == nil, "RightGrip not removed on unequip")
@@ -383,6 +392,34 @@ print("GRIP_OK")
             let correct = d.dom.insert(hand, InstanceBuilder::new("Weld").with_name("RightGrip").with_property("Part1", Variant::Ref(handle)));
             assert_eq!(super::right_grip_of(&d, tool), Some(correct), "{class}");
         }
+    }
+
+    #[test]
+    fn native_grip_frame_respects_rig_and_attachment() {
+        use glam::{Mat3, Vec3};
+        use rbx_dom_weak::types::Variant;
+        use rustudio_core::math::Xform;
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let hand = d.dom.insert(model, InstanceBuilder::new("Part").with_name("RightHand"));
+        let fallback = Xform::from_cframe(&super::grip_c0(&d, model, true));
+        assert!(fallback.pos.abs_diff_eq(Vec3::new(0.0, -0.2, 0.0), 1e-5));
+        let classic = Xform::from_cframe(&super::grip_c0(&d, model, false));
+        assert!(classic.pos.abs_diff_eq(Vec3::new(0.0, -1.0, 0.0), 1e-5));
+        d.dom.insert(hand, InstanceBuilder::new("Folder").with_name("RightGripAttachment"));
+        let expected = Xform { pos: Vec3::new(0.1, -0.15, 0.3), rot: Mat3::IDENTITY };
+        let attachment = d.dom.insert(hand, InstanceBuilder::new("Attachment").with_name("RightGripAttachment")
+            .with_property("CFrame", Variant::CFrame(expected.to_cframe())));
+        let actual = Xform::from_cframe(&super::grip_c0(&d, model, true));
+        assert!(actual.pos.abs_diff_eq(expected.pos, 1e-5));
+        assert!(actual.rot.abs_diff_eq(expected.rot, 1e-5));
+        let rotated = Xform { pos: expected.pos, rot: Mat3::from_rotation_y(0.7) };
+        d.dom.get_by_ref_mut(attachment).unwrap().properties.insert(rbx_dom_weak::ustr("CFrame"), Variant::CFrame(rotated.to_cframe()));
+        let actual = Xform::from_cframe(&super::grip_c0(&d, model, true));
+        assert!(actual.rot.abs_diff_eq(rotated.rot, 1e-5));
+        let classic = Xform::from_cframe(&super::grip_c0(&d, model, false));
+        assert!(classic.pos.abs_diff_eq(Vec3::new(0.0, -1.0, 0.0), 1e-5));
     }
 
     #[test]

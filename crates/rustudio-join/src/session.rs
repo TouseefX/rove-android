@@ -3279,7 +3279,7 @@ async fn flush_remote_events(
                 match encoded {
                     Ok(payload) => {
                         if send_bounded(session, sender, 4, 1, &payload).await.is_ok() {
-                            log::info!("session: native interaction written; server acceptance unconfirmed");
+                            log::info!("session: native interaction {action} written; server acceptance unconfirmed");
                         } else { log::warn!("session: native interaction write failed"); }
                     }
                     Err(reason) => {
@@ -3911,6 +3911,14 @@ fn encode_native_interaction(
         if !in_workspace { return Err("detector not in Workspace"); }
         ("ClickDetector", "MouseActionReplicated", vec![28, 10],
             vec![serde_json::json!({"$ref":player}), serde_json::json!(0)], std::collections::HashMap::new())
+    } else if matches!(action, "ToolActivated" | "ToolDeactivated") {
+        if class != "Tool" || !coords.is_empty() { return Err("invalid tool action"); }
+        // Canonical replication may still show Backpack during a just-sent
+        // equip. The server enforces its own current-character ownership.
+        let parent = view.parent(target).ok_or("tool parent unavailable")?;
+        validate_tool_parent(view, player, target, parent)?;
+        ("Tool", if action == "ToolActivated" { "Activated" } else { "Deactivated" },
+            Vec::new(), Vec::new(), std::collections::HashMap::new())
     } else {
         if !matches!(class, "TextButton" | "ImageButton" | "GuiButton") { return Err("not a GUI button"); }
         let (count, expected) = match action {
@@ -3993,7 +4001,7 @@ fn encode_prompt_action(
 /// Schema metadata only: native GUI and world-interaction descriptors differ
 /// between server versions. No event payload or game-provided value is logged.
 fn log_native_input_schema(schema: &rove_client_core::schema::Schema) {
-    for name in ["GuiButton", "GuiObject", "TextButton", "ImageButton", "ClickDetector", "ProximityPrompt", "Player", "Humanoid"] {
+    for name in ["GuiButton", "GuiObject", "TextButton", "ImageButton", "Tool", "ClickDetector", "ProximityPrompt", "Player", "Humanoid"] {
         let Some(class) = schema.classes.iter().find(|class| class.name == name) else {
             log::info!("session: native input schema class={name} unavailable");
             continue;
@@ -4240,6 +4248,34 @@ mod worker_timing_tests {
             vec![131,7,1,7,0,0,0,1,0,1,1,0,0,0,0,0]);
         schema.events[1].arguments[1].type_id = 11;
         assert!(encode_native_interaction(&schema,&view,"1:1","1:7","DetectorClick",&[]).is_err());
+    }
+
+    #[test]
+    fn tool_activation_uses_owned_tool_and_received_descriptor() {
+        use rove_client_core::schema::{ClassDesc, EventArgument, EventDesc, Schema};
+        let mut schema = Schema { version: 3, flags: 0, enums: vec![], properties: vec![],
+            classes: vec![ClassDesc { id: 0, name: "Tool".into(), properties: vec![], events: vec![0, 1], isr_properties: vec![], unknown_u16: 0 }],
+            events: vec![EventDesc { id: 0, class: 0, name: "Activated".into(), arguments: vec![] },
+                EventDesc { id: 1, class: 0, name: "Deactivated".into(), arguments: vec![] }],
+            strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
+        let store = rove_client_core::world::WorldStore::from_snapshot(&serde_json::json!({"version":1,"sequence":0,"nodes":[
+            {"id":"1:1","class_name":"Player","parent":null,"properties":{"Character":{"$ref":"1:2"}}},
+            {"id":"1:2","class_name":"Model","parent":null,"properties":{}},
+            {"id":"1:3","class_name":"Backpack","parent":"1:1","properties":{}},
+            {"id":"1:4","class_name":"Tool","parent":"1:2","properties":{}},
+            {"id":"1:5","class_name":"Tool","parent":"1:3","properties":{}},
+            {"id":"1:6","class_name":"Model","parent":null,"properties":{}},
+            {"id":"1:7","class_name":"Tool","parent":"1:6","properties":{}}
+        ]})).unwrap();
+        let view = store.view();
+        assert_eq!(super::encode_native_interaction(&schema, &view, "1:1", "1:4", "ToolActivated", &[]).unwrap(),
+            vec![131,7,1,4,0,0,0,0,0,0]);
+        assert_eq!(super::encode_native_interaction(&schema, &view, "1:1", "1:5", "ToolDeactivated", &[]).unwrap(),
+            vec![131,7,1,5,0,0,0,1,0,0]);
+        assert!(super::encode_native_interaction(&schema, &view, "1:1", "1:7", "ToolActivated", &[]).is_err());
+        assert!(super::encode_native_interaction(&schema, &view, "1:1", "1:4", "ToolActivated", &[1]).is_err());
+        schema.events[0].arguments.push(EventArgument { type_id: 10, enum_id: 0 });
+        assert!(super::encode_native_interaction(&schema, &view, "1:1", "1:4", "ToolActivated", &[]).is_err());
     }
 
     #[test]

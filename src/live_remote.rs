@@ -134,6 +134,11 @@ pub(crate) fn flush_outgoing_events(game: &mut crate::game::Game, live: &rustudi
                 let tool = live.id_of(*tool).ok_or("tool is not replicated")?;
                 return handover.queue_workspace_tool_equip(humanoid.to_owned(), tool.to_owned());
             }
+            if let RemoteKind::ToolSignal(active) = &message.kind {
+                let tool = live.id_of(message.inst).ok_or("tool is not replicated")?;
+                let action = if *active { "ToolActivated" } else { "ToolDeactivated" };
+                return handover.queue_native_interaction(tool.to_owned(), action.to_owned(), Vec::new());
+            }
             if let RemoteKind::ToolParent(parent) = &message.kind {
                 let tool = live.id_of(message.inst).ok_or("tool is not replicated")?;
                 let parent = live.id_of(*parent).ok_or("tool parent is not replicated")?;
@@ -178,7 +183,7 @@ pub(crate) fn flush_outgoing_events(game: &mut crate::game::Game, live: &rustudi
                         node, request_id: *request_id, ok: *ok, values, error,
                     })
                 }
-                RemoteKind::Reply(..) | RemoteKind::ToolParent(..) | RemoteKind::ServerEquipTool(..) => Err("unexpected local message in remote encoder"),
+                RemoteKind::Reply(..) | RemoteKind::ToolParent(..) | RemoteKind::ServerEquipTool(..) | RemoteKind::ToolSignal(..) => Err("unexpected local message in remote encoder"),
             }
         };
         if let Err(reason) = send() {
@@ -1805,9 +1810,8 @@ mod tests {
         let arm_pos = rustudio_render::scene::xform_of(&game.doc, arm).unwrap().pos;
         let handle_pos = rustudio_render::scene::xform_of(&game.doc, handle).unwrap().pos;
         assert!((handle_pos - arm_pos).length() < 4.0, "re-equipped handle follows hand: {handle_pos:?}");
-        // Activation is a local signal; a gear script may send an ordinary
-        // RemoteEvent in response. Verify that route without inventing an
-        // undocumented wire event for Tool.Activated itself.
+        // A gear's local activation handler may also send an ordinary
+        // RemoteEvent. Verify that independent route.
         game.with_live_client(|rt| {
             rt.fire(tool, "Activated", vec![]);
             rt.dispatch();

@@ -596,7 +596,7 @@ impl LiveWorld {
             }
             ClientRemote::NativeInteraction { target, action, coords } => {
                 if target.is_empty() || target.len() > 32 || coords.len() > 2 || !matches!(action.as_str(),
-                    "DetectorClick" | "MouseButton1Down" | "MouseButton1Up" | "MouseButton1Click" |
+                    "DetectorClick" | "ToolActivated" | "ToolDeactivated" | "MouseButton1Down" | "MouseButton1Up" | "MouseButton1Click" |
                     "MouseButton2Down" | "MouseButton2Up" | "MouseButton2Click") {
                     return Err("invalid native interaction");
                 }

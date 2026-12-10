@@ -6478,7 +6478,9 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             } else {
                 "Deactivated"
             };
-            world(lua)?.fire(this, ev, vec![]);
+            let mut w = world(lua)?;
+            w.queue_live_tool_signal(this, name == "Activate");
+            w.fire(this, ev, vec![]);
             none()
         }
         "AddTag" | "RemoveTag" | "HasTag" | "GetTags" => {
