@@ -6235,8 +6235,35 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         // the rest (grip, server copy, events) from the request.
         "EquipTool" => {
             let tool = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("EquipTool: Tool expected"))?;
-            equip_now(lua, this, Some(tool))?;
-            world(lua)?.requests.equip.push((this, Some(tool)));
+            // Studio sends ServerEquipTool for a received tool already in
+            // Workspace. It does not optimistically parent that tool locally.
+            let server_equip = {
+                let w = world(lua)?;
+                let d = w.d();
+                let local_player = d.find_child(d.dom.root_ref(), "Players").and_then(|ps| match d.prop(ps, "LocalPlayer") {
+                    Some(Variant::Ref(p)) if d.exists(p) => Some(p), _ => None,
+                });
+                let character = local_player.and_then(|p| match d.prop(p, "Character") {
+                    Some(Variant::Ref(c)) if d.exists(c) => Some(c), _ => None,
+                });
+                let workspace = d.workspace();
+                let eligible = w.mode == RunMode::Client && d.replicated_peer.contains_key(&tool)
+                    && d.replicated_peer.contains_key(&this)
+                    && d.class_of(tool).as_deref() == Some("Tool")
+                    && character.is_some_and(|c| d.dom.get_by_ref(this).is_some_and(|h| h.parent() == c)
+                        && !d.is_ancestor(c, tool))
+                    && workspace.is_some_and(|ws| d.is_ancestor(ws, tool));
+                eligible
+            };
+            if server_equip {
+                // Native equip first unequips the old held tool, then asks
+                // the server for the Workspace tool.
+                equip_now(lua, this, None)?;
+                world(lua)?.outbox.push(RemoteMsg { inst: this, kind: RemoteKind::ServerEquipTool(tool), args: Vec::new() });
+            } else {
+                equip_now(lua, this, Some(tool))?;
+                world(lua)?.requests.equip.push((this, Some(tool)));
+            }
             none()
         }
         "UnequipTools" => {

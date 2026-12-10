@@ -3178,6 +3178,29 @@ async fn flush_remote_events(
                     Err(reason) => { refused += 1; log::warn!("session: humanoid state not sent: {reason}"); }
                 }
             }
+            crate::live_world::ClientRemote::WorkspaceToolEquip { humanoid, tool } => {
+                let encoded = (|| {
+                    if !handover.pinned_session_code() { return Err("session not authorized"); }
+                    let view = session.core.world_view().ok_or("world unavailable")?;
+                    let schema = session.core.schema().ok_or("schema unavailable")?;
+                    let uid = session.account_user_id.ok_or("account unavailable")?;
+                    let mut players = session.player_ids.iter().filter(|id| {
+                        view.class_name(id) == Some("Player") && view.get_property(id, "UserId")
+                            .and_then(|v| v.as_f64()) == Some(uid as f64)
+                    });
+                    let player = players.next().ok_or("local player unavailable")?;
+                    if players.next().is_some() { return Err("ambiguous local player"); }
+                    encode_workspace_tool_equip(schema, &view, player, &humanoid, &tool)
+                })();
+                match encoded {
+                    Ok(payload) => {
+                        if send_bounded(session, sender, 4, 1, &payload).await.is_ok() {
+                            log::info!("session: Workspace ServerEquipTool written; server acceptance unconfirmed");
+                        } else { log::warn!("session: Workspace ServerEquipTool write failed"); }
+                    }
+                    Err(reason) => log::warn!("session: Workspace ServerEquipTool refused: {reason}"),
+                }
+            }
             crate::live_world::ClientRemote::ToolParent { tool, parent } => {
                 let encoded = (|| {
                     if !handover.pinned_session_code() { return Err("session not authorized"); }
@@ -3826,6 +3849,42 @@ fn encode_character_animation(
         .map_err(|_| "animation signal encoding failed")
 }
 
+/// Studio's native Workspace-only Humanoid.ServerEquipTool request. No
+/// Backpack item takes this path, and a write is not server acceptance.
+fn encode_workspace_tool_equip(
+    schema: &rove_client_core::schema::Schema,
+    view: &rove_client_core::world::WorldView,
+    player: &str, humanoid: &str, tool: &str,
+) -> Result<Vec<u8>, &'static str> {
+    if view.class_name(player) != Some("Player") || view.class_name(humanoid) != Some("Humanoid")
+        || view.class_name(tool) != Some("Tool") { return Err("received player, humanoid or tool unavailable"); }
+    let character = view.get_property(player, "Character")
+        .and_then(|v| v.get("$ref").and_then(|id| id.as_str()).map(str::to_owned))
+        .ok_or("character unavailable")?;
+    if view.class_name(&character) != Some("Model") || view.parent(humanoid) != Some(character.as_str()) {
+        return Err("humanoid not in local character");
+    }
+    let mut current = tool;
+    let mut in_workspace = false;
+    for _ in 0..128 {
+        let Some(parent) = view.parent(current) else { break };
+        if parent == character { return Err("tool already in local character"); }
+        if view.class_name(parent) == Some("Workspace") { in_workspace = true; break; }
+        current = parent;
+    }
+    if !in_workspace { return Err("tool not in Workspace"); }
+    let events: Vec<_> = schema.events.iter().filter(|e| e.name == "ServerEquipTool"
+        && e.arguments.len() == 1 && e.arguments[0].type_id == 28
+        && schema.classes.get(e.class).is_some_and(|c| c.name == "Humanoid" && c.events.contains(&e.id))).collect();
+    if events.len() != 1 { return Err("ServerEquipTool signature unavailable or ambiguous"); }
+    let signal = rove_client_core::rpc::ReflectedSignal {
+        node: humanoid.to_owned(), name: "ServerEquipTool".into(), argument_types: vec![28],
+        arguments: vec![serde_json::json!({"$ref":tool})],
+    };
+    rove_client_core::rpc::encode_reflected_signal(schema, view, &signal, &Default::default())
+        .map_err(|_| "ServerEquipTool encoding failed")
+}
+
 /// Bounded native input: only server-created targets and the uniquely selected
 /// local player, with schema and ancestry rechecked on the session thread.
 fn encode_native_interaction(
@@ -4167,6 +4226,32 @@ mod worker_timing_tests {
             vec![131,7,1,7,0,0,0,1,0,1,1,0,0,0,0,0]);
         schema.events[1].arguments[1].type_id = 11;
         assert!(encode_native_interaction(&schema,&view,"1:1","1:7","DetectorClick",&[]).is_err());
+    }
+
+    #[test]
+    fn workspace_tool_equip_uses_received_native_descriptor() {
+        use rove_client_core::schema::{ClassDesc, EventArgument, EventDesc, Schema};
+        let mut schema = Schema { version:3, flags:0, enums:vec![], properties:vec![],
+            classes:vec![ClassDesc { id:0, name:"Humanoid".into(), properties:vec![], events:vec![0], isr_properties:vec![], unknown_u16:0 }],
+            events:vec![EventDesc { id:0, class:0, name:"ServerEquipTool".into(), arguments:vec![EventArgument { type_id:28, enum_id:0 }] }],
+            strings:vec![], names:vec![], lr_types:vec![], parent_property_id:0, decoded_bytes:0 };
+        let store = rove_client_core::world::WorldStore::from_snapshot(&serde_json::json!({"version":1,"sequence":0,"nodes":[
+            {"id":"1:1","class_name":"Player","parent":null,"properties":{"Character":{"$ref":"1:2"}}},
+            {"id":"1:2","class_name":"Model","parent":null,"properties":{}},
+            {"id":"1:3","class_name":"Humanoid","parent":"1:2","properties":{}},
+            {"id":"1:4","class_name":"Workspace","parent":null,"properties":{}},
+            {"id":"1:5","class_name":"Tool","parent":"1:4","properties":{}},
+            {"id":"1:6","class_name":"Backpack","parent":"1:1","properties":{}},
+            {"id":"1:7","class_name":"Tool","parent":"1:6","properties":{}},
+            {"id":"1:8","class_name":"Humanoid","parent":null,"properties":{}}
+        ]})).unwrap();
+        let view = store.view();
+        assert_eq!(super::encode_workspace_tool_equip(&schema, &view, "1:1", "1:3", "1:5").unwrap(),
+            vec![131,7,1,3,0,0,0,0,0,1,5,0,0,0,0]);
+        assert!(super::encode_workspace_tool_equip(&schema, &view, "1:1", "1:3", "1:7").is_err());
+        assert!(super::encode_workspace_tool_equip(&schema, &view, "1:1", "1:8", "1:5").is_err());
+        schema.events[0].arguments[0].type_id = 10;
+        assert!(super::encode_workspace_tool_equip(&schema, &view, "1:1", "1:3", "1:5").is_err());
     }
 
     #[test]

@@ -72,6 +72,7 @@ pub(crate) enum ClientRemote {
     NativeInteraction { target: String, action: String, coords: Vec<i32> },
     CharacterAnimation(Vec<CharacterAnimation>),
     ToolParent { tool: String, parent: String },
+    WorkspaceToolEquip { humanoid: String, tool: String },
     HumanoidState { humanoid: String, root: String, state: u32 },
 }
 
@@ -579,6 +580,12 @@ impl LiveWorld {
                 if humanoid.len() > 32 || root.len() > 32 { return Err("invalid humanoid state reference"); }
                 humanoid.len() + root.len() + 4
             }
+            ClientRemote::WorkspaceToolEquip { humanoid, tool } => {
+                if humanoid.is_empty() || humanoid.len() > 32 || tool.is_empty() || tool.len() > 32 {
+                    return Err("invalid workspace tool equip");
+                }
+                humanoid.len() + tool.len()
+            }
             ClientRemote::ToolParent { tool, parent } => {
                 if tool.len() > 32 || parent.len() > 32 { return Err("invalid tool reference"); }
                 tool.len() + parent.len()
@@ -626,6 +633,10 @@ impl LiveWorld {
     /// A state transition observed while stepping our owned character.
     pub fn queue_humanoid_state(&self, humanoid: String, root: String, state: u32) -> Result<(), &'static str> {
         self.queue_remote(ClientRemote::HumanoidState { humanoid, root, state })
+    }
+
+    pub fn queue_workspace_tool_equip(&self, humanoid: String, tool: String) -> Result<(), &'static str> {
+        self.queue_remote(ClientRemote::WorkspaceToolEquip { humanoid, tool })
     }
 
     pub fn queue_tool_parent(&self, tool: String, parent: String) -> Result<(), &'static str> {

@@ -129,6 +129,11 @@ pub(crate) fn flush_outgoing_events(game: &mut crate::game::Game, live: &rustudi
                 let prompt = live.id_of(message.inst).ok_or("prompt is not replicated")?;
                 return handover.queue_prompt_action(prompt.to_owned(), action);
             }
+            if let RemoteKind::ServerEquipTool(tool) = &message.kind {
+                let humanoid = live.id_of(message.inst).ok_or("humanoid is not replicated")?;
+                let tool = live.id_of(*tool).ok_or("tool is not replicated")?;
+                return handover.queue_workspace_tool_equip(humanoid.to_owned(), tool.to_owned());
+            }
             if let RemoteKind::ToolParent(parent) = &message.kind {
                 let tool = live.id_of(message.inst).ok_or("tool is not replicated")?;
                 let parent = live.id_of(*parent).ok_or("tool parent is not replicated")?;
@@ -173,7 +178,7 @@ pub(crate) fn flush_outgoing_events(game: &mut crate::game::Game, live: &rustudi
                         node, request_id: *request_id, ok: *ok, values, error,
                     })
                 }
-                RemoteKind::Reply(..) | RemoteKind::ToolParent(..) => Err("unexpected local message in remote encoder"),
+                RemoteKind::Reply(..) | RemoteKind::ToolParent(..) | RemoteKind::ServerEquipTool(..) => Err("unexpected local message in remote encoder"),
             }
         };
         if let Err(reason) = send() {

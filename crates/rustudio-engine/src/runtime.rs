@@ -144,6 +144,8 @@ pub enum RemoteKind {
     ClientReply(i32, bool),
     /// Local live Tool parent change; not a RemoteEvent.
     ToolParent(Ref),
+    /// Native Humanoid.ServerEquipTool for a received Workspace tool.
+    ServerEquipTool(Ref),
 }
 
 /// A remote call waiting to be delivered to the other side.
