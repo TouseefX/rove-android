@@ -1174,8 +1174,9 @@ impl Live {
         // character that no longer exists). `Ref::none()` is what Roblox means by
         // it, and it is a value, not a refusal.
         if value.is_null()
-            && rustudio_core::project_values::descriptor(class, property)
-                .is_some_and(|(_, ty)| ty.ty() == rbx_dom_weak::types::VariantType::Ref)
+            && ((class == "Player" && property == "PendingRequestedTool")
+                || rustudio_core::project_values::descriptor(class, property)
+                    .is_some_and(|(_, ty)| ty.ty() == rbx_dom_weak::types::VariantType::Ref))
         {
             return Ok(Variant::Ref(Ref::none()));
         }
@@ -1373,6 +1374,26 @@ mod tests {
         live.apply(&mut doc, &[serde_json::json!({"kind":"attribute","id":"1:1",
             "attribute_update":{"name":"phase","known":true,"value":null}})], &mut conv);
         assert!(attrs(&doc).get("phase").is_none());
+    }
+
+    #[test]
+    fn received_pending_requested_tool_clears_on_isr_null() {
+        let (mut doc, mut live) = empty_world();
+        let mut conv = ValueConverter::default();
+        live.apply(&mut doc, &[serde_json::json!({"kind":"create","id":"1:1","node":{
+            "class_name":"Player","parent":null,"properties":{}}}),
+            serde_json::json!({"kind":"create","id":"1:2","node":{
+            "class_name":"Tool","parent":null,"properties":{}}})], &mut conv);
+        let player = live.referent("1:1").unwrap();
+        let tool = live.referent("1:2").unwrap();
+        let set = live.apply(&mut doc, &[serde_json::json!({"kind":"set","id":"1:1",
+            "fields":{"PendingRequestedTool":{"$ref":"1:2"}}})], &mut conv);
+        assert_eq!(set.refused_values, 0);
+        assert_eq!(doc.prop(player, "PendingRequestedTool"), Some(Variant::Ref(tool)));
+        let clear = live.apply(&mut doc, &[serde_json::json!({"kind":"set","id":"1:1",
+            "fields":{"PendingRequestedTool":null}})], &mut conv);
+        assert_eq!(clear.refused_values, 0);
+        assert_eq!(doc.prop(player, "PendingRequestedTool"), Some(Variant::Ref(Ref::none())));
     }
 
     #[test]

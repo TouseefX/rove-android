@@ -375,6 +375,7 @@ jobs:
           cargo test -p rustudio --features live --lib --locked live_tool_equip_unequip_hotbar_and_grip_follow_character -- --nocapture 2>&1 | tee out/live-tool-lifecycle.log
           cargo test -p rustudio-live --lib --locked supported_snapshot_attributes_survive_an_unsupported_neighbor -- --nocapture 2>&1 | tee out/live-attribute-snapshot.log
           cargo test -p rustudio-live --lib --locked received_gui_button_listener_counts_are_preserved -- --nocapture 2>&1 | tee out/live-gui-listeners.log
+          cargo test -p rustudio-live --lib --locked received_pending_requested_tool_clears_on_isr_null -- --nocapture 2>&1 | tee out/live-request-tool-ref.log
           cargo test -p rustudio-live --lib --locked snapshot_world_keeps_received_attributes_and_reconciles_later_updates -- --nocapture 2>&1 | tee out/live-attribute-world.log
           cargo test -p rustudio --features live --lib --locked replicated_boolean_attribute_updates_are_visible_to_live_scripts -- --nocapture 2>&1 | tee out/live-attribute-boolean.log
           cargo test -p rustudio --features live --lib --locked received_round_event_updates_server_created_player_gui -- --nocapture 2>&1 | tee out/live-round-gui.log

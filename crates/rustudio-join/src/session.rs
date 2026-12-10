@@ -3988,7 +3988,7 @@ fn encode_prompt_action(
 /// Schema metadata only: native GUI and world-interaction descriptors differ
 /// between server versions. No event payload or game-provided value is logged.
 fn log_native_input_schema(schema: &rove_client_core::schema::Schema) {
-    for name in ["GuiButton", "GuiObject", "ClickDetector", "ProximityPrompt"] {
+    for name in ["GuiButton", "GuiObject", "ClickDetector", "ProximityPrompt", "Player", "Humanoid"] {
         let Some(class) = schema.classes.iter().find(|class| class.name == name) else {
             log::info!("session: native input schema class={name} unavailable");
             continue;
@@ -3998,9 +3998,12 @@ fn log_native_input_schema(schema: &rove_client_core::schema::Schema) {
                 let types: Vec<_> = event.arguments.iter().map(|a| a.type_id.to_string()).collect();
                 format!("{}({})", event.name, types.join(","))
             }).collect();
-        let properties: Vec<_> = class.properties.iter().filter_map(|&id| schema.properties.get(id))
-            .filter(|p| p.name.contains("ConnectionCount"))
-            .take(32).map(|p| format!("{}:{}", p.name, p.type_id)).collect();
+        let properties: Vec<_> = class.properties.iter().copied()
+            .chain(class.isr_properties.iter().map(|&id| id as usize))
+            .filter_map(|id| schema.properties.get(id))
+            .filter(|p| p.name.contains("ConnectionCount") || p.name == "PendingRequestedTool")
+            .take(32).map(|p| format!("{}:{}:isr={}", p.name, p.type_id,
+                class.isr_properties.contains(&(p.id as u32)))).collect();
         log::info!("session: native input schema class={name} events=[{}] listener-properties=[{}]", events.join(";"), properties.join(";"));
     }
 }
