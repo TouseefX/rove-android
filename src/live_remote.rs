@@ -1061,6 +1061,50 @@ mod tests {
         assert_eq!(game.doc.prop(observed, "Value"), Some(Variant::String("from server".into())));
     }
 
+    /// A synthetic round update: server-created PlayerGui instances plus a
+    /// server event carrying a table. This checks runtime delivery and document
+    /// state, not GPU rendering or any particular game's remote protocol.
+    #[test]
+    fn received_round_event_updates_server_created_player_gui() {
+        use rbx_dom_weak::{InstanceBuilder, types::Variant, ustr};
+        use rustudio_engine::runtime::RunMode;
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        live.apply(&mut game.doc, &[
+            json!({"kind":"create","id":"1:1","node":{"id":"1:1","class_name":"Players","properties":{}}}),
+            json!({"kind":"create","id":"1:2","node":{"id":"1:2","class_name":"Player","name":"Fixture","parent":"1:1","properties":{}}}),
+            json!({"kind":"create","id":"1:3","node":{"id":"1:3","class_name":"PlayerGui","parent":"1:2","properties":{}}}),
+            json!({"kind":"create","id":"1:4","node":{"id":"1:4","class_name":"ScreenGui","name":"Round","parent":"1:3","properties":{"Enabled":false}}}),
+            json!({"kind":"create","id":"1:5","node":{"id":"1:5","class_name":"TextLabel","name":"Choice","parent":"1:4","properties":{"Text":"waiting"}}}),
+            json!({"kind":"create","id":"1:6","node":{"id":"1:6","class_name":"ReplicatedStorage","properties":{}}}),
+            json!({"kind":"create","id":"1:7","node":{"id":"1:7","class_name":"RemoteEvent","name":"RoundEvent","parent":"1:6","properties":{}}}),
+        ], &mut converter);
+        let players = live.referent("1:1").unwrap();
+        let player = live.referent("1:2").unwrap();
+        game.doc.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(player));
+        let storage = live.referent("1:6").unwrap();
+        let script = game.doc.dom.insert(storage, InstanceBuilder::new("LocalScript").with_property("Source", r#"
+            local gui = game:GetService("Players").LocalPlayer.PlayerGui.Round
+            game:GetService("ReplicatedStorage").RoundEvent.OnClientEvent:Connect(function(data)
+                gui.Enabled = data.active
+                gui.Choice.Text = data.maps[1] .. ":" .. tostring(data.seconds)
+            end)
+        "#));
+        game.with_live_client(|rt| { rt.run_script(script); rt.dispatch(); }).unwrap();
+        let mut pending = Pending::default();
+        let mut changes = Vec::new();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"event","id":"1:7","name":"OnClientEvent","arguments":[
+                {"$remote_map":[["active",true],["seconds",30],["maps",{"$remote_array":["Station","Factory"]}]]}
+            ]})
+        ]);
+        assert_eq!(game.doc.prop(live.referent("1:4").unwrap(), "Enabled"), Some(Variant::Bool(true)));
+        assert_eq!(game.doc.prop(live.referent("1:5").unwrap(), "Text"), Some(Variant::String("Station:30".into())));
+        assert_eq!(pending.refused, 0);
+    }
+
     #[test]
     fn live_invoke_yields_until_a_correlated_result_and_preserves_nil() {
         use rbx_dom_weak::{InstanceBuilder, types::Variant};

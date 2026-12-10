@@ -282,7 +282,7 @@ impl Live {
             refused_classes: std::collections::BTreeMap::new(),
             dangling_refs: std::collections::BTreeMap::new(),
             pending_refs: std::collections::BTreeMap::new(),
-            server_attributes: HashMap::new(),
+            server_attributes: world.server_attributes.clone(),
             workspace_attribute_reports: 0,
             refs_bound: 0,
             teams_dirty: true,
@@ -1373,6 +1373,42 @@ mod tests {
         live.apply(&mut doc, &[serde_json::json!({"kind":"attribute","id":"1:1",
             "attribute_update":{"name":"phase","known":true,"value":null}})], &mut conv);
         assert!(attrs(&doc).get("phase").is_none());
+    }
+
+    #[test]
+    fn snapshot_world_keeps_received_attributes_and_reconciles_later_updates() {
+        let snapshot = crate::snapshot::parse(&serde_json::json!({"version":1,"sequence":0,"nodes":[
+            {"id":"1:1","class_name":"Folder","parent":null,"properties":{},
+             "attributes_known":true,"attributes":{"active":false,"remove":1,"unknown":{"$new_type":4}}},
+            {"id":"1:2","class_name":"Folder","parent":null,"properties":{},
+             "attributes_known":false,"attributes":{"not_trusted":true}}
+        ]}).to_string()).unwrap();
+        let built = crate::world::build(snapshot, "Snapshot attributes".into()).unwrap();
+        let mut live = Live::from_world(&built.world);
+        let mut doc = built.world.doc;
+        let r = live.referent("1:1").unwrap();
+        let other = live.referent("1:2").unwrap();
+        let attrs = |doc: &Document| match doc.prop(r, "Attributes") {
+            Some(Variant::Attributes(a)) => a,
+            _ => panic!("missing received attributes"),
+        };
+        assert_eq!(attrs(&doc).get("active"), Some(&Variant::Bool(false)));
+        assert_eq!(attrs(&doc).get("remove"), Some(&Variant::Float64(1.0)));
+        assert!(matches!(doc.prop(other, "Attributes"), None | Some(Variant::Attributes(_))));
+        if let Some(Variant::Attributes(a)) = doc.prop(other, "Attributes") {
+            assert!(a.get("not_trusted").is_none());
+        }
+        let mut local = attrs(&doc);
+        local.insert("local".to_owned(), Variant::Bool(true));
+        doc.dom.get_by_ref_mut(r).unwrap().properties.insert(ustr("Attributes"), Variant::Attributes(local));
+        let mut conv = ValueConverter::default();
+        let stats = live.apply(&mut doc, &[serde_json::json!({"kind":"set","id":"1:1","fields":{},
+            "attribute_snapshot":{"attributes_known":true,"attributes":{"active":true}}})], &mut conv);
+        let updated = attrs(&doc);
+        assert_eq!(updated.get("active"), Some(&Variant::Bool(true)));
+        assert!(updated.get("remove").is_none());
+        assert_eq!(updated.get("local"), Some(&Variant::Bool(true)));
+        assert!(stats.changes.contains(&LiveChange::Attribute { instance:r, name:ustr("active") }));
     }
 
     #[test]

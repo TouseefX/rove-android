@@ -62,6 +62,9 @@ pub struct Node {
     /// `None`: a service (or whatever else) at the DataModel root.
     pub parent: Option<String>,
     pub properties: J,
+    /// A known server attribute map; None means it was not supplied or could
+    /// not be trusted, not an authoritative empty map.
+    pub attributes: Option<J>,
     pub children: Vec<String>,
 }
 
@@ -154,6 +157,9 @@ pub fn parse(text: &str) -> Result<Snapshot, String> {
             name,
             parent,
             properties,
+            attributes: (node.get("attributes_known").and_then(J::as_bool) == Some(true))
+                .then(|| node.get("attributes").filter(|v| v.is_object()).cloned())
+                .flatten(),
             children,
         });
     }

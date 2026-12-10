@@ -369,7 +369,10 @@ jobs:
           cargo test -p rustudio-join --lib --locked tool_authority_diagnostics_only_use_received_workspace_mode -- --nocapture 2>&1 | tee out/live-tool-authority.log
           cargo test -p rustudio --features live --lib --locked live_tool_equip_unequip_hotbar_and_grip_follow_character -- --nocapture 2>&1 | tee out/live-tool-lifecycle.log
           cargo test -p rustudio-live --lib --locked supported_snapshot_attributes_survive_an_unsupported_neighbor -- --nocapture 2>&1 | tee out/live-attribute-snapshot.log
+          cargo test -p rustudio-live --lib --locked snapshot_world_keeps_received_attributes_and_reconciles_later_updates -- --nocapture 2>&1 | tee out/live-attribute-world.log
           cargo test -p rustudio --features live --lib --locked replicated_boolean_attribute_updates_are_visible_to_live_scripts -- --nocapture 2>&1 | tee out/live-attribute-boolean.log
+          cargo test -p rustudio --features live --lib --locked received_round_event_updates_server_created_player_gui -- --nocapture 2>&1 | tee out/live-round-gui.log
+          cargo test -p rustudio --features live --lib --locked received_value_changes_reach_listeners_in_batch_order -- --nocapture 2>&1 | tee out/live-value-order.log
           cargo test -p rustudio --features live --lib --locked startup_event_burst_stays_bounded_without_old_256_event_drop -- --nocapture 2>&1 | tee out/live-startup-event-burst.log
           cargo test -p rustudio-engine --lib --locked client_bindables_dispatch_locally_without_network_outbox -- --nocapture 2>&1 | tee out/live-bindables-local.log
           cargo test -p rustudio-engine --lib --locked gui_tool_tracking_observes_reparent_and_character_replacement -- --nocapture 2>&1 | tee out/gui-tool-tracking.log
