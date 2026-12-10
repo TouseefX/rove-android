@@ -97,6 +97,22 @@ impl ClientPropertyVersions {
         }
     }
 
+    /// Inspect the next version without consuming it. A failed encoding or
+    /// transport write must leave it available for the next attempt.
+    pub fn pending(&self, id: &str, property: &str) -> Option<u32> {
+        let entry = self.versions.get(&(id.to_owned(), property.to_owned()))?;
+        (!entry.sent).then_some(entry.version)
+    }
+
+    /// Consume the version only after its packet was written. Refuse to
+    /// consume a different version if a newer receipt has arrived meanwhile.
+    pub fn mark_written(&mut self, id: &str, property: &str, version: Option<u32>) {
+        let Some(version) = version else { return };
+        if let Some(entry) = self.versions.get_mut(&(id.to_owned(), property.to_owned())) {
+            if entry.version == version { entry.sent = true; }
+        }
+    }
+
     /// The version to put in the next change of `property` on `id`, once.
     pub fn take(&mut self, id: &str, property: &str) -> Option<u32> {
         let entry = self.versions.get_mut(&(id.to_owned(), property.to_owned()))?;
@@ -456,6 +472,23 @@ mod tests {
         assert_eq!(versions.take("1:20", "Sit"), None);
         versions.observe(&schema, &view, &[change(false)]);
         assert_eq!(versions.take("1:20", "Sit"), Some(3));
+    }
+
+    #[test]
+    fn property_version_is_consumed_only_after_a_successful_write() {
+        let (schema, view) = (schema(), view());
+        let mut versions = ClientPropertyVersions::default();
+        let change = |reset| json!({"id":"1:20","property_index":4,"reset_version":reset});
+        versions.observe(&schema, &view, &[change(true), change(false)]);
+        let version = versions.pending("1:20", "Sit");
+        assert_eq!(version, Some(1));
+        // Encoding or writing can fail; retry retains the same version.
+        assert_eq!(versions.pending("1:20", "Sit"), version);
+        versions.observe(&schema, &view, &[change(false)]);
+        versions.mark_written("1:20", "Sit", version);
+        assert_eq!(versions.pending("1:20", "Sit"), Some(2));
+        versions.mark_written("1:20", "Sit", Some(2));
+        assert_eq!(versions.pending("1:20", "Sit"), None);
     }
 
     #[test]

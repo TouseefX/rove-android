@@ -3157,14 +3157,15 @@ async fn flush_remote_events(
                     if players.next().is_some() { return Err("ambiguous local player"); }
                     validate_character_state(&view, player, &humanoid, &root, state)?;
                     let schema = session.core.schema().ok_or("schema unavailable")?;
-                    let version = session.client_property_versions.take(&humanoid, "NetworkHumanoidState");
+                    let version = session.client_property_versions.pending(&humanoid, "NetworkHumanoidState");
                     rove_client_core::client_properties::encode_change(
                         schema, &view, &humanoid, "NetworkHumanoidState", &serde_json::json!(state), version,
-                    ).map_err(|_| "humanoid state encoding failed")
+                    ).map(|payload| (payload, version)).map_err(|_| "humanoid state encoding failed")
                 })();
                 match encoded {
-                    Ok(payload) => {
+                    Ok((payload, version)) => {
                         if send_bounded(session, sender, 4, 1, &payload).await.is_ok() {
+                            session.client_property_versions.mark_written(&humanoid, "NetworkHumanoidState", version);
                             sent += 1;
                             log::info!("session: humanoid state {state} written; server acceptance unconfirmed");
                         } else { refused += 1; log::warn!("session: humanoid state write failed"); }
@@ -3185,14 +3186,15 @@ async fn flush_remote_events(
                     if players.next().is_some() { return Err("ambiguous local player"); }
                     validate_tool_parent(&view, player, &tool, &parent)?;
                     let schema = session.core.schema().ok_or("schema unavailable")?;
-                    let version = session.client_property_versions.take(&tool, "Parent");
+                    let version = session.client_property_versions.pending(&tool, "Parent");
                     rove_client_core::client_properties::encode_change(
                         schema, &view, &tool, "Parent", &serde_json::json!({"$ref": parent}), version,
-                    ).map_err(|_| "tool parent encoding failed")
+                    ).map(|payload| (payload, version)).map_err(|_| "tool parent encoding failed")
                 })();
                 match encoded {
-                    Ok(payload) => {
+                    Ok((payload, version)) => {
                         if send_bounded(session, sender, 4, 1, &payload).await.is_ok() {
+                            session.client_property_versions.mark_written(&tool, "Parent", version);
                             sent += 1;
                             log::info!("session: tool parent change written; server acceptance unconfirmed");
                         } else { refused += 1; log::warn!("session: tool parent write failed"); }
