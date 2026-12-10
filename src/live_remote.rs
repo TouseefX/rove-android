@@ -1634,7 +1634,7 @@ mod tests {
         let neon = LEnumItem::from_value("Material", 288).unwrap();
         let mut budget = MAX_ITEMS;
         assert_eq!(
-            outbound_value(&Xfer::EnumItem(neon), &live, &doc, 0, &mut budget).unwrap(),
+            outbound_value(&Xfer::EnumItem(neon), &live, &game.doc, 0, &mut budget).unwrap(),
             json!({"$enum":{"type":"Material","name":"Neon","value":288}}),
         );
         let _ = remote;

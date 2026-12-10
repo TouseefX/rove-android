@@ -2574,6 +2574,9 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal)
     }
     let canon = info.canon.as_str();
     if key == "FontSize" || canon == "Disabled" || (matches!(canon, "Health" | "MaxHealth") && class == "Humanoid")
+        // Tool.Grip must go through store_prop_key, which also updates the
+        // held RightGrip.C1. The typed fast path bypasses that side effect.
+        || (canon == "Grip" && doc::is_a(class, "Tool"))
         || camera_zoom_opposite(class, canon).is_some()
     {
         return None;
