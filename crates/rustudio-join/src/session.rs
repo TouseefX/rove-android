@@ -3282,7 +3282,12 @@ async fn flush_remote_events(
                             log::info!("session: native interaction written; server acceptance unconfirmed");
                         } else { log::warn!("session: native interaction write failed"); }
                     }
-                    Err(reason) => log::debug!("session: native interaction refused: {reason}"),
+                    Err(reason) => {
+                        // Actions are a fixed internal allowlist; do not log target IDs or coordinates.
+                        static REFUSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                        let n = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n < 64 { log::info!("session: native interaction {action} not sent: {reason}"); }
+                    },
                 }
             }
             crate::live_world::ClientRemote::PromptAction { prompt, action } => {
@@ -3936,7 +3941,7 @@ fn encode_native_interaction(
     };
     let matching = schema.events.iter().filter(|event| event.name == name
         && event.arguments.iter().map(|a| a.type_id).eq(types.iter().copied())
-        && schema.classes.get(event.class).is_some_and(|c| c.name == owner && c.events.contains(&event.id))).count();
+        && schema.classes.get(event.class).is_some_and(|c| (c.name == owner || (owner == "GuiButton" && c.name == class)) && c.events.contains(&event.id))).count();
     if matching != 1 { return Err("native interaction signature unavailable or ambiguous"); }
     let signal = rove_client_core::rpc::ReflectedSignal {
         node: target.to_owned(), name: name.to_owned(), argument_types: types, arguments,
@@ -3988,7 +3993,7 @@ fn encode_prompt_action(
 /// Schema metadata only: native GUI and world-interaction descriptors differ
 /// between server versions. No event payload or game-provided value is logged.
 fn log_native_input_schema(schema: &rove_client_core::schema::Schema) {
-    for name in ["GuiButton", "GuiObject", "ClickDetector", "ProximityPrompt", "Player", "Humanoid"] {
+    for name in ["GuiButton", "GuiObject", "TextButton", "ImageButton", "ClickDetector", "ProximityPrompt", "Player", "Humanoid"] {
         let Some(class) = schema.classes.iter().find(|class| class.name == name) else {
             log::info!("session: native input schema class={name} unavailable");
             continue;
@@ -4222,6 +4227,12 @@ mod worker_timing_tests {
         let view = store.view();
         assert_eq!(encode_native_interaction(&schema,&view,"1:1","1:3","MouseButton1Click",&[]).unwrap(),
             vec![131,7,1,3,0,0,0,0,0,0]);
+        // Some schema versions may attach the inherited descriptor directly
+        // to the concrete button class instead of listing abstract GuiButton.
+        schema.classes[0].name = "TextButton".into();
+        assert_eq!(encode_native_interaction(&schema,&view,"1:1","1:3","MouseButton1Click",&[]).unwrap(),
+            vec![131,7,1,3,0,0,0,0,0,0]);
+        schema.classes[0].name = "GuiButton".into();
         assert!(encode_native_interaction(&schema,&view,"1:1","1:4","MouseButton1Click",&[]).is_err());
         assert!(encode_native_interaction(&schema,&view,"1:8","1:3","MouseButton1Click",&[]).is_err());
         assert!(encode_native_interaction(&schema,&view,"1:1","1:3","MouseButton1Click",&[1]).is_err());
