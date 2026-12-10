@@ -50,6 +50,8 @@ struct Equipped {
     tool: Ref,
     /// Each tool part relative to the handle.
     offsets: Vec<(Ref, Xform)>,
+    /// Last structural revision observed for a live, replicated tool.
+    tree_revision: u64,
     client_told: bool,
 }
 
@@ -72,6 +74,18 @@ fn tool_part_offsets(doc: &Document, tool: Ref) -> Vec<(Ref, Xform)> {
         .filter_map(|i| rustudio_render::scene::xform_of(doc, i.referent())
             .map(|x| (i.referent(), rustudio_engine::ltypes::cf_mul(&inv, &x))))
         .collect()
+}
+
+/// Reconcile late-streamed descendants without re-basing already held parts
+/// on a moving handle. If the handle changed, all offsets need a fresh base.
+fn reconcile_tool_offsets(doc: &Document, tool: Ref, old: &[(Ref, Xform)]) -> Vec<(Ref, Xform)> {
+    let Some(handle) = tool_handle(doc, tool) else { return Vec::new() };
+    let captured = tool_part_offsets(doc, tool);
+    let same_handle = old.iter().any(|(r, _)| *r == handle);
+    captured.into_iter().map(|(r, fresh)| {
+        let previous = same_handle.then(|| old.iter().find(|(id, _)| *id == r)).flatten();
+        (r, previous.map(|(_, offset)| *offset).unwrap_or(fresh))
+    }).collect()
 }
 
 struct Walk {
@@ -1502,6 +1516,7 @@ impl Game {
             s.game.equipped = Some(Equipped {
                 tool,
                 offsets,
+                tree_revision: self.doc.tree_revision,
                 client_told: false,
             });
         }
@@ -1542,8 +1557,9 @@ impl Game {
             None => Vec::new(),
         };
         let in_hand = cd.dom.get_by_ref(tool).map(|i| i.parent()) == Some(model);
+        let tree_revision = cd.tree_revision;
         s.client_sim.hold(&parts, true);
-        s.game.client_tool = Some(Equipped { tool, offsets, client_told: true });
+        s.game.client_tool = Some(Equipped { tool, offsets, tree_revision, client_told: true });
         let mouse = s.client.as_ref().and_then(|c| c.world.as_ref()).and_then(|w| w.input.mouse);
         // In the hand before Equipped fires: Roblox has the grip made by then, so a script
         // that reads Handle.CFrame there (a hanging lantern's, building on it) gets the hand.
@@ -1707,20 +1723,30 @@ impl Game {
             (Some(t), h) if Some(t) == h
                 && self.doc.exists(t)
                 && self.doc.dom.get_by_ref(t).is_some_and(|i| Some(i.parent()) == model) => {
-                    // Streaming can deliver the Tool before its Handle. The
-                    // first adoption had no offsets; retry without synthesizing
-                    // another Equipped or fighting the server's Parent.
-                    if s.game.equipped.as_ref().is_some_and(|e| e.offsets.is_empty()) {
-                        let offsets = tool_part_offsets(&self.doc, t);
-                        if !offsets.is_empty() {
-                            let parts: Vec<_> = offsets.iter().map(|(r, _)| *r).collect();
-                            if let Some(s) = self.play.as_mut() {
-                                s.physics.skip.extend(parts.iter().copied());
-                                s.physics.refresh(parts);
-                                if let Some(e) = s.game.equipped.as_mut() { e.offsets = offsets; }
+                    // Streaming can deliver the Handle or other parts after
+                    // the Tool. Refresh only when the document's tree changes,
+                    // retaining previously computed offsets while it moves.
+                    let revision = self.doc.tree_revision;
+                    if let Some(e) = s.game.equipped.as_ref().filter(|e|
+                        e.offsets.is_empty() || e.tree_revision != revision) {
+                        let offsets = reconcile_tool_offsets(&self.doc, t, &e.offsets);
+                        let old: HashSet<_> = e.offsets.iter().map(|(r, _)| *r).collect();
+                        let new: HashSet<_> = offsets.iter().map(|(r, _)| *r).collect();
+                        let added: Vec<_> = new.difference(&old).copied().collect();
+                        let removed: Vec<_> = old.difference(&new).copied().collect();
+                        let changed = !added.is_empty() || !removed.is_empty();
+                        if let Some(s) = self.play.as_mut() {
+                            for r in &removed { s.physics.skip.remove(r); }
+                            s.physics.skip.extend(added.iter().copied());
+                            if changed {
+                                s.physics.refresh(added.into_iter().chain(removed).collect());
                             }
-                            self.place_live_held_tools_now();
+                            if let Some(e) = s.game.equipped.as_mut() {
+                                e.offsets = offsets;
+                                e.tree_revision = revision;
+                            }
                         }
+                        if changed { self.place_live_held_tools_now(); }
                     }
                     return;
                 },
@@ -1742,7 +1768,7 @@ impl Game {
             if let Some(s) = self.play.as_mut() {
                 s.physics.skip.extend(parts.iter().copied());
                 s.physics.refresh(parts);
-                s.game.equipped = Some(Equipped { tool, offsets, client_told: false });
+                s.game.equipped = Some(Equipped { tool, offsets, tree_revision: self.doc.tree_revision, client_told: false });
             }
             self.place_live_held_tools_now();
             self.tell_client_equipped();
@@ -3521,6 +3547,27 @@ mod tool_tests {
         let offsets = tool_part_offsets(&d, tool);
         assert_eq!(offsets.len(), 1);
         assert_eq!(offsets[0].0, handle);
+    }
+
+    #[test]
+    fn late_tool_parts_keep_existing_offsets_and_release_removed_parts() {
+        use rbx_dom_weak::types::{CFrame, Vector3, Matrix3};
+        let at = |x| CFrame::new(Vector3::new(x, 0.0, 0.0), Matrix3::identity());
+        let mut d = doc::Document::new_place();
+        let tool = d.dom.insert(d.dom.root_ref(), InstanceBuilder::new("Tool"));
+        let handle = d.dom.insert(tool, InstanceBuilder::new("Part").with_name("Handle").with_property("CFrame", at(0.0)));
+        let a = d.dom.insert(tool, InstanceBuilder::new("Part").with_name("A").with_property("CFrame", at(2.0)));
+        let old = tool_part_offsets(&d, tool);
+        d.dom.get_by_ref_mut(handle).unwrap().properties.insert(ustr("CFrame"), Variant::CFrame(at(10.0)));
+        d.dom.get_by_ref_mut(a).unwrap().properties.insert(ustr("CFrame"), Variant::CFrame(at(30.0)));
+        let b = d.dom.insert(tool, InstanceBuilder::new("Part").with_name("B").with_property("CFrame", at(13.0)));
+        let updated = reconcile_tool_offsets(&d, tool, &old);
+        assert_eq!(updated.len(), 3);
+        assert!((updated.iter().find(|(r, _)| *r == a).unwrap().1.pos.x - 2.0).abs() < 0.001);
+        assert!((updated.iter().find(|(r, _)| *r == b).unwrap().1.pos.x - 3.0).abs() < 0.001);
+        d.dom.transfer_within(a, d.dom.root_ref());
+        let updated = reconcile_tool_offsets(&d, tool, &updated);
+        assert!(!updated.iter().any(|(r, _)| *r == a));
     }
 
     #[test]
