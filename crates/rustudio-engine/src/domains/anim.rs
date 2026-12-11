@@ -874,10 +874,25 @@ mod tests {
     /// at once and applies the moment the sequence arrives: a late asset
     /// joins the sender's position instead of restarting at 0 (the
     /// sound/animation sync fix, animation side).
+    /// A TimePosition written while the clip was still loading reads back
+    /// at once and applies the moment the sequence arrives: a late asset
+    /// joins the sender's position instead of restarting at 0 (the
+    /// sound/animation sync fix, animation side). Deliberately not run()
+    /// through a Script instance: script envs keep bare global writes
+    /// local, and `load_sequence` has to see these loader overrides —
+    /// `rt.lua.load(...).exec()` runs on the shared globals, as the
+    /// direct-load test above does.
     #[test]
     fn time_position_written_while_loading_applies_when_the_clip_arrives() {
-        run(
-            r#"
+        let mut doc = Document::new_place();
+        doc.ensure_services();
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(doc, RunMode::Run));
+        rt.bind_globals().unwrap();
+        let t = rt
+            .lua
+            .load(
+                r#"
 local model = Instance.new("Model")
 local clip = Instance.new("KeyframeSequence")
 clip.Parent = model
@@ -900,19 +915,32 @@ t:Play(0, 1, 0)
 t.TimePosition = 2
 -- Still loading: the request reads back instead of collapsing to 0.
 assert(t.TimePosition == 2, "tp0=" .. tostring(t.TimePosition))
--- Let the track's step poll the loader; bounded to the frame budget.
-for _ = 1, 15 do
-    if t.Length > 0 then break end
-    task.wait(0.05)
-end
-print(("dbg async=%d len=%s tp=%s"):format(calls, tostring(t.Length), tostring(t.TimePosition)))
--- The clip arrived: playback continues from 2, not from 0.
-assert(t.Length == 4, "len=" .. tostring(t.Length) .. " async=" .. calls)
-assert(t.TimePosition >= 2, "tp=" .. tostring(t.TimePosition) .. " async=" .. calls)
-print("anim-pass")
+return t
 "#,
-            90,
-        );
+            )
+            .eval::<mlua::Value>()
+            .unwrap();
+        let rs = {
+            let w = rt.world_mut().unwrap();
+            w.d().find_child(w.d().dom.root_ref(), "RunService").unwrap()
+        };
+        // The track's step polls the loader: two pending answers, then the
+        // sequence. 45 frames at 1/60 cover it with room to spare.
+        for _ in 0..45 {
+            rt.fire(rs, "PreAnimation", vec![mlua::Value::Number(1.0 / 60.0)]);
+            rt.step(1.0 / 60.0);
+        }
+        rt.lua
+            .load(
+                r#"
+local t = ...
+-- The clip arrived: playback continues from 2, not from 0.
+assert(t.Length == 4, "len=" .. tostring(t.Length))
+assert(t.TimePosition >= 2, "tp=" .. tostring(t.TimePosition))
+"#,
+            )
+            .call::<()>(t)
+            .unwrap();
     }
 
     /// Runs a server Script for up to `frames` frames (PreAnimation fired
