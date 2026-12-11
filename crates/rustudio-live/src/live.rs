@@ -736,7 +736,18 @@ impl Live {
             }
             if EFFECT_CLASSES.contains(&class.as_str()) && self.effect_reports < 24 {
                 self.effect_reports += 1;
-                log::info!("join: effect property class={class} name={property} ({}/24)",
+                // The value decides visibility questions (Enabled true or
+                // false, Transparency at which step): scalars only, short
+                // strings truncated, never instance ids or asset payloads.
+                let shown = match value {
+                    J::Bool(b) => format!("={b}"),
+                    J::Number(n) => format!("={n}"),
+                    J::Null => "=null".to_owned(),
+                    J::String(v) if v.len() <= 24 => format!("={v}"),
+                    J::String(_) => "=…".to_owned(),
+                    _ => String::new(),
+                };
+                log::info!("join: effect property class={class} name={property}{shown} ({}/24)",
                     self.effect_reports);
             }
             if property == "Parent" {

@@ -1643,6 +1643,41 @@ mod tests {
         assert!(near(local(arm, barrel), Vec3::new(0.0, -1.15, -1.3)), "barrel in the swung hand: {:?}", local(arm, barrel));
         assert!(near(local(arm, tip), Vec3::new(0.0, -2.05, -1.3)), "needle through the barrel: {:?}", local(arm, tip));
     }
+
+    /// A server-built accessory as a live character gets one: the Handle
+    /// carries no CFrame of its own (the weld is the placement), an
+    /// AccessoryWeld holds it to the Head by C0/C1, and the attachments
+    /// match by name. Both rig paths must resolve it — the weld into the
+    /// joint chain and the attachment match into `attached` — or the
+    /// handle never enters the solved pose and the accessories sit away
+    /// from the body from the first frame (the R6 report).
+    #[test]
+    fn server_built_accessory_resolves_onto_the_head_without_a_handle_cframe() {
+        let (mut d, m) = spawn(RigType::R6);
+        let head = d.find_named(m, "Head").unwrap();
+        let at = |x: f32, y: f32, z: f32| Variant::CFrame(CFrame::new(Vector3::new(x, y, z), rbx_dom_weak::types::Matrix3::identity()));
+        let acc = d.dom.insert(m, InstanceBuilder::new("Accessory").with_name("Hair"));
+        // No CFrame on the Handle: a server that lets the weld place it
+        // replicates no non-default value here.
+        let handle = d.dom.insert(acc, InstanceBuilder::new("Handle"));
+        d.dom.insert(handle, InstanceBuilder::new("Attachment").with_name("HatAttachment"));
+        let weld = d.dom.insert(handle, InstanceBuilder::new("Weld").with_name("AccessoryWeld")
+            .with_property("Part0", Variant::Ref(head))
+            .with_property("Part1", Variant::Ref(handle))
+            .with_property("C0", at(0.0, 0.6, 0.0))
+            .with_property("C1", at(0.0, 0.0, 0.0)));
+        let rig = Rig::read(&d, m);
+        assert_eq!(d.dom.get_by_ref(weld).map(|i| i.class.as_str()), Some("Weld"));
+        assert!(rig.joints.iter().any(|j| j.motor == weld && j.part1 == handle),
+            "the AccessoryWeld never entered the joint chain: {:?}", rig.joints);
+        assert!(rig.attached.iter().any(|a| a.handle == handle),
+            "the attachment match never carried the handle: {:?}", rig.attached);
+        let pose: HashMap<Ref, Xform> = rig.solve(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }, &HashMap::new()).into_iter().collect();
+        let local = |part: Ref, p: Ref| cf_inv(&pose[&part]).apply(pose[&p].pos);
+        let on_head = local(head, handle);
+        assert!((on_head - Vec3::new(0.0, 0.6, 0.0)).length() < 1e-4,
+            "handle solved off the head: {on_head:?}");
+    }
 }
 
 #[cfg(test)]

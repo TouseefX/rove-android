@@ -1998,7 +1998,20 @@ impl Session {
                                 a[0].as_bool().map(|v| format!("playing={v}")),
                             ("playbackActionSync", Some(a)) if a.len() == 1 =>
                                 a[0].as_i64().map(|v| format!("action={v}")),
-                            ("TimePositionUpdatedFromServer", Some(a)) => Some(format!("arguments={}", a.len())),
+                            // Values, not names: the seek itself has to be
+                            // confirmed on-device (which argument is seconds).
+                            ("TimePositionUpdatedFromServer", Some(a)) => Some(format!(
+                                "arguments={} [{}]",
+                                a.len(),
+                                a.iter().take(3).map(|v| match v {
+                                    serde_json::Value::Number(n) => format!("num:{n}"),
+                                    serde_json::Value::Bool(b) => format!("bool:{b}"),
+                                    serde_json::Value::Null => "null".to_owned(),
+                                    serde_json::Value::String(_) => "string".to_owned(),
+                                    serde_json::Value::Array(_) => "array".to_owned(),
+                                    serde_json::Value::Object(_) => "object".to_owned(),
+                                }).collect::<Vec<_>>().join(",")
+                            )),
                             _ => None,
                         }.unwrap_or_else(|| "invalid arguments".into());
                         log::info!("session: sound protocol event {name} #{n} {detail}");

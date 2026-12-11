@@ -870,6 +870,46 @@ mod tests {
         "#).exec().unwrap();
     }
 
+    /// A TimePosition written while the clip was still loading reads back
+    /// at once and applies the moment the sequence arrives: a late asset
+    /// joins the sender's position instead of restarting at 0 (the
+    /// sound/animation sync fix, animation side).
+    #[test]
+    fn time_position_written_while_loading_applies_when_the_clip_arrives() {
+        run(
+            r#"
+local model = Instance.new("Model")
+local clip = Instance.new("KeyframeSequence")
+clip.Parent = model
+local key = Instance.new("Keyframe")
+key.Time = 4
+key.Parent = clip
+__rs_asset_ready = function() return true end
+local calls = 0
+__rs_anim_asset_async = function()
+    calls += 1
+    if calls <= 2 then return nil, true end
+    return model, false
+end
+local m = Instance.new("Model", workspace)
+local animator = Instance.new("Animator", Instance.new("AnimationController", m))
+local a = Instance.new("Animation")
+a.AnimationId = "rbxassetid://987654321"
+local t = animator:LoadAnimation(a)
+t:Play(0, 1, 0)
+t.TimePosition = 2
+-- Still loading: the request reads back instead of collapsing to 0.
+assert(t.TimePosition == 2, t.TimePosition)
+task.wait(0.25)
+-- The clip arrived: playback continues from 2, not from 0.
+assert(t.Length == 4, t.Length)
+assert(t.TimePosition >= 2, t.TimePosition)
+print("anim-pass")
+"#,
+            60,
+        );
+    }
+
     /// Runs a server Script for up to `frames` frames (PreAnimation fired
     /// each one, as Play does) and checks it printed `anim-pass`.
     fn run(source: &str, frames: usize) {

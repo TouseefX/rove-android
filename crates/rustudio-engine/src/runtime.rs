@@ -9809,6 +9809,44 @@ impl Runtime {
         }
     }
 
+    /// Apply the hidden server TimePosition event to a replicated Sound.
+    /// This is an event, not a property write: no Played/Paused is
+    /// manufactured, but the value is stored like one so reads and the next
+    /// Play agree with the sender, and a playing or paused sound seeks there
+    /// at once — the position a late asset must start from.
+    pub fn notify_live_sound_time(&self, r: Ref, t: f64) {
+        if !t.is_finite() || t < 0.0 {
+            return;
+        }
+        let t = t.min(24.0 * 3600.0);
+        let moved = {
+            let Ok(mut w) = world(&self.lua) else { return };
+            if w.mode != RunMode::Client || !w.d().replicated_peer.contains_key(&r)
+                || w.d().class_of(r).as_deref() != Some("Sound") {
+                return;
+            }
+            let old = ext::sound_time(&w, r);
+            w.input.sound_pos.insert(r, t);
+            if w.input.sound_playing.contains(&r) || w.input.sound_paused.contains(&r) {
+                w.requests.sound_seeks.push((r, t));
+            }
+            if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
+                i.properties.insert(ustr("TimePosition"), Variant::Float64(t));
+            }
+            w.dm().mark_prop(r, ustr("TimePosition"));
+            old != t
+        };
+        if moved {
+            if let Ok(mut w) = world(&self.lua) {
+                if let Ok(name) = self.lua.create_string("TimePosition") {
+                    w.fire(r, "Changed", vec![Value::String(name)]);
+                    w.fire(r, "Changed:TimePosition", vec![]);
+                }
+            }
+        }
+        log::info!("audio: server TimePosition -> {t:.3}s");
+    }
+
     /// Report an attribute already written by the live replication bridge.
     pub fn notify_attribute(&self, r: Ref, name: &str) {
         if let Ok(mut w) = world(&self.lua) {

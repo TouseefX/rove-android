@@ -298,7 +298,8 @@ pub(crate) fn apply_ordered(
         let event = kind == Some("event") && name == Some("OnClientEvent");
         let client_invoke = kind == Some("event") && name == Some("RemoteOnInvokeClient");
         let animation = kind == Some("event") && matches!(name, Some("OnCombinedUpdate" | "OnCombinedUpdate2"));
-        let sound_event = kind == Some("event") && name == Some("PlayingUpdatedFromServer");
+        let sound_event = kind == Some("event")
+            && matches!(name, Some("PlayingUpdatedFromServer" | "TimePositionUpdatedFromServer"));
         let tool_event = kind == Some("event") && matches!(name, Some("Activated" | "Deactivated"));
         let invoke_result = kind == Some("live_invoke_result");
         // During play, dispatch each received attribute at its position, before
@@ -373,7 +374,7 @@ pub(crate) fn apply_ordered(
                 Err(reason) => pending.refuse(reason),
             }
         } else if sound_event {
-            match SoundPlayingEvent::read(action, live, &game.doc) {
+            match SoundEvent::read(action, live, &game.doc) {
                 Ok(event) => pending.send_sound(game, event),
                 Err(reason) => pending.refuse(reason),
             }
@@ -531,24 +532,56 @@ impl AnimationEvent {
     fn size(&self) -> usize { self.update.id.len() + 64 }
 }
 
-/// The hidden network event is a boolean property update, not Sound:Play().
-/// A true update resumes a paused sound; a false update preserves its position.
-struct SoundPlayingEvent { sound: Ref, playing: bool }
-impl SoundPlayingEvent {
+/// The hidden Sound sync events. `PlayingUpdatedFromServer` is a boolean
+/// property update, not Sound:Play(): a true update resumes a paused sound;
+/// a false update preserves its position. `TimePositionUpdatedFromServer`
+/// carries the sender's playback position in seconds — an event, not a
+/// property write, but stored like one so reads and the next Play agree,
+/// and a playing or paused sound seeks there at once (the position a late
+/// asset has to start from, instead of 0).
+enum SoundEvent {
+    Playing { sound: Ref, playing: bool },
+    Time { sound: Ref, time: f64 },
+}
+impl SoundEvent {
     fn read(action: &Value, live: &rustudio_live::live::Live, doc: &rustudio_core::doc::Document) -> Result<Self> {
         let id = action.get("id").and_then(Value::as_str).ok_or("missing sound id")?;
         let sound = live.referent(id).filter(|r| doc.exists(*r) && doc.replicated_peer.contains_key(r))
             .ok_or("sound not received")?;
         if !doc.class_of(sound).is_some_and(|c| c == "Sound") { return Err("sound target has wrong class"); }
+        let name = action.get("name").and_then(Value::as_str).ok_or("missing sound event name")?;
         let args = action.get("arguments").and_then(Value::as_array).ok_or("invalid sound arguments")?;
-        if args.len() != 1 { return Err("invalid sound argument count"); }
-        let playing = args[0].as_bool().ok_or("invalid sound playing state")?;
-        Ok(Self { sound, playing })
+        match name {
+            "PlayingUpdatedFromServer" => {
+                if args.len() != 1 { return Err("invalid sound argument count"); }
+                let playing = args[0].as_bool().ok_or("invalid sound playing state")?;
+                Ok(Self::Playing { sound, playing })
+            }
+            "TimePositionUpdatedFromServer" => {
+                // The first number is the position in seconds; any second
+                // value (a server clock or a length) is not a seek.
+                let time = args.first().and_then(Value::as_f64).ok_or("invalid sound time position")?;
+                if !time.is_finite() || time < 0.0 { return Err("invalid sound time position"); }
+                Ok(Self::Time { sound, time })
+            }
+            _ => Err("unknown sound sync event"),
+        }
     }
     fn deliver(&self, rt: &rustudio_engine::runtime::Runtime) {
-        if !rt.has(self.sound) { return; }
-        rt.notify_live_sound_playing(self.sound, self.playing);
-        rt.dispatch();
+        match *self {
+            Self::Playing { sound, playing } => {
+                if rt.has(sound) {
+                    rt.notify_live_sound_playing(sound, playing);
+                    rt.dispatch();
+                }
+            }
+            Self::Time { sound, time } => {
+                if rt.has(sound) {
+                    rt.notify_live_sound_time(sound, time);
+                    rt.dispatch();
+                }
+            }
+        }
     }
 }
 
@@ -570,7 +603,7 @@ impl ToolEvent {
     }
 }
 
-enum BufferedEvent { Remote(Event), ClientInvoke(ClientInvoke), Animation(AnimationEvent), Sound(SoundPlayingEvent), Tool(ToolEvent) }
+enum BufferedEvent { Remote(Event), ClientInvoke(ClientInvoke), Animation(AnimationEvent), Sound(SoundEvent), Tool(ToolEvent) }
 impl BufferedEvent {
     fn size(&self) -> usize { match self { Self::Remote(e) => e.size, Self::ClientInvoke(e) => e.size, Self::Animation(e) => e.size(), Self::Sound(_) | Self::Tool(_) => 32 } }
     fn deliver(&self, rt: &rustudio_engine::runtime::Runtime) {
@@ -646,7 +679,7 @@ impl Pending {
         }
     }
 
-    fn send_sound(&mut self, game: &mut crate::game::Game, event: SoundPlayingEvent) {
+    fn send_sound(&mut self, game: &mut crate::game::Game, event: SoundEvent) {
         if game.with_live_client(|rt| {
             while let Some(queued) = self.queue.pop_front() {
                 self.bytes -= queued.size();
@@ -1037,6 +1070,37 @@ mod tests {
             assert_eq!(w.requests.sounds, vec![(sound, SoundCmd::Play), (sound, SoundCmd::Pause), (sound, SoundCmd::Resume)]);
             assert!(w.input.sound_playing.contains(&sound));
             assert!(matches!(w.d().prop(sound, "Playing"), Some(rbx_dom_weak::types::Variant::Bool(true))));
+        }).unwrap();
+    }
+
+    /// The server's TimePosition event is validated, stored like the script
+    /// setter, and — while the sound plays — queued as an immediate seek.
+    #[test]
+    fn live_sound_time_position_event_is_validated_stored_and_seeks() {
+        use rustudio_engine::runtime::RunMode;
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        let mut pending = Pending::default();
+        let mut changes = Vec::new();
+        apply_ordered(&mut game, &mut live, &mut converter, &mut pending, &mut changes, &[
+            json!({"kind":"create", "id":"3:1", "node":{"id":"3:1", "class_name":"Workspace", "properties":{}}}),
+            json!({"kind":"create", "id":"3:2", "node":{"id":"3:2", "class_name":"Sound", "parent":"3:1", "properties":{"Playing":false}}}),
+            json!({"kind":"event", "id":"3:2", "name":"PlayingUpdatedFromServer", "arguments":[true]}),
+            json!({"kind":"event", "id":"3:2", "name":"TimePositionUpdatedFromServer", "arguments":[2.5, 0]}),
+            json!({"kind":"event", "id":"3:2", "name":"TimePositionUpdatedFromServer", "arguments":["bad"]}),
+            json!({"kind":"event", "id":"3:1", "name":"TimePositionUpdatedFromServer", "arguments":[1.0]}),
+        ]);
+        crate::live_bridge::replay(&mut game, &changes);
+        let sound = live.referent("3:2").unwrap();
+        assert_eq!(pending.refused, 2);
+        game.with_live_client(|rt| {
+            let w = rustudio_engine::runtime::world(&rt.lua).unwrap();
+            assert_eq!(w.requests.sounds, vec![(sound, rustudio_engine::runtime::ext::SoundCmd::Play)]);
+            assert_eq!(w.requests.sound_seeks, vec![(sound, 2.5)]);
+            assert_eq!(w.input.sound_pos.get(&sound).copied(), Some(2.5));
+            assert!(matches!(w.d().prop(sound, "TimePosition"), Some(rbx_dom_weak::types::Variant::Float64(t)) if (t - 2.5).abs() < 1e-9));
         }).unwrap();
     }
 

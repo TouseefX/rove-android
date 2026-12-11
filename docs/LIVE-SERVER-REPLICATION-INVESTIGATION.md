@@ -137,3 +137,64 @@ Asset loading: downloads prefer the Studio login session's downloader
 requester` / `not authorized` / `archived`) is refused content, not
 throttling. The disk cache lives at `~/.cache/rustudio` (`RUSTUDIO_CACHE_DIR`
 overrides); the new counters report its hit rate directly.
+
+## 2026-12-11 follow-up (logs 21:43 / 21:53 — sound/animation sync, emote, R6)
+
+Two games in these logs: emote place `serverplaceid=113460761680653`,
+battlegrounds `88615311464962` (dozens of first-visit animation/sound
+downloads; sound assets 403 `not authorized` en masse — authorization,
+not backoff).
+
+### Shipped: the user's sync design (start now, seek to the sender's
+### position when the asset arrives)
+
+- **Animation** — `AnimationTrack.TimePosition` written while the clip was
+  still loading collapsed to 0 (`length` is 0 until the sequence arrives),
+  so a late asset started at 0 and, because `OnCombinedUpdate` carries a
+  TIME bit only on changes, stayed permanently behind. `anim_tracks.rs`
+  now keeps a `pending_time` request (Play still restarts at 0 and clears
+  it) and clamps it against the real length the moment the sequence loads.
+  Test `time_position_written_while_loading_applies_when_the_clip_arrives`
+  added to android.yml.
+- **Sound** — `TimePositionUpdatedFromServer` (2 args, first is the
+  position in seconds) arrived as a skipped event; only
+  `PlayingUpdatedFromServer` was delivered. `SoundEvent` (live_remote.rs)
+  now carries both; `Runtime::notify_live_sound_time` stores the position
+  like the script setter (reads and the next Play agree), seeks a playing
+  or paused sound at once via `sound_seeks`, fires Changed, and never
+  manufactures Played/Paused. `playbackActionSync` (0 = play; 3 observed
+  just before stop + TimePosition) stays in the bounded skipped log —
+  PlayingUpdated already covers its state effect.
+- session.rs now logs bounded TimePosition argument values
+  (`arguments=2 [num:…]`) to confirm the wire shape on-device.
+
+### Emote — still no visuals; evidence narrowed
+
+- Instances, `Enabled` property sets (10 ParticleEmitters + Beam
+  Transparency at 21:46:41), SFX and asset loads all arrive. The
+  `effect property` log now prints the scalar value, so the next log shows
+  whether `Enabled` is true or false. No emit item exists on the wire
+  (docs item table + MAC client `ParticleEmitter.c` grep); `Emit` is
+  local-only (`__rs_particles`). Remaining invisibility paths: texture
+  draws skipped while textures are missing, `CLASSES` lacking Fire/Smoke/
+  Explosion, one-shot emitters with `Rate = 0` waiting for an Emit that
+  never comes.
+
+### R6 misplacement — narrowed to accessories/head, instrumented
+
+- User: most of the character is fine; **accessories and parts of the head
+  are off from the first frame**; a real client shows the same place
+  correctly. The rig-status line now carries `joints= welds= open= acc=
+  attached=` (re-logged on any change) to say whether the AccessoryWelds
+  ever enter the joint chain and whether the attachment match carries the
+  handles. Regression test `server_built_accessory_resolves_onto_the_head_
+  without_a_handle_cframe` pins the rig math for a Handle with no CFrame
+  (the weld is the placement). Also seen: `EmotePreferenceHandler:14
+  attempt to index nil with 'Value'` (client emote script erroring).
+
+- All four R6 binds: `received_pose=true locally_owned=true joints=6`; no
+  weld/joint/pose error lines; refused-classes report never fired (no
+  unknown classes). `rig status` now also prints `welds=N open=M`
+  (Weld/WeldConstraint/ManualWeld/Motor6D whose Part0/Part1 is
+  unresolved) so the next log can answer "the welds are broken" with
+  counts.

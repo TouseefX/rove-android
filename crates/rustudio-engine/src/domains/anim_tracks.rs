@@ -128,6 +128,10 @@ struct Track {
     fade_start: f64,
     fade_elapsed: f64,
     time: f64,
+    /// A TimePosition written while the clip was still loading: applied,
+    /// clamped, the moment the sequence arrives, so a late asset starts at
+    /// the sender's position instead of 0 (server sync during load).
+    pending_time: Option<f64>,
     looped: bool,
     looped_set: bool,
     priority: Value,
@@ -551,9 +555,27 @@ fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
                     st.time = seq.length;
                     st.start_at_end = false;
                 }
+                if let Some(v) = st.pending_time.take() {
+                    // The seek written while the load was in flight: applied
+                    // against the real length, so a late asset joins the
+                    // playback where the sender was, not at 0.
+                    let length = seq.length;
+                    st.time = if length <= 0.0 {
+                        0.0
+                    } else if st.looped {
+                        v.rem_euclid(length)
+                    } else {
+                        v.clamp(0.0, length)
+                    };
+                    st.start_at_end = false;
+                }
             }
             if seq.is_some() || !still {
                 st.pending = None;
+                if seq.is_none() {
+                    // The load failed; nothing will arrive to seek.
+                    st.pending_time = None;
+                }
             }
         }
     }
@@ -1605,6 +1627,7 @@ fn new_track(lua: &Lua, (me, anim, owner, rig, id): (Value, Value, Value, Value,
         fade_start: 0.0,
         fade_elapsed: 0.0,
         time: 0.0,
+        pending_time: None,
         looped_set: false,
         priority_set: false,
         cut: false,
@@ -1641,6 +1664,9 @@ fn play(lua: &Lua, (me, fade, weight, speed): (Value, Option<f64>, Option<f64>, 
         st.time = 0.0;
         st.start_at_end = false;
     }
+    // Play() restarts at TimePosition 0: a seek requested before it (while
+    // the clip was still loading) no longer applies once it arrives.
+    st.pending_time = None;
     st.cut = false;
     st.playing = true;
     st.ended = false;
@@ -1758,13 +1784,23 @@ fn set(lua: &Lua, (me, key, value): (Value, String, Value)) -> mlua::Result<bool
                 Value::String(s) => s.to_str().ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0.0),
                 _ => 0.0,
             };
-            st.time = if length <= 0.0 {
-                0.0
-            } else if st.looped {
-                v.rem_euclid(length)
+            let v = if v.is_finite() { v.max(0.0) } else { 0.0 };
+            if st.pending.is_some() {
+                // The clip has not arrived: a write used to collapse to 0
+                // (length 0) and the track then started at 0 however far the
+                // sender had come. Keep the request and clamp it against the
+                // real length the moment the sequence loads.
+                st.pending_time = Some(v);
+                st.time = v;
             } else {
-                v.clamp(0.0, length)
-            };
+                st.time = if length <= 0.0 {
+                    0.0
+                } else if st.looped {
+                    v.rem_euclid(length)
+                } else {
+                    v.clamp(0.0, length)
+                };
+            }
             st.start_at_end = false;
         }
         _ => return Ok(false),
@@ -1910,6 +1946,7 @@ mod tests {
                     fade_start: 1.0,
                     fade_elapsed: 0.0,
                     time: 0.0,
+                    pending_time: None,
                     looped: false,
                     looped_set: false,
                     priority,

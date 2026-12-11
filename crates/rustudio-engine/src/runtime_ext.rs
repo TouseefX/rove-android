@@ -3372,7 +3372,7 @@ pub fn sound(lua: &Lua, r: Ref, cmd: SoundCmd) -> mlua::Result<()> {
 
 /// A Sound's TimePosition as scripts read it (the playback clock while it
 /// plays, else what Play / Stop / the end or a script left).
-fn sound_time(w: &World, r: Ref) -> f64 {
+pub(crate) fn sound_time(w: &World, r: Ref) -> f64 {
     w.input
         .sound_pos
         .get(&r)
