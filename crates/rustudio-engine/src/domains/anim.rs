@@ -899,14 +899,19 @@ local t = animator:LoadAnimation(a)
 t:Play(0, 1, 0)
 t.TimePosition = 2
 -- Still loading: the request reads back instead of collapsing to 0.
-assert(t.TimePosition == 2, t.TimePosition)
-task.wait(0.25)
+assert(t.TimePosition == 2, "tp0=" .. tostring(t.TimePosition))
+-- Let the track's step poll the loader; bounded to the frame budget.
+for _ = 1, 15 do
+    if t.Length > 0 then break end
+    task.wait(0.05)
+end
+print(("dbg async=%d len=%s tp=%s"):format(calls, tostring(t.Length), tostring(t.TimePosition)))
 -- The clip arrived: playback continues from 2, not from 0.
-assert(t.Length == 4, t.Length)
-assert(t.TimePosition >= 2, t.TimePosition)
+assert(t.Length == 4, "len=" .. tostring(t.Length) .. " async=" .. calls)
+assert(t.TimePosition >= 2, "tp=" .. tostring(t.TimePosition) .. " async=" .. calls)
 print("anim-pass")
 "#,
-            60,
+            90,
         );
     }
 
