@@ -345,7 +345,7 @@ impl ValueConverter {
         // typed reader has said no, so a property whose own type is not a frame
         // is never forced into one.
         if v.get("position").is_some() {
-            if let Some(frame) = crate::cframe::frame(v) {
+            if let Some(frame) = crate::cframe::frame_in(v, Some(property)) {
                 return Ok(Variant::CFrame(frame));
             }
         }
@@ -423,7 +423,7 @@ impl ValueConverter {
             // reader; see its module docs for the four shapes and where each
             // comes from in rove.
             "$cframe" => Variant::CFrame(
-                crate::cframe::frame(inner)
+                crate::cframe::frame_in(inner, Some(property))
                     .ok_or_else(|| format!("$cframe: no position, or an unusable rotation {}", ctx()))?,
             ),
 
