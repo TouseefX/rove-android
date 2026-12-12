@@ -276,6 +276,41 @@ pub(crate) fn apply_replication_action(
 /// Apply each interval through a remote event before dispatching it. `changes`
 /// also carries unsignalled changes from earlier batches in the same frame;
 /// the caller replays any remaining changes after the final batch.
+/// A server-side effect request replicated as its schema event:
+/// `ParticleEmitter:Emit(n)` arrives as `OnEmitRequested` with the count
+/// as the event's numeric argument (no argument reads as `Emit()` — one
+/// particle), `:Clear()` as its sibling name. Only a real ParticleEmitter
+/// matches: another class's same-named event is not ours.
+pub(crate) enum FxReq {
+    Emit(u32),
+    Clear,
+}
+
+pub(crate) fn server_fx_request(
+    action: &Value,
+    live: &rustudio_live::live::Live,
+    doc: &rustudio_core::doc::Document,
+) -> Option<(Ref, FxReq)> {
+    let id = action.get("id").and_then(Value::as_str)?;
+    let r = live.referent(id).filter(|r| doc.exists(*r))?;
+    if doc.class_of(r).as_deref() != Some("ParticleEmitter") {
+        return None;
+    }
+    match action.get("name").and_then(Value::as_str)? {
+        "OnEmitRequested" | "Emit" => {
+            let n = action
+                .get("arguments")
+                .and_then(Value::as_array)
+                .and_then(|a| a.iter().find_map(Value::as_f64))
+                .unwrap_or(1.0)
+                .clamp(0.0, 100_000.0) as u32;
+            Some((r, FxReq::Emit(n)))
+        }
+        "OnClearRequested" | "Clear" => Some((r, FxReq::Clear)),
+        _ => None,
+    }
+}
+
 pub(crate) fn apply_ordered(
     game: &mut crate::game::Game,
     live: &mut rustudio_live::live::Live,
@@ -301,6 +336,12 @@ pub(crate) fn apply_ordered(
         let sound_event = kind == Some("event")
             && matches!(name, Some("PlayingUpdatedFromServer" | "TimePositionUpdatedFromServer"));
         let tool_event = kind == Some("event") && matches!(name, Some("Activated" | "Deactivated"));
+        // A server's ParticleEmitter:Emit / :Clear replicate as their own
+        // schema events (the wire name seen for Emit is OnEmitRequested;
+        // 1,024+ arrived at one emote and were dropped as uninterpreted).
+        // The viewport's effects queue plays them on the client copy.
+        let emit_event = kind == Some("event")
+            && matches!(name, Some("OnEmitRequested" | "OnClearRequested" | "Emit" | "Clear"));
         let invoke_result = kind == Some("live_invoke_result");
         // During play, dispatch each received attribute at its position, before
         // later writes can overwrite the value observed by its signal handler.
@@ -321,7 +362,7 @@ pub(crate) fn apply_ordered(
         // schema event name. Bounded (first 16, then powers of two) so a
         // busy schema cannot flood the log; the name is a protocol event
         // name, not game data.
-        if kind == Some("event") && !event && !client_invoke && !animation && !sound_event && !tool_event {
+        if kind == Some("event") && !event && !client_invoke && !animation && !sound_event && !tool_event && !emit_event {
             static SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let n = SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if n <= 16 || n.is_power_of_two() {
@@ -334,7 +375,7 @@ pub(crate) fn apply_ordered(
                     name.unwrap_or("?"));
             }
         }
-        if !event && !client_invoke && !animation && !sound_event && !tool_event && !invoke_result && !attribute && !sound_state && !value_state { continue; }
+        if !event && !client_invoke && !animation && !sound_event && !tool_event && !emit_event && !invoke_result && !attribute && !sound_state && !value_state { continue; }
         if attribute || sound_state || value_state {
             if start < index {
                 let stats = live.apply(&mut game.doc, &actions[start..index], converter);
@@ -383,6 +424,13 @@ pub(crate) fn apply_ordered(
             // with the exact zero-argument Tool event signature.
             if let Some(event) = ToolEvent::read(action, live, &game.doc) {
                 pending.send_tool(game, event);
+            }
+        } else if emit_event {
+            if let Some((r, req)) = server_fx_request(action, live, &game.doc) {
+                match req {
+                    FxReq::Emit(n) => rustudio_render::effects::emit(game.doc.id, r, n),
+                    FxReq::Clear => rustudio_render::effects::clear(game.doc.id, r),
+                }
             }
         } else if invoke_result {
             finish_live_invoke(game, live, action);
@@ -1259,6 +1307,50 @@ mod tests {
         ]);
         assert_eq!(game.doc.prop(live.referent("1:4").unwrap(), "Enabled"), Some(Variant::Bool(true)));
         assert_eq!(game.doc.prop(live.referent("1:5").unwrap(), "Text"), Some(Variant::String("Station:30".into())));
+        assert_eq!(pending.refused, 0);
+    }
+
+    /// A server's `ParticleEmitter:Emit(n)` / `:Clear()` replicate as the
+    /// schema events `OnEmitRequested` / `OnClearRequested` and must reach
+    /// the viewport's effects queue — 1,024+ of them arrived at one emote
+    /// and were dropped as uninterpreted. Another class's same-named event
+    /// stays uninterpreted.
+    #[test]
+    fn server_particle_emit_reaches_the_effects_queue() {
+        use rustudio_engine::runtime::RunMode;
+        let mut game = crate::game::Game::new(None);
+        game.start_play(RunMode::Client, &mut (), false, None);
+        let mut live = rustudio_live::live::Live::new();
+        let mut converter = rustudio_live::snapshot::ValueConverter::default();
+        live.apply(
+            &mut game.doc,
+            &[
+                json!({"kind":"create","id":"1:1","node":{"id":"1:1","class_name":"Part","properties":{}}}),
+                json!({"kind":"create","id":"1:2","node":{"id":"1:2","class_name":"ParticleEmitter","parent":"1:1","properties":{}}}),
+            ],
+            &mut converter,
+        );
+        let before = rustudio_render::effects::queued_len(game.doc.id);
+        let mut pending = Pending::default();
+        let mut changes = Vec::new();
+        apply_ordered(
+            &mut game,
+            &mut live,
+            &mut converter,
+            &mut pending,
+            &mut changes,
+            &[
+                json!({"kind":"event","id":"1:2","name":"OnEmitRequested","arguments":[7.0]}),
+                json!({"kind":"event","id":"1:2","name":"OnClearRequested","arguments":[]}),
+                // Not ours: a Part's same-named event must not queue.
+                json!({"kind":"event","id":"1:1","name":"OnEmitRequested","arguments":[7.0]}),
+            ],
+        );
+        assert_eq!(
+            rustudio_render::effects::queued_len(game.doc.id),
+            before + 2,
+            "Emit and Clear queue for the emitter; the Part's event does not"
+        );
         assert_eq!(pending.refused, 0);
     }
 

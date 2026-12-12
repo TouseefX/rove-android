@@ -101,6 +101,15 @@ pub fn clear(doc_id: u64, emitter: Ref) {
     }
 }
 
+/// How many requests wait for `doc_id`'s next frame (tests: a received
+/// server emit has reached the queue; ids are unique per process).
+pub fn queued_len(doc_id: u64) -> usize {
+    REQUESTS
+        .lock()
+        .map(|q| q.iter().filter(|&&(id, _, _)| id == doc_id).count())
+        .unwrap_or(0)
+}
+
 /// `beam:SetTextureOffset(offset)`: the texture cycle's phase is `offset`
 /// now (Studio: 0.25 moves the texture a quarter of its length toward
 /// Attachment0) and TextureSpeed carries on from there.
