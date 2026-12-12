@@ -128,6 +128,9 @@ fn joint_rec(d: &Document, ws: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
             && boolp(d, r, "IsKinematic", true);
         if a != b
             && (rigid_joint(class) || kinematic_ac)
+            // A disabled WeldConstraint (State bit 0 — the wire never
+            // carries Enabled for one) holds nothing.
+            && (class != "WeldConstraint" || rustudio_core::body::joint_enabled(d, r))
             && boolp(d, r, "Enabled", true)
             && is_part(d, a)
             && is_part(d, b)

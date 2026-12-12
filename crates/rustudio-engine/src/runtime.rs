@@ -2526,6 +2526,17 @@ pub(crate) enum FastVal {
 }
 
 fn joint_pose_property(class: &str, name: &str) -> bool {
+    // WeldConstraint is a Constraint, not a JointInstance, so
+    // `poses_immediately` turns its class away — and it never has C0/C1:
+    // the wire and the files carry State, CFrame0 and Part0Internal
+    // (Studio raises State and CFrame0 together when a weld activates),
+    // and each of them re-poses the parts the weld holds.
+    if class == "WeldConstraint" {
+        return matches!(
+            name,
+            "Enabled" | "Part0" | "Part1" | "Part0Internal" | "Part1Internal" | "CFrame0" | "State"
+        );
+    }
     match name {
         "Anchored" => doc::is_a(class, "BasePart"),
         "C0" | "C1" | "Enabled" | "Part0" | "Part1" => domains::world::part::poses_immediately(class),
@@ -3911,7 +3922,10 @@ fn store_prop_in_world(
         }
         if pose_joints
             && w.mode != RunMode::Edit
-            && matches!(name, "Anchored" | "C0" | "C1" | "Enabled" | "Part0" | "Part1")
+            && matches!(
+                name,
+                "Anchored" | "C0" | "C1" | "Enabled" | "Part0" | "Part1" | "CFrame0" | "State" | "Part0Internal" | "Part1Internal"
+            )
             && w.d().class_of(r).is_some_and(|class| joint_pose_property(class.as_str(), name))
         {
             let moves = domains::world::part::joint_property_moves(w.d(), r, name, old_frame.as_ref());
@@ -13429,6 +13443,48 @@ mod weld_offset_tests {
         "#);
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(line(&out, "SAVED"), "0.45 2.00", "{out:?}");
+    }
+
+    /// A replicated WeldConstraint's hidden properties re-poses its parts:
+    /// the wire carries CFrame0 / State / Part0Internal (never C0/C1 or
+    /// Enabled), so each of those has to reach the assembly pose walk,
+    /// whose offset for a WeldConstraint comes from CFrame0 — not from a
+    /// C0/C1 pair the class does not have (which read as identity and
+    /// snapped the held part onto Part0).
+    #[test]
+    fn received_weld_cframe0_reposes_the_held_part() {
+        let cf = |x: f32, y: f32, z: f32| {
+            Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                rbx_dom_weak::types::Vector3::new(x, y, z),
+                rbx_dom_weak::types::Matrix3::identity(),
+            ))
+        };
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let a = d.dom.insert(ws, InstanceBuilder::new("Part").with_name("A").with_property("Anchored", true).with_property("CFrame", cf(0.0, 500.0, 0.0)));
+        let b = d.dom.insert(ws, InstanceBuilder::new("Part").with_name("B").with_property("CFrame", cf(3.0, 500.0, 0.0)));
+        let w = d.dom
+            .insert(
+                b,
+                InstanceBuilder::new("WeldConstraint")
+                    .with_property("Part0", Variant::Ref(a))
+                    .with_property("Part1", Variant::Ref(b))
+                    .with_property("State", 3i32)
+                    .with_property("CFrame0", cf(3.0, 0.0, 0.0)),
+            );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        // The server moves the held part: the received CFrame0 alone has
+        // to re-pose it (B starts at (3, 500, 0); without the pose the
+        // walk never runs and it stays there).
+        rt.apply_prop(w, "CFrame0", cf(10.0, 1.0, 0.0));
+        let world = rt.leave();
+        let pos = |r: Ref| match world.d().prop(r, "CFrame") {
+            Some(Variant::CFrame(c)) => (c.position.x, c.position.y, c.position.z),
+            other => panic!("no CFrame on {r:?}: {other:?}"),
+        };
+        assert_eq!(pos(b), (10.0, 501.0, 0.0), "held part re-posed from the received CFrame0");
+        assert_eq!(pos(a), (0.0, 500.0, 0.0), "the anchored Part0 stays put");
     }
 
     #[test]

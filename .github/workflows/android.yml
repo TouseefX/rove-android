@@ -446,6 +446,8 @@ jobs:
         run: cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-engine --lib gui_image_prewarm_ -- --test-threads=1
       - name: Late animation seek regression
         run: cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-engine --lib time_position_written_while_loading -- --test-threads=1
+      - name: WeldConstraint received-pose regression
+        run: cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-engine --lib received_weld_cframe0 -- --test-threads=1
       - name: Workspace attribute regression
         run: cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p rustudio-live --lib workspace_server_loaded_attribute_ -- --test-threads=1
       - name: CFrame wire decode regression

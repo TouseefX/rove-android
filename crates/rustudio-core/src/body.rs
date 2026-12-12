@@ -153,6 +153,16 @@ pub fn joint_frames_for(doc: &Document, i: &rbx_dom_weak::Instance) -> Option<(R
             return None;
         }
     }
+    // A WeldConstraint holds its parts by the hidden CFrame0 (Part0⁻¹ ·
+    // Part1) — never by C0/C1, which it does not have (the wire and the
+    // files carry Part0Internal / State / CFrame0 instead). An
+    // unactivated weld (State 1, identity CFrame0) holds nothing: no
+    // frame pair to pose or walk through.
+    if i.class == "WeldConstraint" {
+        let (p0, p1) = (refp(crate::ukey!("Part0"))?, refp(crate::ukey!("Part1"))?);
+        let offset = weld_offset(doc, i.referent())?;
+        return Some((p0, p1, offset, Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }));
+    }
     Some((refp(crate::ukey!("Part0"))?, refp(crate::ukey!("Part1"))?, cf_of(i, crate::ukey!("C0")), cf_of(i, crate::ukey!("C1"))))
 }
 
