@@ -513,6 +513,13 @@ struct Sched {
 // Public Windows Studio uses 0.1 / 60 seconds by default.
 // Studio turns that interval into a deadline for the legacy queue.
 const LEGACY_TIMER_BUDGET: Duration = Duration::from_nanos(1_666_667);
+/// Modern task timers get a deadline of their own: a join's backlog of due
+/// `task.wait` resumes froze the frame for over a second (`rt_timers` read
+/// 1322 ms/frame in the join window). The rest runs next frame — `timers`
+/// is re-sorted into `ready` (legacy first, then due time) every step, so
+/// pushing back keeps the order. Deterministic runs (`fixed_step`, the sim
+/// clock) stay unbudgeted.
+const TIMER_BUDGET: Duration = Duration::from_millis(20);
 
 impl Sched {
     fn schedule(&mut self, now: f64, delay: f64, thread: Thread, args: Option<Vec<Value>>, legacy: bool) {
@@ -7894,6 +7901,19 @@ impl Runtime {
                     }
                 }
                 continue;
+            }
+            if budgeted && !t.legacy && started.elapsed() >= TIMER_BUDGET {
+                // A join's backlog of due task waits froze the frame for
+                // over a second: modern timers get a deadline too, and the
+                // rest runs next frame (`timers` is re-sorted into `ready`
+                // every step, so pushing back keeps the order).
+                if let Ok(mut s) = sched(lua) {
+                    s.timers.push(t);
+                    while let Some(next) = s.ready.pop_front() {
+                        s.timers.push(next);
+                    }
+                }
+                break;
             }
             let args = t
                 .args
