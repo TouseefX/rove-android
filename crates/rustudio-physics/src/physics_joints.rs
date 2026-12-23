@@ -49,7 +49,7 @@ fn cframe_x_to_z(cf: Xform) -> Xform {
 fn xform_prop(doc: &Document, r: Ref, name: &str) -> Xform {
     match doc.prop(r, name) {
         Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
-        _ => Xform::IDENTITY,
+        _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
     }
 }
 
@@ -358,7 +358,7 @@ impl Physics {
         .local_frame1(e0.frame)
         .local_frame2(e1.frame);
         // ActuatorType: None 0, Motor 1, Servo 2.
-        let mut actuate = |j: GenericJointBuilder,
+        let actuate = |j: GenericJointBuilder,
                            axis: Axis,
                            kind: Option<u32>,
                            vel: f32,
@@ -1055,7 +1055,10 @@ impl Physics {
             if !b.is_dynamic() {
                 continue;
             }
-            let seat_xf = self.part_xform(doc, seat).or_else(|| xform_of(doc, seat)).unwrap_or(Xform::IDENTITY);
+            let seat_xf = self
+                .part_xform(doc, seat)
+                .or_else(|| xform_of(doc, seat))
+                .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
             let throttle = num(doc, seat, "ThrottleFloat", num(doc, seat, "Throttle", 0.0)).clamp(-1.0, 1.0);
             let steer = num(doc, seat, "SteerFloat", num(doc, seat, "Steer", 0.0)).clamp(-1.0, 1.0);
             let max_speed = num(doc, seat, "MaxSpeed", 25.0).max(0.0);
@@ -1123,7 +1126,7 @@ impl Physics {
             if let Some(&(seat_body, seat_xf, throttle, steer, max_speed, torque, turn_speed)) = matched {
                 let a_is_chassis = base_desc.a.body == Some(seat_body);
                 let (_a_pos, a_rot) = body_pose(base_desc.a.body);
-                let axis_world = (a_rot * base_desc.a.x()).normalize_or_zero();
+                let axis_world = (a_rot * base_desc.a.rot.x_axis).normalize_or_zero();
                 let seat_right = seat_xf.rot.x_axis.normalize_or_zero();
                 let align = axis_world.dot(seat_right);
                 if align.abs() > 0.35 {
@@ -1253,12 +1256,12 @@ impl Physics {
                     pos: Vec3::new(pb.local.translation.x, pb.local.translation.y, pb.local.translation.z),
                     rot: Mat3::from_quat(Quat::from_xyzw(pb.local.rotation.x, pb.local.rotation.y, pb.local.rotation.z, pb.local.rotation.w)),
                 };
-                let end_xf = pb_xf * local;
+                let end_xf = rustudio_core::math::cf_mul(&pb_xf, &local);
                 let mass = me.world.bodies.get(body).map_or(0.0, |b| b.mass());
                 Some(solver_joints::End { body: Some(body), pos: end_xf.pos, rot: end_xf.rot, mass })
             } else {
                 let part_xf = me.part_xform(doc, part).or_else(|| xform_of(doc, part))?;
-                let end_xf = part_xf * local;
+                let end_xf = rustudio_core::math::cf_mul(&part_xf, &local);
                 let mass = me.parts.get(&part).and_then(|pb| me.world.colliders.get(pb.collider)).map_or(0.0, |c| c.mass());
                 Some(solver_joints::End { body: None, pos: end_xf.pos, rot: end_xf.rot, mass })
             }

@@ -4,14 +4,16 @@
 //! DefineFastFlag, settings():GetFFlag): the top bar, the in-game menu and
 //! the chat each have older and newer variants. A Roblox client reads them
 //! from Roblox's public client settings,
-//! `https://clientsettingscdn.roblox.com/v2/settings/application/AndroidApp`
-//! (no sign-in; `{"applicationSettings": {name: value}}`, values as strings):
+//! `https://clientsettingscdn.roblox.com/v2/settings/application/<app>`
+//! (`PCDesktopClient` on Windows/Linux, `MacDesktopClient` on macOS,
+//! `AndroidApp` on Android; no sign-in; `{"applicationSettings": {name: value}}`,
+//! values as strings):
 //! `FFlag` / `DFFlag` "True" / "False", `FInt` / `DFInt`, `FString` /
 //! `DFString`, `FLog` / `DFLog`, and `<name>_PlaceFilter` entries
 //! "value;placeId;placeId…" that apply only in the listed places.
 //!
 //! Fetched only when Roblox's CoreScripts are on, kept in
-//! `<data>/rustudio/client-flags/AndroidApp.json` and fetched again
+//! `<data>/rustudio/client-flags/<app>.json` and fetched again
 //! once it is older than [`MAX_AGE`]; offline, the kept copy is used, and
 //! with none the CoreScripts' own defaults stand. Rollout flags (per-mille
 //! numbers such as `…RolloutPermille`) are read as the plain numbers they
@@ -28,7 +30,19 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
+#[cfg(target_os = "android")]
+pub const APPLICATION: &str = "AndroidApp";
+#[cfg(target_os = "macos")]
+pub const APPLICATION: &str = "MacDesktopClient";
+#[cfg(not(any(target_os = "android", target_os = "macos")))]
+pub const APPLICATION: &str = "PCDesktopClient";
+
+#[cfg(target_os = "android")]
 pub const URL: &str = "https://clientsettingscdn.roblox.com/v2/settings/application/AndroidApp";
+#[cfg(target_os = "macos")]
+pub const URL: &str = "https://clientsettingscdn.roblox.com/v2/settings/application/MacDesktopClient";
+#[cfg(not(any(target_os = "android", target_os = "macos")))]
+pub const URL: &str = "https://clientsettingscdn.roblox.com/v2/settings/application/PCDesktopClient";
 /// How old the kept copy may get before Play fetches it again (Roblox's
 /// clients ask at every launch; a day keeps rustudio from asking on every
 /// Play while staying on the day's rollout).
@@ -130,7 +144,7 @@ pub fn current() -> Option<Arc<Flags>> {
 }
 
 fn cache_file() -> PathBuf {
-    crate::paths::data().join("rustudio/client-flags/AndroidApp.json")
+    crate::paths::data().join(format!("rustudio/client-flags/{APPLICATION}.json"))
 }
 
 fn override_file() -> PathBuf {
