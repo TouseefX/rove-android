@@ -1081,8 +1081,8 @@ impl Physics {
         let prev_driven = std::mem::take(&mut self.vehicle_driven);
         let mut next_driven = HashSet::default();
 
-        let body_pose = |h: Option<rp::RigidBodyHandle>| -> (Vec3, Mat3) {
-            if let Some(b) = h.and_then(|bh| self.world.bodies.get(bh)) {
+        let body_pose = |bodies: &rp::RigidBodySet, h: Option<rp::RigidBodyHandle>| -> (Vec3, Mat3) {
+            if let Some(b) = h.and_then(|bh| bodies.get(bh)) {
                 let p = b.position();
                 (
                     Vec3::new(p.translation.x, p.translation.y, p.translation.z),
@@ -1125,13 +1125,13 @@ impl Physics {
 
             if let Some(&(seat_body, seat_xf, throttle, steer, max_speed, torque, turn_speed)) = matched {
                 let a_is_chassis = base_desc.a.body == Some(seat_body);
-                let (_a_pos, a_rot) = body_pose(base_desc.a.body);
+                let (_a_pos, a_rot) = body_pose(&self.world.bodies, base_desc.a.body);
                 let axis_world = (a_rot * base_desc.a.rot.x_axis).normalize_or_zero();
                 let seat_right = seat_xf.rot.x_axis.normalize_or_zero();
                 let align = axis_world.dot(seat_right);
                 if align.abs() > 0.35 {
                     let wheel_end = if a_is_chassis { &base_desc.b } else { &base_desc.a };
-                    let (w_pos, w_rot) = body_pose(wheel_end.body);
+                    let (w_pos, w_rot) = body_pose(&self.world.bodies, wheel_end.body);
                     let wheel_world_pos = w_pos + w_rot * wheel_end.pos;
                     let side = (wheel_world_pos - seat_xf.pos).dot(seat_right);
                     let side_sign = if side >= 0.0 { -1.0 } else { 1.0 };
