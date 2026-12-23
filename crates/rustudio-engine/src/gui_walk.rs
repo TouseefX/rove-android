@@ -1153,11 +1153,6 @@ impl Walk<'_, '_> {
                 let mut acs_main = 0.0f32;
                 let mut acs_cross = 0.0f32;
                 for (li, line) in lines.iter().enumerate() {
-                    let line_across = line.across + line_grow;
-                    if li > 0 {
-                        acs_cross += gap;
-                    }
-                    acs_cross += line_across;
                     let idx = line.items.clone();
                     let line_len = idx.len();
                     let count = line_len as f32;
@@ -1262,9 +1257,36 @@ impl Walk<'_, '_> {
                         if vertical {
                             sizes[i].y = main_sizes[j];
                         } else {
+                            let prev_x = sizes[i].x;
                             sizes[i].x = main_sizes[j];
+                            if (main_sizes[j] - prev_x).abs() > 0.5 {
+                                let k = order[i];
+                                let auto = enum_u32(self.input.doc.prop(k, "AutomaticSize")).unwrap_or(0);
+                                if auto & 2 != 0 {
+                                    let sz = udim2(self.input.doc, k, "Size");
+                                    let base_y = (sz[2] * content.height() + sz[3] * scale).max(0.0);
+                                    let c = self.content_size_in(
+                                        k,
+                                        egui::vec2(main_sizes[j], base_y),
+                                        scale,
+                                        2,
+                                        0,
+                                        main_sizes[j],
+                                    );
+                                    sizes[i].y = base_y.max(c.y);
+                                }
+                            }
                         }
                     }
+                    let line_across = idx
+                        .clone()
+                        .map(|i| if vertical { sizes[i].x } else { sizes[i].y })
+                        .fold(0.0f32, f32::max)
+                        + line_grow;
+                    if li > 0 {
+                        acs_cross += gap;
+                    }
+                    acs_cross += line_across;
                     let final_items_sum: f32 = main_sizes.iter().sum();
                     let final_along = final_items_sum + line_gaps;
                     acs_main = acs_main.max(final_along);
@@ -1795,7 +1817,8 @@ impl<M: AutoText> Sizer<'_, M> {
         let (gx, gy) = (grows(rx, sz[0]), grows(ry, sz[2]));
         if gx || gy {
             let axes = (gx as u32) | ((gy as u32) << 1);
-            let c = self.content_size_in(k, s, scale, axes, depth, inner.width());
+            let room = if auto & 1 != 0 { f32::INFINITY } else { inner.width() };
+            let c = self.content_size_in(k, s, scale, axes, depth, room);
             if gx {
                 s.x = s.x.max(c.x);
             }
@@ -1880,17 +1903,31 @@ impl<M: AutoText> Sizer<'_, M> {
         // AutomaticSize: None 0, X 1, Y 2, XY 3.
         let auto = enum_u32(d.prop(r, "AutomaticSize")).unwrap_or(0);
         if auto != 0 && depth < 24 {
-            let px = udim2(d, r, "Position");
-            let anchor = vec2(d, r, "AnchorPoint", [0.0, 0.0]);
-            let pos_x = px[0] * parent.width() + px[1] * scale;
-            let room = if anchor[0] > 0.5 {
-                pos_x / anchor[0]
+            let in_layout = d.parent(r).is_some_and(|p| {
+                child_of_class(d, p, "UIListLayout").is_some()
+                    || child_of_class(d, p, "UIGridLayout").is_some()
+                    || child_of_class(d, p, "UITableLayout").is_some()
+            });
+            let scales_with_auto_x =
+                parent_auto & 1 != 0 && (scale_axes(d, r).0 & parent_auto) != 0 && s[0] != 0.0;
+            let room = if parent_auto & 1 != 0 {
+                f32::INFINITY
+            } else if in_layout {
+                parent.width().max(0.0)
             } else {
-                (parent.width() - pos_x) / (1.0 - anchor[0]).max(1e-3)
-            }
-            .min(parent.width())
-            .max(0.0);
-            let c = self.content_size_in(r, size, scale, auto, depth, room);
+                let px = udim2(d, r, "Position");
+                let anchor = vec2(d, r, "AnchorPoint", [0.0, 0.0]);
+                let pos_x = px[0] * parent.width() + px[1] * scale;
+                if anchor[0] > 0.5 {
+                    pos_x / anchor[0]
+                } else {
+                    (parent.width() - pos_x) / (1.0 - anchor[0]).max(1e-3)
+                }
+                .min(parent.width())
+                .max(0.0)
+            };
+            let content_auto = auto | u32::from(scales_with_auto_x);
+            let c = self.content_size_in(r, size, scale, content_auto, depth, room);
             if auto & 1 != 0 {
                 size.x = size.x.max(c.x);
             }
@@ -3020,7 +3057,8 @@ impl Walk<'_, '_> {
                 job.append(shaped.as_ref(), 0.0, f);
             }
             job.wrap.max_width = if wrap || truncate {
-                rect.width().max(1.0) + if truncate && !wrap { 0.5 } else { 0.0 }
+                let auto_x = enum_u32(d.prop(r, "AutomaticSize")).unwrap_or(0) & 1 != 0;
+                rect.width().max(1.0) + if (truncate && !wrap) || auto_x { 0.5 } else { 0.0 }
             } else {
                 f32::INFINITY
             };

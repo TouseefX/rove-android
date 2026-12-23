@@ -4453,7 +4453,7 @@ impl Renderer {
     /// never handed out again; returns the freed slots so the caller's
     /// `TextureCache` forgets their entries and re-uploads on next use.
     pub fn prune_unused_textures(&mut self, min_live: usize) -> Vec<u32> {
-        let live = self.live_textures().saturating_sub(1);
+        let mut live = self.live_textures().saturating_sub(1);
         if live <= min_live {
             return Vec::new();
         }
@@ -4469,10 +4469,14 @@ impl Renderer {
         let white = self.textures[0].clone();
         let mut freed = Vec::new();
         for i in 1..self.textures.len() {
+            if min_live > 0 && live <= min_live {
+                break;
+            }
             let slot = i as u32;
             if !used.contains(&slot) && self.freed_textures.insert(slot) {
                 self.textures[i] = white.clone();
                 freed.push(slot);
+                live = live.saturating_sub(1);
             }
         }
         freed

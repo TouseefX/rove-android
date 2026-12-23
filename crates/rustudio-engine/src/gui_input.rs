@@ -195,7 +195,9 @@ impl Gui {
             _ => {
                 self.image_warm_queue.clear();
                 self.image_warm_set.clear();
-                for i in d.dom.descendants() { self.queue_image_warm(d, i.referent()); }
+                if !cfg!(target_os = "android") {
+                    for i in d.dom.descendants() { self.queue_image_warm(d, i.referent()); }
+                }
             }
         }
         let ws = d.workspace();

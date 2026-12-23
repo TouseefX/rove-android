@@ -180,10 +180,10 @@ fn live_drain_budget(playing: bool, pending_batches: usize) -> Duration {
     // license to skip batches or declare the world loaded early.
     let multiplier = if !playing {
         match pending_batches {
-            0..=63 => 4,
-            64..=255 => 8,
-            256..=511 => 12,
-            _ => 16,
+            0..=63 => 8,
+            64..=255 => 20,
+            256..=511 => 35,
+            _ => 50,
         }
     } else {
         // At 15–30 FPS on mobile, 3–6 replication batches arrive every frame
@@ -193,11 +193,11 @@ fn live_drain_budget(playing: bool, pending_batches: usize) -> Duration {
         // starving behind a 2 ms floor.
         match pending_batches {
             0..=3 => 2,
-            4..=11 => 3,
-            12..=31 => 5,
-            32..=127 => 7,
-            128..=511 => 10,
-            _ => 14,
+            4..=11 => 4,
+            12..=31 => 8,
+            32..=127 => 14,
+            128..=511 => 20,
+            _ => 28,
         }
     };
     LIVE_DRAIN_BUDGET * multiplier
@@ -217,18 +217,20 @@ fn live_drain_budget_for_age(
     let age_ms = age.as_millis();
     let age_multiplier = if !playing {
         if age_ms >= 500 {
-            20
+            60
         } else if age_ms >= 200 {
-            14
+            35
         } else {
             0
         }
+    } else if age_ms >= 500 {
+        30
     } else if age_ms >= 250 {
-        12
+        20
     } else if age_ms >= 120 {
-        8
+        12
     } else if age_ms >= 50 {
-        4
+        6
     } else {
         0
     };
@@ -1134,7 +1136,11 @@ impl Editor {
         let playing = self.game.play.is_some();
         let budget = live_drain_budget_for_age(playing, live.pending(), live.oldest_batch_age());
         let deadline = apply_started + budget;
-        let chunk_limit = if playing { 512 } else { 2048 };
+        let chunk_limit = if playing {
+            if live.pending() > 32 { 1024 } else { 512 }
+        } else {
+            4096
+        };
         let new_world = !self.join_win.installed;
         let mut drained_batches = 0usize;
         let mut drained_actions = 0usize;
@@ -2970,19 +2976,19 @@ mod live_handover_tests {
     #[test]
     fn replication_budget_grows_with_backlog_and_is_bounded() {
         use super::{live_drain_budget, LIVE_DRAIN_BUDGET};
-        assert_eq!(live_drain_budget(false, 0), LIVE_DRAIN_BUDGET * 4);
+        assert_eq!(live_drain_budget(false, 0), LIVE_DRAIN_BUDGET * 8);
         assert_eq!(live_drain_budget(true, 0), LIVE_DRAIN_BUDGET * 2);
         assert_eq!(live_drain_budget(true, 3), LIVE_DRAIN_BUDGET * 2);
-        assert_eq!(live_drain_budget(true, 4), LIVE_DRAIN_BUDGET * 3);
-        assert_eq!(live_drain_budget(true, 12), LIVE_DRAIN_BUDGET * 5);
-        assert_eq!(live_drain_budget(true, 31), LIVE_DRAIN_BUDGET * 5);
-        assert_eq!(live_drain_budget(false, 64), LIVE_DRAIN_BUDGET * 8);
-        assert_eq!(live_drain_budget(false, 256), LIVE_DRAIN_BUDGET * 12);
-        assert_eq!(live_drain_budget(false, usize::MAX), LIVE_DRAIN_BUDGET * 16);
-        assert_eq!(live_drain_budget(true, 32), LIVE_DRAIN_BUDGET * 7);
-        assert_eq!(live_drain_budget(true, 128), LIVE_DRAIN_BUDGET * 10);
-        assert_eq!(live_drain_budget(true, 512), LIVE_DRAIN_BUDGET * 14);
-        assert_eq!(live_drain_budget(true, usize::MAX), LIVE_DRAIN_BUDGET * 14);
+        assert_eq!(live_drain_budget(true, 4), LIVE_DRAIN_BUDGET * 4);
+        assert_eq!(live_drain_budget(true, 12), LIVE_DRAIN_BUDGET * 8);
+        assert_eq!(live_drain_budget(true, 31), LIVE_DRAIN_BUDGET * 8);
+        assert_eq!(live_drain_budget(false, 64), LIVE_DRAIN_BUDGET * 20);
+        assert_eq!(live_drain_budget(false, 256), LIVE_DRAIN_BUDGET * 35);
+        assert_eq!(live_drain_budget(false, usize::MAX), LIVE_DRAIN_BUDGET * 50);
+        assert_eq!(live_drain_budget(true, 32), LIVE_DRAIN_BUDGET * 14);
+        assert_eq!(live_drain_budget(true, 128), LIVE_DRAIN_BUDGET * 20);
+        assert_eq!(live_drain_budget(true, 512), LIVE_DRAIN_BUDGET * 28);
+        assert_eq!(live_drain_budget(true, usize::MAX), LIVE_DRAIN_BUDGET * 28);
     }
 
     #[test]

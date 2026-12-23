@@ -117,7 +117,7 @@ mod tests {
     #[test]
     #[ignore = "needs the network"]
     fn probe_line() {
-        let line = probe("https://clientsettingscdn.roblox.com/v2/client-version/WindowsStudio64");
+        let line = probe("https://clientsettingscdn.roblox.com/v2/client-version/AndroidApp");
         eprintln!("{line:?}");
         let line = line.unwrap();
         assert!(line.contains("DNS") && line.contains("HTTPS GET 200"), "{line}");

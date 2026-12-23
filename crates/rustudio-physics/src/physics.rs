@@ -1352,6 +1352,10 @@ pub struct Physics {
     /// Hinge / BallSocket / Prismatic / … constraints under Workspace and
     /// the joints made for them (physics_joints.rs).
     joint_cons: HashSet<Ref>,
+    /// VehicleSeats under Workspace whose wheel hinges/motors receive throttle & steer drive.
+    pub(super) vehicle_seats: HashSet<Ref>,
+    /// Joints currently overridden by a VehicleSeat drive (so removing the occupant restores them).
+    pub(super) vehicle_driven: HashSet<Ref>,
     live_joints: HashMap<Ref, joints::LiveJoint>,
     /// Active `NoCollisionConstraint` part pairs `(min, max)` consulted by
     /// humanoid ray/shape queries (`find_floor`, `jump_ceiling`, `ladder_normal`,
@@ -1581,6 +1585,8 @@ impl Physics {
             movers: HashMap::default(),
             ropes: HashSet::default(),
             joint_cons: HashSet::default(),
+            vehicle_seats: HashSet::default(),
+            vehicle_driven: HashSet::default(),
             live_joints: HashMap::default(),
             no_collide_parts: Default::default(),
             ground: None,
@@ -1763,6 +1769,8 @@ impl Physics {
         self.movers.clear();
         self.ropes.clear();
         self.joint_cons.clear();
+        self.vehicle_seats.clear();
+        self.vehicle_driven.clear();
         self.live_joints.clear();
         self.ground = None;
         self.pushed.clear();
@@ -1782,6 +1790,9 @@ impl Physics {
                 self.ropes.insert(r);
             } else if joints::is_joint_constraint(&i.class) {
                 self.joint_cons.insert(r);
+            }
+            if i.class == "VehicleSeat" {
+                self.vehicle_seats.insert(r);
             }
             if is_rigid_joint(&i.class) {
                 self.read_joint(doc, ws, r);
@@ -2737,6 +2748,9 @@ impl Physics {
             self.ropes.insert(r);
         } else if class.is_some_and(|c| joints::is_joint_constraint(&c)) {
             self.joint_cons.insert(r);
+        }
+        if class.is_some_and(|c| c == "VehicleSeat") {
+            self.vehicle_seats.insert(r);
         }
         if self.movers.contains_key(&r) || class.is_some_and(|c| is_mover_class(&c)) {
             movers.insert(r);

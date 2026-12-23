@@ -4,14 +4,14 @@
 //! DefineFastFlag, settings():GetFFlag): the top bar, the in-game menu and
 //! the chat each have older and newer variants. A Roblox client reads them
 //! from Roblox's public client settings,
-//! `https://clientsettingscdn.roblox.com/v2/settings/application/PCDesktopClient`
+//! `https://clientsettingscdn.roblox.com/v2/settings/application/AndroidApp`
 //! (no sign-in; `{"applicationSettings": {name: value}}`, values as strings):
 //! `FFlag` / `DFFlag` "True" / "False", `FInt` / `DFInt`, `FString` /
 //! `DFString`, `FLog` / `DFLog`, and `<name>_PlaceFilter` entries
 //! "value;placeId;placeId…" that apply only in the listed places.
 //!
 //! Fetched only when Roblox's CoreScripts are on, kept in
-//! `<data>/rustudio/client-flags/PCDesktopClient.json` and fetched again
+//! `<data>/rustudio/client-flags/AndroidApp.json` and fetched again
 //! once it is older than [`MAX_AGE`]; offline, the kept copy is used, and
 //! with none the CoreScripts' own defaults stand. Rollout flags (per-mille
 //! numbers such as `…RolloutPermille`) are read as the plain numbers they
@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
-pub const URL: &str = "https://clientsettingscdn.roblox.com/v2/settings/application/PCDesktopClient";
+pub const URL: &str = "https://clientsettingscdn.roblox.com/v2/settings/application/AndroidApp";
 /// How old the kept copy may get before Play fetches it again (Roblox's
 /// clients ask at every launch; a day keeps rustudio from asking on every
 /// Play while staying on the day's rollout).
@@ -130,7 +130,7 @@ pub fn current() -> Option<Arc<Flags>> {
 }
 
 fn cache_file() -> PathBuf {
-    crate::paths::data().join("rustudio/client-flags/PCDesktopClient.json")
+    crate::paths::data().join("rustudio/client-flags/AndroidApp.json")
 }
 
 fn override_file() -> PathBuf {

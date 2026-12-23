@@ -6200,14 +6200,16 @@ impl Game {
     /// library (`__rs_seat` / `__rs_unseat`) so they replicate and fire
     /// Changed like a script's.
     fn update_seat(&mut self, humanoid: Ref, jump: bool, dt: f32) -> Option<SeatChange> {
-        let (seat, touching, cooldown, root, dead, asked, seat_off, seen) = {
+        let (mode, seat, touching, cooldown, root, dead, asked, seat_off, seen) = {
             let s = self.play.as_mut()?;
+            let mode = s.mode;
             let asked = s.game.sit_on.take();
             let off = s.game.states_off.contains("Seated");
             let ch = s.character.as_mut()?;
             ch.seat_cooldown = (ch.seat_cooldown - dt).max(0.0);
             let seen = std::mem::replace(&mut ch.seat_seen, ch.touching.clone());
             (
+                mode,
                 ch.seat,
                 ch.touching.clone(),
                 ch.seat_cooldown,
@@ -6224,12 +6226,150 @@ impl Game {
                 && doc.dom.get_by_ref(r).is_some_and(|i| i.parent().is_some())
                 && !matches!(doc.prop(r, "Disabled"), Some(Variant::Bool(true)))
         };
+        let seat_weld_target = |doc: &Document, seat_r: Ref| -> Option<Ref> {
+            let w = doc.find_named(seat_r, "SeatWeld")?;
+            match doc.prop(w, "Part1") {
+                Some(Variant::Ref(p1)) if p1.is_some() && doc.exists(p1) => Some(p1),
+                _ => match doc.prop(w, "Part1Internal") {
+                    Some(Variant::Ref(p1)) if p1.is_some() && doc.exists(p1) => Some(p1),
+                    _ => None,
+                },
+            }
+        };
+        let has_my_seat_weld = |doc: &Document, seat_r: Ref| -> bool {
+            let Some(w) = doc.find_named(seat_r, "SeatWeld") else {
+                return false;
+            };
+            let p0 = match doc.prop(w, "Part0").or_else(|| doc.prop(w, "Part0Internal")) {
+                Some(Variant::Ref(p)) => p,
+                _ => Ref::none(),
+            };
+            let p1 = match doc.prop(w, "Part1").or_else(|| doc.prop(w, "Part1Internal")) {
+                Some(Variant::Ref(p)) => p,
+                _ => Ref::none(),
+            };
+            p1 == root || p0 == root
+        };
+        let empty = |doc: &Document, r: Ref| {
+            let occ_ok = match doc.prop(r, "Occupant") {
+                Some(Variant::Ref(o)) => o.is_none() || o == humanoid || !doc.exists(o),
+                _ => true,
+            };
+            if !occ_ok {
+                return false;
+            }
+            // Also check SeatWeld directly: during live replication SeatWeld may
+            // be present on an occupied seat even if Occupant hasn't updated or
+            // references another player's Humanoid.
+            match seat_weld_target(doc, r) {
+                Some(p1) => p1 == root,
+                None => doc.find_named(r, "SeatWeld").is_none(),
+            }
+        };
         // The client's Sit going from true to false (its LocalScript stood up).
         let client_sit = matches!(self.owned_humanoid_prop(humanoid, "Sit"), Some(Variant::Bool(true)));
         let client_stood = {
             let ch = self.play.as_mut().and_then(|s| s.character.as_mut());
             ch.map(|c| std::mem::replace(&mut c.client_sit, client_sit) && !client_sit).unwrap_or(false)
         };
+        if mode == RunMode::Client {
+            // Live multiplayer: the remote server owns SeatWeld creation.
+            // Never fabricate `ch.seat = Some(pick)` locally from touch when
+            // no SeatWeld / Occupant for our own character exists — doing so
+            // traps the player on already-occupied seats where SeatWeld belongs
+            // to someone else.
+            if let Some(seat) = seat {
+                let my_weld = has_my_seat_weld(&self.doc, seat);
+                let my_occ = matches!(self.doc.prop(seat, "Occupant"), Some(Variant::Ref(o)) if o == humanoid);
+                let gone = !usable(&self.doc, seat) || (!my_weld && !my_occ) || client_stood;
+                if !(jump || gone || dead) {
+                    return None;
+                }
+                let top = rustudio_render::scene::xform_of(&self.doc, seat).map(|xf| {
+                    let h = match self.doc.prop(seat, "Size") {
+                        Some(Variant::Vector3(v)) => v.y,
+                        _ => 1.0,
+                    };
+                    xf.pos.y + h / 2.0
+                });
+                let is_vehicle = self.doc.class_of(seat).as_deref() == Some("VehicleSeat");
+                self.with_side(Side::Client, |rt, _, _| {
+                    rt.apply_prop(humanoid, "Sit", Variant::Bool(false));
+                    rt.apply_prop(humanoid, "SeatPart", Variant::Ref(Ref::none()));
+                    if is_vehicle {
+                        rt.apply_prop(seat, "Throttle", Variant::Int32(0));
+                        rt.apply_prop(seat, "ThrottleFloat", Variant::Float32(0.0));
+                        rt.apply_prop(seat, "Steer", Variant::Int32(0));
+                        rt.apply_prop(seat, "SteerFloat", Variant::Float32(0.0));
+                    }
+                    rt.dispatch();
+                });
+                if let Some(s) = self.play.as_mut() {
+                    if let Some(ch) = s.character.as_mut() {
+                        ch.seat = None;
+                        ch.dynamic.seat_left = Some(seat);
+                        ch.seat_cooldown = mech::SEAT_COOLDOWN_S.max(0.75);
+                        if jump {
+                            if let Some(top) = top {
+                                let clear = top
+                                    + mech::CHARACTER_HALF_HEIGHT
+                                    + mech::CHARACTER_RADIUS
+                                    + mech::CHARACTER_HOVER;
+                                ch.body.pos.y = ch.body.pos.y.max(clear);
+                            }
+                        }
+                    }
+                    s.physics.seat_humanoid(self.doc.dom.get_by_ref(humanoid).map(|i| i.parent()).unwrap_or(Ref::none()), None);
+                }
+                return Some(SeatChange {
+                    active: false,
+                    seat: Some(seat),
+                });
+            }
+            if dead || seat_off {
+                return None;
+            }
+            let left = self.play.as_ref().and_then(|s| s.character.as_ref()).and_then(|c| c.dynamic.seat_left);
+            let is_mine_on = |doc: &Document, r: Ref| -> bool {
+                usable(doc, r)
+                    && (cooldown <= 0.0 || Some(r) != left)
+                    && (has_my_seat_weld(doc, r)
+                        || matches!(doc.prop(r, "Occupant"), Some(Variant::Ref(o)) if o == humanoid))
+            };
+            let mut pick = match self.doc.prop(humanoid, "SeatPart") {
+                Some(Variant::Ref(sp)) if is_mine_on(&self.doc, sp) => Some(sp),
+                _ => None,
+            };
+            if pick.is_none() {
+                pick = touching.iter().copied().find(|&r| is_mine_on(&self.doc, r));
+            }
+            if pick.is_none()
+                && (matches!(self.doc.prop(humanoid, "Sit"), Some(Variant::Bool(true)))
+                    || touching.iter().any(|&r| self.doc.class_of(r).is_some_and(|c| c == "Seat" || c == "VehicleSeat")))
+            {
+                if let Some(ws) = self.doc.workspace() {
+                    pick = self
+                        .doc
+                        .dom
+                        .descendants_of(ws)
+                        .find(|i| (i.class == "Seat" || i.class == "VehicleSeat") && is_mine_on(&self.doc, i.referent()))
+                        .map(|i| i.referent());
+                }
+            }
+            let pick = pick?;
+            self.with_side(Side::Client, |rt, _, _| {
+                rt.apply_prop(humanoid, "Sit", Variant::Bool(true));
+                rt.apply_prop(humanoid, "SeatPart", Variant::Ref(pick));
+                rt.dispatch();
+            });
+            if let Some(ch) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
+                ch.seat = Some(pick);
+            }
+            return Some(SeatChange {
+                active: true,
+                seat: Some(pick),
+            });
+        }
         if let Some(seat) = seat {
             let gone = !usable(&self.doc, seat)
                 || self.doc.find_named(seat, "SeatWeld").is_none()
@@ -6271,10 +6411,6 @@ impl Game {
         if dead || seat_off {
             return None;
         }
-        let empty = |doc: &Document, r: Ref| match doc.prop(r, "Occupant") {
-            Some(Variant::Ref(o)) => o.is_none() || o == humanoid,
-            _ => true,
-        };
         // Only a touch that began (Studio: standing on a seat after jumping
         // off it doesn't sit again; round 22 movement_probe seat).
         // The seat just left doesn't seat again for a while; another one
@@ -6307,7 +6443,7 @@ impl Game {
                 (None, None) => None,
             }
         };
-        let pick = asked.filter(|r| usable(&self.doc, *r)).or(touched)?;
+        let pick = asked.filter(|r| usable(&self.doc, *r) && empty(&self.doc, *r)).or(touched)?;
         self.with_side(Side::Server, |rt, _, _| {
             rt.spawn_global(
                 "__rs_seat",
@@ -7641,6 +7777,17 @@ impl Game {
                                 if input.position.x.abs() > 0.14 {
                                     sf = input.position.x.clamp(-1.0, 1.0);
                                 }
+                            }
+                        }
+                    }
+                    if tf == 0.0 && sf == 0.0 {
+                        if let Some(hum) = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.humanoid) {
+                            let move_dir = self.client_move_request(hum).0;
+                            if move_dir.length_squared() > 0.02 {
+                                let fwd_xz = Vec3::new(self.cam.forward().x, 0.0, self.cam.forward().z).normalize_or_zero();
+                                let right_xz = Vec3::new(self.cam.right().x, 0.0, self.cam.right().z).normalize_or_zero();
+                                tf = move_dir.dot(fwd_xz).clamp(-1.0, 1.0);
+                                sf = move_dir.dot(right_xz).clamp(-1.0, 1.0);
                             }
                         }
                     }

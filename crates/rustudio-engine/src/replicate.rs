@@ -28,12 +28,39 @@ pub const SERVER_ONLY: &[&str] = &["ServerStorage", "ServerScriptService"];
 /// 0x4; Camera registers 0x119 (neither), as ServerStorage 0x109 does, while
 /// Folder, Part, Workspace, ViewportFrame and ObjectValue register 0x11b and
 /// PlayerGui 0x105. API dump: Camera is tagged NotReplicated.]
-pub const NEVER_REPLICATED: &[&str] = &["Camera"];
+pub const NEVER_REPLICATED: &[&str] = &[
+    "Camera",
+    "AudioSearchParams",
+    "ExperienceInviteOptions",
+    "Path",
+    "DataStoreOptions",
+    "DataStoreGetOptions",
+    "DataStoreSetOptions",
+    "DataStoreIncrementOptions",
+];
 
 /// Properties that never replicate: the client keeps its own value (a
 /// server Camera would be unknown there anyway). [verified: API dump tags
-/// Workspace.CurrentCamera and ViewportFrame.CurrentCamera NotReplicated]
-const NOT_REPLICATED_PROPS: &[(&str, &str)] = &[("Workspace", "CurrentCamera"), ("ViewportFrame", "CurrentCamera")];
+/// Workspace.CurrentCamera, ViewportFrame.CurrentCamera, Workspace.InsertPoint,
+/// Player.Team, LocalTransparencyModifier, and Motor6D.Transform NotReplicated]
+const NOT_REPLICATED_PROPS: &[(Option<&str>, &str)] = &[
+    (Some("Workspace"), "CurrentCamera"),
+    (Some("ViewportFrame"), "CurrentCamera"),
+    (Some("Workspace"), "InsertPoint"),
+    (Some("Player"), "Team"),
+    (None, "LocalTransparencyModifier"),
+    (None, "Transform"),
+];
+
+fn is_not_replicated_prop(class: &str, prop: &str) -> bool {
+    NOT_REPLICATED_PROPS
+        .iter()
+        .any(|(c, p)| *p == prop && c.is_none_or(|k| k == class))
+}
+
+fn is_server_script(class: &str, props: &std::collections::BTreeMap<Ustr, Variant>) -> bool {
+    class == "Script" && rustudio_render::scene::enum_u32(props.get(&ustr("RunContext"))).unwrap_or(0) != 2
+}
 
 fn never_replicated(dom: &WeakDom, r: Ref) -> bool {
     dom.get_by_ref(r).is_some_and(|i| NEVER_REPLICATED.contains(&i.class.as_str()))
@@ -175,8 +202,19 @@ impl RepMap {
         }
     }
 
+    fn clear_pending_ref(&mut self, c: Ref, prop: &str) {
+        self.pending_refs.retain(|_, list| {
+            list.retain(|(ci, p)| !(*ci == c && p == prop));
+            !list.is_empty()
+        });
+    }
+
     fn unlink_client(&mut self, c: Ref) {
         self.revision += 1;
+        self.pending_refs.retain(|_, list| {
+            list.retain(|(ci, _)| *ci != c);
+            !list.is_empty()
+        });
         if let Some(s) = self.c2s.remove(&c) {
             self.s2c.remove(&s);
             if let Some(state) = &mut self.streaming {
@@ -280,10 +318,22 @@ pub fn replicated(server: &Document, r: Ref) -> bool {
     }
 }
 
+fn filtered_props_for_client(
+    class: &str,
+    props: &std::collections::BTreeMap<Ustr, Variant>,
+) -> std::collections::BTreeMap<Ustr, Variant> {
+    let strip_source = is_server_script(class, props);
+    let mut out = props.clone();
+    out.retain(|k, _| {
+        !is_not_replicated_prop(class, k.as_str()) && !(strip_source && k.as_str() == "Source")
+    });
+    out
+}
+
 fn builder_of(dom: &WeakDom, r: Ref) -> Option<InstanceBuilder> {
     let i = dom.get_by_ref(r)?;
-    // (the map itself: the copy keeps sharing its class's common values)
-    Some(InstanceBuilder::new(i.class).with_name(i.name.clone()).with_prop_map(i.properties.clone()))
+    let props = filtered_props_for_client(i.class.as_str(), &i.properties);
+    Some(InstanceBuilder::new(i.class).with_name(i.name.clone()).with_prop_map(props))
 }
 
 /// Copies a server subtree into the client DOM (parent `parent`, may be
@@ -346,9 +396,10 @@ fn copy_one(
                 dst.transfer_within(child, Ref::none());
             }
         }
+        let props = filtered_props_for_client(i.class.as_str(), &i.properties);
         let copy = dst.get_by_ref_mut(c)?;
         copy.name = i.name.clone();
-        copy.properties = i.properties.clone();
+        copy.properties = props;
         dst.transfer_within(c, parent);
         c
     } else {
@@ -374,6 +425,7 @@ fn remap_refs(server: Option<&Document>, dst: &mut WeakDom, created: &[Ref], map
         // (collected, then set: walking the values mutably would copy the
         // class's shared values into every instance)
         let mut changes = Vec::new();
+        let mut attr_changes = None;
         for (k, v) in i.properties.iter() {
             if let Variant::Ref(target) = v {
                 let target = *target;
@@ -384,15 +436,34 @@ fn remap_refs(server: Option<&Document>, dst: &mut WeakDom, created: &[Ref], map
                 if t != target {
                     changes.push((*k, t));
                 }
+            } else if let Variant::Attributes(attrs) = v {
+                let mut changed = false;
+                let mut next = attrs.clone();
+                for (ak, av) in attrs.iter() {
+                    if let Variant::Ref(target) = av {
+                        let t = map.s2c.get(target).copied().unwrap_or_else(Ref::none);
+                        if t != *target {
+                            next.insert(ak.clone(), Variant::Ref(t));
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    attr_changes = Some((*k, next));
+                }
             }
         }
         for (k, t) in changes {
             i.properties.insert(k, Variant::Ref(t));
         }
+        if let Some((k, next)) = attr_changes {
+            i.properties.insert(k, Variant::Attributes(next));
+        }
     }
 }
 
 fn remap_value(server: &Document, c: Ref, name: &str, v: Variant, map: &mut RepMap) -> Variant {
+    map.clear_pending_ref(c, name);
     match v {
         Variant::Ref(t) => {
             let ct = map.s2c.get(&t).copied().unwrap_or_else(Ref::none);
@@ -816,7 +887,10 @@ fn apply_op(
             let Some(c) = map.s2c.get(&r).copied() else {
                 return;
             };
-            if server.class_of(r).is_some_and(|k| NOT_REPLICATED_PROPS.contains(&(k.as_str(), name.as_str()))) {
+            if server.dom.get_by_ref(r).is_some_and(|i| {
+                is_not_replicated_prop(i.class.as_str(), name.as_str())
+                    || (name == "Source" && is_server_script(i.class.as_str(), &i.properties))
+            }) {
                 return;
             }
             let Some(v) = server
@@ -854,7 +928,10 @@ fn apply_op(
                 return;
             };
             let val = match inst.properties.get(&ustr("Attributes")) {
-                Some(Variant::Attributes(a)) => a.get(name.as_str()).cloned(),
+                Some(Variant::Attributes(a)) => a.get(name.as_str()).cloned().map(|v| match v {
+                    Variant::Ref(t) => Variant::Ref(map.s2c.get(&t).copied().unwrap_or_else(Ref::none)),
+                    other => other,
+                }),
                 _ => None,
             };
             let bytes = 6 + name.len() as u64 + val.as_ref().map_or(1, crate::runtime::domains::services::perf::value_bytes);

@@ -3520,6 +3520,273 @@ fn break_joints(lua: &Lua, r: Ref) -> mlua::Result<()> {
     Ok(())
 }
 
+/// MakeJoints: creates surface joints (Weld / Snap / Glue / Rotate / RotateV)
+/// between touching BasePart faces in `r` (and Workspace neighbours when in Workspace).
+fn make_joints(lua: &Lua, r: Ref) -> mlua::Result<()> {
+    // Enum.SurfaceType values in Roblox.
+    const SURF_GLUE: u32 = 1;
+    const SURF_WELD: u32 = 2;
+    const SURF_STUDS: u32 = 3;
+    const SURF_INLET: u32 = 4;
+    const SURF_UNIVERSAL: u32 = 5;
+    const SURF_HINGE: u32 = 6;
+    const SURF_MOTOR: u32 = 7;
+    const SURF_STEPPING_MOTOR: u32 = 8;
+
+    const FACES: [(&str, Vec3, Vec3); 6] = [
+        ("RightSurface", Vec3::X, Vec3::Y),
+        ("TopSurface", Vec3::Y, Vec3::Z),
+        ("BackSurface", Vec3::Z, Vec3::Y),
+        ("LeftSurface", Vec3::NEG_X, Vec3::Y),
+        ("BottomSurface", Vec3::NEG_Y, Vec3::Z),
+        ("FrontSurface", Vec3::NEG_Z, Vec3::Y),
+    ];
+
+    let _ = query_parts(lua);
+
+    #[derive(Clone, Copy)]
+    struct PartInfo {
+        r: Ref,
+        xf: Xform,
+        half: Vec3,
+        surfaces: [u32; 6],
+    }
+
+    let read_part = |d: &Document, pr: Ref| -> Option<PartInfo> {
+        let cls = d.class_of(pr)?;
+        if cls == "Terrain" || !doc::is_a(&cls, "BasePart") {
+            return None;
+        }
+        let xf = rustudio_render::scene::xform_of(d, pr)?;
+        let size = rustudio_render::scene::vec3_of(d.prop(pr, "Size")).unwrap_or(Vec3::ONE);
+        let surfaces = [
+            doc::enum_u32(d.prop(pr, "RightSurface")).unwrap_or(0),
+            doc::enum_u32(d.prop(pr, "TopSurface")).unwrap_or(0),
+            doc::enum_u32(d.prop(pr, "BackSurface")).unwrap_or(0),
+            doc::enum_u32(d.prop(pr, "LeftSurface")).unwrap_or(0),
+            doc::enum_u32(d.prop(pr, "BottomSurface")).unwrap_or(0),
+            doc::enum_u32(d.prop(pr, "FrontSurface")).unwrap_or(0),
+        ];
+        Some(PartInfo { r: pr, xf, half: size * 0.5, surfaces })
+    };
+
+    #[derive(Clone)]
+    struct NewJoint {
+        parent: Ref,
+        class: &'static str,
+        p0: Ref,
+        p1: Ref,
+        c0: Xform,
+        c1: Xform,
+    }
+
+    let to_create: Vec<NewJoint> = {
+        let w = world(lua)?;
+        let d = w.d();
+        let mut own: Vec<PartInfo> = Vec::new();
+        if let Some(p) = read_part(d, r) {
+            own.push(p);
+        } else {
+            for i in d.dom.descendants_of(r) {
+                if let Some(p) = read_part(d, i.referent()) {
+                    own.push(p);
+                }
+            }
+        }
+        if own.is_empty() {
+            return Ok(());
+        }
+        let mut existing: HashSet<(Ref, Ref)> = HashSet::new();
+        let record_existing = |j: Ref, existing: &mut HashSet<(Ref, Ref)>| {
+            let p0 = match d.prop(j, "Part0").or_else(|| d.prop(j, "Part0Internal")) {
+                Some(Variant::Ref(v)) if v.is_some() => v,
+                _ => return,
+            };
+            let p1 = match d.prop(j, "Part1").or_else(|| d.prop(j, "Part1Internal")) {
+                Some(Variant::Ref(v)) if v.is_some() => v,
+                _ => return,
+            };
+            existing.insert((p0, p1));
+            existing.insert((p1, p0));
+        };
+        if d.workspace().is_some() {
+            domains::world::part::with_graph(d, |g| {
+                for p in &own {
+                    for j in g.joints_of(p.r) {
+                        record_existing(j, &mut existing);
+                    }
+                }
+            });
+        }
+        for i in d.dom.descendants_of(r) {
+            if joint_class(&i.class) {
+                record_existing(i.referent(), &mut existing);
+            }
+        }
+
+        let in_ws = d.workspace().is_some_and(|ws| d.is_ancestor(ws, r) || r == ws);
+        let mut out = Vec::new();
+        let mut checked_pairs: HashSet<(Ref, Ref)> = HashSet::new();
+
+        for (idx, &a) in own.iter().enumerate() {
+            let ar = a.xf.rot;
+            let ext = ar.x_axis.abs() * a.half.x + ar.y_axis.abs() * a.half.y + ar.z_axis.abs() * a.half.z;
+            let lo = a.xf.pos - ext - Vec3::splat(0.2);
+            let hi = a.xf.pos + ext + Vec3::splat(0.2);
+
+            let mut candidates: Vec<PartInfo> = own[idx + 1..].to_vec();
+            if in_ws {
+                if let Ok(Some(near)) = near_parts(lua, lo, hi) {
+                    for np in near {
+                        if np.r != a.r && own.iter().all(|o| o.r != np.r) {
+                            if let Some(info) = read_part(d, np.r) {
+                                candidates.push(info);
+                            }
+                        }
+                    }
+                }
+            }
+
+            for b in candidates {
+                if !checked_pairs.insert((a.r, b.r)) || existing.contains(&(a.r, b.r)) {
+                    continue;
+                }
+                checked_pairs.insert((b.r, a.r));
+                let br = b.xf.rot;
+                let bext = br.x_axis.abs() * b.half.x + br.y_axis.abs() * b.half.y + br.z_axis.abs() * b.half.z;
+                let blo = b.xf.pos - bext - Vec3::splat(0.15);
+                let bhi = b.xf.pos + bext + Vec3::splat(0.15);
+                if a.xf.pos.x + ext.x < blo.x || a.xf.pos.x - ext.x > bhi.x
+                    || a.xf.pos.y + ext.y < blo.y || a.xf.pos.y - ext.y > bhi.y
+                    || a.xf.pos.z + ext.z < blo.z || a.xf.pos.z - ext.z > bhi.z
+                {
+                    continue;
+                }
+                let mut matched: Option<NewJoint> = None;
+                'faces: for (fi, &(_, ln_a, up_a)) in FACES.iter().enumerate() {
+                    let na = a.xf.rot * ln_a;
+                    let dist_a = match fi % 3 {
+                        0 => a.half.x,
+                        1 => a.half.y,
+                        _ => a.half.z,
+                    };
+                    let ca = a.xf.pos + na * dist_a;
+                    let (u_a, v_a, ua_ext, va_ext) = match fi % 3 {
+                        0 => (a.xf.rot.y_axis, a.xf.rot.z_axis, a.half.y, a.half.z),
+                        1 => (a.xf.rot.x_axis, a.xf.rot.z_axis, a.half.x, a.half.z),
+                        _ => (a.xf.rot.x_axis, a.xf.rot.y_axis, a.half.x, a.half.y),
+                    };
+                    for (fj, &(_, ln_b, up_b)) in FACES.iter().enumerate() {
+                        let nb = b.xf.rot * ln_b;
+                        if na.dot(nb) > -0.95 {
+                            continue;
+                        }
+                        let dist_b = match fj % 3 {
+                            0 => b.half.x,
+                            1 => b.half.y,
+                            _ => b.half.z,
+                        };
+                        let cb = b.xf.pos + nb * dist_b;
+                        if (cb - ca).dot(na).abs() > 0.15 {
+                            continue;
+                        }
+                        // Check face projection overlap along a's tangent axes.
+                        let b_u = (b.xf.rot.x_axis.dot(u_a)).abs() * b.half.x
+                            + (b.xf.rot.y_axis.dot(u_a)).abs() * b.half.y
+                            + (b.xf.rot.z_axis.dot(u_a)).abs() * b.half.z;
+                        let b_v = (b.xf.rot.x_axis.dot(v_a)).abs() * b.half.x
+                            + (b.xf.rot.y_axis.dot(v_a)).abs() * b.half.y
+                            + (b.xf.rot.z_axis.dot(v_a)).abs() * b.half.z;
+                        let delta = cb - ca;
+                        if delta.dot(u_a).abs() > ua_ext + b_u - 0.02
+                            || delta.dot(v_a).abs() > va_ext + b_v - 0.02
+                        {
+                            continue;
+                        }
+                        let sa = a.surfaces[fi];
+                        let sb = b.surfaces[fj];
+                        let make_hinge_frame = |part_xf: Xform, local_n: Vec3, local_up: Vec3, face_dist: f32| -> Xform {
+                            let z = local_n.normalize();
+                            let mut y = local_up - z * local_up.dot(z);
+                            if y.length_squared() < 1e-4 {
+                                y = if z.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+                                y = (y - z * y.dot(z)).normalize();
+                            } else {
+                                y = y.normalize();
+                            }
+                            let x = y.cross(z).normalize();
+                            let _ = part_xf;
+                            Xform { pos: local_n * face_dist, rot: glam::Mat3::from_cols(x, y, z) }
+                        };
+                        if sa == SURF_HINGE || sb == SURF_HINGE {
+                            let (p0, p1, c0) = if sa == SURF_HINGE {
+                                (a.r, b.r, make_hinge_frame(a.xf, ln_a, up_a, dist_a))
+                            } else {
+                                (b.r, a.r, make_hinge_frame(b.xf, ln_b, up_b, dist_b))
+                            };
+                            let (p0_xf, p1_xf) = if p0 == a.r { (a.xf, b.xf) } else { (b.xf, a.xf) };
+                            let world_c0 = p0_xf * c0;
+                            let c1 = p1_xf.inverse() * world_c0;
+                            matched = Some(NewJoint { parent: p0, class: "Rotate", p0, p1, c0, c1 });
+                            break 'faces;
+                        }
+                        if matches!(sa, SURF_MOTOR | SURF_STEPPING_MOTOR) || matches!(sb, SURF_MOTOR | SURF_STEPPING_MOTOR) {
+                            let (p0, p1, c0) = if matches!(sa, SURF_MOTOR | SURF_STEPPING_MOTOR) {
+                                (a.r, b.r, make_hinge_frame(a.xf, ln_a, up_a, dist_a))
+                            } else {
+                                (b.r, a.r, make_hinge_frame(b.xf, ln_b, up_b, dist_b))
+                            };
+                            let (p0_xf, p1_xf) = if p0 == a.r { (a.xf, b.xf) } else { (b.xf, a.xf) };
+                            let world_c0 = p0_xf * c0;
+                            let c1 = p1_xf.inverse() * world_c0;
+                            matched = Some(NewJoint { parent: p0, class: "RotateV", p0, p1, c0, c1 });
+                            break 'faces;
+                        }
+                        let rigid_class = if sa == SURF_WELD || sb == SURF_WELD || sa == SURF_UNIVERSAL || sb == SURF_UNIVERSAL {
+                            Some("Weld")
+                        } else if sa == SURF_GLUE || sb == SURF_GLUE {
+                            Some("Glue")
+                        } else if (sa == SURF_STUDS && sb == SURF_INLET) || (sa == SURF_INLET && sb == SURF_STUDS) {
+                            Some("Snap")
+                        } else {
+                            None
+                        };
+                        if let Some(cls) = rigid_class {
+                            let c0 = Xform::IDENTITY;
+                            let c1 = b.xf.inverse() * a.xf;
+                            matched = Some(NewJoint { parent: a.r, class: cls, p0: a.r, p1: b.r, c0, c1 });
+                            break 'faces;
+                        }
+                    }
+                }
+                if let Some(j) = matched {
+                    existing.insert((a.r, b.r));
+                    existing.insert((b.r, a.r));
+                    out.push(j);
+                }
+            }
+        }
+        out
+    };
+
+    for nj in to_create {
+        let j = {
+            let mut w = world(lua)?;
+            let b = rbx_dom_weak::InstanceBuilder::new(nj.class)
+                .with_property("Part0", Variant::Ref(nj.p0))
+                .with_property("Part1", Variant::Ref(nj.p1))
+                .with_property("C0", Variant::CFrame(nj.c0.to_cframe()))
+                .with_property("C1", Variant::CFrame(nj.c1.to_cframe()));
+            let j = w.dm().dom.insert(nj.parent, b);
+            w.dm().mark_tree(j);
+            w.structure_changed = true;
+            j
+        };
+        let _ = fire_parent_signals(lua, j, Ref::none(), nj.parent, vec![j]);
+    }
+    Ok(())
+}
+
 fn model_bounds(lua: &Lua, r: Ref) -> mlua::Result<(Vec3, Vec3)> {
     let w = world(lua)?;
     let d = w.d();
@@ -5964,8 +6231,11 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             world(lua)?.shutdown_requested = true;
             none()
         }
-        "MakeJoints"
-        | "SetNetworkOwner"
+        "MakeJoints" => {
+            make_joints(lua, this)?;
+            none()
+        }
+        "SetNetworkOwner"
         | "SetNetworkOwnershipAuto"
         | "ApplyAngularImpulse"
         | "ApplyDescription"

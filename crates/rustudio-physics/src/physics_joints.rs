@@ -17,7 +17,7 @@
 use super::*;
 use rp::{GenericJointBuilder, JointAxesMask as Mask, JointAxis as Axis, MotorModel};
 
-const JOINT_CLASSES: [&str; 10] = [
+const JOINT_CLASSES: [&str; 14] = [
     "HingeConstraint",
     "BallSocketConstraint",
     "PrismaticConstraint",
@@ -29,7 +29,35 @@ const JOINT_CLASSES: [&str; 10] = [
     "TorsionSpringConstraint",
     // (no rapier joint; tracked for the Studio solver's force items, JOINT I.14)
     "LineForce",
+    "Rotate",
+    "RotateP",
+    "RotateV",
+    "VelocityMotor",
 ];
+
+fn is_legacy_hinge_class(class: &str) -> bool {
+    matches!(class, "Rotate" | "RotateP" | "RotateV" | "VelocityMotor")
+}
+
+fn cframe_x_to_z(cf: Xform) -> Xform {
+    // Rotate/Motor joints use Z as the hinge axis (Roblox JointInstance),
+    // while HingeConstraint and rapier/studio Hinges use X.
+    let rot = Mat3::from_cols(cf.rot.z_axis, cf.rot.y_axis, -cf.rot.x_axis);
+    Xform { pos: cf.pos, rot }
+}
+
+fn xform_prop(doc: &Document, r: Ref, name: &str) -> Xform {
+    match doc.prop(r, name) {
+        Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+        _ => Xform::IDENTITY,
+    }
+}
+
+fn joint_part_refs(doc: &Document, r: Ref) -> (Option<Ref>, Option<Ref>) {
+    let p0 = ref_prop(doc, r, "Part0").or_else(|| ref_prop(doc, r, "Part0Internal"));
+    let p1 = ref_prop(doc, r, "Part1").or_else(|| ref_prop(doc, r, "Part1Internal"));
+    (p0, p1)
+}
 
 pub(super) fn is_joint_constraint(class: &str) -> bool {
     JOINT_CLASSES.contains(&class)
@@ -280,6 +308,24 @@ impl Physics {
                 End { body: b0, frame: rp::Pose::IDENTITY, world: rp::Pose::IDENTITY },
                 End { body: b1, frame: rp::Pose::IDENTITY, world: rp::Pose::IDENTITY },
             )
+        } else if is_legacy_hinge_class(class) {
+            let (Some(p0_d), Some(p1_d)) = joint_part_refs(doc, r) else {
+                return None;
+            };
+            let end_for = |pd: Ref, cf_name: &str| -> Option<End> {
+                let part = self.hums.desc_remap.get(&pd).copied().unwrap_or(pd);
+                let local = pose(&cframe_x_to_z(xform_prop(doc, r, cf_name)));
+                let world = pose(&self.part_xform(doc, part).or_else(|| xform_of(doc, part))?) * local;
+                match self.parts.get(&part) {
+                    Some(pb) if pb.asm.is_some() => Some(End {
+                        body: self.body_of(part),
+                        frame: pb.local * local,
+                        world,
+                    }),
+                    _ => Some(End { body: None, frame: world, world }),
+                }
+            };
+            (end_for(p0_d, "C0")?, end_for(p1_d, "C1")?)
         } else {
             let a0 = ref_prop(doc, r, "Attachment0")?;
             let a1 = ref_prop(doc, r, "Attachment1")?;
@@ -296,7 +342,9 @@ impl Physics {
         pose_sig(&e0.frame, &mut sig);
         pose_sig(&e1.frame, &mut sig);
         let mut j = match class {
-            "HingeConstraint" => GenericJointBuilder::new(Mask::LOCKED_REVOLUTE_AXES),
+            "HingeConstraint" | "Rotate" | "RotateP" | "RotateV" | "VelocityMotor" => {
+                GenericJointBuilder::new(Mask::LOCKED_REVOLUTE_AXES)
+            }
             "BallSocketConstraint" => GenericJointBuilder::new(Mask::LOCKED_SPHERICAL_AXES),
             "PrismaticConstraint" => GenericJointBuilder::new(Mask::LOCKED_PRISMATIC_AXES),
             "CylindricalConstraint" => GenericJointBuilder::new(
@@ -334,6 +382,11 @@ impl Physics {
             }
         };
         match class {
+            "Rotate" | "RotateP" => {}
+            "RotateV" | "VelocityMotor" => {
+                let vel = n("MaxVelocity", 0.0) * 60.0;
+                j = actuate(j, Axis::AngX, Some(1), vel, 1e4, 0.0, 45.0, 0.0, &mut sig);
+            }
             "HingeConstraint" => {
                 if on("LimitsEnabled") {
                     let (lo, hi) = (deg(n("LowerAngle", -45.0)), deg(n("UpperAngle", 45.0)));
@@ -608,16 +661,18 @@ impl Physics {
             return;
         }
         let Some(ws) = doc.workspace() else { return };
+        let seat_drives = self.active_vehicle_drives(doc, ws);
         // Idle fast path (Android idle CPU): nothing in the journal, the same constraint
         // set and bodies, and nothing read every frame (no volatile ends, no foreign
-        // movers, no seat welds): last frame's connectors stand as they are. Sleeping,
-        // anchored and not-locally-owned assemblies make no marks, so they cost nothing here.
+        // movers, no seat welds, no active vehicle drives): last frame's connectors stand as they are.
         if let (Some(c), doc::Marks::Some(ms)) = (&self.sj_cache, &marks) {
             let seated = self.hums.by_model.values().any(|hb| matches!(hb.seat, Some((_, Some(_)))));
             if ms.is_empty()
                 && c.volatile.is_empty()
                 && self.hums.foreign_descs.is_empty()
                 && !seated
+                && seat_drives.is_empty()
+                && self.vehicle_driven.is_empty()
                 && c.sig == (self.dyn_version, self.world.bodies.len(), self.world.colliders.len())
                 && c.known.len() == self.joint_cons.len() + self.ropes.len() + self.movers.len()
                 && self.joint_cons.iter().chain(self.ropes.iter()).chain(self.movers.keys()).all(|r| c.known.contains(r))
@@ -710,7 +765,7 @@ impl Physics {
                 let mut rebound = false;
                 for mark in ms {
                     let doc::Mark::Prop(r, key) = mark else { continue };
-                    if matches!(key.as_str(), "Attachment0" | "Attachment1") && c.known.contains(r) {
+                    if matches!(key.as_str(), "Attachment0" | "Attachment1" | "Part0" | "Part1") && c.known.contains(r) {
                         // Rebinding changes reverse dependencies as well as the frame.
                         rebound = true;
                         wake_joints.insert(*r);
@@ -871,6 +926,13 @@ impl Physics {
                             }
                         }
                     }
+                    let (p0, p1) = joint_part_refs(doc, r);
+                    for p in [p0, p1].into_iter().flatten() {
+                        dep.push(p);
+                        if is_active {
+                            live |= self.hums.desc_remap.contains_key(&p) || self.humanoid_body_of(p).is_some();
+                        }
+                    }
                     if let Some(p) = parent {
                         dep.push(p);
                         if is_active {
@@ -891,6 +953,9 @@ impl Physics {
                 c
             }
         };
+        if !seat_drives.is_empty() || !self.vehicle_driven.is_empty() {
+            self.apply_vehicle_drives(doc, ws, &seat_drives, &mut c, &mut upsert, &mut wake_joints);
+        }
         // Seated characters on dynamic seats: a rigid 6-DOF weld between the seat
         // assembly and the character body (matching Studio's merged assembly).
         let seat_welds: Vec<(Ref, solver_joints::Desc)> = self
@@ -968,6 +1033,152 @@ impl Physics {
         self.sj_upsert = upsert;
     }
 
+    fn active_vehicle_drives(&self, doc: &Document, ws: Ref) -> Vec<(rp::RigidBodyHandle, Xform, f32, f32, f32, f32, f32)> {
+        let mut out = Vec::new();
+        for &seat in &self.vehicle_seats {
+            if !doc.is_ancestor(ws, seat) || matches!(doc.prop(seat, "Disabled"), Some(Variant::Bool(true))) {
+                continue;
+            }
+            let occupied = match doc.prop(seat, "Occupant") {
+                Some(Variant::Ref(h)) if h.is_some() && doc.exists(h) => true,
+                _ => self.hums.by_model.values().any(|hb| matches!(hb.seat, Some((s, _)) if s == seat)),
+            };
+            if !occupied {
+                continue;
+            }
+            let Some(seat_body) = self.body_of(seat) else {
+                continue;
+            };
+            let Some(b) = self.world.bodies.get(seat_body) else {
+                continue;
+            };
+            if !b.is_dynamic() {
+                continue;
+            }
+            let seat_xf = self.part_xform(doc, seat).or_else(|| xform_of(doc, seat)).unwrap_or(Xform::IDENTITY);
+            let throttle = num(doc, seat, "ThrottleFloat", num(doc, seat, "Throttle", 0.0)).clamp(-1.0, 1.0);
+            let steer = num(doc, seat, "SteerFloat", num(doc, seat, "Steer", 0.0)).clamp(-1.0, 1.0);
+            let max_speed = num(doc, seat, "MaxSpeed", 25.0).max(0.0);
+            let torque = num(doc, seat, "Torque", 10.0).max(0.0);
+            let turn_speed = num(doc, seat, "TurnSpeed", 1.0).max(0.0);
+            out.push((seat_body, seat_xf, throttle, steer, max_speed, torque, turn_speed));
+        }
+        out
+    }
+
+    fn apply_vehicle_drives(
+        &mut self,
+        doc: &Document,
+        ws: Ref,
+        drives: &[(rp::RigidBodyHandle, Xform, f32, f32, f32, f32, f32)],
+        c: &mut SjCache,
+        upsert: &mut Vec<usize>,
+        wake_joints: &mut HashSet<Ref>,
+    ) {
+        let prev_driven = std::mem::take(&mut self.vehicle_driven);
+        let mut next_driven = HashSet::default();
+
+        let body_pose = |h: Option<rp::RigidBodyHandle>| -> (Vec3, Mat3) {
+            if let Some(b) = h.and_then(|bh| self.world.bodies.get(bh)) {
+                let p = b.position();
+                (
+                    Vec3::new(p.translation.x, p.translation.y, p.translation.z),
+                    Mat3::from_quat(Quat::from_xyzw(p.rotation.x, p.rotation.y, p.rotation.z, p.rotation.w)),
+                )
+            } else {
+                (Vec3::ZERO, Mat3::IDENTITY)
+            }
+        };
+
+        let mut push_upsert = |idx: usize, upsert: &mut Vec<usize>| {
+            if let Err(pos) = upsert.binary_search(&idx) {
+                upsert.insert(pos, idx);
+            }
+        };
+
+        for (i, &r) in c.refs.iter().enumerate() {
+            let was_driven = prev_driven.contains(&r);
+            let Some(mut base_desc) = self.studio_desc_of(doc, ws, r) else {
+                if was_driven && c.descs[i].is_some() {
+                    c.descs[i] = None;
+                    push_upsert(i, upsert);
+                }
+                continue;
+            };
+            let SClass::Hinge {
+                ref mut actuator,
+                ref mut ang_vel,
+                ref mut motor_max_acc,
+                ref mut motor_max_torque,
+                ..
+            } = base_desc.class
+            else {
+                continue;
+            };
+
+            let matched = drives.iter().find(|&&(sb, ..)| {
+                base_desc.a.body == Some(sb) || base_desc.b.body == Some(sb)
+            });
+
+            if let Some(&(seat_body, seat_xf, throttle, steer, max_speed, torque, turn_speed)) = matched {
+                let a_is_chassis = base_desc.a.body == Some(seat_body);
+                let (_a_pos, a_rot) = body_pose(base_desc.a.body);
+                let axis_world = (a_rot * base_desc.a.x()).normalize_or_zero();
+                let seat_right = seat_xf.rot.x_axis.normalize_or_zero();
+                let align = axis_world.dot(seat_right);
+                if align.abs() > 0.35 {
+                    let wheel_end = if a_is_chassis { &base_desc.b } else { &base_desc.a };
+                    let (w_pos, w_rot) = body_pose(wheel_end.body);
+                    let wheel_world_pos = w_pos + w_rot * wheel_end.pos;
+                    let side = (wheel_world_pos - seat_xf.pos).dot(seat_right);
+                    let side_sign = if side >= 0.0 { -1.0 } else { 1.0 };
+                    let (p0, p1) = joint_part_refs(doc, r);
+                    let wheel_part = if a_is_chassis {
+                        p1.or_else(|| ref_prop(doc, r, "Attachment1").and_then(|a| attachment_part(doc, a)))
+                    } else {
+                        p0.or_else(|| ref_prop(doc, r, "Attachment0").and_then(|a| attachment_part(doc, a)))
+                    };
+                    let radius = wheel_part
+                        .and_then(|wp| {
+                            let sz = vec3_of(doc.prop(wp, "Size"))?;
+                            let wp_rot = self.part_xform(doc, wp).or_else(|| xform_of(doc, wp))?.rot;
+                            let local_ax = (wp_rot.transpose() * axis_world).abs();
+                            let h = sz * 0.5;
+                            let r_perp = (h.x * (1.0 - local_ax.x))
+                                .max(h.y * (1.0 - local_ax.y))
+                                .max(h.z * (1.0 - local_ax.z));
+                            Some(r_perp.max(0.25))
+                        })
+                        .unwrap_or(1.5);
+                    let turn_vel = steer * turn_speed * max_speed.max(12.0) * 0.5;
+                    let rim_speed = throttle * max_speed + side_sign * turn_vel;
+                    let axis_sign = if a_is_chassis { -align.signum() } else { align.signum() };
+
+                    *actuator = 1;
+                    *ang_vel = axis_sign * (rim_speed / radius);
+                    *motor_max_acc = f32::INFINITY;
+                    *motor_max_torque = (*motor_max_torque).max((torque * 500.0).max(500.0));
+                    next_driven.insert(r);
+                    if throttle.abs() > 1e-3 || steer.abs() > 1e-3 {
+                        wake_joints.insert(r);
+                    }
+                    if c.descs[i].as_ref() != Some(&base_desc) {
+                        c.descs[i] = Some(base_desc);
+                        push_upsert(i, upsert);
+                    }
+                    continue;
+                }
+            }
+
+            if was_driven && c.descs[i].as_ref() != Some(&base_desc) {
+                c.descs[i] = Some(base_desc);
+                push_upsert(i, upsert);
+                wake_joints.insert(r);
+            }
+        }
+        self.vehicle_driven = next_driven;
+    }
+
     /// One constraint's description (a client-owned mover: as the client's DataModel has
     /// it, physics_humanoid.rs `set_owned_movers`, `owned_descs`).
     fn studio_desc_of(&mut self, doc: &Document, ws: Ref, r: Ref) -> Option<solver_joints::Desc> {
@@ -998,7 +1209,8 @@ impl Physics {
         let v = |name: &str| vec3_of(doc.prop(r, name)).filter(|v| !v.is_nan()).unwrap_or(Vec3::ZERO);
         let inf = f32::INFINITY;
         let legacy = class.starts_with("Body") || class == "RocketPropulsion";
-        let mut enabled = legacy || bool_prop(doc, r, "Enabled", true);
+        let legacy_hinge = is_legacy_hinge_class(&class);
+        let mut enabled = legacy || legacy_hinge || bool_prop(doc, r, "Enabled", true);
         let a0 = ref_prop(doc, r, "Attachment0");
         let a1 = ref_prop(doc, r, "Attachment1");
         // One-attachment classes / modes: B = the world (I.10, I.11, I.12, I.14)
@@ -1031,6 +1243,26 @@ impl Physics {
             }
             s
         });
+        let legacy_hinge_end = |me: &Self, p_opt: Option<Ref>, cf_name: &str| -> Option<solver_joints::End> {
+            let pd = p_opt?;
+            let part = me.hums.desc_remap.get(&pd).copied().unwrap_or(pd);
+            let local = cframe_x_to_z(xform_prop(doc, r, cf_name));
+            if let Some(pb) = me.parts.get(&part).filter(|pb| pb.asm.is_some()) {
+                let body = me.body_of(part)?;
+                let pb_xf = Xform {
+                    pos: Vec3::new(pb.local.translation.x, pb.local.translation.y, pb.local.translation.z),
+                    rot: Mat3::from_quat(Quat::from_xyzw(pb.local.rotation.x, pb.local.rotation.y, pb.local.rotation.z, pb.local.rotation.w)),
+                };
+                let end_xf = pb_xf * local;
+                let mass = me.world.bodies.get(body).map_or(0.0, |b| b.mass());
+                Some(solver_joints::End { body: Some(body), pos: end_xf.pos, rot: end_xf.rot, mass })
+            } else {
+                let part_xf = me.part_xform(doc, part).or_else(|| xform_of(doc, part))?;
+                let end_xf = part_xf * local;
+                let mass = me.parts.get(&part).and_then(|pb| me.world.colliders.get(pb.collider)).map_or(0.0, |c| c.mass());
+                Some(solver_joints::End { body: None, pos: end_xf.pos, rot: end_xf.rot, mass })
+            }
+        };
         // A legacy mover acts on its parent part's body (I.15: Inst = the part)
         let mover_end = || -> Option<solver_joints::End> {
             let part = doc.dom.get_by_ref(r)?.parent();
@@ -1047,8 +1279,21 @@ impl Physics {
             };
             Some(solver_joints::End { body: Some(body), pos, rot, mass: 0.0 })
         };
-        let ea = if legacy { Some(mover_end().unwrap_or(solver_joints::End::WORLD)) } else { end(self, a0) };
-        let eb = if legacy || one { Some(solver_joints::End::WORLD) } else { end(self, a1) };
+        let (p0_ref, p1_ref) = if legacy_hinge { joint_part_refs(doc, r) } else { (None, None) };
+        let ea = if legacy {
+            Some(mover_end().unwrap_or(solver_joints::End::WORLD))
+        } else if legacy_hinge {
+            legacy_hinge_end(self, p0_ref, "C0")
+        } else {
+            end(self, a0)
+        };
+        let eb = if legacy || one {
+            Some(solver_joints::End::WORLD)
+        } else if legacy_hinge {
+            legacy_hinge_end(self, p1_ref, "C1")
+        } else {
+            end(self, a1)
+        };
         if ea.is_none() || eb.is_none() {
             enabled = false;
         }
@@ -1058,6 +1303,37 @@ impl Physics {
             enabled = false;
         }
         let class = match class.as_str() {
+            "Rotate" | "RotateP" => SClass::Hinge {
+                actuator: 0,
+                ang_resp: 45.0,
+                ang_speed: 0.0,
+                ang_vel: 0.0,
+                lower: -45.0,
+                upper: 45.0,
+                motor_max_acc: inf,
+                motor_max_torque: 0.0,
+                restitution: 0.0,
+                servo_max_torque: 0.0,
+                target: 0.0,
+                limits: false,
+            },
+            "RotateV" | "VelocityMotor" => {
+                let vel = n("MaxVelocity", 0.0) * 60.0;
+                SClass::Hinge {
+                    actuator: if vel.abs() > 1e-6 { 1 } else { 0 },
+                    ang_resp: 45.0,
+                    ang_speed: 0.0,
+                    ang_vel: vel,
+                    lower: -45.0,
+                    upper: 45.0,
+                    motor_max_acc: inf,
+                    motor_max_torque: if vel.abs() > 1e-6 { 1e4 } else { 0.0 },
+                    restitution: 0.0,
+                    servo_max_torque: 0.0,
+                    target: 0.0,
+                    limits: false,
+                }
+            }
             "HingeConstraint" => SClass::Hinge {
                 actuator: e("ActuatorType", 0),
                 ang_resp: n("AngularResponsiveness", 45.0),

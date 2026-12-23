@@ -228,6 +228,9 @@ pub struct World {
     defer_depth: u32,
     /// Id of the newest connection / waiter.
     conn_seq: u64,
+    /// Event-driven `WaitForChild` waiters keyed by `(parent, child_name)`.
+    child_waiters: HashMap<(Ref, String), Vec<(u64, mlua::RegistryKey)>>,
+    next_child_waiter: u64,
     /// Instances were reparented, created or destroyed.
     pub structure_changed: bool,
     /// **Has the client finished receiving the place?** `DataModel:IsLoaded()`
@@ -968,6 +971,8 @@ impl World {
             now: Vec::new(),
             defer_depth: 0,
             conn_seq: 0,
+            child_waiters: HashMap::new(),
+            next_child_waiter: 0,
             structure_changed: false,
             // Loaded by default: only a live client is still arriving. The
             // join clears this when it starts the session (`Runtime::begin_loading`)
@@ -1701,12 +1706,14 @@ fn lua_to_variant(
                     // `rbxassetid://…` strings; Studio takes them).
                     let t = t.strip_prefix("rbxassetid://").unwrap_or(t).trim();
                     // UniversalApp clears equipped ids by assigning "" (its
-                    // LuauForge description mirror); for the animation-id
-                    // properties that is 0, Studio's "none".
-                    let anim_prop = matches!(prop,
+                    // LuauForge description mirror); for the animation and
+                    // body-part/clothing id properties that is 0, Studio's "none".
+                    let clear_to_zero = matches!(prop,
                         "IdleAnimation" | "WalkAnimation" | "RunAnimation" | "JumpAnimation"
-                        | "FallAnimation" | "ClimbAnimation" | "SwimAnimation" | "MoodAnimation");
-                    if t.is_empty() && anim_prop {
+                        | "FallAnimation" | "ClimbAnimation" | "SwimAnimation" | "MoodAnimation"
+                        | "Head" | "Torso" | "LeftArm" | "RightArm" | "LeftLeg" | "RightLeg"
+                        | "Face" | "GraphicTShirt" | "Pants" | "Shirt");
+                    if t.is_empty() && clear_to_zero {
                         Some(0.0)
                     } else {
                         t.parse::<f64>().ok()
@@ -4242,7 +4249,41 @@ pub fn fire_parent_signals_opts(
     for d in ancestry {
         w.fire(d, "AncestryChanged", vec![me.clone(), parent.clone()]);
     }
+    let child_name = if new_parent.is_some() {
+        w.d().dom.get_by_ref(r).map(|i| i.name.clone())
+    } else {
+        None
+    };
+    drop(w);
+    if let Some(child_name) = child_name {
+        wake_child_waiters(lua, new_parent, &child_name);
+    }
     Ok(())
+}
+
+fn wake_child_waiters(lua: &Lua, parent: Ref, name: &str) {
+    if parent.is_none() || name.is_empty() {
+        return;
+    }
+    let funcs: Vec<Function> = {
+        let Ok(mut w) = world(lua) else { return };
+        let Some(waiters) = w.child_waiters.remove(&(parent, name.to_string())) else {
+            return;
+        };
+        waiters
+            .into_iter()
+            .filter_map(|(_, key)| {
+                let f = lua.registry_value::<Function>(&key).ok();
+                let _ = lua.remove_registry_value(key);
+                f
+            })
+            .collect()
+    };
+    for f in funcs {
+        if let Err(e) = f.call::<()>(()) {
+            report(lua, &e);
+        }
+    }
 }
 
 /// UICorner's per-corner radii (API dump): top left, top right, bottom
@@ -4978,18 +5019,24 @@ fn newindex_routed(
                 _ => return Err(bad_assign("Name", "string", &value)),
             };
             let pname = Value::String(lua.create_string("Name")?);
-            let mut w = world(lua)?;
-            let rec = w.mode == RunMode::Edit && w.d().records_change(r);
-            if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
-                let old = std::mem::replace(&mut i.name, s.clone());
-                if rec && old != s {
-                    w.dm().note_script_change(doc::Change::Name { r, old, new: s });
+            let parent_and_name = {
+                let mut w = world(lua)?;
+                let rec = w.mode == RunMode::Edit && w.d().records_change(r);
+                let mut parent = Ref::none();
+                if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
+                    parent = i.parent();
+                    let old = std::mem::replace(&mut i.name, s.clone());
+                    if rec && old != s {
+                        w.dm().note_script_change(doc::Change::Name { r, old, new: s.clone() });
+                    }
                 }
-            }
-            w.dm().mark_prop(r, ustr("Name"));
-            w.fire(r, "Changed", vec![pname]);
-            w.fire(r, "Changed:Name", vec![]);
-            w.record(RepOp::Name(r));
+                w.dm().mark_prop(r, ustr("Name"));
+                w.fire(r, "Changed", vec![pname]);
+                w.fire(r, "Changed:Name", vec![]);
+                w.record(RepOp::Name(r));
+                (parent, s)
+            };
+            wake_child_waiters(lua, parent_and_name.0, &parent_and_name.1);
             return Ok(());
         }
         "Parent" => {
@@ -6818,7 +6865,7 @@ fn call_method_routed(
 
 /// Lua side of the runtime: everything that yields, plus the signal type.
 const PRELUDE: &str = r##"
-local rs_wait, rs_wait_signal, rs_output, rs_connect, rs_load_module, rs_index, rs_newindex, thread_actor, rs_stack_scripts = ...
+local rs_wait, rs_wait_signal, rs_output, rs_connect, rs_load_module, rs_index, rs_newindex, thread_actor, rs_stack_scripts, rs_watch_child, rs_unwatch_child = ...
 local yield, running = coroutine.yield, coroutine.running
 local actor_desync = setmetatable({}, { __mode = "k" })
 
@@ -7145,63 +7192,51 @@ function __rs_lua_methods.WaitForChild(self, name, timeout)
     if c then return c end
     -- Studio names the instance as it was at the call (a test place's
     -- CharacterAdded handler: 'Player:WaitForChild("Torso")', unparented).
-    local start, warned, full = os.clock(), false, self:GetFullName()
-    -- The timeout and the warning run on the scheduler's clock
-    -- (elapsedTime), widened by the CPU clock so a hitch cannot delay
-    -- them past Studio's: virtual time races ahead of os.clock when the
-    -- host steps frames (in tests a 0.05s timeout never fired: the
-    -- poller woke every frame but the CPU clock had barely moved), and
-    -- the two track each other on device.
-    local vstart = elapsedTime and elapsedTime() or 0
-    local function waited()
-        local v = elapsedTime and elapsedTime() or vstart
-        return math.max(os.clock() - start, v - vstart)
-    end
+    local full = self:GetFullName()
     -- Studio's warning names the script line that waits, not this prelude.
     local lvl, src, line = 2, nil, nil
     repeat
         src, line = debug.info(lvl, "sl")
         lvl += 1
     until src == nil or (src ~= "[C]" and not string.find(src, "rustudio.", 1, true))
-    -- The waiting thread resumes when the child is added, from that
-    -- ChildAdded, so it runs before the handlers of anything added after
-    -- it, as Roblox's event-driven WaitForChild does. (Polled once a frame,
-    -- it ran after them: a game's tool controller equips the first tool
-    -- whose handler is built; one tool's handler waits on its ToolWeld,
-    -- which arrives in the batch that also brings a second tool, and the
-    -- second tool was equipped instead.) A tick each frame still checks the
-    -- name (a renamed child), the timeout and the warning.
-    local thread, armed, waiting = coroutine.running(), false, true
+    -- Event-driven WaitForChild (matching Roblox's ChildWaiters + EngineTimer):
+    -- wakes on ChildAdded / child Name change for `(self, key)` and schedules
+    -- a single one-shot task.delay for the timeout or 5-second infinite-yield
+    -- warning using the scheduler's stepped clock (dt), with zero per-frame
+    -- polling overhead.
+    local thread, armed, waiting, timed_out = coroutine.running(), false, true, false
     local key = tostring(name)
     local function wake()
-        if armed and coroutine.status(thread) == "suspended" then
+        if waiting and armed and coroutine.status(thread) == "suspended" then
             armed = false
             task.spawn(thread)
         end
     end
-    local added = self.ChildAdded:Connect(function(child)
-        if child.Name == key then wake() end
-    end)
-    task.spawn(function()
-        while waiting and coroutine.status(thread) ~= "dead" do
-            task.wait()
-            wake()
-        end
-        added:Disconnect()
-    end)
+    local token = rs_watch_child(self, key, wake)
+    if timeout then
+        task.delay(timeout, function()
+            if waiting then
+                timed_out = true
+                wake()
+            end
+        end)
+    else
+        task.delay(5, function()
+            if waiting and coroutine.status(thread) ~= "dead" then
+                rs_output("warn_stack", "Infinite yield possible on '" .. full .. ":WaitForChild(\"" .. key .. "\")'", debug.traceback(thread, nil, 1), line)
+            end
+        end)
+    end
     while true do
         armed = true
         coroutine.yield()
         c = self:FindFirstChild(name)
-        if c then break end
-        if timeout and waited() >= timeout then break end
-        if not timeout and not warned and waited() >= 5 then
-            warned = true
-            rs_output("warn_stack", "Infinite yield possible on '" .. full .. ":WaitForChild(\"" .. tostring(name) .. "\")'", debug.traceback(nil, 2), line)
-        end
+        if c or timed_out then break end
+        rs_unwatch_child(self, key, token)
+        token = rs_watch_child(self, key, wake)
     end
     waiting = false
-    added:Disconnect()
+    rs_unwatch_child(self, key, token)
     return c
 end
 -- Invoke before the callback exists yields until it is set: a
@@ -7934,6 +7969,31 @@ impl Runtime {
                 );
             })
         }?;
+        let rs_watch_child = lua.create_function(|lua, (parent, name, cb): (LInst, String, Function)| {
+            let key = lua.create_registry_value(cb)?;
+            let mut w = world(lua)?;
+            w.next_child_waiter += 1;
+            let token = w.next_child_waiter;
+            w.child_waiters.entry((parent.0, name)).or_default().push((token, key));
+            Ok(token)
+        })?;
+        let rs_unwatch_child = lua.create_function(|lua, (parent, name, token): (LInst, String, u64)| {
+            let Ok(mut w) = world(lua) else { return Ok(()) };
+            let map_key = (parent.0, name);
+            if let Some(list) = w.child_waiters.get_mut(&map_key) {
+                let mut removed_key = None;
+                if let Some(pos) = list.iter().position(|(t, _)| *t == token) {
+                    removed_key = Some(list.remove(pos).1);
+                }
+                if list.is_empty() {
+                    w.child_waiters.remove(&map_key);
+                }
+                if let Some(k) = removed_key {
+                    let _ = lua.remove_registry_value(k);
+                }
+            }
+            Ok(())
+        })?;
         let (inst_index, inst_newindex, wrap): (Function, Function, Function) =
             lua.load(PRELUDE).set_name("=rustudio.prelude").call((
                 rs_wait,
@@ -7945,6 +8005,8 @@ impl Runtime {
                 rs_newindex,
                 thread_actor,
                 rs_stack_scripts,
+                rs_watch_child,
+                rs_unwatch_child,
             ))?;
         // Roblox's are C functions, and Adonis checks (crates/rustudio-engine/src/cmeta.rs); the
         // prelude's Lua shims stay for anything that calls them directly.
@@ -15312,6 +15374,14 @@ mod bridge_tests;
 /// src/plugin_host/api_history.rs): Changed for a property changed outside
 /// the script's own write.
 pub fn notify_prop_in(lua: &Lua, r: Ref, name: &str) {
+    if name == "Name" {
+        let parent_and_name = world(lua).ok().and_then(|w| {
+            w.d().dom.get_by_ref(r).map(|i| (i.parent(), i.name.clone()))
+        });
+        if let Some((parent, child_name)) = parent_and_name {
+            wake_child_waiters(lua, parent, &child_name);
+        }
+    }
     let Ok(mut w) = world(lua) else { return };
     // Live replication writes Ref properties directly into the Document:
     // keep the collector's Ref edges in step before any listener early-out.

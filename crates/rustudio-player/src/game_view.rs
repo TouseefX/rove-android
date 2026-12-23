@@ -616,7 +616,7 @@ impl Game {
         changes.changed.extend(live_redo.iter().copied().filter(|r| self.scene.get(*r).is_some()));
         if layered {
             // (the world's light grid doesn't see these)
-        } else if changes.full || !changes.changed.is_empty() || !changes.removed.is_empty() || !changes.restyled.is_empty() {
+        } else if changes.full || changes.lighting_dirty || !changes.removed.is_empty() || !live_redo.is_empty() {
             self.lighting.lightgrid_dirty = true;
             self.lighting.lightocc_dirty = true;
         } else if !changes.moved.is_empty() {

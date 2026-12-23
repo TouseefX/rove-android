@@ -679,7 +679,7 @@ fn network_check() {
     }
     let _ = std::thread::Builder::new().name("network-check".into()).spawn(|| {
         const URLS: [&str; 2] = [
-            "https://clientsettingscdn.roblox.com/v2/client-version/WindowsStudio64",
+            "https://clientsettingscdn.roblox.com/v2/client-version/AndroidApp",
             "https://assetdelivery.roblox.com/v1/asset/?id=1",
         ];
         let mut had_failure = false;

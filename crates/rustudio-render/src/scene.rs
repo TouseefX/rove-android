@@ -419,6 +419,34 @@ pub struct SceneChanges {
     /// patched in place by the viewport rather than rebuilt.
     pub restyled: Vec<Ref>,
     pub removed: Vec<Ref>,
+    /// Whether any change can affect the light grid or light occlusion
+    /// (excludes pure colour/texture/UV updates and CFrame-only moves).
+    pub lighting_dirty: bool,
+}
+
+/// Property writes that affect only surface appearance (albedo, texture, UV
+/// tiling, reflectance) and cannot change light emission or shadow occlusion.
+fn appearance_only_prop(name: &str) -> bool {
+    matches!(
+        name,
+        "Color"
+            | "Color3"
+            | "Color3uint8"
+            | "BrickColor"
+            | "Reflectance"
+            | "Texture"
+            | "TextureID"
+            | "TextureId"
+            | "ColorMap"
+            | "ColorMapContent"
+            | "NormalMap"
+            | "MetalnessMap"
+            | "RoughnessMap"
+            | "StudsPerTileU"
+            | "StudsPerTileV"
+            | "OffsetStudsU"
+            | "OffsetStudsV"
+    )
 }
 
 /// Part properties that only change a part's colour, opacity, reflectance
@@ -755,6 +783,7 @@ impl Scene {
         let mut bone_rig = false;
         let mut joint_rig_global = false;
         let mut joint_rig_models: HashSet<Ref> = HashSet::new();
+        let mut lighting_dirty = false;
         let ancestor_model = |r: Ref| -> Option<Ref> {
             let mut cur = doc.dom.get_by_ref(r)?.parent();
             while let Some(inst) = doc.dom.get_by_ref(cur) {
@@ -811,9 +840,15 @@ impl Scene {
                         } else if style_prop(name.as_str()) {
                             marks_styled += 1;
                             restyled.insert(r);
+                            if !appearance_only_prop(name.as_str()) {
+                                lighting_dirty = true;
+                            }
                         } else if !non_visual_prop(name.as_str()) {
                             marks_full += 1;
                             full.insert(r);
+                            if !appearance_only_prop(name.as_str()) {
+                                lighting_dirty = true;
+                            }
                         } else {
                             marks_other += 1;
                         }
@@ -822,6 +857,9 @@ impl Scene {
                     {
                         marks_full += 1;
                         full.insert(r);
+                        if !appearance_only_prop(name.as_str()) {
+                            lighting_dirty = true;
+                        }
                     } else {
                         marks_other += 1;
                     }
@@ -844,6 +882,7 @@ impl Scene {
                             for owner in o.iter().copied() {
                                 if self.get(owner).is_some_and(|p| p.pose_deps.contains(&r)) {
                                     full.insert(owner);
+                                    lighting_dirty = true;
                                 } else {
                                     skipped_pose_dependencies += 1;
                                 }
@@ -852,11 +891,15 @@ impl Scene {
                             // SurfaceAppearance tint is instance data, not a mesh change.
                             retinted.extend(o.iter().copied());
                         } else {
+                            if !appearance_only_prop(name.as_str()) {
+                                lighting_dirty = true;
+                            }
                             full.extend(o.iter().copied());
                         }
                     }
                 }
                 doc::Mark::Tree(r) => {
+                    lighting_dirty = true;
                     marks_trees += 1;
                     for d in doc.subtree(r) {
                         if !bone_rig {
@@ -1029,6 +1072,9 @@ impl Scene {
             };
             self.bounds[i] = bound_of(p);
             self.changes.moved.push(r);
+        }
+        if lighting_dirty || !self.changes.removed.is_empty() {
+            self.changes.lighting_dirty = true;
         }
         rustudio_core::bench::add("ss_moved_skipped", moved_skipped as f64, 1);
         // Retain normal-frame allocations, but do not permanently hold a

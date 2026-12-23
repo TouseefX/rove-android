@@ -578,7 +578,7 @@ pub fn run() -> eframe::Result<()> {
     if std::env::args().any(|a| a == "--network-check") {
         let mut failed = false;
         for url in [
-            "https://clientsettingscdn.roblox.com/v2/client-version/WindowsStudio64",
+            "https://clientsettingscdn.roblox.com/v2/client-version/AndroidApp",
             "https://assetdelivery.roblox.com/v1/asset/?id=1",
             "https://setup.rbxcdn.com/version",
         ] {

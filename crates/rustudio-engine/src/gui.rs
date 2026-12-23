@@ -4090,7 +4090,12 @@ pub(crate) fn grow_axes(d: &Document, r: Ref, size: [f32; 2], scale: f32, auto: 
 /// The walk's rules (`walk::Sizer`) with the text faces available to scripts.
 pub fn auto_grow_now(d: &Document, r: Ref, size: [f32; 2], parent: [f32; 2], position: [f32; 2], scale: f32) -> Option<[f32; 2]> {
     let auto = enum_u32(d.prop(r, "AutomaticSize")).unwrap_or(0);
-    Some(grow_axes(d, r, size, scale, auto, parent[0] - position[0]))
+    let room = if parent[0] > 0.0 {
+        (parent[0] - position[0]).max(0.0)
+    } else {
+        f32::INFINITY
+    };
+    Some(grow_axes(d, r, size, scale, auto, room))
 }
 
 /// Tests: lets reads measure text as if the walk had drawn some with
