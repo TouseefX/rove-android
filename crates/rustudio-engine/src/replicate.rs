@@ -58,8 +58,9 @@ fn is_not_replicated_prop(class: &str, prop: &str) -> bool {
         .any(|(c, p)| *p == prop && c.is_none_or(|k| k == class))
 }
 
-fn is_server_script(class: &str, props: &std::collections::BTreeMap<Ustr, Variant>) -> bool {
-    class == "Script" && rustudio_render::scene::enum_u32(props.get(&ustr("RunContext"))).unwrap_or(0) != 2
+fn is_server_script(class: &str, props: &rbx_dom_weak::PropMap) -> bool {
+    class == "Script"
+        && rustudio_render::scene::enum_u32(props.get(&ustr("RunContext")).cloned()).unwrap_or(0) != 2
 }
 
 fn never_replicated(dom: &WeakDom, r: Ref) -> bool {
@@ -320,13 +321,18 @@ pub fn replicated(server: &Document, r: Ref) -> bool {
 
 fn filtered_props_for_client(
     class: &str,
-    props: &std::collections::BTreeMap<Ustr, Variant>,
-) -> std::collections::BTreeMap<Ustr, Variant> {
+    props: &rbx_dom_weak::PropMap,
+) -> rbx_dom_weak::PropMap {
     let strip_source = is_server_script(class, props);
     let mut out = props.clone();
-    out.retain(|k, _| {
-        !is_not_replicated_prop(class, k.as_str()) && !(strip_source && k.as_str() == "Source")
-    });
+    for (c, p) in NOT_REPLICATED_PROPS {
+        if c.is_none_or(|k| k == class) {
+            out.remove(&ustr(p));
+        }
+    }
+    if strip_source {
+        out.remove(&ustr("Source"));
+    }
     out
 }
 

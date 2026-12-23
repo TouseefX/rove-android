@@ -3725,8 +3725,8 @@ fn make_joints(lua: &Lua, r: Ref) -> mlua::Result<()> {
                                 (b.r, a.r, make_hinge_frame(b.xf, ln_b, up_b, dist_b))
                             };
                             let (p0_xf, p1_xf) = if p0 == a.r { (a.xf, b.xf) } else { (b.xf, a.xf) };
-                            let world_c0 = p0_xf * c0;
-                            let c1 = p1_xf.inverse() * world_c0;
+                            let world_c0 = rustudio_core::math::cf_mul(&p0_xf, &c0);
+                            let c1 = rustudio_core::math::cf_mul(&p1_xf.inverse(), &world_c0);
                             matched = Some(NewJoint { parent: p0, class: "Rotate", p0, p1, c0, c1 });
                             break 'faces;
                         }
@@ -3737,8 +3737,8 @@ fn make_joints(lua: &Lua, r: Ref) -> mlua::Result<()> {
                                 (b.r, a.r, make_hinge_frame(b.xf, ln_b, up_b, dist_b))
                             };
                             let (p0_xf, p1_xf) = if p0 == a.r { (a.xf, b.xf) } else { (b.xf, a.xf) };
-                            let world_c0 = p0_xf * c0;
-                            let c1 = p1_xf.inverse() * world_c0;
+                            let world_c0 = rustudio_core::math::cf_mul(&p0_xf, &c0);
+                            let c1 = rustudio_core::math::cf_mul(&p1_xf.inverse(), &world_c0);
                             matched = Some(NewJoint { parent: p0, class: "RotateV", p0, p1, c0, c1 });
                             break 'faces;
                         }
@@ -3752,8 +3752,8 @@ fn make_joints(lua: &Lua, r: Ref) -> mlua::Result<()> {
                             None
                         };
                         if let Some(cls) = rigid_class {
-                            let c0 = Xform::IDENTITY;
-                            let c1 = b.xf.inverse() * a.xf;
+                            let c0 = Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY };
+                            let c1 = rustudio_core::math::cf_mul(&b.xf.inverse(), &a.xf);
                             matched = Some(NewJoint { parent: a.r, class: cls, p0: a.r, p1: b.r, c0, c1 });
                             break 'faces;
                         }

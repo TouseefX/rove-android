@@ -1903,11 +1903,16 @@ impl<M: AutoText> Sizer<'_, M> {
         // AutomaticSize: None 0, X 1, Y 2, XY 3.
         let auto = enum_u32(d.prop(r, "AutomaticSize")).unwrap_or(0);
         if auto != 0 && depth < 24 {
-            let in_layout = d.parent(r).is_some_and(|p| {
-                child_of_class(d, p, "UIListLayout").is_some()
-                    || child_of_class(d, p, "UIGridLayout").is_some()
-                    || child_of_class(d, p, "UITableLayout").is_some()
-            });
+            let in_layout = d
+                .dom
+                .get_by_ref(r)
+                .map(|i| i.parent())
+                .filter(|p| p.is_some())
+                .is_some_and(|p| {
+                    child_of_class(d, p, "UIListLayout").is_some()
+                        || child_of_class(d, p, "UIGridLayout").is_some()
+                        || child_of_class(d, p, "UITableLayout").is_some()
+                });
             let scales_with_auto_x =
                 parent_auto & 1 != 0 && (scale_axes(d, r).0 & parent_auto) != 0 && s[0] != 0.0;
             let room = if parent_auto & 1 != 0 {
