@@ -577,14 +577,8 @@ pub fn run() -> eframe::Result<()> {
     // by phase (the line the Android build logs at every start), then exit.
     if std::env::args().any(|a| a == "--network-check") {
         let mut failed = false;
-        #[cfg(target_os = "android")]
-        const CLIENT_VER_URL: &str = "https://clientsettingscdn.roblox.com/v2/client-version/AndroidApp";
-        #[cfg(target_os = "macos")]
-        const CLIENT_VER_URL: &str = "https://clientsettingscdn.roblox.com/v2/client-version/MacStudio";
-        #[cfg(not(any(target_os = "android", target_os = "macos")))]
-        const CLIENT_VER_URL: &str = "https://clientsettingscdn.roblox.com/v2/client-version/WindowsStudio64";
         for url in [
-            CLIENT_VER_URL,
+            rustudio_core::client_flags::URL,
             "https://assetdelivery.roblox.com/v1/asset/?id=1",
             "https://setup.rbxcdn.com/version",
         ] {

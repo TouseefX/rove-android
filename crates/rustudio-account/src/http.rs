@@ -118,11 +118,11 @@ mod tests {
     #[ignore = "needs the network"]
     fn probe_line() {
         #[cfg(target_os = "android")]
-        let url = "https://clientsettingscdn.roblox.com/v2/client-version/AndroidApp";
+        let url = "https://clientsettingscdn.roblox.com/v2/settings/application/AndroidApp";
         #[cfg(target_os = "macos")]
-        let url = "https://clientsettingscdn.roblox.com/v2/client-version/MacStudio";
+        let url = "https://clientsettingscdn.roblox.com/v2/settings/application/MacDesktopClient";
         #[cfg(not(any(target_os = "android", target_os = "macos")))]
-        let url = "https://clientsettingscdn.roblox.com/v2/client-version/WindowsStudio64";
+        let url = "https://clientsettingscdn.roblox.com/v2/settings/application/PCDesktopClient";
         let line = probe(url);
         eprintln!("{line:?}");
         let line = line.unwrap();
