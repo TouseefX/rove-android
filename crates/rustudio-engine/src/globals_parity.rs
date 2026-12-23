@@ -242,6 +242,38 @@ unsafe extern "C-unwind" fn caller_script(l: *mut ffi::lua_State) -> c_int {
     }
 }
 
+/// Returns an array of `env.script` values along the Lua call stack
+/// (starting at level 1), reading each function's environment without
+/// `getfenv` (which would clear `safeenv` and with it Luau's fast paths).
+pub(crate) unsafe extern "C-unwind" fn stack_scripts(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        ffi::lua_settop(l, 0);
+        ffi::lua_createtable(l, 4, 0);
+        let mut out_idx: ffi::lua_Integer = 1;
+        let mut ar: ffi::lua_Debug = std::mem::zeroed();
+        let mut level = 1;
+        while ffi::lua_getinfo(l, level, c"f".as_ptr(), &mut ar) != 0 {
+            if ffi::lua_isfunction(l, -1) != 0 && ffi::lua_iscfunction(l, -1) == 0 {
+                ffi::lua_getfenv(l, -1);
+                if ffi::lua_istable(l, -1) != 0 {
+                    ffi::lua_pushstring(l, c"script".as_ptr());
+                    ffi::lua_rawget(l, -2);
+                    if ffi::lua_type(l, -1) != ffi::LUA_TNIL {
+                        ffi::lua_rawseti(l, 1, out_idx);
+                        out_idx += 1;
+                    } else {
+                        ffi::lua_pop(l, 1);
+                    }
+                }
+                ffi::lua_pop(l, 1);
+            }
+            ffi::lua_pop(l, 1);
+            level += 1;
+        }
+        1
+    }
+}
+
 /// debug.* entries Studio has and Luau lacks (presence and metadata are
 /// measured; their behaviour isn't: memory categories are kept, dumps are
 /// no-ops).

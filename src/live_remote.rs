@@ -578,6 +578,10 @@ pub(crate) fn apply_ordered(
                     deferred = true;
                 }
             }
+            if deferred {
+                crate::live_bridge::flush_live(game, std::mem::take(&mut deferred_slots));
+                deferred = false;
+            }
             changes.clear();
             start = index;
         }
@@ -588,7 +592,9 @@ pub(crate) fn apply_ordered(
         written += stats.created + stats.properties + stats.removed;
         changes.extend_from_slice(&stats.changes);
         if !changes.is_empty() && game.play.is_some() {
-            if let Some(slots) = crate::live_bridge::replay_queued(game, changes) {
+            if attribute || sound_state || value_state || character_state {
+                crate::live_bridge::replay(game, changes);
+            } else if let Some(slots) = crate::live_bridge::replay_queued(game, changes) {
                 deferred_slots.extend(slots);
                 deferred = true;
             }

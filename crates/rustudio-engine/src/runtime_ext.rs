@@ -4919,7 +4919,14 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                     .is_none_or(|deps| deps.dirty(&w, *r, parent, children, &roots))
             }).collect()
         } else {
-            w.layout_listening.iter().copied().filter(|r| !w.layout_content.contains_key(r)).collect()
+            w.layout_listening.iter().copied().filter(|r| {
+                !w.layout_content.contains_key(r)
+                    || (!box_changed_refs.is_empty() && {
+                        let (parent, children) = layout_parent_and_children(w.d(), *r);
+                        w.layout_content.get(r)
+                            .is_none_or(|deps| deps.dirty(&w, *r, parent, children, &box_changed_refs))
+                    })
+            }).collect()
         };
         for r in layouts {
             let (parent, children) = layout_parent_and_children(w.d(), r);

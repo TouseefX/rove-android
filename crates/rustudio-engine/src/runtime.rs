@@ -2770,6 +2770,9 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal)
     }
     let canon = info.canon.as_str();
     if key == "FontSize" || canon == "Disabled" || (matches!(canon, "Health" | "MaxHealth") && class == "Humanoid")
+        // Workspace.DistributedGameTime must go through newindex_routed so
+        // World::dgt is updated and non-numeric values coerce to 0.
+        || (class == "Workspace" && canon == "DistributedGameTime")
         // Tool.Grip must go through store_prop_key, which also updates the
         // held RightGrip.C1. The typed fast path bypasses that side effect.
         || (canon == "Grip" && doc::is_a(class, "Tool"))
@@ -6815,7 +6818,7 @@ fn call_method_routed(
 
 /// Lua side of the runtime: everything that yields, plus the signal type.
 const PRELUDE: &str = r##"
-local rs_wait, rs_wait_signal, rs_output, rs_connect, rs_load_module, rs_index, rs_newindex, thread_actor = ...
+local rs_wait, rs_wait_signal, rs_output, rs_connect, rs_load_module, rs_index, rs_newindex, thread_actor, rs_stack_scripts = ...
 local yield, running = coroutine.yield, coroutine.running
 local actor_desync = setmetatable({}, { __mode = "k" })
 
@@ -6862,44 +6865,38 @@ Signal.connect = Signal.Connect
 -- ExtraSpace->actor resolution (0.751 0x101458114): check the active
 -- coroutine's bound Actor first (inherited across require, task.spawn/defer/
 -- delay, and signal connections), then fall back to the call stack.
-local getfenv, rawget_, typeof_ = getfenv, rawget, typeof
+local typeof_ = typeof
 local function actor_of_instance(inst)
     if typeof_(inst) ~= "Instance" then return nil end
     local ok, a = pcall(function() return inst:FindFirstAncestorWhichIsA("Actor") end)
     return ok and a or nil
 end
 local function current_actor()
-    local bound = thread_actor[running()]
-    if bound ~= nil then
-        if bound == false then return nil end
-        return bound
-    end
-    for level = 2, 64 do
-        local ok, env = pcall(getfenv, level)
-        if not ok then break end
-        if type(env) == "table" then
-            local s = rawget_(env, "script")
-            local a = actor_of_instance(s)
-            if a ~= nil then return a end
+    local th = running()
+    if th ~= nil then
+        local bound = thread_actor[th]
+        if bound ~= nil then
+            if bound == false then return nil end
+            return bound
         end
+    end
+    for _, s in rs_stack_scripts() do
+        local a = actor_of_instance(s)
+        if a ~= nil then return a end
     end
     return nil
 end
 local function caller_script_actor()
-    for level = 2, 64 do
-        local ok, env = pcall(getfenv, level)
-        if not ok then break end
-        if type(env) == "table" then
-            local s = rawget_(env, "script")
-            if typeof_(s) == "Instance" then
-                return s, actor_of_instance(s)
-            end
+    for _, s in rs_stack_scripts() do
+        if typeof_(s) == "Instance" then
+            return s, actor_of_instance(s)
         end
     end
     return nil, nil
 end
 function Signal:ConnectParallel(fn)
-    if actor_desync[running()] then
+    local th = running()
+    if th ~= nil and actor_desync[th] then
         error("Function Event.ConnectParallel is not safe to call in parallel", 0)
     end
     local actor = current_actor()
@@ -6915,10 +6912,12 @@ if type(task) == "table" then
         if current_actor() == nil then
             error("task.desynchronize() can only be called from inside an Actor", 0)
         end
-        actor_desync[running()] = true
+        local th = running()
+        if th ~= nil then actor_desync[th] = true end
     end
     function task.synchronize()
-        actor_desync[running()] = nil
+        local th = running()
+        if th ~= nil then actor_desync[th] = nil end
     end
 end
 function Signal:Wait()
@@ -7069,16 +7068,18 @@ local function require_impl(m, script)
     local v = loaded[m]
     if v == FAILED then error("Requested module experienced an error while loading", 0) end
     if v ~= nil then return (if v == NIL_RESULT then nil else v) end
+    local th = running()
+    local load_mark = th or true
     if loading[m] then
         -- Another script is still loading it (the module yielded): wait for
         -- that, like Roblox. The same thread asking again is a real cycle.
-        if loading[m] == running() then error("Requested module was required recursively", 0) end
+        if loading[m] == load_mark then error("Requested module was required recursively", 0) end
         while loading[m] do task.wait() end
         v = loaded[m]
         if v ~= nil and v ~= FAILED then return (if v == NIL_RESULT then nil else v) end
         error("Requested module experienced an error while loading", 0)
     end
-    loading[m] = running()
+    loading[m] = load_mark
     -- Compiling a streamed module can fail while its code is still missing.
     -- A failed load must not leave a permanent false recursive-require marker.
     local compiled, f = pcall(rs_load_module, m)
@@ -7087,9 +7088,8 @@ local function require_impl(m, script)
         error(f, 0)
     end
     local memoryCategory = __ac_scene_mem_begin(m)
-    local th = running()
-    local prev_actor = thread_actor[th]
-    if mod_actor ~= nil then
+    local prev_actor = if th ~= nil then thread_actor[th] else nil
+    if th ~= nil and mod_actor ~= nil then
         thread_actor[th] = mod_actor
     end
     local mod_tb = nil
@@ -7097,7 +7097,9 @@ local function require_impl(m, script)
         mod_tb = debug.traceback(nil, 2)
         return err
     end))
-    thread_actor[th] = prev_actor
+    if th ~= nil then
+        thread_actor[th] = prev_actor
+    end
     __ac_scene_mem_restore(memoryCategory)
     loading[m] = nil
     local ok, r = res[1], res[2]
@@ -7921,6 +7923,17 @@ impl Runtime {
         thread_actor_mt.set("__mode", "k")?;
         thread_actor.set_metatable(Some(thread_actor_mt))?;
         lua.set_named_registry_value("rustudio_thread_actor", thread_actor.clone())?;
+        let rs_stack_scripts = unsafe {
+            lua.exec_raw::<Function>((), |l| {
+                mlua::ffi::lua_pushcclosurek(
+                    l,
+                    crate::globals_parity::stack_scripts,
+                    c"rs_stack_scripts".as_ptr(),
+                    0,
+                    None,
+                );
+            })
+        }?;
         let (inst_index, inst_newindex, wrap): (Function, Function, Function) =
             lua.load(PRELUDE).set_name("=rustudio.prelude").call((
                 rs_wait,
@@ -7931,6 +7944,7 @@ impl Runtime {
                 rs_index,
                 rs_newindex,
                 thread_actor,
+                rs_stack_scripts,
             ))?;
         // Roblox's are C functions, and Adonis checks (crates/rustudio-engine/src/cmeta.rs); the
         // prelude's Lua shims stay for anything that calls them directly.
@@ -8555,7 +8569,7 @@ impl Runtime {
         }
         if let Ok(co) = lua.globals().get::<Table>("coroutine") {
             let orig_create: Function = co.get("create")?;
-            let orig_create2 = orig_create.clone();
+            let orig_wrap: Function = co.get("wrap")?;
             co.set(
                 "create",
                 lua.create_function(move |lua, f: Function| {
@@ -8569,11 +8583,24 @@ impl Runtime {
                 "wrap",
                 lua.create_function(move |lua, f: Function| {
                     let owner = script_of_function(&f);
-                    let th: Thread = orig_create2.call(f)?;
-                    propagate_thread_actor(lua, &th, owner);
-                    lua.create_function(move |_, args: mlua::MultiValue| {
-                        th.resume::<mlua::MultiValue>(args)
-                    })
+                    let w: Function = orig_wrap.call(f)?;
+                    let th: Option<Thread> = unsafe {
+                        lua.exec_raw::<Option<Thread>>(w.clone(), |l| {
+                            if mlua::ffi::lua_getupvalue(l, -1, 1).is_null() {
+                                mlua::ffi::lua_pop(l, 1);
+                                mlua::ffi::lua_pushnil(l);
+                            } else if mlua::ffi::lua_isthread(l, -1) == 0 {
+                                mlua::ffi::lua_pop(l, 2);
+                                mlua::ffi::lua_pushnil(l);
+                            } else {
+                                mlua::ffi::lua_replace(l, -2);
+                            }
+                        })
+                    }?;
+                    if let Some(th) = th {
+                        propagate_thread_actor(lua, &th, owner);
+                    }
+                    Ok(w)
                 })?,
             )?;
         }
@@ -12499,20 +12526,42 @@ mod tests {
     /// it).
     #[test]
     fn text_fits_before_the_first_layout() {
-        let out = run(r#"
-            local sg = Instance.new("ScreenGui", workspace)
-            local roomy = Instance.new("TextLabel")
-            roomy.Size = UDim2.fromOffset(300, 50)
-            roomy.TextSize = 14
-            roomy.Text = "Version 1"
-            roomy.Parent = sg
-            local tight = Instance.new("TextLabel")
-            tight.Size = UDim2.fromOffset(10, 5)
-            tight.TextSize = 14
-            tight.Text = "A line of text far wider than its box"
-            tight.Parent = sg
-            print("fits", roomy.TextFits, tight.TextFits)
-        "#);
+        let mut d = Document::new_place();
+        let sp = d.find_child(d.dom.root_ref(), "StarterPlayer").unwrap();
+        let sps = d.find_child(sp, "StarterPlayerScripts").unwrap();
+        let s = d.dom.insert(
+            sps,
+            InstanceBuilder::new("LocalScript")
+                .with_name("T")
+                .with_property(
+                    "Source",
+                    r#"
+                        local sg = Instance.new("ScreenGui", workspace)
+                        local roomy = Instance.new("TextLabel")
+                        roomy.Size = UDim2.fromOffset(300, 50)
+                        roomy.TextSize = 14
+                        roomy.Text = "Version 1"
+                        roomy.Parent = sg
+                        local tight = Instance.new("TextLabel")
+                        tight.Size = UDim2.fromOffset(10, 5)
+                        tight.TextSize = 14
+                        tight.Text = "A line of text far wider than its box"
+                        tight.Parent = sg
+                        print("fits", roomy.TextFits, tight.TextFits)
+                    "#
+                    .to_string(),
+                ),
+        );
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        for _ in 0..4 {
+            rt.step(1.0 / 60.0);
+        }
+        let out = rt.leave().output;
         assert!(out.iter().any(|(_, t)| t.starts_with("fits true false")), "{out:?}");
     }
 
@@ -16208,7 +16257,7 @@ mod weld_offset_tests {
         // The bar sizes are RobloxScript-security reads (LuaApp's
         // ViewportManager, a CoreScript, reads them): run at CORE.
         security::with_main_identity(&rt.lua, security::CORE, || {
-            rt.run_script(s);
+            rt.run_script_as(s, security::CORE);
             for _ in 0..3 {
                 rt.step(1.0 / 60.0);
             }
@@ -16251,7 +16300,7 @@ mod weld_offset_tests {
         // Instance.new("Player") wants WritePlayer and SetLocalPlayerInfo
         // is a RobloxScript member: LuaApp calls it as a CoreScript.
         security::with_main_identity(&rt.lua, security::CORE, || {
-            rt.run_script(s);
+            rt.run_script_as(s, security::CORE);
             for _ in 0..3 {
                 rt.step(1.0 / 60.0);
             }
@@ -17267,6 +17316,7 @@ mod weld_offset_tests {
         let sg = doc.find_child(doc.dom.root_ref(), "StarterGui").unwrap();
         let _ = doc.dom.insert(sg, InstanceBuilder::new("ScreenGui").with_name("SafeGui"));
         let mut w = World::new(doc, RunMode::Client);
+        w.side = Side::Client;
         w.input.view_size = [800.0, 400.0];
         rt.enter(w);
         rt.bind_globals().unwrap();
