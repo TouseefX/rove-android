@@ -4020,7 +4020,7 @@ mod tests {
 
     #[test]
     fn globals_still_reject_a_null_key_for_non_datamodel_classes() {
-        let mut decoder = ReplicationDecoder::new(schema(false));
+        let decoder = ReplicationDecoder::new(schema(false));
         let error = decoder
             .globals(&[129, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1])
             .unwrap_err();

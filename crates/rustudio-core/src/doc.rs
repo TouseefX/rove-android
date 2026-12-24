@@ -26,7 +26,6 @@ pub enum DocKind {
     Model,
 }
 
-#[derive(Debug, Clone)]
 /// One server-replicated event waiting to be dispatched to script
 /// connections (see [`Document::replicated_events`]).
 ///
@@ -63,6 +62,7 @@ pub struct ReplicatedTerrain {
     pub lod: u8,
 }
 
+#[derive(Debug, Clone)]
 pub enum Change {
     Prop {
         r: Ref,
@@ -4865,7 +4865,14 @@ mod implied_default_tests {
     fn rig_live_root_stays_nominal_for_the_local_character() {
         let mut doc = Document::new_place();
         let ws = doc.workspace().unwrap();
-        let players = doc.dom.insert(doc.dom.root_ref(), InstanceBuilder::new("Players"));
+        // `new_place` already creates the `Players` service. `find_child`
+        // resolves a child by *class* and returns the first match, so inserting
+        // a second `Players` here would leave `rig_live_root` reading the
+        // original service -- the one without `LocalPlayer` -- and the
+        // local-character shortcut under test would never run.
+        let players = doc
+            .find_child(doc.dom.root_ref(), "Players")
+            .expect("new_place creates the Players service");
         let player = doc.dom.insert(players, InstanceBuilder::new("Player"));
         let model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Hero"));
         doc.dom.insert(model, InstanceBuilder::new("Humanoid"));

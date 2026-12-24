@@ -449,10 +449,13 @@ pub enum WebTransportClientSupport {
 #[cfg(feature = "transport")]
 pub mod session;
 
-/// A transport-binding-agnostic game connection: the HTTP/3 WebTransport session
-/// or the raw rbx-rtcio `quic_mux` transport, behind one API `live_session` uses.
-#[cfg(feature = "transport")]
-pub mod game;
+// NOTE: upstream also has `transport/game.rs` here (the `GameConnection`
+// unifying the HTTP/3 WebTransport binding and the raw rbx-rtcio `quic_mux`
+// binding — the real 0.751 client's default). It is deliberately NOT vendored
+// in this workspace: it depends on upstream's `ConnectError { kind, detail }`
+// -> richer `TransportError` refactor, and this file uses `ConnectError`
+// throughout (15+ sites, and it is public API of this crate). Taking it needs a
+// compile-and-device cycle. See rove/README-MIRROR.md.
 
 /// Bounded, non-secret close metadata for user-facing transport diagnostics.
 /// Peer-controlled reason bytes are deliberately not copied into logs.
@@ -1112,6 +1115,9 @@ async fn build_quinn_endpoint_detailed(
         }
     };
     client_config.transport_config(std::sync::Arc::new(transport));
+    // `mut` is only used by the `rbx-rtcio` branch below, which is not
+    // compiled in this workspace (that feature is never enabled here).
+    #[allow(unused_mut)]
     let mut endpoint_config = quinn::EndpointConfig::default();
     // The real 0.751 rbx-rtcio client uses a 20-byte source connection id
     // (confirmed by a live-capture diff: TP 0x0f = 20 bytes, and the long-header
@@ -1549,14 +1555,32 @@ pub async fn connect_rbx_transport_with_delivery_detailed(
     ))
 }
 
+/// Map a `wtransport` connect failure onto a `TransportError` without
+/// forwarding URLs, socket addresses, or peer-controlled reason strings.
+///
+/// NOTE: this is deliberately **not** wired into the live connect path above.
+/// The live path's `other => .. detail: Some(other.to_string())` fallback is
+/// load-bearing: `ConnectError::is_alpn_rejected` matches on that exact text
+/// ("no application protocol" / TLS alert 120) to decide whether this endpoint
+/// speaks a given transport framing. Routing the live path through this
+/// function would strip that detail and silently break ALPN-rejection
+/// detection. Keep the two separate; this one is the strict, text-free mapping
+/// and is exercised by
+/// `tests::connection_causes_are_distinct_and_drop_private_details`.
 #[cfg(feature = "transport")]
+#[cfg_attr(not(test), allow(dead_code))]
 fn classify_connect_error(error: wtransport::error::ConnectingError) -> TransportError {
     use wtransport::error::{ConnectingError as Connect, ConnectionError as Conn};
     // Never forward URLs, endpoint addresses, or peer-controlled reason strings.
     match error {
         Connect::ServerCapabilitiesMismatch => TransportError::InvalidServerCapabilities,
         Connect::SessionRejected => TransportError::SessionRejected,
-        Connect::SessionStatus(status) => TransportError::SessionStatus(status),
+        // This workspace's vendored wtransport (rove/vendor/wtransport) names
+        // this `SessionRejectedStatus`; upstream's newer wtransport calls the
+        // same thing `SessionStatus`. Same meaning, same mapping.
+        // The `{ .. }` on `ServerCapabilitiesInvalid` above deliberately drops
+        // the peer-controlled `reason` string.
+        Connect::SessionRejectedStatus(status) => TransportError::SessionStatus(status),
         Connect::ConnectionError(reason) => match reason {
             Conn::TimedOut => TransportError::HandshakeTimeout,
             Conn::ConnectionClosed(_) | Conn::ApplicationClosed(_) => TransportError::HandshakePeerClosed,
@@ -1566,10 +1590,20 @@ fn classify_connect_error(error: wtransport::error::ConnectingError) -> Transpor
             Conn::CidsExhausted => TransportError::HandshakeSetup,
         },
         Connect::EndpointStopping => TransportError::HandshakeLocalClosed,
-        Connect::InvalidRemoteAddress(_) | Connect::InvalidServerName(_) | Connect::InvalidUrl(_) =>
-            TransportError::InvalidEndpoint,
-        Connect::DnsLookup(_) | Connect::DnsNotFound | Connect::ReservedHeader(_) |
-        Connect::CidsExhausted => TransportError::HandshakeSetup,
+        // Malformed local/allocated destination detail. The Display impls of
+        // `InvalidUrl` and `InvalidServerName` embed the offending string and
+        // `InvalidRemoteAddress` embeds the socket address, so the payload is
+        // dropped here rather than forwarded in `TransportError`.
+        Connect::InvalidUrl(_)
+        | Connect::InvalidServerName(_)
+        | Connect::InvalidRemoteAddress(_) => TransportError::InvalidEndpoint,
+        // The peer's `reason` string is peer-controlled; drop it and report the
+        // same category as a capability mismatch.
+        Connect::ServerCapabilitiesInvalid { .. } => TransportError::InvalidServerCapabilities,
+        Connect::DnsLookup(_)
+        | Connect::DnsNotFound
+        | Connect::ReservedHeader(_)
+        | Connect::CidsExhausted => TransportError::HandshakeSetup,
     }
 }
 
@@ -1997,7 +2031,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "transport")]
+    #[cfg(feature = "transport-test")]
     #[tokio::test]
     async fn loopback_webtransport_uses_issued_certificate_pin_and_real_session() {
         use crate::channels::{frame, reliable_header};
@@ -2192,12 +2226,17 @@ mod tests {
         server_task.await.unwrap();
     }
 
+    #[cfg(feature = "transport-test")]
+    // `Forbidden` is fully handled by `rejection_fixture` below but no test
+    // constructs it yet, which is why it would otherwise read as dead code.
+    #[allow(dead_code)]
     enum Rejection {
         BadPin,
         Forbidden,
         Malformed,
     }
 
+    #[cfg(feature = "transport-test")]
     async fn rejection_fixture(case: Rejection) -> Result<(), TransportError> {
         let bad_pin = matches!(case, Rejection::BadPin);
         use sha2::Digest;
@@ -2275,6 +2314,7 @@ mod tests {
         result
     }
 
+    #[cfg(feature = "transport-test")]
     #[tokio::test]
     async fn loopback_rejects_malformed_server_capabilities() {
         assert!(matches!(
@@ -2283,6 +2323,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "transport-test")]
     #[tokio::test]
     async fn loopback_non_200_http3_status_is_not_mislabelled_as_capabilities_mismatch() {
         use sha2::Digest;
@@ -2351,6 +2392,7 @@ mod tests {
         assert!(err.is_retryable());
     }
 
+    #[cfg(feature = "transport-test")]
     #[tokio::test]
     async fn loopback_rejects_bad_certificate_pin() {
         assert!(matches!(

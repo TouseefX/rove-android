@@ -2187,23 +2187,72 @@ impl WorldStore {
                         let pending = next_pending
                             .get_or_insert_with(|| self.pending_sets.as_ref().clone());
                         if let Some(entries) = pending.take(&node_id) {
-                            if let Some(mut changed) = staged.get(&node_id).cloned() {
+                            if let Some(record) = staged.get(&node_id).cloned() {
+                                let mut changed = record.clone();
+                                // Constructor defaults fill gaps; only received data supersedes
+                                // a queued snapshot (including one encoded as a raw property).
+                                //
+                                // This must mirror `apply_delta_internal` exactly. The staged
+                                // fast path used to replay the queued `entry.fields` wholesale,
+                                // which let a queued set overwrite fields the creation had
+                                // actually supplied, skipped `PendingAttributes::Edit` entirely
+                                // and dropped the creation's own attribute overlay. That
+                                // diverged from upstream's semantics and made creation
+                                // precedence, attribute ordering and pending-motion gap
+                                // filling all come out wrong.
+                                let attrs_default =
+                                    node_value["attributes_origin"] == "constructor_default";
+                                let keep_attrs = record.properties.contains_key("AttributesReplicate")
+                                    || (!attrs_default && node_value["attributes_known"] == true);
+                                let keep_tags = record.properties.contains_key("Tags")
+                                    || (node_value["collection_tags_origin"] != "constructor_default"
+                                        && (node_value.get("collection_tags").is_some()
+                                            || node_value.get("collection_tags_known").is_some()));
+                                let mut replayed_attrs = false;
+                                let mut edits = std::collections::HashMap::new();
                                 for chunk in &entries.chunks {
                                     for entry in chunk.iter() {
+                                        if let Some(PendingAttributes::Edit(name, value)) =
+                                            &entry.attributes
+                                        {
+                                            if !keep_attrs
+                                                && node_value["attributes"].get(name).is_none()
+                                            {
+                                                edits.insert(name.as_str(), value.as_ref());
+                                            }
+                                            continue;
+                                        }
+                                        let fields =
+                                            creation_gaps(&record, &entry.fields, keep_attrs, keep_tags);
+                                        let attrs = match &entry.attributes {
+                                            Some(PendingAttributes::Snapshot(value)) if !keep_attrs => {
+                                                Some(value)
+                                            }
+                                            _ => None,
+                                        };
+                                        if attrs.is_some()
+                                            || fields.contains_key("AttributesReplicate")
+                                        {
+                                            replayed_attrs = true;
+                                            edits.clear();
+                                        }
                                         apply_set_to_record(
                                             &mut changed,
                                             &staged,
                                             &mut self.pool,
                                             entry.sequence,
-                                            &entry.fields,
+                                            &fields,
                                             shared,
                                             &mut |key| {
                                                 find_shared_field(&entry.shared_fields, key)
                                             },
-                                            entry.attribute_snapshot.as_ref(),
-                                            entry.tag_snapshot.as_ref(),
+                                            attrs,
+                                            entry.tag_snapshot.as_ref().filter(|_| !keep_tags),
                                         )?;
                                     }
+                                }
+                                if replayed_attrs || !edits.is_empty() {
+                                    overlay_creation_attributes(&mut changed, node_value, edits)?;
                                 }
                                 staged.replace_record(changed.clone());
                                 ops.push(StagedOp::Replace(changed));
@@ -2280,7 +2329,10 @@ impl WorldStore {
                             sequence,
                             pending_fields,
                             shared_fields,
-                            attribute_snapshot,
+                            // The field is `attributes: Option<PendingAttributes>`
+                            // here; wrap the validated snapshot to match (the
+                            // `apply_delta_internal` path does the same).
+                            attribute_snapshot.map(PendingAttributes::Snapshot),
                             tag_snapshot,
                         );
                         continue;
@@ -2327,8 +2379,16 @@ impl WorldStore {
                         .get("known")
                         .and_then(Value::as_bool)
                         .ok_or("attribute known flag must be a boolean")?;
+                    let value = if known {
+                        Some(update.get("value").ok_or("known attribute lacks value")?)
+                    } else {
+                        None
+                    };
                     if let Some(mut changed) = staged.get(id).cloned() {
                         let mut metadata = changed.metadata.unpack();
+                        // An attribute edit is received data, so the value's origin is no
+                        // longer a constructor default (mirrors `apply_delta_internal`).
+                        metadata.remove("attributes_origin");
                         let mut attributes = metadata
                             .get("attributes")
                             .and_then(Value::as_object)
@@ -2338,8 +2398,7 @@ impl WorldStore {
                             .get("attributes_known")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
-                        if known {
-                            let value = update.get("value").ok_or("known attribute lacks value")?;
+                        if let Some(value) = value {
                             if value.is_null() && was_known {
                                 attributes.remove(&name);
                             } else {
@@ -2353,6 +2412,21 @@ impl WorldStore {
                         changed.metadata = PackedMetadata::new(&metadata)?;
                         staged.replace_record(changed.clone());
                         ops.push(StagedOp::Replace(changed));
+                    } else {
+                        // The instance does not exist yet: queue the edit so it is
+                        // replayed when its creation arrives, in receipt order. The
+                        // staged path used to drop these on the floor, so an attribute
+                        // edit that preceded its instance's creation was lost.
+                        let pending = next_pending
+                            .get_or_insert_with(|| self.pending_sets.as_ref().clone());
+                        pending.push(
+                            id,
+                            sequence,
+                            Map::new(),
+                            Vec::new(),
+                            Some(PendingAttributes::Edit(name, value.cloned())),
+                            None,
+                        );
                     }
                 }
                 "event" => {

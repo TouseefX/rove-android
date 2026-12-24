@@ -639,7 +639,9 @@ impl LiveModel {
 }
 
 /// The legacy names whose Content twin is `twin` (the inverse of
-/// `rustudio_core::doc::content_twin`, which this crate can't depend on).
+/// `rustudio_core::doc::content_twin`). Kept as a local table rather than a
+/// call into `rustudio_core` so this decoder stays self-contained and cheap to
+/// compile; the app crate's test keeps the two tables equal.
 fn content_legacy_names(twin: &str) -> &'static [&'static str] {
     match twin {
         "MeshContent" => &["MeshId"],
@@ -668,8 +670,9 @@ fn content_legacy_names(twin: &str) -> &'static [&'static str] {
 
 /// The Name an instance has when the wire leaves it out: the class's
 /// constructor default (Studio 0.748; the same table as
-/// `rustudio_core::doc::default_instance_name`, which this crate can't
-/// depend on: the app crate's test keeps the two equal).
+/// `rustudio_core::doc::default_instance_name`, kept locally for the same
+/// reason as `content_legacy_names` above — the app crate's test keeps the two
+/// equal).
 pub fn default_instance_name(class: &str) -> &str {
     match class {
         "BindableEvent" => "Event",
@@ -1168,7 +1171,7 @@ mod tests {
         m.apply(RepOp::Unhandled { kind: ItemKind::StreamData });
         assert_eq!(m.unhandled_op_count(&ItemKind::Ping), 2);
         assert_eq!(m.unhandled_op_count(&ItemKind::StreamData), 1);
-        assert_eq!(m.unhandled_op_count(&ItemKind::JoinDataBegin), 0);
+        assert_eq!(m.unhandled_op_count(&ItemKind::JoinData), 0);
     }
 
     /// A collaborator's new instance naming a parent this client already
