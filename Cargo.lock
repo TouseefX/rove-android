@@ -4881,6 +4881,7 @@ dependencies = [
  "ring",
  "rustls",
  "rustudio-account",
+ "rustudio-core",
  "serde",
  "serde_json",
  "tokio",
