@@ -91,7 +91,23 @@ pub struct ApplyStats {
     /// ever fired for the world it was writing. These are the refs, in order,
     /// for the caller to replay through the client's own runtime.
     pub changes: Vec<LiveChange>,
+    /// Changes `add` refused to keep because the accumulator had reached
+    /// [`ApplyStats::CHANGE_ACCUMULATOR_CAP`]. A *per-call* `ApplyStats` is
+    /// never capped — its `changes` is what the caller replays — but a running
+    /// total (`Session::applied`) is a counter, and appending every batch's
+    /// changes to it forever is what grew the worker's resident set without
+    /// bound while the instance count stood still.
+    pub changes_dropped: usize,
 }
+
+/// How many [`LiveChange`]s an accumulating [`ApplyStats`] keeps.
+///
+/// `ApplyStats::add` is used both to merge a few batches and to build a
+/// session-long running total. In the second role nobody reads `changes` —
+/// `Report` reads `created`, `removed` and `properties` only — so keeping every
+/// one of a million property writes was pure growth. A per-call `ApplyStats`
+/// (the one `Live::apply` returns) is never capped.
+pub const CHANGE_ACCUMULATOR_CAP: usize = 4096;
 
 /// One thing that happened to the document, in the terms a `Runtime` needs to
 /// fire the right signals. Refs only: what the instance *was* is already gone
@@ -133,7 +149,34 @@ impl ApplyStats {
         self.refused_values += other.refused_values;
         self.kept_client_unreadable += other.kept_client_unreadable;
         self.duration_ms += other.duration_ms;
-        self.changes.extend_from_slice(&other.changes);
+        // Bounded, not unconditional. `add` is how a session-long running total
+        // is built (`Session::applied`), and it used to append every batch's
+        // `LiveChange`s forever — a million property writes a join, each one a
+        // `Ustr`-bearing record, in a `Vec` nothing ever read. That was the
+        // resident-set growth at ~28 MB/s while the DataModel instance count was
+        // flat at ~256k. Changes past the cap are counted, not kept; a per-call
+        // `ApplyStats` still carries its own, and `take_changes` drains them.
+        let room = CHANGE_ACCUMULATOR_CAP.saturating_sub(self.changes.len());
+        if room == 0 {
+            self.changes_dropped += other.changes.len();
+        } else if other.changes.len() <= room {
+            self.changes.extend_from_slice(&other.changes);
+        } else {
+            self.changes.extend_from_slice(&other.changes[..room]);
+            self.changes_dropped += other.changes.len() - room;
+        }
+    }
+
+    /// Take the accumulated changes, leaving the counter in place. Callers that
+    /// replay through a runtime drain with this so the vector cannot grow.
+    pub fn take_changes(&mut self) -> Vec<LiveChange> {
+        std::mem::take(&mut self.changes)
+    }
+
+    /// Drop accumulated changes without replaying them.
+    pub fn discard_changes(&mut self) {
+        self.changes_dropped += self.changes.len();
+        self.changes.clear();
     }
 
     /// The one line the harness prints (and `--result` carries).
@@ -268,6 +311,18 @@ pub struct Live {
     /// Next session-local index allocated for client-created replicated
     /// instances (such as `RightGrip`), formatted as `"{scope}:{index}"`.
     next_local_id: u32,
+    /// `property name -> Ustr`, cached.
+    ///
+    /// `ustr(property)` interns through a process-wide table, and `set` called it
+    /// once for **every** replicated property write — 1,065,714 of them in one
+    /// measured join, over a few dozen distinct names. Roblox keeps the same
+    /// thing per replicator (`PerReplicatorCacheState`, and rove ships a
+    /// `property_dictionary.jsonl`): the name table is fixed once the schema has
+    /// arrived, so the lookup is cacheable and the hash is not free.
+    property_ustr: FxHashMap<String, Ustr>,
+    /// Lookups the cache could not take because it was full. Visible rather
+    /// than silent, so a pathological name space is reportable.
+    property_ustr_overflow: usize,
 }
 
 /// Classes the renderer simulates as world effects (rustudio-render's
@@ -275,7 +330,32 @@ pub struct Live {
 /// their replication is what a server-driven emote looks like from here.
 const EFFECT_CLASSES: [&str; 7] = ["ParticleEmitter", "Sparkles", "Beam", "Trail", "Fire", "Smoke", "Explosion"];
 
+/// Distinct property names the intern cache keeps. A live join repeats a few
+/// dozen names over a million writes, so this is generous.
+const PROPERTY_USTR_CAP: usize = 2048;
+
 impl Live {
+    /// Intern `name` once and remember it. Same result as `ustr(name)`; only the
+    /// number of hash lookups differs.
+    #[inline]
+    fn property_key(&mut self, name: &str) -> Ustr {
+        if let Some(&key) = self.property_ustr.get(name) {
+            return key;
+        }
+        let key = ustr(name);
+        if self.property_ustr.len() < PROPERTY_USTR_CAP {
+            self.property_ustr.insert(name.to_owned(), key);
+        } else {
+            self.property_ustr_overflow += 1;
+        }
+        key
+    }
+
+    /// Property names interned, and lookups the cache had to pass through.
+    pub fn property_intern_stats(&self) -> (usize, usize) {
+        (self.property_ustr.len(), self.property_ustr_overflow)
+    }
+
     pub fn new() -> Live {
         Live {
             ids: FxHashMap::default(),
@@ -302,6 +382,8 @@ impl Live {
             retain_removed: false,
             peer: SERVER_PEER,
             next_local_id: 1,
+            property_ustr: FxHashMap::default(),
+            property_ustr_overflow: 0,
         }
     }
 
@@ -337,6 +419,8 @@ impl Live {
             retain_removed: false,
             peer: SERVER_PEER,
             next_local_id: 1,
+            property_ustr: FxHashMap::default(),
+            property_ustr_overflow: 0,
         }
     }
 
@@ -585,10 +669,10 @@ impl Live {
                             if let Some(inst) = doc.dom.get_by_ref_mut(old) {
                                 if inst.name != name {
                                     inst.name = name;
-                                    doc.mark_prop(old, ustr("Name"));
+                                    doc.mark_prop(old, self.property_key("Name"));
                                     stats.changes.push(LiveChange::Property {
                                         instance: old,
-                                        name: ustr("Name"),
+                                        name: self.property_key("Name"),
                                     });
                                     stats.properties += 1;
                                 }
@@ -907,6 +991,13 @@ impl Live {
             self.teams_dirty = true;
         }
         let physics_field_names = action.get("_physics_fields").and_then(J::as_array);
+        // Membership test built **once per action**, not once per property.
+        // The inner form was `names.iter().any(|n| n.as_str() == Some(property))`
+        // for every property of every `set` — O(properties x physics fields) per
+        // action, on the path that wrote a million properties in one join.
+        let physics_names: Option<FxHashSet<&str>> = physics_field_names.map(|names| {
+            names.iter().filter_map(|n| n.as_str()).collect()
+        });
         let owner_has_pending_refs = self.pending_ref_owners.contains_key(id);
         stats.sets += 1;
         for (property, value) in fields {
@@ -952,15 +1043,16 @@ impl Live {
             if owner_has_pending_refs && self.pending_ref_owners.contains_key(id) {
                 self.remove_pending_ref(&(id.to_string(), property.to_string()));
             }
-            let physics = physics_field_names
-                .is_some_and(|names| names.iter().any(|n| n.as_str() == Some(property.as_str())));
+            let physics = physics_names
+                .as_ref()
+                .is_some_and(|names| names.contains(property.as_str()));
             if property == "Name" {
                 if let Some(name) = name_of(value) {
                     if let Some(instance) = doc.dom.get_by_ref_mut(r) {
                         if instance.name != name {
                             instance.name = name;
-                            doc.mark_prop(r, ustr("Name"));
-                            stats.changes.push(LiveChange::Property { instance: r, name: ustr("Name") });
+                            doc.mark_prop(r, self.property_key("Name"));
+                            stats.changes.push(LiveChange::Property { instance: r, name: self.property_key("Name") });
                         }
                         stats.properties += 1;
                     }
@@ -969,7 +1061,7 @@ impl Live {
             }
             match self.convert(property, class, value, conv) {
                 Ok(v) => {
-                    let key = ustr(property);
+                    let key = self.property_key(property);
                     let derived_cg = if property == "CollisionGroupReplicate" {
                         decode_replicated_collision_group(&v)
                     } else {
@@ -1062,7 +1154,7 @@ impl Live {
                 // not in the world yet.
                 Err(ConvertError::Ref(target)) => match self.ids.get(&target).copied() {
                     Some(target_ref) if doc.dom.get_by_ref(target_ref).is_some() => {
-                        let key = ustr(property);
+                        let key = self.property_key(property);
                         if let Some(instance) = doc.dom.get_by_ref_mut(r) {
                             let changed = !physics
                                 && instance.properties.get(&key) != Some(&Variant::Ref(target_ref));
@@ -1091,7 +1183,7 @@ impl Live {
                         // nowhere (the scene walk and the physics reader would
                         // follow one) and not nil-as-a-real-target either — it
                         // is what an unset reference is in this DOM.
-                        let key = ustr(property);
+                        let key = self.property_key(property);
                         if let Some(instance) = doc.dom.get_by_ref_mut(r) {
                             let changed = !physics
                                 && instance.properties.get(&key) != Some(&Variant::Ref(Ref::none()));

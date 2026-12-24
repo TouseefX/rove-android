@@ -511,6 +511,20 @@ pub struct Session {
     /// it a live `Workspace` has every instance and **no `Part.CFrame` and no
     /// `Part.Size`** — the map exists and cannot be drawn or stood on.
     normalizer: Option<rove_client_core::runtime_delta::RuntimeDeltaNormalizer>,
+    /// Roblox's `DefaultReplicationPrioritizer` / `RbxInstanceReplicationPrioritizer`
+    /// (`0.751` string table). Orders a batch so the local player, its character,
+    /// the camera and pending remote calls are applied before scenery, instead of
+    /// taking whatever order the wire happened to deliver.
+    prioritizer: rustudio_live::replication_priority::DefaultReplicationPrioritizer,
+    /// Roblox's `PreserializedReplicationCache` / `ReplicationDataPreBlob`.
+    /// `AttributesReplicate` arrives on nearly every update and was being decoded
+    /// on the worker *and* again in the editor; this decodes each distinct blob
+    /// once.
+    preblob: rustudio_live::replication_priority::PreserializedReplicationCache,
+    /// Roblox's `ParallelTaskDispatcher` / `aIsrparallelwor…`. Fans the
+    /// independent per-action decode work across cores; the action order is
+    /// untouched.
+    parallel: rustudio_live::replication_priority::ParallelTaskDispatcher,
     /// The world tag `13`: rove's "the initial world has arrived". Some packets
     /// (markers, streaming) must not be answered before it.
     initial_tag: bool,
@@ -691,6 +705,9 @@ impl Session {
             program_challenges: 0,
             program_answered: 0,
             normalizer: None,
+            prioritizer: rustudio_live::replication_priority::DefaultReplicationPrioritizer::new(),
+            preblob: rustudio_live::replication_priority::PreserializedReplicationCache::new(),
+            parallel: rustudio_live::replication_priority::ParallelTaskDispatcher::new(),
             initial_tag: false,
             normalize_refused: 0,
             program_auth: None,
@@ -2041,7 +2058,27 @@ impl Session {
             // normalized keys the Live applies so GetAttribute sees initial
             // attributes on either path. Never overwrites a snapshot the
             // normaliser already produced.
-            inject_raw_attribute_blobs(&mut actions);
+            // **The hot loop, rewritten.** This is where the producer spent
+            // `normalize=1099.5ms` per 10 s window while the initial payload of
+            // 1,065,714 writes waited behind it (`Loaded at 57194 ms`).
+            //
+            // Three things happen here, and all three exist in Roblox's `0.751`
+            // client by name (`roblox-0751-parallelism-re.md`):
+            //
+            // 1. `inject_raw_attribute_blobs` decodes every `AttributesReplicate`
+            //    blob. Each blob is independent of every other and the decoder is
+            //    pure, so Roblox's `aIsrparallelwor…` / `ParallelTaskDispatcher`
+            //    work is split across cores here. Order is preserved by index.
+            inject_raw_attribute_blobs_parallel(
+                &mut actions,
+                &mut self.parallel,
+                &mut self.preblob,
+            );
+            // 2. Roblox's `DefaultReplicationPrioritizer` /
+            //    `RbxInstanceReplicationPrioritizer`: put what a script is waiting
+            //    on ahead of scenery. Wire order inside an instance is preserved,
+            //    so a `set` still cannot overtake its `create`.
+            self.prioritizer.prioritize(&mut actions);
             let normalization_time = normalization_started.elapsed();
             self.worker_timing.normalize += normalization_time;
             self.worker_timing.normalize_max = self.worker_timing.normalize_max.max(normalization_time);
@@ -2198,7 +2235,16 @@ impl Session {
                 let apply_time = apply_started.elapsed();
                 self.worker_timing.apply += apply_time;
                 self.worker_timing.apply_max = self.worker_timing.apply_max.max(apply_time);
-                self.applied.add(&stats);
+                // `applied` is the session-long running total, and `add`
+                // appends `other.changes`. Nothing reads `applied.changes` —
+                // `Report` reads created/removed/properties only — so merging
+                // the changes in kept every one of a join's million property
+                // writes in a vector forever: the resident-set growth at ~28 MB/s
+                // while the instance count was flat. Counters merge; changes
+                // stay with the per-call `stats` the caller replays.
+                let mut counters = stats.clone();
+                counters.discard_changes();
+                self.applied.add(&counters);
                 Some(stats)
             } else {
                 // In handover mode the editor/UI thread owns the live Document
@@ -4126,6 +4172,116 @@ async fn flush_remote_events(
 /// becomes `attribute_snapshot`. Runs only where the wire still carries the
 /// blob (the no-normalizer fallback, or a record that retained it) and never
 /// over a snapshot the normaliser already produced.
+/// The attribute-blob pass, split across cores and memoised by content.
+///
+/// `inject_raw_attribute_blobs` walked every action serially and decoded every
+/// `AttributesReplicate` blob from scratch — on the worker's critical path for a
+/// join whose initial payload is a million property writes. Roblox's `0.751`
+/// client does both halves differently, and this follows it:
+///
+/// - **`aIsrparallelwor…` / `ParallelTaskDispatcher`** — the blobs are independent
+///   and `received_attributes::snapshot` is pure, so the decoding fans out across
+///   cores. Results are written back by index, so the action order is exactly
+///   what it was.
+/// - **`PreserializedReplicationCache` / `ReplicationDataPreBlob`** — the same blob
+///   arrives for an instance on every update, so a decoded form is cached by
+///   content hash and the repeats are a lookup.
+///
+/// Falls back to the serial path for small batches and single-core hosts, which
+/// is the same answer, just computed on one thread.
+fn inject_raw_attribute_blobs_parallel(
+    actions: &mut [serde_json::Value],
+    parallel: &mut rustudio_live::replication_priority::ParallelTaskDispatcher,
+    preblob: &mut rustudio_live::replication_priority::PreserializedReplicationCache,
+) {
+    use rustudio_live::replication_priority::PreserializedReplicationCache;
+
+    // 1. Collect the work: (action index, the blob to decode).
+    let mut jobs: Vec<(usize, serde_json::Value)> = Vec::new();
+    for (index, action) in actions.iter().enumerate() {
+        let Some(obj) = action.as_object() else { continue };
+        match obj.get("kind").and_then(serde_json::Value::as_str) {
+            Some("create") => {
+                if obj.get("node").and_then(|n| n.get("attributes_known")).is_some() {
+                    continue;
+                }
+                if let Some(blob) = obj
+                    .get("node")
+                    .and_then(|n| n.get("properties"))
+                    .and_then(|p| p.get("AttributesReplicate"))
+                {
+                    jobs.push((index, blob.clone()));
+                }
+            }
+            Some("set") => {
+                if obj.contains_key("attribute_snapshot") {
+                    continue;
+                }
+                if let Some(blob) = obj
+                    .get("fields")
+                    .and_then(|f| f.get("AttributesReplicate"))
+                {
+                    jobs.push((index, blob.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+    if jobs.is_empty() {
+        return;
+    }
+
+    // 2. Cache hits are a lookup; only the misses need a decoder run.
+    let mut decoded: Vec<Option<serde_json::Map<String, serde_json::Value>>> =
+        Vec::with_capacity(jobs.len());
+    let mut miss_at: Vec<usize> = Vec::new();
+    for (slot, (_, blob)) in jobs.iter().enumerate() {
+        if preblob.contains(blob) {
+            // `decode_attributes` on a hit returns the cached map without
+            // calling the decoder, so this is the cheap path.
+            let hit = preblob.decode_attributes(blob, |_| unreachable!("cache hit"));
+            decoded.push(Some(hit));
+        } else {
+            decoded.push(None);
+            miss_at.push(slot);
+        }
+    }
+
+    // 3. Decode the misses in parallel. `snapshot` is pure, and each job is
+    //    independent, so this is the safe half of Roblox's parallel ISR work.
+    if !miss_at.is_empty() {
+        let miss_blobs: Vec<&serde_json::Value> =
+            miss_at.iter().map(|&slot| &jobs[slot].1).collect();
+        let results = parallel.map(&miss_blobs, |blob| {
+            rove_client_core::received_attributes::snapshot(blob)
+        });
+        for (n, &slot) in miss_at.iter().enumerate() {
+            let snapshot = results[n].clone();
+            // Remember it, so the same blob never decodes again.
+            let _ = preblob.decode_attributes(&jobs[slot].1, |_| snapshot.clone());
+            decoded[slot] = Some(snapshot);
+        }
+    }
+
+    // 4. Write back, in action order.
+    for (slot, (index, _)) in jobs.iter().enumerate() {
+        let Some(decoded) = decoded[slot].take() else { continue };
+        let Some(obj) = actions[*index].as_object_mut() else { continue };
+        match obj.get("kind").and_then(serde_json::Value::as_str) {
+            Some("create") => {
+                if let Some(node) = obj.get_mut("node").and_then(|n| n.as_object_mut()) {
+                    node.extend(decoded);
+                }
+            }
+            Some("set") => {
+                obj.insert("attribute_snapshot".into(), serde_json::Value::Object(decoded));
+            }
+            _ => {}
+        }
+    }
+    let _ = PreserializedReplicationCache::content_hash;
+}
+
 fn inject_raw_attribute_blobs(actions: &mut [serde_json::Value]) {
     for action in actions.iter_mut() {
         let Some(obj) = action.as_object_mut() else { continue };

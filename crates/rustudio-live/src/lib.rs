@@ -34,6 +34,7 @@
 
 pub mod cframe;
 pub mod live;
+pub mod replication_priority;
 pub mod snapshot;
 pub mod world;
 
