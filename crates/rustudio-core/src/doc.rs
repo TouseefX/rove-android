@@ -27,6 +27,42 @@ pub enum DocKind {
 }
 
 #[derive(Debug, Clone)]
+/// One server-replicated event waiting to be dispatched to script
+/// connections (see [`Document::replicated_events`]).
+///
+/// `instance` is the receiver the server named, `name` is the wire's
+/// `Class.Event` spelling (e.g. `Part.Touched`) and `args` are its arguments
+/// already converted to DOM variants, so the runtime can push them straight
+/// onto the Luau stack.
+#[derive(Debug, Clone)]
+pub struct ReplicatedEvent {
+    pub instance: Ref,
+    pub name: String,
+    pub args: Vec<Variant>,
+}
+
+/// One server-replicated Terrain voxel update (see
+/// [`Document::replicated_terrain`]).
+///
+/// rustudio's decoder already normalises the wire into mode/origin/size/lod
+/// plus its run-length and box payloads; this keeps them as received bytes and
+/// scalars so `rustudio-core` does not have to depend on the network crate's
+/// types.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplicatedTerrain {
+    /// The `Terrain` instance the update belongs to.
+    pub instance: Ref,
+    /// Streaming mode byte (`0..=5`) when the replicator's streaming flag was
+    /// set, else `None`.
+    pub mode: Option<u8>,
+    /// Chunk origin in voxel coordinates.
+    pub origin: [i32; 3],
+    /// Chunk size as a power of two (`Studio MaxTerrainClusterChunkSizeLog2` = 4).
+    pub size_log2: u8,
+    /// Level of detail the chunk was sent at.
+    pub lod: u8,
+}
+
 pub enum Change {
     Prop {
         r: Ref,
@@ -151,9 +187,12 @@ pub enum Reader {
     /// Models whose rig-ness (`is_rig_model`) gates per-part presentation
     /// caches (live_physics_presentation / client_joints).
     LiveRig = 32,
+    /// Pre-Lua client-only joint placement pass (`solve_live_pre`) in live
+    /// client mode, keeping `ClientJoints` marks intact for `p6d_client_joints`.
+    ClientJointsPre = 33,
 }
 
-const JOURNAL_READERS: usize = Reader::LiveRig as usize + 1;
+const JOURNAL_READERS: usize = Reader::ClientJointsPre as usize + 1;
 
 /// What a reader gets back: everything changed (rebuild), or the new marks.
 pub enum Marks {
@@ -423,6 +462,40 @@ pub struct Document {
     /// This client's own session scope (rove's `self.core.scope()`), once the
     /// join's globals have arrived.
     pub self_peer: Option<u64>,
+    /// Server-replicated events awaiting dispatch to script connections, in the
+    /// order the wire delivered them (`Replicator`'s `RepOp::Event`).
+    ///
+    /// The real client fires a replicated event — `BasePart.Touched`,
+    /// `RemoteEvent.OnClientEvent`, a `CollectionService`-adjacent signal — on
+    /// the receiving instance the moment it is decoded. rustudio's decoder has
+    /// always decoded these (`rustudio_net::replicator` builds `RepOp::Event`
+    /// with its referent, `Class.Event` name and arguments) but the apply path
+    /// discarded them, so a script connecting to a server-fired event on a live
+    /// join never ran. They are queued here instead, in receipt order, and the
+    /// runtime drains them at a resumption point and fires them — the same
+    /// shape as `rustudio_join`'s `take_client_remotes`.
+    ///
+    /// Empty on an edit document and on Play Solo's server, where events are
+    /// fired in-process and never arrive over a wire.
+    pub replicated_events: Vec<ReplicatedEvent>,
+    /// Collaborator presence as the server last described it (`RepOp::Presence`).
+    ///
+    /// The real client tracks each collaborator's user id alongside their
+    /// camera, selection and status. rustudio's decoder builds the op and the
+    /// apply path discarded it, so a collaborative session looked empty. The
+    /// most recent user id is kept per arrival, de-duplicated, so a presence
+    /// stream cannot grow without bound.
+    pub replicated_presence: Vec<u64>,
+    /// Voxel updates the server has replicated for the Workspace `Terrain`
+    /// (`RepOp::Terrain`), in arrival order.
+    ///
+    /// The real client applies terrain voxel chunks as they arrive so streamed
+    /// terrain appears and changes under the player. rustudio's decoder fully
+    /// decodes the chunks — mode, origin, size log2, lod, runs and boxes — but
+    /// the apply path discarded them, so a live place's terrain never appeared
+    /// or updated. They are queued here for the terrain consumer, bounded so a
+    /// long session cannot grow without limit.
+    pub replicated_terrain: Vec<ReplicatedTerrain>,
     journal: Journal,
     /// ChangeHistoryService's state (doc_history.rs).
     history: history::History,
@@ -1250,6 +1323,9 @@ impl Document {
             live_received_code: Default::default(),
             pinned_session_code: false,
             self_peer: None,
+            replicated_events: Vec::new(),
+            replicated_presence: Vec::new(),
+            replicated_terrain: Vec::new(),
             journal: Journal {
                 base: 0,
                 marks: Vec::new(),
@@ -2079,6 +2155,42 @@ impl Document {
     }
 
     #[inline]
+    /// Takes every server-replicated event received since the last drain, in
+    /// receipt order. The runtime calls this at a resumption point and fires
+    /// each one on its receiver (see [`Document::replicated_events`]).
+    pub fn take_replicated_events(&mut self) -> Vec<ReplicatedEvent> {
+        std::mem::take(&mut self.replicated_events)
+    }
+
+    /// Records a collaborator presence update, keeping the list bounded and
+    /// free of consecutive duplicates (see [`Document::replicated_presence`]).
+    pub fn note_replicated_presence(&mut self, user_id: u64) {
+        const MAX_PRESENCE: usize = 256;
+        if self.replicated_presence.last() == Some(&user_id) {
+            return;
+        }
+        if self.replicated_presence.len() >= MAX_PRESENCE {
+            self.replicated_presence.remove(0);
+        }
+        self.replicated_presence.push(user_id);
+    }
+
+    /// Records a replicated Terrain voxel update, keeping the backlog bounded
+    /// (see [`Document::replicated_terrain`]).
+    pub fn note_replicated_terrain(&mut self, update: ReplicatedTerrain) {
+        const MAX_TERRAIN_UPDATES: usize = 4096;
+        if self.replicated_terrain.len() >= MAX_TERRAIN_UPDATES {
+            self.replicated_terrain.remove(0);
+        }
+        self.replicated_terrain.push(update);
+    }
+
+    /// Takes every replicated Terrain voxel update received since the last
+    /// drain, in arrival order.
+    pub fn take_replicated_terrain(&mut self) -> Vec<ReplicatedTerrain> {
+        std::mem::take(&mut self.replicated_terrain)
+    }
+
     pub fn class_of(&self, r: Ref) -> Option<Ustr> {
         self.dom.get_by_ref(r).map(|i| i.class)
     }

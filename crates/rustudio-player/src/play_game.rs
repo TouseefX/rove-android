@@ -309,6 +309,9 @@ pub struct GameState {
     /// Solver transitions produced while the live client owned its character.
     /// The worker checks that both refs still belong to the current character.
     pub live_humanoid_states: Vec<(Ref, Ref, u32)>,
+    /// Local seat-exit requests (`Humanoid.Sit = false`) while seated in live
+    /// mode so the server destroys `SeatWeld` instead of re-seating the client.
+    pub live_humanoid_sits: Vec<(Ref, Ref, bool)>,
     pub leave_request: bool,
     /// Keys pressed since the last tick (a same-frame tap included), and
     /// whether a focused TextBox had the keys then (gameProcessedEvent).

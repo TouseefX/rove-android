@@ -1283,7 +1283,7 @@ impl Game {
             ch.floor_material = floor;
             out.floor_changed = Some(floor);
         }
-        out.touches = Some(s.physics.humanoid_touching(model));
+        out.touches = Some(s.physics.humanoid_touching(model, &ch.touch_pairs));
         let fell = root_xf.pos.y < s.physics.fallen_height;
         let mut pose = pose;
         pose.extend(self.tool_pose(&pose));

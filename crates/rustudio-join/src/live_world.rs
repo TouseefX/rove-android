@@ -77,6 +77,7 @@ pub(crate) enum ClientRemote {
     RightGripRemove { guid: String },
     WorkspaceToolEquip { humanoid: String, tool: String },
     HumanoidState { humanoid: String, root: String, state: u32 },
+    HumanoidSit { humanoid: String, root: String, sit: bool },
 }
 
 /// One locally played character Animator update. The session rechecks the
@@ -1049,7 +1050,8 @@ impl LiveWorld {
                 let values = serde_json::to_vec(&reply.values).map_err(|_| "invalid remote arguments")?.len();
                 values + reply.error.as_ref().map_or(0, |e| e.chars().take(4096).count())
             }
-            ClientRemote::HumanoidState { humanoid, root, .. } => {
+            ClientRemote::HumanoidState { humanoid, root, .. }
+            | ClientRemote::HumanoidSit { humanoid, root, .. } => {
                 if humanoid.len() > 32 || root.len() > 32 { return Err("invalid humanoid state reference"); }
                 humanoid.len() + root.len() + 4
             }
@@ -1132,6 +1134,12 @@ impl LiveWorld {
     /// A state transition observed while stepping our owned character.
     pub fn queue_humanoid_state(&self, humanoid: String, root: String, state: u32) -> Result<(), &'static str> {
         self.queue_remote(ClientRemote::HumanoidState { humanoid, root, state })
+    }
+
+    /// Replicate local `Humanoid.Sit` intent (e.g. jumping out of a Seat) to
+    /// the server so it destroys `SeatWeld` and clears `Occupant`.
+    pub fn queue_humanoid_sit(&self, humanoid: String, root: String, sit: bool) -> Result<(), &'static str> {
+        self.queue_remote(ClientRemote::HumanoidSit { humanoid, root, sit })
     }
 
     pub fn queue_workspace_tool_equip(&self, humanoid: String, tool: String) -> Result<(), &'static str> {

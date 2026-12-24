@@ -15,6 +15,7 @@ use std::{
 
 const MAX_COOKIE: usize = 32 * 1024;
 const MAX_REQUEST: usize = 1024 * 1024;
+const MAX_BINARY_REQUEST: usize = 64 * 1024 * 1024;
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
 const MAX_CSRF_TOKEN: usize = 8 * 1024;
 const MAX_CERT_PINS: usize = 16;
@@ -65,7 +66,7 @@ impl fmt::Display for SessionError {
 impl std::error::Error for SessionError {}
 
 #[derive(Clone)]
-struct WireResponse {
+pub(crate) struct WireResponse {
     status: u16,
     csrf: Option<String>,
     challenge: bool,
@@ -85,11 +86,60 @@ trait HttpTransport: Send + Sync {
 }
 
 struct UreqTransport(ureq::Agent);
+const HTTPS_BUDGET: Duration = Duration::from_secs(20);
+const CONNECT_LIMIT: Duration = Duration::from_secs(8);
+const RESET: &str = "Roblox HTTPS connection was interrupted";
+const TIMEOUT: &str = "Roblox HTTPS request timed out";
+const DNS: &str = "Roblox address lookup failed (DNS)";
+const TLS: &str = "Roblox HTTPS security check failed (TLS); check the clock and network";
+const REFUSED: &str = "Roblox HTTPS connection was refused";
+
+fn https_failure(error: &ureq::Transport) -> SessionError {
+    use std::io::ErrorKind as Io;
+    let io = std::error::Error::source(error)
+        .and_then(|e| e.downcast_ref::<std::io::Error>()).map(|e| e.kind());
+    // Do not expose the URL, response, or underlying error text.
+    SessionError::new(match (error.kind(), io) {
+        (ureq::ErrorKind::Dns, _) => DNS,
+        (_, Some(Io::TimedOut | Io::WouldBlock)) => TIMEOUT,
+        (_, Some(Io::ConnectionRefused)) => REFUSED,
+        (_, Some(Io::ConnectionReset | Io::ConnectionAborted | Io::BrokenPipe | Io::UnexpectedEof)) => RESET,
+        _ if error.message() == Some("tls connection init failed") => TLS,
+        (ureq::ErrorKind::ConnectionFailed, _) => "Could not connect to Roblox over HTTPS",
+        _ => "HTTPS request failed",
+    })
+}
+
+impl SessionError {
+    /// Only temporary failures may start a new worker. A timed-out join
+    /// submission itself must not be replayed automatically.
+    pub fn retryable_lookup(&self) -> bool {
+        matches!(self.0, RESET | TIMEOUT | DNS | "Roblox lookup temporarily unavailable")
+    }
+
+    pub(crate) fn network_message(&self) -> Option<&'static str> {
+        matches!(self.0, DNS | TLS | REFUSED | RESET | TIMEOUT).then_some(self.0)
+    }
+}
+
+fn read_retry<T>(read_only: bool, mut send: impl FnMut(Duration) -> Result<T, SessionError>) -> Result<T, SessionError> {
+    let start = std::time::Instant::now();
+    let first = send(HTTPS_BUDGET);
+    if read_only && matches!(&first, Err(SessionError(RESET | TIMEOUT))) {
+        let remaining = HTTPS_BUDGET.saturating_sub(start.elapsed());
+        if remaining >= CONNECT_LIMIT {
+            return send(remaining);
+        }
+    }
+    first
+}
+
 impl UreqTransport {
     fn new() -> Self {
         Self(
             ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(20))
+                .timeout_connect(CONNECT_LIMIT)
+                .timeout(HTTPS_BUDGET)
                 .redirects(0)
                 .build(),
         )
@@ -117,21 +167,36 @@ impl HttpTransport for UreqTransport {
         let mut request = match method {
             "GET" => self.0.get(url.as_str()),
             "POST" => self.0.post(url.as_str()),
+            "PUT" => self.0.put(url.as_str()),
             "DELETE" => self.0.delete(url.as_str()),
             _ => return Err(SessionError::new("Unsupported method")),
         };
         for (key, value) in headers {
             request = request.set(key, value);
         }
-        let response = match body {
-            Some(bytes) => request.send_bytes(bytes),
-            None => request.call(),
+        // Only retry the read-only account and game lookups used during join.
+        let lookup = method == "GET" && body.is_none()
+            && matches!(host, "users.roblox.com" | "games.roblox.com");
+        let send = |req: ureq::Request| {
+            let result = match body {
+                Some(bytes) => req.send_bytes(bytes),
+                None => req.call(),
+            };
+            match result {
+                Ok(r) | Err(ureq::Error::Status(_, r)) => Self::read_response(r),
+                Err(ureq::Error::Transport(e)) => Err(https_failure(&e)),
+            }
         };
-        let response = match response {
-            Ok(r) => r,
-            Err(ureq::Error::Status(_, r)) => r,
-            Err(_) => return Err(SessionError::new("HTTPS request failed")),
-        };
+        if lookup {
+            read_retry(true, |remaining| send(request.clone().timeout(remaining)))
+        } else {
+            send(request)
+        }
+    }
+}
+
+impl UreqTransport {
+    fn read_response(response: ureq::Response) -> Result<WireResponse, SessionError> {
         let status = response.status();
         let csrf = response.header("x-csrf-token").map(str::to_owned);
         let challenge = response.header("rblx-challenge-id").is_some();
@@ -146,7 +211,14 @@ impl HttpTransport for UreqTransport {
             .into_reader()
             .take((MAX_RESPONSE + 1) as u64)
             .read_to_end(&mut body)
-            .map_err(|_| SessionError::new("HTTPS response could not be read"))?;
+            .map_err(|e| {
+                use std::io::ErrorKind::*;
+                SessionError::new(match (status, challenge, e.kind()) {
+                    (200, false, UnexpectedEof | ConnectionReset | ConnectionAborted) => RESET,
+                    (200, false, TimedOut | WouldBlock) => TIMEOUT,
+                    _ => "HTTPS response could not be read",
+                })
+            })?;
         Ok(WireResponse {
             status,
             csrf,
@@ -161,7 +233,7 @@ impl HttpTransport for UreqTransport {
 /// included in Debug output; callers should construct it from a secret store.
 pub struct RobloxSession {
     cookie: Secret,
-    csrf: HashMap<String, Secret>,
+    csrf: std::sync::Mutex<HashMap<String, Secret>>,
     transport: Box<dyn HttpTransport>,
     /// The place this session plays: asset delivery checks a game's private
     /// assets (its own animations ...) against the place, like Roblox's client.
@@ -171,13 +243,23 @@ impl fmt::Debug for RobloxSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RobloxSession")
             .field("cookie", &"[REDACTED]")
-            .field("csrf_hosts", &self.csrf.len())
+            .field("csrf_hosts", &self.csrf.lock().map(|m| m.len()).unwrap_or_default())
             .finish_non_exhaustive()
     }
 }
 impl RobloxSession {
     pub fn new(cookie: &str) -> Result<Self, SessionError> {
         Self::with_transport(cookie, Box::new(UreqTransport::new()))
+    }
+    /// A second session for the same account with its own connection pool
+    /// (one for asset delivery while this one keeps joining, after a teleport).
+    /// It keeps the place asset delivery is asked from: a fork used to drop
+    /// it, so Save game's lookups went out without the game and the game's
+    /// private animations, sounds and meshes came back 403.
+    pub fn fork(&self) -> Result<Self, SessionError> {
+        let mut fork = Self::new(self.cookie.expose())?;
+        fork.asset_place_id = self.asset_place_id;
+        Ok(fork)
     }
     fn with_transport(
         cookie: &str,
@@ -197,7 +279,7 @@ impl RobloxSession {
         }
         Ok(Self {
             cookie: Secret(cookie.to_owned()),
-            csrf: HashMap::new(),
+            csrf: std::sync::Mutex::default(),
             transport,
             asset_place_id: None,
         })
@@ -208,6 +290,17 @@ impl RobloxSession {
         self
     }
 
+    /// Whether this session's cookie is the one saved in `path` (the
+    /// owner's own account files), compared without exposing either.
+    pub fn cookie_matches_file(&self, path: &std::path::Path) -> bool {
+        let Ok(text) = std::fs::read_to_string(path) else { return false };
+        let mut saved = text.trim();
+        if let Some(value) = saved.strip_prefix(".ROBLOSECURITY=") {
+            saved = value.trim_end_matches(';');
+        }
+        !saved.is_empty() && saved == self.cookie.expose()
+    }
+
     pub fn request(
         &mut self,
         host: &str,
@@ -216,7 +309,87 @@ impl RobloxSession {
         payload: Option<&Value>,
         csrf_retry: bool,
     ) -> Result<HttpReply, SessionError> {
-        if !ALLOWED_HOSTS.contains(&host) || !valid_path(path) {
+        self.request_with_headers(host, path, method, payload, csrf_retry, &[])
+    }
+
+    fn headers(&self, host: &str, has_body: bool, extra: &[(&str, String)], redact: bool) -> Vec<(String, String)> {
+        let mut headers = vec![
+            (
+                "Cookie".into(),
+                if redact { ".ROBLOSECURITY=[redacted]".into() } else { format!(".ROBLOSECURITY={}", self.cookie.expose()) },
+            ),
+            ("Accept".into(), "application/json".into()),
+            // gamejoin rejects unknown agents with status 12 ("Game 211"),
+            // so claim the live desktop client identity on every call.
+            ("User-Agent".into(), crate::client_version::user_agent()),
+            ("Origin".into(), "https://www.roblox.com".into()),
+            ("Referer".into(), crate::PUBLIC_WEB_ROOT.into()),
+            // Present on real client traffic; some endpoints key off them.
+            ("Accept-Language".into(), "en-US,en;q=0.9".into()),
+            ("Roblox-Browser-Asset-Request".into(), "false".into()),
+        ];
+        if has_body {
+            headers.push(("Content-Type".into(), "application/json".into()));
+        }
+        if let Some(place) = self.asset_place_id.filter(|_| host == "assetdelivery.roblox.com") {
+            headers.push(("Roblox-Place-Id".into(), place.to_string()));
+        }
+        for (key, value) in extra {
+            headers.push(((*key).to_owned(), value.clone()));
+        }
+        let csrf = self.csrf.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(token) = csrf.get(host) {
+            headers.push(("X-CSRF-TOKEN".into(), if redact { "[redacted]".into() } else { token.expose().to_owned() }));
+        } else if redact && host == "apis.roblox.com" {
+            headers.push(("X-CSRF-TOKEN".into(), "[redacted: taken from Roblox's 403 answer to the first try]".into()));
+        }
+        headers
+    }
+
+    /// The request `request_with_headers` would send, with the cookie and
+    /// anti-CSRF token redacted (a purchase's dry run).
+    pub fn preview_request(&self, host: &str, path: &str, method: &str, payload: Option<&Value>, extra: &[(&str, String)]) -> Value {
+        let headers: Vec<Value> = self
+            .headers(host, payload.is_some(), extra, true)
+            .into_iter()
+            .map(|(k, v)| json!([k, v]))
+            .collect();
+        json!({"method": method, "url": format!("https://{host}{path}"), "headers": headers, "body": payload})
+    }
+
+    /// `request` with extra headers the Roblox client sends on some calls
+    /// (`Roblox-Place-Id` on a purchase made in a game).
+    pub fn request_with_headers(
+        &mut self,
+        host: &str,
+        path: &str,
+        method: &str,
+        payload: Option<&Value>,
+        csrf_retry: bool,
+        extra: &[(&str, String)],
+    ) -> Result<HttpReply, SessionError> {
+        self.send_request(host, path, method, payload, csrf_retry, extra)
+    }
+
+    // The asset backend serializes delivery POSTs, but read-only badge
+    // calls need not wait for them. Never hold the token lock over I/O.
+    pub(crate) fn send_request(
+        &self, host: &str, path: &str, method: &str, payload: Option<&Value>,
+        csrf_retry: bool, extra: &[(&str, String)],
+    ) -> Result<HttpReply, SessionError> {
+        if extra.iter().any(|(key, value)| {
+            !key.starts_with("Roblox-") || value.is_empty() || value.len() > 256 || !value.bytes().all(|b| (33..=126).contains(&b))
+        }) {
+            return Err(SessionError::new("Request header is not allowed"));
+        }
+        let badge_read = host == "badges.roblox.com" && method == "GET" && payload.is_none()
+            && path.strip_prefix("/v1/users/")
+                .and_then(|s| s.split_once("/badges/awarded-dates?badgeIds="))
+                .is_some_and(|(user, ids)| {
+                    let decimal = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+                    decimal(user) && ids.split(',').all(decimal)
+                });
+        if !(badge_read || ALLOWED_HOSTS.contains(&host)) || !valid_path(path) {
             return Err(SessionError::new("Request destination is not allowed"));
         }
         if method != "GET"
@@ -233,30 +406,7 @@ impl RobloxSession {
             return Err(SessionError::new("Request payload exceeded the size limit"));
         }
         for attempt in 0..if csrf_retry { 2 } else { 1 } {
-            let mut headers = vec![
-                (
-                    "Cookie".into(),
-                    format!(".ROBLOSECURITY={}", self.cookie.expose()),
-                ),
-                ("Accept".into(), "application/json".into()),
-                // gamejoin rejects unknown agents with status 12 ("Game 211"),
-                // so claim the live desktop client identity on every call.
-                ("User-Agent".into(), crate::client_version::user_agent()),
-                ("Origin".into(), "https://www.roblox.com".into()),
-                ("Referer".into(), "https://www.roblox.com/".into()),
-                // Present on real client traffic; some endpoints key off them.
-                ("Accept-Language".into(), "en-US,en;q=0.9".into()),
-                ("Roblox-Browser-Asset-Request".into(), "false".into()),
-            ];
-            if body.is_some() {
-                headers.push(("Content-Type".into(), "application/json".into()));
-            }
-            if let Some(place) = self.asset_place_id.filter(|_| host == "assetdelivery.roblox.com") {
-                headers.push(("Roblox-Place-Id".into(), place.to_string()));
-            }
-            if let Some(token) = self.csrf.get(host) {
-                headers.push(("X-CSRF-TOKEN".into(), token.expose().to_owned()));
-            }
+            let headers = self.headers(host, body.is_some(), extra, false);
             let wire = self
                 .transport
                 .send(host, method, path, &headers, body.as_deref())?;
@@ -265,7 +415,8 @@ impl RobloxSession {
             }
             if wire.status == 403 && attempt == 0 && csrf_retry && !wire.challenge {
                 if let Some(token) = wire.csrf.as_ref().filter(|v| valid_csrf_token(v)) {
-                    self.csrf.insert(host.to_owned(), Secret(token.clone()));
+                    self.csrf.lock().unwrap_or_else(|e| e.into_inner())
+                        .insert(host.to_owned(), Secret(token.clone()));
                     continue;
                 }
             }
@@ -279,6 +430,114 @@ impl RobloxSession {
         }
         Err(SessionError::new("Request retry was exhausted"))
     }
+
+    pub(crate) fn request_bytes(
+        &mut self,
+        host: &str,
+        path: &str,
+        method: &str,
+        content_type: &str,
+        body: &[u8],
+    ) -> Result<HttpReply, SessionError> {
+        if !ALLOWED_HOSTS.contains(&host)
+            || !matches!(method, "POST" | "PUT")
+            || !valid_path(path)
+            || body.len() > MAX_BINARY_REQUEST
+            || content_type.is_empty()
+            || content_type.len() > 256
+            || content_type.contains(['\r', '\n'])
+        {
+            return Err(SessionError::new("Asset upload request is not allowed"));
+        }
+        for attempt in 0..2 {
+            let mut headers = vec![
+                ("Cookie".into(), format!(".ROBLOSECURITY={}", self.cookie.expose())),
+                ("Accept".into(), "application/json".into()),
+                ("User-Agent".into(), crate::client_version::user_agent()),
+                ("Origin".into(), "https://www.roblox.com".into()),
+                ("Referer".into(), "https://www.roblox.com/".into()),
+                ("Accept-Language".into(), "en-US,en;q=0.9".into()),
+                ("Roblox-Browser-Asset-Request".into(), "false".into()),
+                ("Content-Type".into(), content_type.to_owned()),
+            ];
+            if let Some(token) = self.csrf.get_mut().unwrap_or_else(|e| e.into_inner()).get(host) {
+                headers.push(("X-CSRF-TOKEN".into(), token.expose().to_owned()));
+            }
+            let wire = self.transport.send(host, method, path, &headers, Some(body))?;
+            if wire.body.len() > MAX_RESPONSE {
+                return Err(SessionError::new("Response exceeded the size limit"));
+            }
+            if wire.status == 403 && attempt == 0 && !wire.challenge {
+                if let Some(token) = wire.csrf.as_ref().filter(|value| valid_csrf_token(value)) {
+                    self.csrf.get_mut().unwrap_or_else(|e| e.into_inner()).insert(host.to_owned(), Secret(token.clone()));
+                    continue;
+                }
+            }
+            let data = serde_json::from_slice(&wire.body).ok();
+            return Ok(HttpReply {
+                http_status: wire.status,
+                challenge_present: wire.challenge,
+                content_type: wire.content_type,
+                data,
+            });
+        }
+        Err(SessionError::new("Request retry was exhausted"))
+    }
+}
+
+/// A session with scripted replies for other modules' tests: each request
+/// gets the next (status, JSON body); requests are recorded as (method, path,
+/// headers, body).
+#[cfg(test)]
+pub(crate) fn scripted_session(
+    replies: Vec<(u16, String)>,
+) -> (RobloxSession, std::sync::Arc<std::sync::Mutex<Vec<(String, String, Vec<(String, String)>, Option<Vec<u8>>)>>>) {
+    use std::sync::{Arc, Mutex};
+    type Log = Arc<Mutex<Vec<(String, String, Vec<(String, String)>, Option<Vec<u8>>)>>>;
+    struct Scripted(Mutex<Vec<(u16, String)>>, Log);
+    impl HttpTransport for Scripted {
+        fn send(&self, _host: &str, method: &str, path: &str, headers: &[(String, String)], body: Option<&[u8]>) -> Result<WireResponse, SessionError> {
+            self.1.lock().unwrap().push((method.into(), path.into(), headers.to_vec(), body.map(<[u8]>::to_vec)));
+            let mut replies = self.0.lock().unwrap();
+            if replies.is_empty() {
+                return Err(SessionError::new("no scripted reply"));
+            }
+            let (status, body) = replies.remove(0);
+            Ok(WireResponse { status, csrf: None, challenge: false, content_type: "application/json".into(), body: body.into_bytes() })
+        }
+    }
+    let log: Log = Arc::default();
+    let session = RobloxSession::with_transport("scripted-cookie", Box::new(Scripted(Mutex::new(replies), log.clone()))).unwrap();
+    (session, log)
+}
+
+/// One request a `scripted_web_session` saw: host, method, path, headers, body.
+#[cfg(test)]
+pub(crate) type ScriptedCall = (String, String, String, Vec<(String, String)>, Option<Vec<u8>>);
+
+/// Like `scripted_session`, for tests that check the host and Roblox's
+/// anti-CSRF handshake: each reply is (status, x-csrf-token header, body).
+#[cfg(test)]
+pub(crate) fn scripted_web_session(
+    replies: Vec<(u16, Option<String>, String)>,
+) -> (RobloxSession, std::sync::Arc<std::sync::Mutex<Vec<ScriptedCall>>>) {
+    use std::sync::{Arc, Mutex};
+    type Log = Arc<Mutex<Vec<ScriptedCall>>>;
+    struct Scripted(Mutex<Vec<(u16, Option<String>, String)>>, Log);
+    impl HttpTransport for Scripted {
+        fn send(&self, host: &str, method: &str, path: &str, headers: &[(String, String)], body: Option<&[u8]>) -> Result<WireResponse, SessionError> {
+            self.1.lock().unwrap().push((host.into(), method.into(), path.into(), headers.to_vec(), body.map(<[u8]>::to_vec)));
+            let mut replies = self.0.lock().unwrap();
+            if replies.is_empty() {
+                return Err(SessionError::new("no scripted reply"));
+            }
+            let (status, csrf, body) = replies.remove(0);
+            Ok(WireResponse { status, csrf, challenge: false, content_type: "application/json".into(), body: body.into_bytes() })
+        }
+    }
+    let log: Log = Arc::default();
+    let session = RobloxSession::with_transport("scripted-cookie", Box::new(Scripted(Mutex::new(replies), log.clone()))).unwrap();
+    (session, log)
 }
 
 fn valid_path(path: &str) -> bool {
@@ -475,6 +734,84 @@ pub struct IssuedJoinAllocation {
     game_join_ticket: Option<Value>,
 }
 impl IssuedJoinAllocation {
+    /// The join's plain numbers and flags (place version, universe, data
+    /// center ...), with every field that could hold a secret left out.
+    pub fn public_join_fields(&self) -> Value {
+        let secrets = self.secret_values();
+        let mut out = serde_json::Map::new();
+        if let Value::Object(map) = &self.game_join_fields {
+            for (key, value) in map {
+                let lower = key.to_ascii_lowercase();
+                if ["ticket", "session", "token", "signature", "secret", "cookie", "key", "auth", "address", "ip", "port", "url"]
+                    .iter()
+                    .any(|word| lower.contains(word))
+                {
+                    continue;
+                }
+                match value {
+                    Value::Number(_) | Value::Bool(_) => {
+                        out.insert(key.clone(), value.clone());
+                    }
+                    Value::String(text) if text.len() <= 64 && !secrets.iter().any(|s| text.contains(s.as_str())) => {
+                        out.insert(key.clone(), value.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Value::Object(out)
+    }
+
+    /// Every secret this join carries (tickets, session id, private server
+    /// routing id, and the join fields that hold tickets or signatures), for
+    /// logs that must never contain them.
+    pub fn secret_values(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push = |text: &str| {
+            if text.len() >= 8 && !out.iter().any(|s: &String| s == text) {
+                out.push(text.to_owned());
+            }
+        };
+        push(self.session_id.expose());
+        if let Some(ticket) = self.tickets.client_ticket() {
+            push(ticket);
+        }
+        if let Some(ticket) = self.tickets.join_ticket() {
+            push(ticket);
+        }
+        if let Some(id) = &self.private_server_routing_id {
+            push(id.expose());
+        }
+        fn walk(value: &Value, key: &str, push: &mut dyn FnMut(&str)) {
+            match value {
+                Value::Object(map) => {
+                    for (k, v) in map {
+                        walk(v, k, push);
+                    }
+                }
+                Value::Array(items) => {
+                    for item in items {
+                        walk(item, key, push);
+                    }
+                }
+                Value::String(text) => {
+                    let lower = key.to_ascii_lowercase();
+                    if ["ticket", "session", "token", "signature", "secret", "cookie", "key", "auth"]
+                        .iter()
+                        .any(|word| lower.contains(word))
+                    {
+                        push(text);
+                    }
+                }
+                _ => {}
+            }
+        }
+        walk(&self.game_join_fields, "", &mut push);
+        if let Some(ticket) = &self.game_join_ticket {
+            walk(ticket, "ticket", &mut push);
+        }
+        out
+    }
     pub fn session_id(&self) -> &str {
         self.session_id.expose()
     }
@@ -624,6 +961,58 @@ pub fn request_allocation(
         Some(&payload),
         true,
     )?;
+    allocation_from_reply(reply, target, invite, expected_user_id)
+}
+
+/// A server-initiated teleport into a reserved server, requested the way the
+/// Roblox client does (GameJoinUtil::initiateTeleportToReservedServer):
+/// POST /v1/join-reserved-game with the place, `isTeleport` true, the
+/// server's `reservedServerAccessCode` as `accessCode`, the server's
+/// `teleportToken` when it sent one, and the attempt id.
+pub fn request_reserved_teleport_allocation(
+    session: &mut RobloxSession,
+    place_id: u64,
+    access_code: &str,
+    teleport_token: Option<&str>,
+    attempt_id: &str,
+    expected_user_id: u64,
+) -> Result<AllocationResult, SessionError> {
+    if place_id == 0 || place_id > 9_007_199_254_740_991 {
+        return Err(SessionError::new("Teleport place id is invalid"));
+    }
+    if attempt_id.len() != 36 || !canonical_uuid(attempt_id) {
+        return Err(SessionError::new("Invalid join attempt identifier"));
+    }
+    if !canonical_uuid(access_code) {
+        return Err(SessionError::new("Teleport access code has an unsupported format"));
+    }
+    let mut payload = json!({"placeId":place_id,"isTeleport":true,"accessCode":access_code,
+        "isImmersiveAdsTeleport":false,"gameJoinAttemptId":attempt_id});
+    if let Some(token) = teleport_token {
+        payload["teleportToken"] = json!(token);
+    }
+    let reply = session.request(
+        "gamejoin.roblox.com",
+        "/v1/join-reserved-game",
+        "POST",
+        Some(&payload),
+        true,
+    )?;
+    let target = JoinTarget {
+        place_id,
+        is_playable: true,
+        selection: Selection::UserSelectedPlace,
+        job_id: None,
+    };
+    allocation_from_reply(reply, &target, None, expected_user_id)
+}
+
+fn allocation_from_reply(
+    reply: HttpReply,
+    target: &JoinTarget,
+    invite: Option<&PrivateInvite>,
+    expected_user_id: u64,
+) -> Result<AllocationResult, SessionError> {
     if reply.challenge_present {
         return Ok(AllocationResult::Challenge {
             http_status: reply.http_status,
@@ -1052,13 +1441,63 @@ pub fn new_join_attempt_id() -> Result<String, SessionError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
-    struct Mock {
+    pub(crate) struct Mock {
         replies: Mutex<Vec<WireResponse>>,
         requests: Mutex<Vec<(String, String, String, Vec<(String, String)>)>>,
         bodies: Mutex<Vec<Option<Vec<u8>>>>,
+    }
+    #[test]
+    fn interrupted_reads_recover_once_but_denials_and_writes_never_repeat() {
+        for (read, cause, expected) in [
+            (true, RESET, 2), (true, TIMEOUT, 2), (false, RESET, 1),
+            (true, TLS, 1), (true, DNS, 1), (true, REFUSED, 1),
+        ] {
+            let mut calls = 0;
+            let result = read_retry(read, |budget| {
+                calls += 1;
+                assert!((CONNECT_LIMIT..=HTTPS_BUDGET).contains(&budget));
+                if calls == 1 { Err(SessionError(cause)) } else { Ok(42) }
+            });
+            assert_eq!(calls, expected);
+            assert_eq!(result.is_ok(), expected == 2);
+        }
+        let mut calls = 0;
+        let _ = read_retry::<()>(true, |_| { calls += 1; Err(SessionError(RESET)) });
+        assert_eq!(calls, 2);
+        assert_eq!(SessionError("private").network_message(), None);
+    }
+
+    #[test]
+    fn truncated_lookup_recovers_but_does_not_retry_denials() {
+        for status in [200, 403] {
+            let mut calls = 0;
+            let result = read_retry(true, |_| {
+                calls += 1;
+                let body = if calls == 1 { "a" } else { "abc" };
+                let raw = format!("HTTP/1.1 {status} Test\r\nContent-Length: 3\r\n\r\n{body}");
+                UreqTransport::read_response(raw.parse().unwrap())
+            });
+            if status == 200 {
+                assert_eq!(result.unwrap().body, b"abc");
+                assert_eq!(calls, 2);
+            } else {
+                assert_eq!(calls, 1);
+                assert!(result.is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn https_transport_diagnostics_drop_private_io_details() {
+        use std::io::{Error, ErrorKind};
+        for (kind, expected) in [(ErrorKind::ConnectionReset, RESET),
+            (ErrorKind::TimedOut, TIMEOUT), (ErrorKind::ConnectionRefused, REFUSED)] {
+            let ureq::Error::Transport(e) = ureq::Error::from(Error::new(kind, "private")) else { panic!() };
+            assert_eq!(https_failure(&e).network_message(), Some(expected));
+        }
     }
     impl HttpTransport for Mock {
         fn send(
@@ -1080,7 +1519,7 @@ mod tests {
             Ok(self.replies.lock().unwrap().remove(0))
         }
     }
-    fn wire(status: u16, csrf: Option<&str>, challenge: bool, body: &str) -> WireResponse {
+    pub(crate) fn wire(status: u16, csrf: Option<&str>, challenge: bool, body: &str) -> WireResponse {
         WireResponse {
             status,
             csrf: csrf.map(str::to_owned),
@@ -1100,7 +1539,7 @@ mod tests {
             job_id: None,
         }
     }
-    fn mock_session(responses: Vec<WireResponse>) -> (RobloxSession, std::sync::Arc<Mock>) {
+    pub(crate) fn mock_session(responses: Vec<WireResponse>) -> (RobloxSession, std::sync::Arc<Mock>) {
         let m = std::sync::Arc::new(Mock {
             replies: Mutex::new(responses),
             requests: Mutex::new(vec![]),
@@ -1125,6 +1564,48 @@ mod tests {
             self.0.send(h, m, p, heads, b)
         }
     }
+    pub(crate) fn captured_request(mock: &Mock, index: usize) -> (String, String, String, Vec<(String, String)>, Option<Vec<u8>>) {
+        let request = mock.requests.lock().unwrap()[index].clone();
+        let body = mock.bodies.lock().unwrap()[index].clone();
+        (request.0, request.1, request.2, request.3, body)
+    }
+
+    #[test]
+    fn asset_place_is_sent_to_asset_delivery_only_and_survives_a_fork() {
+        let (session, mock) = mock_session(vec![wire(200, None, false, "{}"), wire(200, None, false, "{}")]);
+        let mut session = session.with_asset_place(1818);
+        session.request("assetdelivery.roblox.com", "/v1/assets/batch", "POST", Some(&json!([])), true).unwrap();
+        session.request("games.roblox.com", "/v1/games/multiget-place-details?placeIds=1818", "GET", None, false).unwrap();
+        let requests = mock.requests.lock().unwrap();
+        let place = |i: usize| requests[i].3.iter().find(|(k, _)| k == "Roblox-Place-Id").map(|(_, v)| v.clone());
+        assert_eq!(place(0).as_deref(), Some("1818"));
+        assert_eq!(place(1), None);
+        assert_eq!(session.fork().unwrap().asset_place_id, Some(1818));
+        assert_eq!(session.with_asset_place(0).fork().unwrap().asset_place_id, None);
+    }
+
+    #[test]
+    fn place_metadata_uses_only_matching_allocated_universe_ids() {
+        use crate::session_control::resolve_place;
+        let mut body = ready_body(123);
+        body["joinScript"]["UniverseId"] = json!("9000000001");
+        let (mut session, _) = mock_session(vec![wire(200, None, false, &body.to_string())]);
+        let AllocationResult::Ready(issued) = request_allocation(
+            &mut session, &target(123), None, "00000000-0000-4000-8000-000000000001", 42,
+        ).unwrap() else { panic!("expected fixture allocation") };
+        let fields = &issued.game_join_fields;
+        for universe in [0, 9000000001_i64] {
+            let nested = json!({"PlaceId":123,"UniverseId":universe});
+            assert_eq!(resolve_place(Some(&nested), Some((123, fields))), Ok(Some((123,9000000001))));
+        }
+        assert_eq!(resolve_place(None, Some((124, fields))), Ok(Some((124,0))));
+        let conflict = json!({"PlaceId":123,"UniverseId":99});
+        assert!(resolve_place(Some(&conflict), Some((123, fields))).is_err());
+        for raw in [json!("+12"), json!(" 12"), json!(0), json!("9007199254740992"), json!(1.2)] {
+            assert!(crate::login::public_place_id(&raw).is_none());
+        }
+    }
+
     #[test]
     fn fresh_allocation_preserves_object_join_ticket_for_rust_login() {
         let ticket = format!(
@@ -1170,6 +1651,36 @@ mod tests {
             assert!(!debug.contains(secret));
         }
         assert!(test_issued_allocation().game_login_packets(None).is_err());
+    }
+
+    #[test]
+    fn reserved_teleport_joins_like_the_roblox_client() {
+        // GameJoinUtil::initiateTeleportToReservedServer: placeId, isTeleport,
+        // the reserved server's access code, the server's teleportToken.
+        let (mut session, mock) = mock_session(vec![wire(200, None, false, &ready_body(555).to_string())]);
+        let result = request_reserved_teleport_allocation(
+            &mut session,
+            555,
+            "11111111-2222-4333-8444-555555555555",
+            Some("token.value.sig"),
+            "00000000-0000-4000-8000-000000000001",
+            42,
+        )
+        .unwrap();
+        assert!(matches!(result, AllocationResult::Ready(ref issued) if issued.place_id == 555));
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!((requests[0].0.as_str(), requests[0].1.as_str(), requests[0].2.as_str()),
+            ("gamejoin.roblox.com", "POST", "/v1/join-reserved-game"));
+        let body: Value = serde_json::from_slice(mock.bodies.lock().unwrap()[0].as_ref().unwrap()).unwrap();
+        assert_eq!(body, json!({"placeId":555,"isTeleport":true,"accessCode":"11111111-2222-4333-8444-555555555555",
+            "isImmersiveAdsTeleport":false,"teleportToken":"token.value.sig",
+            "gameJoinAttemptId":"00000000-0000-4000-8000-000000000001"}));
+        drop(requests);
+        // A malformed access code never leaves the process.
+        let (mut session, mock) = mock_session(vec![]);
+        assert!(request_reserved_teleport_allocation(&mut session, 555, "not a code", None,
+            "00000000-0000-4000-8000-000000000001", 42).is_err());
+        assert!(mock.requests.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -2867,7 +2867,9 @@ fn stats_string(r: &mut Reader<'_>) -> Result<Value, WireError> {
     }
     Ok(bytes_value(r.take(size)?))
 }
-fn decode_received_attribute(data: &[u8]) -> Result<Value, WireError> {
+/// Decode one length-delimited attribute, including its type byte. ValueCurve
+/// records use the same representation as replicated attribute updates.
+pub fn decode_received_attribute(data: &[u8]) -> Result<Value, WireError> {
     if data.len() > 1024 * 1024 {
         return Err(WireError::new("Invalid attribute value blob"));
     }

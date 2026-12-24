@@ -5,6 +5,8 @@
 //! session owner thread; this module deliberately never owns a transport or
 //! manufactures a server response.
 
+#[path = "engine_services/font_metrics.rs"]
+pub(crate) mod font_metrics;
 #[path = "engine_services/local_text.rs"]
 pub mod local_text;
 #[path = "engine_services/text_shaping.rs"]

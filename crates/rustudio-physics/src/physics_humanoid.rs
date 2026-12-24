@@ -2170,14 +2170,16 @@ impl Physics {
 
     /// The character's current part pairs (Touched, seats). The small contact
     /// margin keeps a resting collision alive when the solver separates its shapes.
-    pub fn humanoid_touching(&self, model: Ref) -> HashSet<(Ref, Ref)> {
+    /// Pairs already active in `prev` get a small hysteresis margin so tiny
+    /// animation oscillations do not spam hundreds of begin/end transitions/s.
+    pub fn humanoid_touching(&self, model: Ref, prev: &HashSet<(Ref, Ref)>) -> HashSet<(Ref, Ref)> {
         let Some(h) = self.hums.by_model.get(&model) else { return HashSet::default() };
         let own: HashSet<rp::ColliderHandle> = h.parts.iter().map(|p| p.collider).collect();
         let qp = self.world.query_pipeline();
         let mut out: HashSet<(Ref, Ref)> = HashSet::default();
         for p in &h.parts {
             let Some(c) = self.world.colliders.get(p.collider) else { continue };
-            let aabb = rapier3d::parry::bounding_volume::BoundingVolume::loosened(&c.compute_aabb(), 0.1);
+            let aabb = rapier3d::parry::bounding_volume::BoundingVolume::loosened(&c.compute_aabb(), 0.15);
             let half = (aabb.maxs - aabb.mins) * 0.5;
             let centre = (aabb.maxs + aabb.mins) * 0.5;
             let probe = rp::Cuboid::new(half);
@@ -2194,16 +2196,21 @@ impl Physics {
                 // (probe T12; the limbs' reach is the same in both, frame by
                 // frame).
                 let Some(other) = self.world.colliders.get(hd) else { continue };
-                let slack = if c.is_sensor() { 0.0 } else { 0.1 };
+                let Some(r) = self.by_collider.get(&hd) else { continue };
+                if *r == p.part {
+                    continue;
+                }
+                let base_slack = if c.is_sensor() { 0.0 } else { 0.1 };
+                let slack = if prev.contains(&(p.part, *r)) {
+                    base_slack + 0.04
+                } else {
+                    base_slack
+                };
                 let close = rapier3d::parry::query::distance(c.position(), c.shape(), other.position(), other.shape())
                     .map(|d| d.distance <= slack)
                     .unwrap_or(true);
                 if close {
-                    if let Some(r) = self.by_collider.get(&hd) {
-                        if *r != p.part {
-                            out.insert((p.part, *r));
-                        }
-                    }
+                    out.insert((p.part, *r));
                 }
             }
         }

@@ -1559,6 +1559,7 @@ impl Gui {
                         rec: Vec::new(),
                         replaying: 0,
                         table_cells: HashMap::new(),
+                        record_text_faces: true,
                     };
                     // A UIScale under the GUI itself scales offsets and text, not
                     // the canvas (Studio: RoundResultsGui at 1.5 keeps its
@@ -1604,6 +1605,7 @@ impl Gui {
                             rec: Vec::new(),
                             replaying: 0,
                             table_cells: HashMap::new(),
+                            record_text_faces: true,
                         };
                         w.children(g, padded(d, g, canvas_rect, root_ui_scale(d, g)), Down { aff: Aff::ID, clip, alpha: 1.0, tint: [1.0, 1.0, 1.0], scale: root_ui_scale(d, g), z: 0, turn: 0.0 });
                         let (items2, hits2, boxes2) = (std::mem::take(&mut w.items), std::mem::take(&mut w.hits), std::mem::take(&mut w.boxes));

@@ -223,6 +223,10 @@ fn live_drain_budget_for_age(
         } else {
             0
         }
+    } else if age_ms >= 2000 {
+        50
+    } else if age_ms >= 1000 {
+        40
     } else if age_ms >= 500 {
         30
     } else if age_ms >= 250 {
@@ -1086,6 +1090,16 @@ impl Editor {
                     .and_then(|(h, r)| live.queue_humanoid_state(h.to_owned(), r.to_owned(), state))
             };
             if let Err(reason) = queued { log::warn!("Live: humanoid state not queued: {reason}"); }
+        }
+        let sits = self.game.play.as_mut().map(|s| std::mem::take(&mut s.game.live_humanoid_sits)).unwrap_or_default();
+        for (humanoid, root, sit) in sits {
+            let queued = if rpc_unavailable { Err("live session unavailable") } else {
+                self.join_win.live_local.as_ref()
+                    .and_then(|local| local.id_of(humanoid).zip(local.id_of(root)))
+                    .ok_or("character sit references are not replicated")
+                    .and_then(|(h, r)| live.queue_humanoid_sit(h.to_owned(), r.to_owned(), sit))
+            };
+            if let Err(reason) = queued { log::warn!("Live: humanoid sit not queued: {reason}"); }
         }
         let reset = self.game.play.as_mut().and_then(|s| s.game.live_reset_character.take());
         if let Some(character) = reset {

@@ -40,7 +40,9 @@ pub mod packet_id {
 
 /// The replicator item kinds. Names match the type names (`NewObjectItem`,
 /// `ChangePropertyItem`, …).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// `Hash` so the apply path can count undecoded kinds in a map
+// (`LiveModel::unhandled_ops`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ItemKind {
     NewObject,
     DeleteInstance,

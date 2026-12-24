@@ -31,6 +31,10 @@ pub fn default_name(class: &str) -> &str {
         "CompositeValueCurve" => "Instance",
         "CornerWedgePart" => "CornerWedge",
         "CurveAnimation" => "Instance",
+        // Read on a real 0.751 client, 23 Dec 2026 (Instance.new at identity
+        // 8; these need a capability a game script lacks, so they are not in
+        // the constructor list).
+        "CustomFaceControls" => "FaceControls",
         "CylinderMesh" => "Mesh",
         "DataStoreGetOptions" => "Instance",
         "DataStoreIncrementOptions" => "Instance",
@@ -53,12 +57,15 @@ pub fn default_name(class: &str) -> &str {
         "IntersectOperation" => "Intersection",
         "MarkerCurve" => "Instance",
         "NegateOperation" => "NegativePart",
+        "Noise" => "Instance",
         "NumberPose" => "Pose",
         "NumberValue" => "Value",
         "ObjectValue" => "Value",
         "Pants" => "Clothing",
         "PartOperationAsset" => "Instance",
         "Plane" => "PlaneConstraint",
+        "PluginAction" => "Instance",
+        "RTAnimationTracker" => "kRTAnimationTrackerName",
         "RayValue" => "Value",
         "ReflectionMetadata" => "Instance",
         "ReflectionMetadataCallbacks" => "Instance",
@@ -76,11 +83,17 @@ pub fn default_name(class: &str) -> &str {
         "Shirt" => "Clothing",
         "ShirtGraphic" => "Shirt Graphic",
         "SpecialMesh" => "Mesh",
+        "StateMachineDefinition" => "Instance",
         "StateMachineTransitionDefinition" => "Instance",
         "StringValue" => "Value",
         "SunRaysEffect" => "SunRays",
         "TeleportOptions" => "Instance",
         "TextChatMessageProperties" => "Instance",
+        // Not creatable, so not in the constructor list: the server makes it
+        // when a script connects Touched and leaves its default Name out, which
+        // a real client reads as "TouchInterest" (read on a real 0.751 client,
+        // 23 Dec 2026: ReplicatedStorage.DJ Headphones.Handle.TouchInterest).
+        "TouchTransmitter" => "TouchInterest",
         "TrussPart" => "Truss",
         "UnionOperation" => "Union",
         "ValueCurve" => "Instance",
@@ -104,5 +117,7 @@ mod tests {
         assert_eq!(super::default_name("StringValue"), "Value");
         assert_eq!(super::default_name("BindableEvent"), "Event");
         assert_eq!(super::default_name("Part"), "Part");
+        assert_eq!(super::default_name("TouchTransmitter"), "TouchInterest");
+        assert_eq!(super::default_name("RTAnimationTracker"), "kRTAnimationTrackerName");
     }
 }

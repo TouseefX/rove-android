@@ -1,0 +1,291 @@
+name: Parity (0.751 oracle)
+
+# Enforces parity of rustudio's Replication, Physics and Luau script API
+# against the authoritative Roblox client build 0.751.0.7511587.
+#
+# Why this workflow exists
+# ------------------------
+# rustudio already measures API coverage (src/coverage.rs, `rustudio
+# --api-coverage`) and commits a ledger (checks/parity/coverage-start.json),
+# but until now NOTHING ran it in CI: no workflow invoked --api-coverage, and
+# no test failed when coverage regressed. Parity was asserted in prose and
+# allowed to rot. This workflow makes it a build gate.
+#
+# What runs
+# ---------
+#   oracle-gate    tools/parity_check.py — structural validation of
+#                  checks/parity/oracle-0751.json, version-skew check against
+#                  crates/rustudio-account/src/studio_target.rs, and the
+#                  coverage regression gate. Fast, no Rust toolchain needed, so
+#                  it fails in seconds on a broken claim.
+#   oracle-tests   cargo test --test oracle_parity — the executable parity
+#                  assertions in tests/oracle_parity.rs.
+#   coverage       regenerates the API coverage ledger with the real runtime
+#                  and gates it against the committed one.
+#
+# Known-red on purpose
+# --------------------
+# The `version` job FAILS today: rustudio pins Studio 0.748.0.7481526 while the
+# oracle is client 0.751.0.7511587. That skew is the single largest blocker to
+# 0.751 parity and is deliberately not silenced. Set the repository variable
+# PARITY_ALLOW_VERSION_SKEW=true to downgrade it to a warning while the pin is
+# being moved.
+
+on:
+  push:
+    paths:
+      - 'crates/rustudio-net/**'
+      - 'crates/rustudio-join/**'
+      - 'crates/rustudio-physics/**'
+      - 'crates/rustudio-engine/**'
+      - 'crates/rustudio-core/**'
+      - 'crates/rustudio-account/src/studio_target.rs'
+      - 'src/coverage.rs'
+      - 'tests/oracle_parity.rs'
+      - 'checks/parity/**'
+      - 'tools/parity_check.py'
+      - '.github/workflows/parity.yml'
+  pull_request:
+    paths:
+      - 'crates/rustudio-net/**'
+      - 'crates/rustudio-join/**'
+      - 'crates/rustudio-physics/**'
+      - 'crates/rustudio-engine/**'
+      - 'crates/rustudio-core/**'
+      - 'crates/rustudio-account/src/studio_target.rs'
+      - 'src/coverage.rs'
+      - 'tests/oracle_parity.rs'
+      - 'checks/parity/**'
+      - 'tools/parity_check.py'
+      - '.github/workflows/parity.yml'
+  schedule:
+    # Weekly drift check: a coverage regression introduced by a dependency or
+    # by a merge that dodged the path filters still gets caught.
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+    inputs:
+      allow_version_skew:
+        description: 'Downgrade the 0.748-vs-0.751 version skew from failure to warning'
+        type: boolean
+        default: false
+
+concurrency:
+  group: parity-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  # ---------------------------------------------------------------------
+  # 1. Oracle gate — no Rust toolchain, fails fast on a broken claim.
+  # ---------------------------------------------------------------------
+  oracle-gate:
+    name: Oracle gate (structure, ledger, regression)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Validate the oracle, the ledger and the version pin
+        id: gate
+        run: |
+          set +e
+          python3 tools/parity_check.py --allow-skew --json parity-gate.json
+          code=$?
+          set -e
+          echo "exit=$code" >> "$GITHUB_OUTPUT"
+          exit $code
+
+      - name: Publish the gate result
+        if: always()
+        run: |
+          if [ -f parity-gate.json ]; then
+            {
+              echo "## Parity gate — oracle 0.751.0.7511587"
+              echo
+              python3 - <<'PY'
+          import json
+          d = json.load(open("parity-gate.json"))
+          print("| kind | game-script real | total | % |")
+          print("|---|---:|---:|---:|")
+          for k, r in d.get("coverage", {}).get("committed", {}).items():
+              t, i = r.get("game_scripts_total", 0), r.get("game_scripts_implemented", 0)
+              pct = (100.0 * i / t) if t else 0.0
+              print(f"| {k} | {i} | {t} | {pct:.1f}% |")
+          v = d.get("version", {})
+          print()
+          print(f"**Pinned Studio:** `{v.get('pinned')}` — **oracle:** `{v.get('oracle')}` — match: `{v.get('match')}`")
+          o = d.get("oracle", {})
+          print(f"**Oracle behaviours:** {o.get('behaviours')} — {o.get('by_verdict')}")
+          if d.get("failures"):
+              print()
+              print("### Failures")
+              for f in d["failures"]:
+                  print(f"- {f}")
+          if d.get("warnings"):
+              print()
+              print("### Warnings")
+              for w in d["warnings"]:
+                  print(f"- {w}")
+          PY
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload the gate result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: parity-gate
+          path: parity-gate.json
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------
+  # 2. Version skew — a separate, deliberately visible job.
+  # ---------------------------------------------------------------------
+  version:
+    name: Oracle version alignment (0.751.0.7511587)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Assert the pin matches the oracle
+        env:
+          ALLOW_VAR: ${{ vars.PARITY_ALLOW_VERSION_SKEW }}
+          ALLOW_INPUT: ${{ github.event.inputs.allow_version_skew }}
+        run: |
+          allow=""
+          if [ "$ALLOW_VAR" = "true" ] || [ "$ALLOW_INPUT" = "true" ]; then
+            allow="--allow-skew"
+            echo "::notice::version skew downgraded to a warning for this run"
+          fi
+          python3 tools/parity_check.py $allow || {
+            echo "::error::rustudio's Studio pin does not match the 0.751 client oracle. \
+          Parity measured against the pinned build does not establish 0.751 parity. \
+          Regenerate api-dump.json from 0.751.0.7511587 and update \
+          crates/rustudio-account/src/studio_target.rs."
+            exit 1
+          }
+
+  # ---------------------------------------------------------------------
+  # 3. Oracle parity tests — the executable assertions.
+  # ---------------------------------------------------------------------
+  oracle-tests:
+    name: Oracle parity tests (Replication / Physics / Luau API)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential pkg-config \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libssl-dev libgtk-3-dev libasound2-dev \
+            libwayland-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: parity-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            parity-${{ runner.os }}-
+
+      - name: Assert the oracle parity tests
+        run: |
+          cargo test --locked --test oracle_parity -- --nocapture --test-threads=1
+
+      - name: Also run the physics ownership behavioural proof
+        run: |
+          cargo test --locked -p rustudio-physics ownership_decides_which_bodies_exist -- --nocapture
+
+  # ---------------------------------------------------------------------
+  # 4. Coverage gate — regenerate the ledger and refuse regressions.
+  # ---------------------------------------------------------------------
+  coverage:
+    name: API coverage regression gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential pkg-config \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libssl-dev libgtk-3-dev libasound2-dev \
+            libwayland-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: parity-cov-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            parity-cov-${{ runner.os }}-
+
+      - name: Check the ledger is present and consistent
+        run: python3 tools/parity_check.py --allow-skew
+
+      - name: Regenerate API coverage through the real runtime
+        id: cov
+        run: |
+          mkdir -p parity-out
+          # The probe is headless: it instantiates every class in the dump and
+          # touches every member through the runtime in pcall.
+          if cargo run --locked --bin rustudio -- --api-coverage parity-out/coverage.json; then
+            echo "generated=true" >> "$GITHUB_OUTPUT"
+            echo "--- fresh coverage ---"
+            python3 - <<'PY'
+          import json
+          d = json.load(open("parity-out/coverage.json"))
+          for k in ("functions", "properties", "events", "callbacks"):
+              r = d[k]
+              print(f"{k}: exists {r['exists']} / real {r['implemented']} / {r['total']} "
+                    f"(game scripts: exists {r['game_scripts_exists']} / real "
+                    f"{r['game_scripts_implemented']} / {r['game_scripts_total']})")
+          PY
+          else
+            echo "generated=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::--api-coverage did not run in this environment; \
+          the regression gate is limited to the committed ledger this run"
+          fi
+
+      - name: Gate the fresh coverage against the committed ledger
+        if: steps.cov.outputs.generated == 'true'
+        run: |
+          python3 tools/parity_check.py --allow-skew --fresh parity-out/coverage.json || {
+            echo "::error::API coverage regressed against checks/parity/coverage-start.json. \
+          Parity may only improve."
+            exit 1
+          }
+
+      - name: Upload the fresh coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-coverage
+          path: parity-out/coverage.json
+          if-no-files-found: ignore

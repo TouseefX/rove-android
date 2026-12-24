@@ -141,13 +141,61 @@ pub fn project_frame(frame: Value) -> Result<RenderProjection, RenderProjectionE
     }
 
     let mut collector = AssetCollector::default();
+    if let Some(lights) = obj.get("lights") {
+        for item in bounded_array(Some(lights), 16, "lights")? {
+            let bounded = |v: &Value| v.as_f64().is_some_and(|n| n.abs() <= 1e8);
+            let vector = |key: &str, dim| {
+                item[key].as_array().is_some_and(|xs| xs.len() == dim && xs.iter().all(bounded))
+            };
+            let kind = item["kind"].as_str();
+            if !matches!(kind, Some("point" | "spot" | "surface"))
+                || !vector("at", 3) || !vector("color", 3)
+                || !bounded(&item["range"]) || !bounded(&item["brightness"])
+                || kind != Some("point") && (!vector("direction", 3) || !bounded(&item["angle"]))
+                || kind == Some("surface") && (!vector("axis", 3) || !vector("half", 2))
+            {
+                return Err(RenderProjectionError::InvalidFrame("malformed light"));
+            }
+        }
+    }
+    if let Some(raw) = obj.get("effects") {
+        let mut sprites = 0;
+        let mut edges = 0;
+        for item in bounded_array(Some(raw), 96, "effects")? {
+            let invalid = RenderProjectionError::InvalidFrame("invalid effect packet");
+            let Some(count @ 1..=256) = item.get("count").and_then(Value::as_u64) else {
+                return Err(invalid);
+            };
+            let stride = match item.get("kind").and_then(Value::as_str) {
+                Some("gui" | "particles") => {
+                    if item["kind"] == "gui" && item.get("parent").and_then(Value::as_str).is_none() {
+                        return Err(invalid);
+                    }
+                    sprites += count;
+                    44
+                }
+                Some("beam" | "trail") if (2..=128).contains(&count) => {
+                    edges += count;
+                    32
+                }
+                _ => return Err(invalid),
+            };
+            let length = (count as usize * stride).div_ceil(3) * 4;
+            if sprites > 1536 || edges > 1024 || item["id"].as_str().is_none()
+                || item["data"].as_str().is_none_or(|s| s.len() != length)
+            {
+                return Err(invalid);
+            }
+            collector.add_asset("texture", item.get("texture"));
+        }
+    }
     for part in parts {
         if let Some(mesh) = part.get("mesh").and_then(Value::as_object) {
             collector.add_asset("mesh", mesh.get("id"));
             collector.add_asset("texture", mesh.get("texture"));
         }
         if let Some(appearance) = part.get("appearance").and_then(Value::as_object) {
-            for field in ["colorMap", "normalMap", "roughnessMap", "metalnessMap"] {
+            for field in ["colorMap", "normalMap", "roughnessMap", "metalnessMap", "emissiveMap"] {
                 collector.add_asset("texture", appearance.get(field));
             }
         }
@@ -210,7 +258,7 @@ impl io::Write for BoundedByteCount {
     }
 }
 
-fn bounded_json_byte_len(frame: &Value, limit: usize) -> Result<usize, RenderProjectionError> {
+pub(crate) fn bounded_json_byte_len(frame: &Value, limit: usize) -> Result<usize, RenderProjectionError> {
     let mut counter = BoundedByteCount {
         bytes: 0,
         limit,
@@ -419,6 +467,80 @@ mod tests {
             "players":[{"name":"Player","local":true}],
             "lighting":{"ClockTime":17},"skippedParts":0,"skippedGui":0
         })
+    }
+
+    #[test]
+    fn local_light_packets_have_fixed_shapes_and_count_limits() {
+        let mut f = frame();
+        let point = json!({"kind":"point","at":[2,3,4],"range":16,"brightness":2,"color":[1,1,1]});
+        f["lights"] = Value::Array(vec![point.clone(); 16]);
+        assert!(project_frame(f.clone()).is_ok());
+        f["lights"].as_array_mut().unwrap().push(point);
+        assert!(project_frame(f.clone()).is_err());
+        f["lights"].as_array_mut().unwrap().truncate(1);
+        f["lights"][0]["kind"] = json!("surface");
+        assert!(project_frame(f.clone()).is_err());
+        let light = &mut f["lights"][0];
+        light["angle"] = json!(90);
+        light["direction"] = json!([1,0,0]);
+        light["axis"] = json!([0,1,0]);
+        light["half"] = json!([3,4]);
+        assert!(project_frame(f.clone()).is_ok());
+        for (key, bad) in [
+            ("at", json!([1,0])),
+            ("color", json!([null,0,0])),
+            ("brightness", json!(1e200)),
+            ("axis", json!(false)),
+            ("half", json!([1,2,3])),
+        ] {
+            let mut malformed = f.clone();
+            malformed["lights"][0][key] = bad;
+            assert!(project_frame(malformed).is_err(), "{key}");
+        }
+    }
+
+    #[test]
+    fn effect_sources_share_the_texture_list_and_cannot_overrun_the_frame() {
+        let mut sample = frame();
+        let sprite = json!({
+            "id":"effect:1","kind":"particles","count":1,"data":"A".repeat(59)+"=",
+            "texture":"rbxassetid://11"
+        });
+        sample["effects"] = json!([sprite, {
+            "id":"effect:2","kind":"beam","count":2,"data":"A".repeat(86)+"==",
+            "texture":"rbxassetid://981"
+        }]);
+        let projected = project_frame(sample.clone()).unwrap();
+        for id in ["rbxassetid://11", "rbxassetid://981"] {
+            assert_eq!(
+                projected
+                    .assets()
+                    .iter()
+                    .filter(|a| a.reference == id)
+                    .count(),
+                1
+            );
+        }
+        for (key, invalid) in [
+            ("kind", json!("gui")),
+            ("kind", json!("ribbon")),
+            ("count", json!(0)),
+            ("count", json!(257)),
+            ("count", json!(1.25)),
+            ("data", json!("bad")),
+            ("id", Value::Null),
+        ] {
+            let mut bad = sample.clone();
+            bad["effects"][0][key] = invalid;
+            assert!(project_frame(bad).is_err(), "{key}");
+        }
+        sample["effects"] = Value::Array(vec![sprite.clone(); 97]);
+        assert!(project_frame(sample.clone()).is_err());
+        let mut full = sprite;
+        full["count"] = json!(256);
+        full["data"] = json!("A".repeat((44usize * 256).div_ceil(3) * 4));
+        sample["effects"] = Value::Array(vec![full; 7]);
+        assert!(project_frame(sample).is_err());
     }
 
     #[test]

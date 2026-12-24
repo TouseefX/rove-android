@@ -590,4 +590,55 @@ mod tests {
         assert_eq!(report["observe_errors"], 1);
         assert_eq!(report["pending"], 1);
     }
+
+    #[test]
+    fn cframe_ack_versions_round_trip_through_replication_decoder_across_teleports() {
+        let world = world();
+        let queue = PropertyAcknowledgments::new();
+        let decoder = crate::replication::ReplicationDecoder::new(schema());
+
+        for (index, (reset, expected_version)) in [
+            (true, 0i64),
+            (false, 1),
+            (false, 2),
+            (false, 3),
+            (false, 4),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let step = 100 + index as u32 * 24;
+            queue
+                .observe(&schema(), &world.view(), &[change("1:2", reset)], step)
+                .unwrap();
+            let prepared = queue.prepare(&world.view()).unwrap().unwrap();
+            let decoded = decoder.packet(prepared.payload()).unwrap();
+            assert_eq!(
+                decoded.metadata,
+                vec![json!({
+                    "kind": "cframe_ack",
+                    "key": {"$ref": "1:2"},
+                    "property_index": 0,
+                    "version": expected_version,
+                    "ack_step": step as i32,
+                })],
+                "teleport #{} (reset={reset}, expected version={expected_version})",
+                index + 1
+            );
+            queue.commit(prepared.id(), true).unwrap();
+        }
+
+        let high = encode_property_ack((1, 2), 0, 128, 240).unwrap();
+        let decoded_high = decoder.packet(&high).unwrap();
+        assert_eq!(
+            decoded_high.metadata,
+            vec![json!({
+                "kind": "cframe_ack",
+                "key": {"$ref": "1:2"},
+                "property_index": 0,
+                "version": 128,
+                "ack_step": 240,
+            })]
+        );
+    }
 }

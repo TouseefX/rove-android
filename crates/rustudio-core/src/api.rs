@@ -1,6 +1,6 @@
-//! Studio's own API dump (app/api-dump.json, written by the pinned Studio's
-//! `-API`, crate::studio_target: 0.748.0.7481526, 955 classes, 3846
-//! properties, 3462 functions, 854 events, 664 enums), indexed for the gap telemetry and the
+//! The Roblox client's own API dump (app/api-dump.json, extracted from client
+//! crate::studio_target::API_DUMP_VERSION: 0.751.0.7511587, 978 classes, 3947
+//! properties, 3646 functions, 877 events, 682 enums), indexed for the gap telemetry and the
 //! coverage table: which members exist, where they are declared, and what a
 //! game script may touch (Security None).
 
@@ -246,22 +246,22 @@ mod tests {
     fn dump_counts_match_studio() {
         let Some(api) = super::get() else { return };
         use super::Kind::*;
-        // Studio 0.748.0.7481526's own `-API` dump (crate::studio_target).
-        assert_eq!(api.classes.len(), 955);
-        assert_eq!(api.count(Property, false), 3846);
-        assert_eq!(api.count(Function, false), 3462);
-        assert_eq!(api.count(Event, false), 854);
+        // Client 0.751.0.7511587's own API dump (crate::studio_target::API_DUMP_VERSION).
+        assert_eq!(api.classes.len(), 978);
+        assert_eq!(api.count(Property, false), 3947);
+        assert_eq!(api.count(Function, false), 3646);
+        assert_eq!(api.count(Event, false), 877);
         let (decl, m) = api.lookup("Part", "Anchored").unwrap();
         assert_eq!(decl, "BasePart");
         assert_eq!(m.kind, Property);
         assert!(api.lookup("Part", "Destroy").is_some());
-        assert_eq!(api.enums.len(), 664);
+        assert_eq!(api.enums.len(), 682);
         // New in 0.748: the class 0.744's dump lacked (PlaceSettings had no IsA).
         assert!(api.classes.contains_key("PlaceSettings"));
         assert!(api.lookup("UserInputService", "IsWindowFocused").is_none());
     }
 
-    /// The bundled dump is the pinned Studio's (crate::studio_target::API_DUMP).
+    /// The bundled dump is the oracle client's (crate::studio_target::API_DUMP).
     #[test]
     fn bundled_dump_is_the_pinned_version() {
         let path = crate::paths::resource("api-dump.json");
@@ -270,9 +270,9 @@ mod tests {
         assert_eq!(
             crate::studio_target::sha256_hex(text.as_bytes()),
             crate::studio_target::API_DUMP,
-            "{} is not Studio {}'s -API dump: re-dump it or update studio_target",
+            "{} is not client {}'s API dump: re-extract it or update studio_target::API_DUMP",
             path.display(),
-            crate::studio_target::VERSION,
+            crate::studio_target::API_DUMP_VERSION,
         );
     }
 

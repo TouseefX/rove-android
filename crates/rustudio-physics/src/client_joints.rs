@@ -105,6 +105,10 @@ pub struct ClientJoints {
     /// document's journal (a full scan of Place B's 116k instances on every
     /// tree change was 3 ms a frame).
     joints: HashSet<Ref>,
+    /// Separate doc_id/joints cache for the pre-Lua `solve_live_pre` pass so it
+    /// never consumes `Reader::ClientJoints` marks before `p6d_client_joints`.
+    pre_doc_id: u64,
+    pre_joints: HashSet<Ref>,
     /// `(model, nominal_root)` pairs for animated rigs (`Humanoid` or
     /// `AnimationController` models), refreshed every 60 frames or on
     /// controller tree changes.
@@ -345,6 +349,17 @@ impl ClientJoints {
         doc.discard_marks_for(doc::Reader::ClientJoints);
     }
 
+    /// Live-play pre-Lua pass (`p6a_client_joints`): carry client-only parts
+    /// rigidly joined to replicated/anchored roots (such as a client-created
+    /// cutscene `CameraRig` welded to `HumanoidRootPart`) before `RenderStepped`
+    /// / `Heartbeat` reads their `CFrame`s, without consuming `Reader::ClientJoints`
+    /// marks owed to `p6d_client_joints`.
+    pub fn solve_live_pre(&mut self, doc: &mut Document) {
+        let marks = doc.marks_for(doc::Reader::ClientJointsPre);
+        self.solve_rest_with(doc, |d, r| d.replicated_peer.contains_key(&r), marks, true);
+        doc.discard_marks_for(doc::Reader::ClientJointsPre);
+    }
+
     /// Live-play client joint presentation: poses rigs with active mirrored
     /// Animator tracks, all `WorldModel` (`ViewportFrame`) rigs, and all
     /// replicated remote rigs in Workspace whose assembly root is not locally
@@ -519,6 +534,10 @@ impl ClientJoints {
     }
 
     fn solve_rest(&mut self, cd: &mut Document, shared: impl Fn(&Document, Ref) -> bool, marks: doc::Marks) {
+        self.solve_rest_with(cd, shared, marks, false);
+    }
+
+    fn solve_rest_with(&mut self, cd: &mut Document, shared: impl Fn(&Document, Ref) -> bool, marks: doc::Marks, is_pre: bool) {
         let ws = cd.find_child(cd.dom.root_ref(), "Workspace");
         // Under Workspace, or under a WorldModel (a ViewportFrame's world:
         // Studio solves joints and plays animations there, not elsewhere
@@ -534,22 +553,27 @@ impl ClientJoints {
             false
         };
         let wanted = |cd: &Document, r: Ref| !shared(cd, r) && is_joint(cd, r) && in_world(cd, r);
+        let (doc_id, joints_cache) = if is_pre {
+            (&mut self.pre_doc_id, &mut self.pre_joints)
+        } else {
+            (&mut self.doc_id, &mut self.joints)
+        };
         match marks {
-            doc::Marks::Some(marks) if cd.id == self.doc_id => {
+            doc::Marks::Some(marks) if cd.id == *doc_id => {
                 for m in marks {
                     let doc::Mark::Tree(t) = m else { continue };
                     for r in cd.subtree(t) {
                         if wanted(cd, r) {
-                            self.joints.insert(r);
+                            joints_cache.insert(r);
                         } else {
-                            self.joints.remove(&r);
+                            joints_cache.remove(&r);
                         }
                     }
                 }
             }
             _ => {
-                self.doc_id = cd.id;
-                self.joints = cd
+                *doc_id = cd.id;
+                *joints_cache = cd
                     .dom
                     .descendants_of(cd.dom.root_ref())
                     .filter(|i| joint_class(i.class.as_str()))
@@ -558,13 +582,13 @@ impl ClientJoints {
                     .collect();
             }
         }
-        if self.joints.is_empty() {
+        if joints_cache.is_empty() {
             return;
         }
         // (joint, part0, part1, C0 · Transform, C1)
         let mut edges: Vec<(Ref, Ref, Xform, Xform)> = Vec::new();
         let mut by_part: HashMap<Ref, Vec<usize>> = HashMap::new();
-        let joints: Vec<Ref> = self.joints.iter().copied().collect();
+        let joints: Vec<Ref> = joints_cache.iter().copied().collect();
         rustudio_core::bench::add("cj_joints", 0.0, joints.len() as u64);
         for j in joints {
             let Some(joint) = cd.dom.get_by_ref(j) else { continue };

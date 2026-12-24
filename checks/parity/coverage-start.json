@@ -1,9 +1,9 @@
 {
   "dump": {
-    "classes": 944,
-    "functions": 3402,
-    "properties": 3806,
-    "events": 849
+    "classes": 978,
+    "functions": 3646,
+    "properties": 3947,
+    "events": 877
   },
   "missing_deprecated": 236,
   "functions": {
@@ -2409,5 +2409,11 @@
       "function PrepareProjectionMeshDataAsync"
     ]
   },
-  "method": "every member of api-dump.json touched in pcall through the runtime on an instance of its class (functions indexed, not called); exists = no error (a generated stub with its typed default counts, src/api_stubs.rs); implemented (real behaviour) = exists and no gap telemetry (missing / default-only / stub), minus call-unimplemented and stub-call from the given real-run gap files"
+  "method": "every member of api-dump.json touched in pcall through the runtime on an instance of its class (functions indexed, not called); exists = no error (a generated stub with its typed default counts, src/api_stubs.rs); implemented (real behaviour) = exists and no gap telemetry (missing / default-only / stub), minus call-unimplemented and stub-call from the given real-run gap files",
+  "dump_version": "0.751.0.7511587",
+  "measured_against": {
+    "api_dump_version": "0.748.0.7481526",
+    "stale": true,
+    "note": "The exists/implemented counts below were measured through the runtime against the 0.748 dump. The bundled dump is now client 0.751.0.7511587's, so the DENOMINATORS have changed (game_scripts_total etc.) and the percentages must be regenerated with `rustudio --api-coverage OUT` before they are quoted. The counts are kept as the committed regression FLOOR; they may only go up."
+  }
 }

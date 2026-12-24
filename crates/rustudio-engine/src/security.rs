@@ -271,9 +271,9 @@ fn load_rules_from(path: &std::path::Path) -> Result<Rules, String> {
     let got = rustudio_core::studio_target::sha256_hex(normalized.as_bytes());
     if got != rustudio_core::studio_target::API_DUMP {
         return Err(format!(
-            "Script security rules unavailable: {} is not Studio {}'s API dump (sha256 {got})",
+            "Script security rules unavailable: {} is not client {}'s API dump (sha256 {got})",
             path.display(),
-            rustudio_core::studio_target::VERSION,
+            rustudio_core::studio_target::API_DUMP_VERSION,
         ));
     }
     parse(&text).ok_or_else(|| format!("Script security rules unavailable: {} did not parse", path.display()))

@@ -1,5 +1,74 @@
 # `rove/`: rove, kept as the network reference
 
+> **2026-12-24 — synchronized to upstream `d9b0ed2566d0ff8fdc17286075c6bde8315b9c1b`**
+> (upstream `main`, 2026-12-23). Upstream's git history was **rewritten** since the
+> previous sync — the previously recorded revisions `1137731f6736…` and
+> `7deb44e2dfcc…` no longer exist on any branch — so this update was done as a
+> **content-based three-way merge**, not a git merge: for each file the closest
+> upstream ancestor blob was located in upstream's object history to serve as the
+> merge base, then upstream's changes since that base were applied on top of this
+> workspace's documented local adaptations.
+>
+> Scope obeyed the mirror rules below (network backend only). Updated:
+>
+> * `client-core/src` — 13 files. Four merged cleanly (`replication.rs`,
+>   `runtime_delta.rs`, `world.rs`, `packed_properties.rs`); six had conflicts,
+>   all resolved by keeping *both* this workspace's local adaptation and
+>   upstream's addition (`property_acknowledgments.rs`, `instance_state.rs`,
+>   `instance_state_tests.rs`, `rpc.rs`, `session.rs`, `transport.rs`). Three
+>   were clean fast-forwards to upstream HEAD (`default_names.rs`, `physics.rs`,
+>   `runtime_snapshot.rs`).
+> * `rust-client/src` — 39 reference files (network, session, physics prediction,
+>   movement, collision, character contacts, animation, input, rendering
+>   projection). `rove/rust-client` is **not** a workspace member, so these are
+>   reference-only and cannot affect the Android build; behaviour still needs a
+>   separate, tested port into `rustudio-join` / `rustudio-player`.
+>
+> Upstream changes taken that bear directly on 0.751 client fidelity:
+> `5595e300` *Fresh Instance.new objects read their defaults like a real 0.751
+> client*, `d028395b` *Make engine-made children match a real client's names and
+> classes*, `2941f9d1` *transport: match quinn flow-control + stream limits to
+> advertised params*, `a2966ba8` *Share PhysicsService collision rules across
+> character prediction, touch and moving bodies*, `281b027a` *Follow rewired and
+> cleared weld endpoints in seat and assembly physics*, `a08579f6` *Respect
+> received ball socket friction and newer torque aliases in owned physics*,
+> `f9b6027e` *Refresh assembly mass and point velocity after mesh edits*,
+> `2a0f88a9`/`1493c445` compact movement velocity/rotation decoding,
+> `819fadbc` replicated pose and size updates in collision/touch/ray queries,
+> `9a30e691` a remote whose receiver the server removed is dropped rather than the
+> session, `b0863021` require the announced Players service for join readiness,
+> `e1bf8b1f`/`404faa21`/`0fe09d00` connection-rejection reporting.
+>
+> **Transport parameters adopted verbatim from upstream `2941f9d1`.** quinn's
+> `TransportConfig` now mirrors what the ClientHello advertises
+> (`initial_max_data` 224002320, `initial_max_stream_data_uni` 32000000,
+> `initial_max_streams_uni`/`_bidi` 1024, `max_idle_timeout` 20000 ms). quinn
+> enforces its own config regardless of the fingerprint bytes in the ClientHello,
+> so the previous 32 MiB / 4 MiB / 128 / 512 / 30 s values promised the server
+> limits we would not honour: a large place's initial replication burst could
+> overrun the real flow-control window and die with a QUIC `FLOW_CONTROL_ERROR`
+> (0x3) before the character spawned, while advertising 224 MB — also a
+> fingerprint tell no real client shows. This is both a fidelity fix and a
+> reliability fix. The one local value deliberately **kept** is
+> `datagram_receive_buffer_size(256 KiB)`: that bound is not advertised on the
+> wire (so it is not part of the fingerprint) and it is this workspace's own
+> fix for crowded 40+ player servers bursting past 64 KiB of ISR datagrams
+> during heavy reliable snapshot frames.
+>
+> **Deliberately not taken this round, and why.** Upstream's `transport.rs`
+> underwent a cross-cutting API refactor (`ConnectError{kind, detail}` →
+> richer `TransportError` variants, plus the new `transport/game.rs` unified
+> `GameConnection` over the raw rbx-rtcio `quic_mux` binding — the real 0.751
+> client's default). This workspace's `transport.rs` uses `ConnectError`
+> throughout (15+ construction sites, and it is `pub` API of `rove/client-core`),
+> so taking the refactor without a compiler available would very likely have
+> produced a build that does not compile. It needs a compile-and-device cycle and
+> is the clear next step: it brings the real client's default transport binding.
+> Upstream's new `vendor/roblox-player-scripts-751/` (including the genuine
+> **0.751.0.7511587** `API-Dump.json`, SHA-256 verified against its provenance)
+> **was** taken, and now backs the root `api-dump.json` — see the root
+> `crates/rustudio-account/src/studio_target.rs`.
+
 The base upstream reference was **`alexkkork/rove` at `3c375c274696`**, with
 selected `d778554143ce27d4379bf4427401d9701abd6ff1` changes, and is now
 previously synchronized through **`0b908876475772dac5665ad7ad227d4c7899d052`** (including

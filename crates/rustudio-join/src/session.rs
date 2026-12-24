@@ -3658,6 +3658,35 @@ async fn flush_remote_events(
                     Err(reason) => { refused += 1; log::warn!("session: humanoid state not sent: {reason}"); }
                 }
             }
+            crate::live_world::ClientRemote::HumanoidSit { humanoid, root, sit } => {
+                let encoded = (|| {
+                    if !handover.pinned_session_code() { return Err("session not authorized"); }
+                    let view = session.core.world_view().ok_or("world unavailable")?;
+                    let uid = session.account_user_id.ok_or("account unavailable")?;
+                    let mut players = session.player_ids.iter().filter(|id| {
+                        view.class_name(id) == Some("Player") && view.get_property(id, "UserId")
+                            .and_then(|v| v.as_f64()).is_some_and(|v| v as u64 == uid)
+                    });
+                    let player = players.next().ok_or("local player unavailable")?;
+                    if players.next().is_some() { return Err("ambiguous local player"); }
+                    validate_character_state(&view, player, &humanoid, &root, 0)?;
+                    let schema = session.core.schema().ok_or("schema unavailable")?;
+                    let version = session.client_property_versions.pending(&humanoid, "Sit");
+                    rove_client_core::client_properties::encode_change(
+                        schema, &view, &humanoid, "Sit", &serde_json::json!(sit), version,
+                    ).map(|payload| (payload, version)).map_err(|_| "humanoid sit encoding failed")
+                })();
+                match encoded {
+                    Ok((payload, version)) => {
+                        if send_bounded(session, sender, 4, 1, &payload).await.is_ok() {
+                            session.client_property_versions.mark_written(&humanoid, "Sit", version);
+                            sent += 1;
+                            log::info!("session: humanoid Sit={sit} written");
+                        } else { refused += 1; log::warn!("session: humanoid sit write failed"); }
+                    }
+                    Err(reason) => { refused += 1; log::warn!("session: humanoid sit not sent: {reason}"); }
+                }
+            }
             crate::live_world::ClientRemote::WorkspaceToolEquip { humanoid, tool } => {
                 let encoded = (|| {
                     if !handover.pinned_session_code() { return Err("session not authorized"); }
@@ -4621,14 +4650,21 @@ fn encode_character_contacts(
     let is_part = |id: &str| view.class_name(id).is_some_and(|class| rustudio_core::doc::is_a(class, "BasePart"));
     let valid_part = |id: &str| is_part(id)
         && view.get_property(id, "CanTouch").and_then(|v| v.as_bool()) != Some(false);
+    let is_active_seat = |id: &str| view.class_name(id).is_some_and(|c| c == "Seat" || c == "VehicleSeat")
+        && view.get_property(id, "Disabled").and_then(|v| v.as_bool()) != Some(true);
     if !is_part(root) { return Err("character root unavailable"); }
     let mut valid = Vec::with_capacity(contacts.len().min(64));
     for c in contacts.iter().take(64) {
-        let listener_parent = view.parent(&c.listener);
+        let valid_listener = if view.class_name(&c.listener) == Some("TouchTransmitter") {
+            let listener_parent = view.parent(&c.listener);
+            listener_parent == Some(c.other.as_str()) || listener_parent == Some(c.part.as_str())
+        } else {
+            (c.listener == c.other && is_active_seat(&c.other))
+                || (c.listener == c.part && is_active_seat(&c.part))
+        };
         if c.part == c.other || !valid_part(&c.part) || !valid_part(&c.other)
             || !received_descendant(view, &c.part, character)
-            || view.class_name(&c.listener) != Some("TouchTransmitter")
-            || (listener_parent != Some(c.other.as_str()) && listener_parent != Some(c.part.as_str()))
+            || !valid_listener
         { continue; }
         let (Ok(a), Ok(b)) = (parse_instance_guid(&c.part), parse_instance_guid(&c.other)) else { continue };
         valid.push((a, b, c.began));

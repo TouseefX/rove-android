@@ -537,6 +537,14 @@ impl RuntimeDeltaNormalizer {
                     let node = action
                         .get_mut("node")
                         .ok_or("create action node is missing")?;
+                    // Both worker formats synthesize a display name. Let the host
+                    // distinguish that fallback from an explicit rename on creation.
+                    if source_node.get("name").is_none()
+                        && source_node["properties"].get("Name").is_none()
+                        && !record.world_delta.has_shared_field(action_index, "Name")
+                    {
+                        node["_default_name"] = Value::Bool(true);
+                    }
                     // Mirror canonical creation semantics before compacting the
                     // VM view. Explicit malformed blobs must remain unknown.
                     let mut fresh_origin_cached: Option<bool> = None;
@@ -557,6 +565,7 @@ impl RuntimeDeltaNormalizer {
                             let attr_blob = post_node.property("AttributesReplicate");
                             let fresh_attrs = attr_blob.is_none()
                                 && !node_obj.contains_key("attributes_known")
+                                && !node_obj.contains_key("attributes")
                                 && is_fresh_complete(node_obj);
                             apply_creation_attributes(node_obj, attr_blob.as_ref(), fresh_attrs);
 
@@ -577,6 +586,7 @@ impl RuntimeDeltaNormalizer {
                                 );
                                 node_obj.extend(snap);
                             } else if !node_obj.contains_key("attributes_known")
+                                && !node_obj.contains_key("attributes")
                                 && is_fresh_complete(node_obj)
                             {
                                 apply_creation_attributes(node_obj, None, true);
@@ -1657,6 +1667,27 @@ mod tests {
     }
 
     #[test]
+    fn complete_creation_preserves_partial_attribute_map_in_both_worker_formats() {
+        let schema = schema();
+        let mut normalizer = RuntimeDeltaNormalizer::new(&schema).unwrap();
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]})).unwrap();
+        let before = store.view();
+        let receipt = record(json!({"version":1,"delta":true,"sequence":1,"actions":[
+            {"sequence":1,"kind":"create","id":"p","node":{"id":"p","class_name":"Part",
+             "received_creation_complete":true,"attributes":{"Score":42},"properties":{}}}]}),1);
+        store.apply_delta(&receipt.world_delta).unwrap();
+        let full = normalizer.normalize(&before, &receipt, false).unwrap();
+        let compact = normalizer.normalize_for_shared_view(&before, &store.view(), &receipt, false).unwrap();
+        for result in [full, compact] {
+            let node = &result.worker_delta["actions"][0]["node"];
+            assert_eq!(node["attributes"], json!({"Score":42}));
+            assert_eq!(node["_default_name"], true);
+            assert!(node.get("attributes_known").is_none());
+            assert!(node.get("attributes_origin").is_none());
+        }
+    }
+
+    #[test]
     fn received_attributes_match_in_eager_and_shared_creation_and_updates() {
         let schema = schema();
         let mut normalizer = RuntimeDeltaNormalizer::new(&schema).unwrap();
@@ -1680,6 +1711,33 @@ mod tests {
         let result = normalizer.normalize(&before,&receipt,false).unwrap();
         assert_eq!(result.worker_delta["actions"][0]["attribute_snapshot"], json!({"attributes":{"x":42},"attributes_known":true}));
         assert_eq!(store.view().read_only_node("p").unwrap().metadata_field("attributes","x"),Some(json!(42)));
+    }
+
+    #[test]
+    fn compact_movement_velocities_reach_all_four_properties() {
+        let types = HashMap::from([("ReplicationPV".into(), 57)]);
+        let mut action = json!({"kind":"set","fields":{"ReplicationPV":{
+            "position":[0,0,0],"rotation":1,"packed_velocities":[[32,0x7ff00000u32],[16,0x80100]]
+        },"AssemblyAngularVelocity":{"$vector3":[0,3,0]}}});
+        normalize_set_fields(&mut action, Some(&types)).unwrap();
+        let fields = &action["fields"];
+        assert_eq!(fields["AssemblyLinearVelocity"], json!({"$vector3":[2.,0.,0.]}));
+        assert_eq!(fields["Velocity"], fields["AssemblyLinearVelocity"]);
+        assert_eq!(fields["AssemblyAngularVelocity"], json!({"$vector3":[0,3,0]}));
+        assert_eq!(fields["RotVelocity"], json!({"$vector3":[0.,-1.,0.]}));
+    }
+
+    #[test]
+    fn movement_selector_two_is_not_cframe_identity() {
+        let types = HashMap::from([("ReplicationPV".into(), 57)]);
+        let mut action = json!({"kind":"set","fields":{"ReplicationPV":{
+            "position":[1,2,3],"rotation":2,"decoded_velocities":[[4,5,6],[0,0,0]]
+        }}});
+        normalize_set_fields(&mut action, Some(&types)).unwrap();
+        let frame = &action["fields"]["CFrame"]["$cframe"];
+        assert_eq!(frame["rotation_selector"], 2);
+        assert_eq!(frame["rotation"], json!([1.,0.,0.,0.,0.,-1.,0.,1.,0.]));
+        assert_eq!(action["fields"]["AssemblyLinearVelocity"], json!({"$vector3":[4,5,6]}));
     }
 
     #[test]

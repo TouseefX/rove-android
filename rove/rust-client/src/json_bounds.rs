@@ -2,6 +2,23 @@
 //! checked without formatting every number and string of a large value.
 use serde_json::Value;
 
+/// Retained keys, values and buffers, excluding map-node allocator overhead.
+pub(crate) fn field_storage(map: &serde_json::Map<String, Value>) -> usize {
+    map.len() * std::mem::size_of::<(String, Value)>()
+        + map.iter().map(|(k, v)| k.capacity() + nested_storage(v)).sum::<usize>()
+}
+
+/// Heap storage below a value whose inline size is already accounted for.
+pub(crate) fn nested_storage(value: &Value) -> usize {
+    match value {
+        Value::String(s) => s.capacity(),
+        Value::Array(a) => a.capacity() * std::mem::size_of::<Value>()
+            + a.iter().map(nested_storage).sum::<usize>(),
+        Value::Object(map) => field_storage(map),
+        _ => 0,
+    }
+}
+
 /// Whether serde_json's compact encoding of `value` is surely at most `limit`
 /// bytes. False means only "not proven": encode it to know.
 pub(crate) fn surely_within(value: &Value, limit: usize) -> bool {
@@ -40,7 +57,26 @@ pub(crate) fn serialized_len(value: &impl serde::Serialize) -> serde_json::Resul
     Ok(count.0)
 }
 
-fn exact_within(value: &Value, limit: usize) -> bool {
+/// Count brackets and separators without constructing an owned JSON array.
+pub(crate) fn array_within(values: &[Value], limit: usize) -> bool {
+    appended_within(&[], values, limit)
+}
+
+/// Pending and appended rows share one pair of brackets during replay.
+pub(crate) fn appended_within(pending: &[Value], rows: &[Value], limit: usize) -> bool {
+    struct Joined<'a>(&'a [Value], &'a [Value]);
+    impl serde::Serialize for Joined<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.collect_seq(self.0.iter().chain(self.1))
+        }
+    }
+    let mut used = (pending.len() + rows.len()).saturating_sub(1) + 2;
+    used <= limit
+        && (pending.iter().chain(rows).all(|v| bound(v, &mut used, limit))
+            || exact_within(&Joined(pending, rows), limit))
+}
+
+pub(crate) fn exact_within<T: serde::Serialize + ?Sized>(value: &T, limit: usize) -> bool {
     struct Counter {
         used: usize,
         limit: usize,
@@ -95,6 +131,19 @@ fn bound(value: &Value, used: &mut usize, limit: usize) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn split_arrays_use_one_set_of_brackets() {
+        let rows = [json!("🙂\n\""), json!({"nested":[1,2]}), json!(true)];
+        for len in 0..=rows.len() {
+            let exact = serde_json::to_vec(&rows[..len]).unwrap().len();
+            for split in 0..=len {
+                let (pending, next) = rows[..len].split_at(split);
+                assert!(appended_within(pending, next, exact));
+                assert!(!appended_within(pending, next, exact - 1));
+            }
+        }
+    }
+
     #[test]
     fn bound_is_never_below_the_encoding() {
         for value in [

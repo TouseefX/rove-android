@@ -5,6 +5,72 @@
 
 use std::fmt;
 
+pub(crate) fn euler_rotation(x: f64, y: f64, z: f64, yxz: bool) -> [f64; 9] {
+    // Roblox takes NaN and infinite angles too; the result is NaN.
+    // G3D Matrix3::fromEulerAnglesXYZ / YXZ: X*Y*Z or Y*X*Z, with
+    // float32 angles, sines and cosines.
+    // Roblox takes sinf/cosf of the float angle (glibc's float functions);
+    // rounding the double results differs by an ulp on ~11% of angles.
+    let sc = |a: f64| {
+        let a = a as f32;
+        (a.sin() as f64, a.cos() as f64)
+    };
+    let (sx, cx) = sc(x);
+    let (sy, cy) = sc(y);
+    let (sz, cz) = sc(z);
+    // The expanded products in float32, in G3D's operand order; this also
+    // gives Roblox's signed zeros (Angles(0, 0.2, 0.3) has a -0).
+    let (sx, cx, sy, cy, sz, cz) = (sx as f32, cx as f32, sy as f32, cy as f32, sz as f32, cz as f32);
+    let rot: [f32; 9] = if yxz {
+        [
+            cy * cz + (sy * sx) * sz,
+            (sy * sx) * cz - cy * sz,
+            sy * cx,
+            cx * sz,
+            cx * cz,
+            -sx,
+            (cy * sx) * sz - sy * cz,
+            sy * sz + (cy * sx) * cz,
+            cy * cx,
+        ]
+    } else {
+        [
+            cy * cz,
+            -(cy * sz),
+            sy,
+            cx * sz + (sx * sy) * cz,
+            cx * cz - (sx * sy) * sz,
+            -(sx * cy),
+            sx * sz - (cx * sy) * cz,
+            sx * cz + (cx * sy) * sz,
+            cx * cy,
+        ]
+    };
+    rot.map(|v| v as f64)
+}
+
+/// CFrames are float32 (like Roblox's), so a rotation is orthonormal only to
+/// ~1e-7. The convex solvers need it exact: re-orthonormalize in float64
+/// (Gram-Schmidt over the columns), which moves it by at most that much.
+pub(crate) fn orthonormal_rotation(r: [f64; 9]) -> [f64; 9] {
+    // Float32 noise on an axis-aligned rotation (sin(pi) is -8.7e-8): snap it
+    // to zero so faces that are parallel stay exactly parallel for GJK.
+    let r = r.map(|v| if v.abs() < 1e-6 { 0. } else { v });
+    let col = |i: usize| [r[i], r[3 + i], r[6 + i]];
+    let norm = |v: [f64; 3]| {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        if l > 0. && l.is_finite() { Some([v[0] / l, v[1] / l, v[2] / l]) } else { None }
+    };
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let (Some(x), y0) = (norm(col(0)), col(1)) else { return r };
+    let d = dot(x, y0);
+    let Some(y) = norm([y0[0] - d * x[0], y0[1] - d * x[1], y0[2] - d * x[2]]) else { return r };
+    let z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+    // Keep a reflection a reflection (validate_rotation decides about it).
+    let z = if dot(z, col(2)) < 0. { [-z[0], -z[1], -z[2]] } else { z };
+    [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]]
+}
+
 const MAX_COMPONENT: f64 = 1.0e9;
 const MAX_SPEED: f64 = 1.0e4;
 const MAX_FRAME_SECONDS: f64 = 5.0;
@@ -13,11 +79,25 @@ const MAX_STEP_SECONDS: f64 = 0.25;
 const MAX_CATCH_UP_STEPS: usize = 256;
 const STEP_EPSILON: f64 = 1.0e-12;
 
+/// Convert a world displacement once the target's initial basis is known.
+pub(crate) fn part_offset(r: &[f64; 9], d: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|j| (0..3).map(|i| r[i * 3 + j] * d[i]).sum())
+}
+
 /// Callers validate finite, bounded components first. Preserve analog strength
 /// below one and cap diagonal/oversized input at the full horizontal speed.
 pub(crate) fn horizontal_input(direction: [f64; 3]) -> [f64; 3] {
     let divisor = direction[0].hypot(direction[2]).max(1.0);
     [direction[0] / divisor, 0.0, direction[2] / divisor]
+}
+
+/// Aim from the current fixed-step position. Shorten only the final commanded
+/// stride; contacts and moving floors still contribute their full displacement.
+pub(crate) fn walk_steering(position: [f64; 3], goal: [f64; 3], stride: f64) -> [f64; 3] {
+    let dx = goal[0] - position[0];
+    let dz = goal[2] - position[2];
+    let scale = dx.hypot(dz).max(stride);
+    if scale > 1e-9 { [dx / scale, 0., dz / scale] } else { [0.; 3] }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

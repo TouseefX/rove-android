@@ -10,9 +10,43 @@
 //! every constant here from that version's packages.
 
 /// Studio's version (`version()`, the web User-Agent).
+///
+/// This is the version rustudio *reports* and the deployment its downloaded
+/// content packages (CoreScripts, PlayerModule, textures…) are pinned to, so
+/// it may only move together with `DEPLOYMENT` and the `PACKAGES`/`FILES`
+/// hashes below: every download is checked against its SHA-256 and an unpinned
+/// name fails closed. Moving it needs a real Studio install or a device run to
+/// validate the join handshake against Roblox's web APIs, so it stays at
+/// 0.748.0.7481526 for now.
+///
+/// The **API surface** is tracked separately and is already at 0.751 — see
+/// [`API_DUMP_VERSION`]. Keeping the two apart is deliberate: the reflection
+/// dump is offline data that can be verified by hash, while the reported client
+/// version is a wire contract that cannot.
 pub const VERSION: &str = "0.748.0.7481526";
 /// Its deployment on `setup.rbxcdn.com`.
 pub const DEPLOYMENT: &str = "version-8d7a1009c17e4ff8";
+
+/// The Roblox client version the bundled `api-dump.json` was extracted from.
+///
+/// `0.751.0.7511587` — the same build as the authoritative client reference used
+/// for parity work (`offsets.rove.wtf`, the `roblox.i64` image base
+/// `0x100000000`, and the ZWORD symbolication). Sourced from
+/// `MaximumADHD/Roblox-Client-Tracker` commit
+/// `c35bde6d52887c25fa3f041d18dcf9dfb70428fe` via
+/// `alexkkork/rove`'s `vendor/roblox-player-scripts-751/`, whose
+/// `provenance.json` records `client_version: 0.751.0.7511587` and
+/// `API-Dump.json` sha256
+/// `a54aff836124321fd6d4d5d8083a2113848e66b15c678eca0b0aa7a0a8b121b3` (the
+/// un-normalised bytes; [`API_DUMP`] below is the CRLF-stripped hash this crate
+/// verifies).
+///
+/// What moving the dump to 0.751 buys, offline and verifiable: 978 classes (was
+/// 955), 3947 properties (was 3846), 3646 functions (was 3462), 877 events (was
+/// 854), 682 enums (was 664). `api_stubs.rs` is regenerated from it
+/// (`tools/gen_stubs.py`), so a game script touching a member new in 0.751 no
+/// longer dies on "is not a valid member".
+pub const API_DUMP_VERSION: &str = "0.751.0.7511587";
 
 /// SHA-256 of each deployment package rustudio downloads.
 pub const PACKAGES: &[(&str, &str)] = &[
@@ -40,9 +74,14 @@ pub const FILES: &[(&str, &str)] = &[
     ("ReflectionMetadata.xml", "77212819c7ea27b1a52c9ee37efbb36f70be399f8782f325179f9d01a9adc51a"),
 ];
 
-/// SHA-256 of the bundled `api-dump.json` (this version's `-API` dump), with
-/// CRLF read as LF so a checkout's line endings don't matter.
-pub const API_DUMP: &str = "ff0469d2704be22caa31efa35dc7240a498e2dc568e688e94d1f4315d8552235";
+/// SHA-256 of the bundled `api-dump.json`, with CRLF read as LF so a
+/// checkout's line endings don't matter.
+///
+/// This is client [`API_DUMP_VERSION`]'s dump (0.751.0.7511587), not
+/// [`VERSION`]'s: the reflection surface is kept at the parity oracle's build
+/// even while the reported client version stays pinned to 0.748. Verified
+/// against the SHA-256 its provenance records.
+pub const API_DUMP: &str = "72c5ee66c8f758b1c6a595147a837493383f6a75cd5bc4e804c369edb62ea064";
 
 /// The `User-Agent` Studio sends to Roblox's game APIs.
 pub fn user_agent() -> String {
@@ -96,5 +135,12 @@ mod tests {
             assert!(h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{name}");
         }
         assert!(DEPLOYMENT.starts_with("version-"));
+        // The API dump tracks the parity oracle's build, not the reported
+        // client version; they are allowed (and, today, expected) to differ.
+        assert_eq!(API_DUMP_VERSION, "0.751.0.7511587");
+        assert_ne!(
+            API_DUMP_VERSION, VERSION,
+            "if the reported version has moved to the oracle build, say so here"
+        );
     }
 }

@@ -62,15 +62,25 @@ fn replicated_touch_transmitter(doc: &Document, part: Ref) -> Option<Ref> {
     })
 }
 
+/// True when `part` is an enabled server-replicated `Seat` or `VehicleSeat`.
+fn is_active_received_seat(doc: &Document, part: Ref) -> bool {
+    doc.class_of(part).as_deref().is_some_and(|c| c == "Seat" || c == "VehicleSeat")
+        && !matches!(doc.prop(part, "Disabled"), Some(Variant::Bool(true)))
+}
+
 /// Keep only actual contacts whose two parts and listener were received from
 /// the server. The caller also requires ownership of the local character.
 /// Either touched part may carry the server's `TouchTransmitter` (e.g. a world
-/// hazard on `other`, or an equipped weapon `Handle` / character limb on `part`).
+/// hazard on `other`, or an equipped weapon `Handle` / character limb on `part`),
+/// or be an enabled `Seat` / `VehicleSeat` (which triggers seating without a
+/// `TouchTransmitter` child).
 fn observed_received_contacts(doc: &Document, contacts: &[(Ref, Ref, bool)]) -> Vec<(Ref, Ref, Ref, bool)> {
     contacts.iter().filter_map(|&(part, other, began)| {
         if !doc.replicated_peer.contains_key(&part) || !doc.replicated_peer.contains_key(&other) { return None; }
         let listener = replicated_touch_transmitter(doc, other)
-            .or_else(|| replicated_touch_transmitter(doc, part))?;
+            .or_else(|| replicated_touch_transmitter(doc, part))
+            .or_else(|| is_active_received_seat(doc, other).then_some(other))
+            .or_else(|| is_active_received_seat(doc, part).then_some(part))?;
         Some((part, other, listener, began))
     }).collect()
 }
@@ -3226,9 +3236,10 @@ impl Game {
             let mut need_prune = false;
             let k_owner = ustr("NetworkOwnerV3");
             let k_anchored = ustr("Anchored");
+            let k_asm_root = ustr("AssemblyRootPart");
             for mark in marks {
                 match *mark {
-                    doc::Mark::Prop(r, name) if name == k_owner || name == k_anchored => {
+                    doc::Mark::Prop(r, name) if name == k_owner || name == k_anchored || name == k_asm_root => {
                         if s.live_claimed.contains(&r) && self.doc.exists(r) && owner_seen.insert(r) {
                             owner_changed.push(r);
                         }
@@ -6305,6 +6316,11 @@ impl Game {
                     rt.dispatch();
                 });
                 if let Some(s) = self.play.as_mut() {
+                    if (jump || client_stood) && s.game.live_humanoid_sits.len() < 128 {
+                        if let Some(ch) = s.character.as_ref() {
+                            s.game.live_humanoid_sits.push((humanoid, ch.rig.root, false));
+                        }
+                    }
                     if let Some(ch) = s.character.as_mut() {
                         ch.seat = None;
                         ch.dynamic.seat_left = Some(seat);
@@ -7803,13 +7819,15 @@ impl Game {
             // step poses its whole assembly before PostSimulation.
             {
                 let _cj = rustudio_core::bench::scope("p6a_client_joints");
-                // (a live client's own joints are the world's: its character's
-                // rig is solved by `play_humanoid`, not by a second document)
-                if !live {
-                    if let Some(s) = self.play.as_mut() {
-                        if let Some(cd) = s.other_doc.as_mut() {
-                            s.client_joints.solve(cd, &s.map.c2s);
-                        }
+                // In live play, carry client-only joints (e.g. a cutscene CameraRig
+                // welded to HumanoidRootPart) before `RenderStepped` / `Heartbeat`
+                // reads their CFrames, without consuming `Reader::ClientJoints`
+                // marks owed to `p6d_client_joints`.
+                if let Some(s) = self.play.as_mut() {
+                    if live {
+                        s.client_joints.solve_live_pre(&mut self.doc);
+                    } else if let Some(cd) = s.other_doc.as_mut() {
+                        s.client_joints.solve(cd, &s.map.c2s);
                     }
                 }
             }

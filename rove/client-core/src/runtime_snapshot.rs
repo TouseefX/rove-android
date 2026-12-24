@@ -554,7 +554,7 @@ impl<'a> NodeBuilder<'a> {
                 Some(_) => return Err("world node name must be a string when present".into()),
                 None => {
                     let derived = match properties.and_then(|fields| fields.get("Name")) {
-                        None => class_name.to_owned(),
+                        None => crate::default_names::default_name(class_name).to_owned(),
                         Some(Value::String(name)) => name.clone(),
                         Some(Value::Object(encoded))
                             if encoded.len() == 1 && encoded.contains_key("$bytes_hex") =>
@@ -664,10 +664,10 @@ impl<'a> NodeBuilder<'a> {
             }
             ReadOnlyField::Missing => {
                 let derived = if prop_count == 0 {
-                    Cow::Borrowed(class_name)
+                    Cow::Borrowed(crate::default_names::default_name(class_name))
                 } else {
                     match ro_node.property("Name") {
-                        None => Cow::Borrowed(class_name),
+                        None => Cow::Borrowed(crate::default_names::default_name(class_name)),
                         Some(Value::String(name)) => Cow::Owned(name),
                         Some(Value::Object(encoded))
                             if encoded.len() == 1 && encoded.contains_key("$bytes_hex") =>
@@ -1041,19 +1041,20 @@ pub(crate) fn normalize_node_values_with_flags<T: PropertyTypeLookup>(
         (has_cframe_key, has_pv_key, has_size_lower, has_size_upper)
     };
 
-    if has_pv_key {
-        let properties = node.get("properties").and_then(Value::as_object).unwrap();
-        if let Some(pv) = properties.get("ReplicationPV") {
-            for key in ["AssemblyLinearVelocity", "AssemblyAngularVelocity"] {
-                received_velocity(pv, key)?;
-            }
-        }
-    }
+    let motion = if has_pv_key {
+        let pv = &node["properties"]["ReplicationPV"];
+        [
+            received_velocity(pv, "AssemblyLinearVelocity")?,
+            received_velocity(pv, "AssemblyAngularVelocity")?,
+        ]
+    } else {
+        [None, None]
+    };
 
     let derived_size = if has_size_lower
-        && !has_size_upper
         && (class_flags & CLASS_HAS_LOWER_SIZE != 0)
         && property_types.and_then(|types| types.get_type("size")) == Some(22)
+        && (!has_size_upper || node_revision(node, "size")? > node_revision(node, "Size")?)
     {
         node.get("properties")
             .and_then(Value::as_object)
@@ -1152,46 +1153,17 @@ pub(crate) fn normalize_node_values_with_flags<T: PropertyTypeLookup>(
         }
     }
 
-    let velocity_updates = if has_pv_key {
-        if let Some(pv) = node
-            .get("properties")
-            .and_then(Value::as_object)
-            .and_then(|p| p.get("ReplicationPV"))
-        {
-            let inner = pv.get("$cframe").unwrap_or(pv);
-            if let Some(velocities) = inner.get("decoded_velocities").filter(|v| !v.is_null()) {
-                let values = velocities
-                    .as_array()
-                    .filter(|v| v.len() == 2)
-                    .ok_or("received PV velocities must contain two vectors")?;
-                validate_vector3(&values[0], "received PV velocity")?;
-                validate_vector3(&values[1], "received PV velocity")?;
-                let revision = node_revision(node, "ReplicationPV")?;
-                let properties = node.get("properties").and_then(Value::as_object).unwrap();
-                let mut updates: [Option<(&'static str, Value)>; 4] = [None, None, None, None];
-                for (slot, (key, idx)) in updates.iter_mut().zip([
-                    ("AssemblyLinearVelocity", 0usize),
-                    ("Velocity", 0usize),
-                    ("AssemblyAngularVelocity", 1usize),
-                    ("RotVelocity", 1usize),
-                ]) {
-                    if !properties.contains_key(key) || node_revision(node, key)? < revision {
-                        *slot = Some((key, wrap_vector3(values[idx].clone())));
-                    }
-                }
-                Some((revision, updates))
-            } else {
-                None
+    for (value, keys) in motion.into_iter().zip([
+        ["AssemblyLinearVelocity", "Velocity"],
+        ["AssemblyAngularVelocity", "RotVelocity"],
+    ]) {
+        let Some(value) = value else { continue };
+        let revision = node_revision(node, "ReplicationPV")?;
+        for key in keys {
+            if node["properties"].get(key).is_some() && node_revision(node, key)? >= revision {
+                continue;
             }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    if let Some((revision, updates)) = velocity_updates {
-        for (key, value) in updates.into_iter().flatten() {
-            node["properties"][key] = value;
+            node["properties"][key] = value.clone();
             set_node_metadata(
                 node,
                 "origins",
@@ -1210,12 +1182,34 @@ pub(crate) fn received_velocity(pv: &Value, key: &str) -> Result<Option<Value>, 
         "AssemblyAngularVelocity" | "RotVelocity" => 1,
         _ => return Ok(None),
     };
+    velocity_sample(pv, index, |raw| wrap_vector3(raw.clone()), |v| {
+        wrap_vector3(Value::Array(v.into_iter().map(Value::from).collect()))
+    })
+}
+
+// The store needs only presence, not a newly allocated vector, when a
+// complete packet supersedes the previous one.
+pub(crate) fn velocity_missing(pv: &Value, index: usize) -> bool {
+    matches!(velocity_sample(pv, index, |_| (), |_| ()), Ok(None))
+}
+
+fn velocity_sample<T>(
+    pv: &Value, index: usize, decoded: impl FnOnce(&Value) -> T,
+    compact: impl FnOnce([f64; 3]) -> T,
+) -> Result<Option<T>, String> {
     let pv = pv.get("$cframe").unwrap_or(pv);
-    let Some(velocities) = pv.get("decoded_velocities").filter(|v| !v.is_null()) else { return Ok(None); };
+    let Some(velocities) = pv.get("decoded_velocities").filter(|v| !v.is_null()) else {
+        if pv.get("velocity_mode").is_some_and(|mode| mode != "compact") {
+            return Ok(None);
+        }
+        let Some(pair) = pv.get("packed_velocities").and_then(Value::as_array)
+            .filter(|pair| pair.len() == 2) else { return Ok(None) };
+        return Ok(crate::physics::compact_velocity(&pair[index]).map(compact));
+    };
     let values = velocities.as_array().filter(|v| v.len() == 2)
         .ok_or("received PV velocities must contain two vectors")?;
     validate_vector3(&values[index], "received PV velocity")?;
-    Ok(Some(wrap_vector3(values[index].clone())))
+    Ok(Some(decoded(&values[index])))
 }
 
 fn projected_velocity(node: &ReadOnlyNode, key: &str) -> Result<Option<(Value, u64)>, String> {
@@ -1365,10 +1359,7 @@ pub fn project_node_property(
 ) -> Result<Option<Value>, String> {
     if let Some((value, _)) = projected_velocity(node, key)? { return Ok(Some(value)); }
     let raw = |name: &str| node.property(name);
-    if key == "Size"
-        && raw("Size").is_none()
-        && property_types.and_then(|types| types.get("size")) == Some(&22)
-    {
+    if key == "Size" && projected_size_key(node, property_types)? == Some("size") {
         return Ok(raw("size"));
     }
     if key != "Position" && key != "CFrame" {
@@ -1458,11 +1449,7 @@ pub fn project_node_origin(
     if projected_velocity(node, key)?.is_some() {
         return Ok(Some(Value::String("derived_received".into())));
     }
-    if key == "Size"
-        && node.property("Size").is_none()
-        && property_types.and_then(|types| types.get("size")) == Some(&22)
-        && node.property("size").is_some()
-    {
+    if key == "Size" && projected_size_key(node, property_types)? == Some("size") {
         return Ok(Some(Value::String("derived_received".into())));
     }
     if key == "CFrame" || key == "Position" {
@@ -1496,11 +1483,7 @@ pub fn project_node_revision(
     if let Some((_, revision)) = projected_velocity(node, key)? {
         return Ok(Some(Value::from(revision)));
     }
-    if key == "Size"
-        && node.property("Size").is_none()
-        && property_types.and_then(|types| types.get("size")) == Some(&22)
-        && node.property("size").is_some()
-    {
+    if key == "Size" && projected_size_key(node, property_types)? == Some("size") {
         return Ok(Some(Value::from(projected_revision_known(
             node, "size", true,
         )?)));
@@ -1551,6 +1534,23 @@ pub fn projected_frame_winner(node: &ReadOnlyNode) -> Result<Option<&'static str
     })
 }
 
+/// Only a schema-confirmed Vector3 can supply the lowercase alias.
+/// Equal revisions keep the explicit public value, including explicit null.
+pub fn projected_size_key(
+    node: &ReadOnlyNode,
+    property_types: Option<&HashMap<String, u8>>,
+) -> Result<Option<&'static str>, String> {
+    let public = node.has_property("Size");
+    if node.has_property("size")
+        && property_types.and_then(|types| types.get("size")) == Some(&22)
+        && (!public || projected_revision_known(node, "size", true)?
+            > projected_revision_known(node, "Size", true)?)
+    {
+        return Ok(Some("size"));
+    }
+    Ok(public.then_some("Size"))
+}
+
 fn projected_revision(node: &ReadOnlyNode, key: &str) -> Result<u64, String> {
     match node.metadata_field("property_revisions", key) {
         None => Ok(if node.property(key).is_some() {
@@ -1581,7 +1581,7 @@ fn projected_revision_known(
     }
 }
 
-fn apply_cframe_identity(frame: &mut Map<String, Value>, type_id: u8) {
+fn apply_cframe_selector(frame: &mut Map<String, Value>, type_id: u8) {
     let selector = match type_id {
         27 => frame.get("rotation_id").and_then(Value::as_u64),
         51 | 57 => frame.get("rotation").and_then(Value::as_u64),
@@ -1592,7 +1592,13 @@ fn apply_cframe_identity(frame: &mut Map<String, Value>, type_id: u8) {
         57 => Some(1),
         _ => None,
     };
-    if selector == identity_selector {
+    let Some(id) = selector else { return };
+    if type_id == 57 && selector != identity_selector {
+        if let Some(matrix) = crate::physics::pv_selector_matrix(id) {
+            frame.insert("rotation_selector".into(), Value::from(id));
+            frame.insert("rotation".into(), Value::Array(matrix.into_iter().map(Value::from).collect()));
+        }
+    } else if selector == identity_selector {
         frame.insert(
             "rotation_selector".into(),
             selector.map_or(Value::Null, Value::from),
@@ -1629,7 +1635,7 @@ pub(crate) fn normalize_cframe_in_place(value: &mut Value, type_id: u8) {
     let Value::Object(mut frame) = std::mem::take(value) else {
         unreachable!();
     };
-    apply_cframe_identity(&mut frame, type_id);
+    apply_cframe_selector(&mut frame, type_id);
     *value = single_entry_object("$cframe", Value::Object(frame));
 }
 
@@ -1644,7 +1650,7 @@ pub(crate) fn normalize_cframe(value: &Value, type_id: u8) -> Value {
         return value.clone();
     };
     let mut frame = source.clone();
-    apply_cframe_identity(&mut frame, type_id);
+    apply_cframe_selector(&mut frame, type_id);
     single_entry_object("$cframe", Value::Object(frame))
 }
 
@@ -2372,6 +2378,28 @@ mod tests {
         let streamed = build_runtime_snapshot_from_view(&schema, &store.view(), &RuntimeSnapshotMetadata::default(), false, |_| Ok(())).unwrap();
         assert_eq!(streamed["nodes"].as_array().unwrap().len(), 20_501);
         assert_eq!(streamed["services"]["Workspace"], "w");
+    }
+
+    #[test]
+    fn startup_names_match_streamed_constructor_defaults_and_explicit_overrides() {
+        let raw = json!({"version":1,"sequence":1,"nodes":[
+            {"id":"a","class_name":"BlurEffect"},
+            {"id":"b","class_name":"BindableEvent","properties":{}},
+            {"id":"c","class_name":"StringValue","properties":{"Value":"test"}},
+            {"id":"d","class_name":"StringValue","properties":{"Name":"StringValue"}},
+            {"id":"e","class_name":"BlurEffect","name":"Custom","properties":{"Name":"Other"}},
+            {"id":"f","class_name":"BindableEvent","properties":{"Name":{"$bytes_hex":"50696e67"}}}
+        ]});
+        let schema = fixture_schema();
+        let meta = RuntimeSnapshotMetadata::default();
+        let store = crate::world::WorldStore::from_snapshot(&raw).unwrap();
+        let eager = build_runtime_snapshot(&schema, &raw, &meta).unwrap();
+        let streamed = build_runtime_snapshot_from_view(&schema, &store.view(), &meta, true, |_| Ok(())).unwrap();
+        for output in [eager, streamed] {
+            let names = output["nodes"].as_array().unwrap().iter()
+                .map(|node| node["name"].as_str().unwrap()).collect::<Vec<_>>();
+            assert_eq!(names, ["Blur", "Event", "Value", "StringValue", "Custom", "Ping"]);
+        }
     }
 
     #[test]

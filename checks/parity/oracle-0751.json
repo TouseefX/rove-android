@@ -1,0 +1,288 @@
+{
+  "oracle": {
+    "build": "0.751.0.7511587",
+    "platform": "macOS arm64",
+    "image_base": "0x100000000",
+    "sources": [
+      "https://offsets.rove.wtf/offsets (live-confirmed on a running 0.751 client via lldb; 98/98 curated function starts cross-validated against independent IDA 9.4 analysis)",
+      "roblox.i64 (RobloxPlayer 0.751.0.7511587, IDA)",
+      "ZWORD 0.2.4 symbolicated pseudocode/vtable/rtti CSVs for 0.751"
+    ],
+    "generated_for": "rustudio parity enforcement (Replication / Physics / Luau script API)"
+  },
+  "rustudio_pin": {
+    "studio_version": "0.748.0.7481526",
+    "studio_version_note": "The version rustudio REPORTS to scripts/web APIs and pins its downloadable content packages to (SHA-256 verified). Moving it needs a device-validated join handshake, so it stays 0.748.",
+    "api_dump_version": "0.751.0.7511587",
+    "source": "crates/rustudio-account/src/studio_target.rs (VERSION @~13, API_DUMP_VERSION @~49)",
+    "skew_vs_oracle": "RESOLVED for the API surface: the bundled api-dump.json is now client 0.751.0.7511587's own dump (SHA-256 verified against Roblox-Client-Tracker provenance). The REPORTED client version and content packages remain at Studio 0.748.",
+    "status": "API_SURFACE_ALIGNED",
+    "replication_apply_fix": "Round 8: the four decoded-but-discarded opcode classes (Event, Terrain, Presence, Unhandled) are now applied. This was the largest concrete replication divergence found in the deep audit (model.rs:245)."
+  },
+  "replication": {
+    "behaviours": [
+      {
+        "id": "REP-OWN-001",
+        "name": "Network ownership is assembly-scoped, read from the assembly root",
+        "client": "owner id lives in the primitive's ownership state; Instance+0x168 -> primitive -> network-state object -> owner id at +0x258 (fallback +0x1DC); owner id 0 = server; flag byte_106E79210==1 on 0.751. Ownership is written on the assembly root (AssemblyRootPart).",
+        "rustudio": "crates/rustudio-physics/src/physics.rs assembly_root() @335 reads AssemblyRootPart then NetworkOwnerV3; doc.rs Owner::owns; set_ownership @1695 / claim_owned @1683 expand across rigid-joint neighbours",
+        "verdict": "PARITY",
+        "test": "oracle_ownership_is_assembly_scoped"
+      },
+      {
+        "id": "REP-INST-002",
+        "name": "Instance identity and tree layout",
+        "client": "ClassDescriptor @inst+0x18 (name @+0x08), parent @inst+0x60, name const char* @inst+0x68, children vector @+0x70",
+        "rustudio": "crates/rustudio-net/src/model.rs apply() @180 -> new_instance @249 / apply_props @359; doc.dom keyed by Ref mirroring the Instance* identity",
+        "verdict": "PARITY",
+        "test": "oracle_instance_tree_apply"
+      },
+      {
+        "id": "REP-PROP-003",
+        "name": "Property replication item",
+        "client": "D50.property_received_item 0x104fc4ac0 -> RBX::Network::DeserializedChangePropertyItem (inner 0x1050197c0); sent side D51 0x104fc4b88 Replicator::ChangePropertyItem",
+        "rustudio": "model.rs apply_props applies (String, PropValue) tuples per Ref; runtime.rs property dispatch table",
+        "verdict": "PARITY",
+        "test": "oracle_property_change_applies"
+      },
+      {
+        "id": "REP-ATTR-004",
+        "name": "Attribute replication",
+        "client": "D54.attribute_received 0x104fc418c DeserializedChangeAttributeItem; sent 0x104fc3860",
+        "rustudio": "model.rs ChangeAttribute; runtime.rs GetAttribute/SetAttribute/GetAttributes/GetAttributeChangedSignal @1518-1522",
+        "verdict": "PARITY",
+        "test": "oracle_attribute_change_applies"
+      },
+      {
+        "id": "REP-REMOTE-005",
+        "name": "Remotes both directions",
+        "client": "F74.remote_sent 0x104fcac8c EventInvocationItem; F76.remote_event_process 0x1041982a8 / remote_function_process 0x104199e70 / remote_received 0x10501b8f8",
+        "rustudio": "session.rs OnClientEvent / RemoteOnInvokeClient / RemoteOnInvokeSuccess / RemoteOnInvokeError @1878-2117; outgoing FireServer / InvokeServer @3266,3620",
+        "verdict": "PARITY",
+        "test": "oracle_remote_channel_names"
+      },
+      {
+        "id": "REP-OPCODE-006",
+        "name": "Decoded opcode classes must be APPLIED, not discarded",
+        "client": "client applies terrain voxel updates, fires replicated events (Part.Touched etc.), tracks collaborator presence, consumes streaming",
+        "rustudio": "model.rs apply() now APPLIES them: RepOp::Event is queued with its receiver, wire name and converted arguments (LiveModel::replicated_events -> Document::replicated_events, drained by live_sync::drain_replicated); RepOp::Terrain is queued per chunk (mode/origin/size_log2/lod) via note_terrain; RepOp::Presence is recorded bounded and de-duplicated; RepOp::Unhandled is COUNTED per kind (unhandled_op_count) instead of silently swallowed. Tests: replicated_events_are_queued_not_discarded, a_replicated_event_for_an_unknown_instance_is_not_queued, presence_is_recorded_bounded_and_deduplicated, replicated_terrain_is_queued_not_discarded, undecoded_ops_are_counted_not_swallowed.",
+        "verdict": "PARITY",
+        "test": "oracle_decoded_opcodes_are_applied",
+        "residual": "Events and Terrain updates are now decoded, applied and queued in receipt order, but the runtime-side FIRING of queued events to script connections, and the terrain consumer that voxelises queued chunks, are separate follow-ups. Queued != fired."
+      },
+      {
+        "id": "REP-STREAM-007",
+        "name": "Streaming protocol consumed",
+        "client": "region streaming enabled by SET_GLOBALS flag 0 (replicator streaming flag); client streams instances in/out",
+        "rustudio": "RepOp::Unhandled { kind: StreamData } / { kind: Ping } are now COUNTED (LiveModel::unhandled_op_count) rather than discarded without trace, so the unread streaming surface is measurable \u2014 but streaming is still not CONSUMED.",
+        "verdict": "PARTIAL",
+        "test": "oracle_decoded_opcodes_are_applied"
+      },
+      {
+        "id": "REP-BC-008",
+        "name": "Server-replicated script bytecode runs",
+        "client": "client loads and runs replicated bytecode (J128.bytecode_load 0x1024b0a7c)",
+        "rustudio": "docs/ENGINE-GAPS.md: 'Network bytecode remains unsupported: the game-script wire format and trust model have not been verified'; only printable UTF-8 source compiled",
+        "verdict": "DIVERGENT",
+        "test": null
+      }
+    ]
+  },
+  "physics": {
+    "behaviours": [
+      {
+        "id": "PHY-OWN-001",
+        "name": "Ownership decides which bodies exist",
+        "client": "server-owned parts follow replication as fixed colliders; parts owned by this client are integrated dynamic bodies",
+        "rustudio": "physics.rs drive_by_ownership / set_ownership @1636-1710 (test ownership_decides_which_bodies_exists @5665)",
+        "verdict": "PARITY",
+        "test": "oracle_ownership_gates_bodies"
+      },
+      {
+        "id": "PHY-VEL-002",
+        "name": "Assembly velocity property mapping",
+        "client": "part->primitive @+0x168; body gate @prim+0x200 (null = no live body); movement state @prim+0x88; AssemblyLinearVelocity @state+0x78 (lldb read/write-confirmed)",
+        "rustudio": "physics.rs reads/writes AssemblyLinearVelocity @2165,5273 and AssemblyAngularVelocity @2173,3695,5276",
+        "verdict": "PARITY",
+        "test": "oracle_velocity_property_names"
+      },
+      {
+        "id": "PHY-TOUCH-003",
+        "name": "Touch / contact delivery",
+        "client": "TouchTransmitter RTTI N3RBX16TouchTransmitterE, vtable base+0x6a6c2b0, ctor 0x10482C024; contacts are 32B {other-primitive shared_ptr, flags, expiry = now+5s}; fire 0x10073951C; physics driver 0x104248D50",
+        "rustudio": "physics_humanoid.rs humanoid_touching (Round-7 hysteresis) + session.rs observed_received_contacts / encode_character_contacts @4638; G86 DeserializedTouchItemS2 0x104f91f30",
+        "verdict": "HEURISTIC",
+        "note": "Round-7 4a is a reimplementation heuristic (0.04-std hysteresis), not the client's 5s-expiry contact list",
+        "test": null
+      },
+      {
+        "id": "PHY-JOINT-004",
+        "name": "Constraint classes solved",
+        "client": "native constraint solver; Motor6D C0/C1 (RTTI-confirmed properties Part0/Part1/C0/C1)",
+        "rustudio": "physics_joints.rs: HingeConstraint, BallSocketConstraint, PrismaticConstraint, CylindricalConstraint, UniversalConstraint, PlaneConstraint, NoCollisionConstraint, SpringConstraint, TorsionSpringConstraint, LineForce, RodConstraint (rope solver)",
+        "verdict": "PARITY",
+        "test": "oracle_constraint_classes_supported"
+      },
+      {
+        "id": "PHY-WELD-005",
+        "name": "Welded assembly parts remain collidable",
+        "client": "a WeldConstraint initialises through createKernelJoint, joining two primitives of ONE WORLD ROOT; the welded part stays a collidable primitive",
+        "rustudio": "Round-7 Fix2: client-welded assemblies are SKIPPED in Physics::build and posed kinematically by client_joints.rs solve_live_pre \u2014 no collision response on the welded part",
+        "verdict": "DIVERGENT",
+        "test": null
+      },
+      {
+        "id": "PHY-NUM-006",
+        "name": "Numerical solver parity",
+        "client": "client's own solver; rotation fixtures in repo are 0.745/0.746-era captures",
+        "rustudio": "Rapier 0.36 reimplementation; no golden-value test compares integrated body state against the 0.751 client for a fixed scene",
+        "verdict": "UNVERIFIED",
+        "test": null
+      },
+      {
+        "id": "PHY-STEP-007",
+        "name": "Per-tick physics step",
+        "client": "J140.physics_step 0x1007d19cc; receive job G85 0x104f64360 NetworkPhysicsParallelReceiveJob; send pass G84 0x104f96d10",
+        "rustudio": "physics.rs step @3958 + step_rate @1487; play.rs step_play @6705 (p3_physics_step)",
+        "verdict": "PARITY_BEHAVIOURAL",
+        "test": null
+      }
+    ]
+  },
+  "luau_script_api": {
+    "behaviours": [
+      {
+        "id": "LUA-V3-001",
+        "name": "Vector3 is a native value type (tt=4) with inline x/y/z",
+        "client": "TValue tag @+0x0C == 4, x/y/z inline; confirmed by scanning 1246 live tables",
+        "rustudio": "ltypes.rs install_vector3 @49; LVector3 native value, not userdata",
+        "verdict": "PARITY",
+        "test": "oracle_vector3_is_native_value"
+      },
+      {
+        "id": "LUA-V3UNIT-002",
+        "name": "Vector3.zero.Unit is NaN,NaN,NaN (not zero)",
+        "client": "Studio semantics (scripts test for it)",
+        "rustudio": "ltypes.rs:59 'Studio: the zero vector's Unit is NaN, NaN, NaN (not zero)'; Vector2.zero.Unit likewise @141",
+        "verdict": "PARITY",
+        "test": "oracle_zero_vector_unit_is_nan"
+      },
+      {
+        "id": "LUA-CF-003",
+        "name": "CFrame is inline tagged userdata with rotation then position",
+        "client": "CFrame = 9 rotation floats + position @+0x34; tagged userdata inline at ud+0x10",
+        "rustudio": "ltypes.rs dtmeta/install_cframe; CFrame stored as Xform inline userdata, Mat3::IDENTITY defaults @1462-1992",
+        "verdict": "PARITY",
+        "test": "oracle_cframe_members_present"
+      },
+      {
+        "id": "LUA-MT-004",
+        "name": "Instance __index / __namecall metatable dispatch",
+        "client": "Instance metatable G+0x4848, udatamt[52]; M.__index base+0x1445e30, M.__namecall base+0x1448b68",
+        "rustudio": "runtime.rs method/property dispatch table (~77 named members in the main table); ltypes/cmeta resolve by name",
+        "verdict": "PARTIAL",
+        "note": "dispatch mechanism matches; the member SET is 26.3% of game-script functions",
+        "test": "oracle_instance_core_members_present"
+      },
+      {
+        "id": "LUA-ATTR-005",
+        "name": "Attribute API",
+        "client": "GetAttribute / SetAttribute / GetAttributes / GetAttributeChangedSignal are first-class Instance methods",
+        "rustudio": "runtime.rs @1518-1522 + handlers @6618; signature validation @6351-6364",
+        "verdict": "PARITY",
+        "test": "oracle_attribute_api_present"
+      },
+      {
+        "id": "LUA-TASK-006",
+        "name": "Task library",
+        "client": "J131 task_spawn 0x1014829d4 / task_defer 0x10148256c / task_delay 0x101482cc8 / task_wait 0x101482ecc / task_cancel 0x101483038; J140 job_step 0x103795c8c",
+        "rustudio": "security.rs @885,921 spawn/defer/delay; runtime_signals.rs deliver_deferred @266 with re-entrancy cap MAX_REENTRANCY",
+        "verdict": "PARITY",
+        "test": "oracle_task_library_present"
+      },
+      {
+        "id": "LUA-ENV-007",
+        "name": "Sandboxed script global environment",
+        "client": "a script's environment holds exactly _G, shared, script; metatable locked; engine chunks read as C functions (luaG_isengine); tostring of address-bearing values uses encoded pointer (lua_setpointerencodekey)",
+        "rustudio": "globals_parity.rs reproduces all of the above \u2014 but measured against Studio 0.744, and the version pin is 0.748",
+        "verdict": "PARITY_WRONG_ERA",
+        "test": "oracle_environment_matches_studio_contract",
+        "note": "globals_parity.rs was measured against Studio 0.744. The API surface is now 0.751, but the environment contract itself has not been re-measured against the 0.751 client."
+      },
+      {
+        "id": "LUA-SURF-008",
+        "name": "Game-script API surface implemented",
+        "client": "0.751 client: full surface (955 classes in the 0.748 dump; 3846 properties / 3462 functions / 854 events)",
+        "rustudio": "checks/parity/coverage-start.json: game-script functions 427/1626 (26.3%), events 172/410 (42.0%), callbacks 3/13 (23.1%), properties 2286/2802 (81.6%); 1715 members missing across 327 classes",
+        "verdict": "NOT_AT_PARITY",
+        "test": "oracle_api_coverage_meets_floor",
+        "note": "Denominators changed with the 0.751 dump: the committed ledger (checks/parity/coverage-start.json) was measured against the 0.748 dump and must be regenerated with `rustudio --api-coverage` before its percentages are quoted again."
+      },
+      {
+        "id": "LUA-EXEC-009",
+        "name": "Exploit-executor surface (getgc / hookfunction / getconnections / firetouchinterest / identity elevation / require bypass)",
+        "client": "documented on offsets.rove.wtf as EXECUTOR capabilities, not stock client game-script capabilities",
+        "rustudio": "intentionally absent \u2014 rustudio runs game Lua, it is not a script executor",
+        "verdict": "NOT_APPLICABLE_BY_DESIGN",
+        "test": null
+      }
+    ]
+  },
+  "coverage_ledger": {
+    "path": "checks/parity/coverage-start.json",
+    "generated_by": "rustudio --api-coverage OUT [GAPS.json...] (src/coverage.rs)",
+    "enforced_in_ci": false,
+    "enforced_by": ".github/workflows/parity.yml (added by this work) + tools/parity_check.py",
+    "baseline": {
+      "functions": {
+        "implemented": 427,
+        "total": 1626,
+        "exists": 1569
+      },
+      "properties": {
+        "implemented": 2286,
+        "total": 2802,
+        "exists": 2801
+      },
+      "events": {
+        "implemented": 172,
+        "total": 410,
+        "exists": 398
+      },
+      "callbacks": {
+        "implemented": 3,
+        "total": 13,
+        "exists": 13
+      },
+      "missing_game_members": 1715,
+      "classes_with_missing_members": 327
+    }
+  },
+  "api_dump": {
+    "version": "0.751.0.7511587",
+    "sha256_raw": "a54aff836124321fd6d4d5d8083a2113848e66b15c678eca0b0aa7a0a8b121b3",
+    "sha256_crlf_stripped": "72c5ee66c8f758b1c6a595147a837493383f6a75cd5bc4e804c369edb62ea064",
+    "source": "MaximumADHD/Roblox-Client-Tracker commit c35bde6d52887c25fa3f041d18dcf9dfb70428fe, via alexkkork/rove vendor/roblox-player-scripts-751/provenance.json (client_version: 0.751.0.7511587)",
+    "before": {
+      "classes": 955,
+      "properties": 3846,
+      "functions": 3462,
+      "events": 854,
+      "callbacks": 21,
+      "enums": 664
+    },
+    "after": {
+      "classes": 978,
+      "properties": 3947,
+      "functions": 3646,
+      "events": 877,
+      "callbacks": 21,
+      "enums": 682
+    },
+    "stubs_regenerated": {
+      "before": 5954,
+      "after": 4952,
+      "note": "The previous api_stubs.rs had been generated from a 0.745-era dump. Regenerating from 0.751 adds 228 newly-stubbed members and drops 1151 that Roblox security-restricted between 0.745 and 0.751; of those, 1149 have real or capability-gated implementations in rustudio that take precedence over stubs, and only GeometryService.CreateSolidPrimitive / GuiService.GetUIScaleMultiplier lose a stub entirely."
+    }
+  }
+}

@@ -1025,6 +1025,10 @@ impl Editor {
     fn send_live_edits(&mut self, live: &mut LiveView, marks: &[rustudio_core::doc::Mark]) {
         use crate::live_sync::LiveOp;
         crate::live_sync::renew_shared_script_guids(&mut self.game.doc, &live.model, marks);
+        // Server-replicated events / presence / Terrain updates the replicator
+        // decoded: move them onto the document so the runtime can fire and apply
+        // them (they used to be discarded at the apply path).
+        crate::live_sync::drain_replicated(&mut self.game.doc, &mut live.model);
         let session = &live.session;
         let plan = crate::live_sync::plan(&self.game.doc, &mut live.model, marks, &mut || session.allocate_id().map_err(|e| e.to_string()));
         for message in plan.skipped {

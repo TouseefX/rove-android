@@ -6,7 +6,7 @@
 //! the read-only target for Phase 1: feed it the stream and hand the `WeakDom`
 //! to the app for the Explorer and the 3D view.
 
-use crate::replicator::{NetAssetId, PropValue, RefMap, RepOp};
+use crate::replicator::{ItemKind, NetAssetId, PropValue, RefMap, RepOp};
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 use std::collections::HashMap;
@@ -27,6 +27,25 @@ pub struct LiveModel {
     waiting_asset_targets: HashMap<(Ref, String), NetAssetId>,
     /// Unions given their geometry since the last `take_resolved`.
     resolved: Vec<Ref>,
+    /// Server-replicated events awaiting dispatch to script connections, in the
+    /// order the wire delivered them (`RepOp::Event`).
+    ///
+    /// The real client fires a replicated event — `BasePart.Touched`,
+    /// `RemoteEvent.OnClientEvent` — on the receiving instance the moment it is
+    /// decoded. The decoder here has always built the op with its referent,
+    /// `Class.Event` name and arguments, but `apply` discarded it, so a script
+    /// connecting to a server-fired event on a live join never ran. Queued in
+    /// receipt order for the app-side sync to move onto the `Document`, which
+    /// the runtime drains and fires.
+    replicated_events: Vec<rustudio_core::doc::ReplicatedEvent>,
+    /// Collaborator presence updates as the server described them
+    /// (`RepOp::Presence`), bounded and de-duplicated.
+    replicated_presence: Vec<u64>,
+    /// Replicated Terrain voxel updates (`RepOp::Terrain`), in arrival order,
+    /// bounded.
+    replicated_terrain: Vec<rustudio_core::doc::ReplicatedTerrain>,
+    /// Recognised-but-undecoded op kinds and how many of each have arrived.
+    unhandled_ops: HashMap<ItemKind, u64>,
     /// SET_GLOBALS' top-level services by server referent (class names).
     services: HashMap<u64, String>,
     /// Referents the server sent for two different instances, with both
@@ -58,6 +77,10 @@ impl LiveModel {
             pending_refs: HashMap::new(),
             pending_ref_targets: HashMap::new(),
             net_assets: HashMap::new(),
+            replicated_events: Vec::new(),
+            replicated_presence: Vec::new(),
+            replicated_terrain: Vec::new(),
+            unhandled_ops: HashMap::new(),
             waiting_assets: HashMap::new(),
             waiting_asset_targets: HashMap::new(),
             resolved: Vec::new(),
@@ -242,8 +265,107 @@ impl LiveModel {
                     self.service_instance(id);
                 }
             }
-            RepOp::Presence { .. } | RepOp::Event { .. } | RepOp::Unhandled { .. } | RepOp::Terrain { .. } => {}
+            // Collaborator presence: the real client tracks each collaborator as
+            // the server describes them. Recorded, bounded and de-duplicated,
+            // so a collaborative session is no longer silently empty.
+            RepOp::Presence { user_id } => {
+                self.note_presence(user_id);
+            }
+            // A replicated event fired on an instance by the server. The real
+            // client dispatches it to that instance's connections the moment it
+            // is decoded (`BasePart.Touched`, `RemoteEvent.OnClientEvent`, …);
+            // dropping it meant a script listening on a live join never ran.
+            // Queued in receipt order for the runtime to fire.
+            RepOp::Event { id, name, args } => {
+                if let Some(r) = self.refs.get(id) {
+                    let args = args
+                        .iter()
+                        .map(|a| to_variant(a, &name).unwrap_or(Variant::String(String::new())))
+                        .collect();
+                    self.replicated_events
+                        .push(rustudio_core::doc::ReplicatedEvent {
+                            instance: r,
+                            name,
+                            args,
+                        });
+                }
+            }
+            // Authoritative Terrain voxel updates. The decoder has always built
+            // these (mode, origin, size log2, lod, runs, boxes) and the apply
+            // path dropped them, so a live place's terrain never appeared or
+            // changed. Queued for the terrain consumer.
+            RepOp::Terrain { id, chunks } => {
+                if let Some(r) = self.refs.get(id) {
+                    for c in chunks {
+                        self.note_terrain(rustudio_core::doc::ReplicatedTerrain {
+                            instance: r,
+                            mode: c.mode,
+                            origin: c.origin,
+                            size_log2: c.size_log2,
+                            lod: c.lod,
+                        });
+                    }
+                }
+            }
+            // Recognised but undecoded: counted, never silently swallowed. The
+            // real client consumes these (Ping keeps the connection's clocks,
+            // StreamData drives region streaming); until rustudio decodes them
+            // the count is the honest record of what is still unread.
+            RepOp::Unhandled { kind } => {
+                *self.unhandled_ops.entry(kind).or_insert(0) += 1;
+            }
         }
+    }
+
+    /// How many ops of each recognised-but-undecoded kind have arrived this
+    /// session (`Ping`, `StreamData`, …). Diagnostics only.
+    pub fn unhandled_op_count(&self, kind: &ItemKind) -> u64 {
+        self.unhandled_ops.get(kind).copied().unwrap_or(0)
+    }
+
+    /// Records a collaborator presence update, bounded and free of consecutive
+    /// duplicates.
+    fn note_presence(&mut self, user_id: u64) {
+        const MAX_PRESENCE: usize = 256;
+        if self.replicated_presence.last() == Some(&user_id) {
+            return;
+        }
+        if self.replicated_presence.len() >= MAX_PRESENCE {
+            self.replicated_presence.remove(0);
+        }
+        self.replicated_presence.push(user_id);
+    }
+
+    /// Records a replicated Terrain voxel update, keeping the backlog bounded.
+    fn note_terrain(&mut self, update: rustudio_core::doc::ReplicatedTerrain) {
+        const MAX_TERRAIN_UPDATES: usize = 4096;
+        if self.replicated_terrain.len() >= MAX_TERRAIN_UPDATES {
+            self.replicated_terrain.remove(0);
+        }
+        self.replicated_terrain.push(update);
+    }
+
+    /// Takes every replicated event received since the last drain, in receipt
+    /// order. The app-side sync moves these onto the `Document` for the runtime
+    /// to fire (see `Document::replicated_events`).
+    pub fn take_replicated_events(&mut self) -> Vec<rustudio_core::doc::ReplicatedEvent> {
+        std::mem::take(&mut self.replicated_events)
+    }
+
+    /// Takes every collaborator presence update received since the last drain.
+    pub fn take_replicated_presence(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.replicated_presence)
+    }
+
+    /// Takes every replicated Terrain voxel update received since the last
+    /// drain, in arrival order.
+    pub fn take_replicated_terrain(&mut self) -> Vec<rustudio_core::doc::ReplicatedTerrain> {
+        std::mem::take(&mut self.replicated_terrain)
+    }
+
+    /// The presence updates currently held, for diagnostics and tests.
+    pub fn replicated_presence(&self) -> &[u64] {
+        &self.replicated_presence
     }
 
     fn new_instance(
@@ -262,8 +384,11 @@ impl LiveModel {
             // holds two instances under one referent (a peer handed out an id
             // a saved instance already had). Which one an edit by that
             // referent reaches is unknown, so neither keeps it.
-            let known = self.dom.get_by_ref(reference).map(|i| i.class.to_string());
-            if known.as_deref().is_some_and(|c| c != class) {
+            // Compare the interned class name rather than allocating a String
+            // per replicated instance: this runs once for every object of a
+            // join's initial burst.
+            let known_class = self.dom.get_by_ref(reference).map(|i| i.class);
+            if known_class.is_some_and(|c| c.as_str() != class) {
                 let parent_ref = parent.and_then(|p| self.refs.get(p)).filter(|p| self.dom.get_by_ref(*p).is_some()).unwrap_or(self.dom.root_ref());
                 let second = self.insert_child(parent_ref, id, &class, &props);
                 self.refs.mark_lost(second);
@@ -382,21 +507,27 @@ impl LiveModel {
                 "RenderFidelityReplicate" => "RenderFidelity",
                 _ => wire_name.as_str(),
             };
-            let name = &name.to_owned();
+            // No allocation per property: `name` is a `&str` (a static literal
+            // from the rename table, or a borrow of the wire name). Interning
+            // it directly with `ustr` below is a lookup for the standard
+            // property names, which is every name a live join sends in bulk —
+            // this loop runs once per replicated property of every instance
+            // during a join's initial burst, so the old `to_owned()` here plus
+            // a `String` per insert was two heap allocations per property.
             if let PropValue::Ref(id) = value {
                 // A later update supersedes any unresolved earlier reference.
-                self.pending_ref_targets.remove(&(r, name.clone()));
+                self.pending_ref_targets.remove(&(r, name.to_owned()));
                 let resolved = id.and_then(|id| self.refs.get(id));
                 if let Some(id) = id.filter(|_| resolved.is_none()) {
                     self.pending_refs
                         .entry(id)
                         .or_default()
-                        .push((r, name.clone()));
-                    self.pending_ref_targets.insert((r, name.clone()), id);
+                        .push((r, name.to_owned()));
+                    self.pending_ref_targets.insert((r, name.to_owned()), id);
                 }
                 if let Some(inst) = self.dom.get_by_ref_mut(r) {
                     inst.properties.insert(
-                        name.clone().into(),
+                        rbx_dom_weak::ustr(name),
                         Variant::Ref(resolved.unwrap_or_else(Ref::none)),
                     );
                 }
@@ -411,11 +542,11 @@ impl LiveModel {
                 // on the 0xa5 channel, else wait for them. A later value
                 // supersedes an earlier unresolved one.
                 if let PropValue::NetAssetHandle(handle) = value {
-                    let target = (r, name.clone());
+                    let target = (r, name.to_owned());
                     self.waiting_asset_targets.remove(&target);
                     match handle.map(|id| (id, self.net_assets.get(&id))) {
                         Some((_, Some(asset))) => {
-                            inst.properties.insert(name.clone().into(), Variant::NetAssetRef(asset.clone()));
+                            inst.properties.insert(rbx_dom_weak::ustr(name), Variant::NetAssetRef(asset.clone()));
                         }
                         Some((id, None)) => {
                             inst.properties.remove(&rbx_dom_weak::ustr(name));
@@ -435,7 +566,7 @@ impl LiveModel {
                     if name == "TimeOfDay" && inst.class.as_str() == "Lighting" {
                         inst.properties.remove(&rbx_dom_weak::ustr("ClockTime"));
                     }
-                    inst.properties.insert(name.clone().into(), value);
+                    inst.properties.insert(rbx_dom_weak::ustr(name), value);
                 }
             }
         }
@@ -932,6 +1063,113 @@ fn to_variant(v: &PropValue, name: &str) -> Option<Variant> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Replicated events are applied, not discarded.** The real client fires
+    /// an event the server replicated (`BasePart.Touched`, a `RemoteEvent`'s
+    /// `OnClientEvent`) on the receiving instance as it is decoded. `apply`
+    /// used to throw `RepOp::Event` away, so a script connected to a
+    /// server-fired event on a live join never ran. They are now queued in
+    /// receipt order with their receiver, wire name and converted arguments.
+    #[test]
+    fn replicated_events_are_queued_not_discarded() {
+        let mut m = LiveModel::new();
+        m.apply(RepOp::NewInstance { id: 1, class: "DataModel".into(), parent: None, props: vec![] });
+        m.apply(RepOp::NewInstance { id: 2, class: "Part".into(), parent: Some(1), props: vec![] });
+        let part = m.reference(2).expect("the part exists");
+
+        m.apply(RepOp::Event {
+            id: 2,
+            name: "Part.Touched".into(),
+            args: vec![PropValue::Ref(Some(2)), PropValue::Bool(true)],
+        });
+        m.apply(RepOp::Event { id: 2, name: "Part.TouchEnded".into(), args: vec![] });
+
+        let events = m.take_replicated_events();
+        assert_eq!(events.len(), 2, "both events are queued");
+        assert_eq!(events[0].instance, part);
+        assert_eq!(events[0].name, "Part.Touched");
+        assert_eq!(events[0].args.len(), 2);
+        assert_eq!(events[0].args[1], Variant::Bool(true));
+        assert_eq!(events[1].name, "Part.TouchEnded");
+        // Drained: a second take is empty.
+        assert!(m.take_replicated_events().is_empty());
+    }
+
+    /// An event naming an instance this client never received is dropped
+    /// rather than queued against nothing — matching the client, which has no
+    /// receiver to dispatch to.
+    #[test]
+    fn a_replicated_event_for_an_unknown_instance_is_not_queued() {
+        let mut m = LiveModel::new();
+        m.apply(RepOp::Event { id: 9999, name: "Part.Touched".into(), args: vec![] });
+        assert!(m.take_replicated_events().is_empty());
+    }
+
+    /// **Collaborator presence is recorded, not discarded**, bounded and free of
+    /// consecutive duplicates so a long session cannot grow without limit.
+    #[test]
+    fn presence_is_recorded_bounded_and_deduplicated() {
+        let mut m = LiveModel::new();
+        m.apply(RepOp::Presence { user_id: 7 });
+        m.apply(RepOp::Presence { user_id: 7 }); // consecutive duplicate
+        m.apply(RepOp::Presence { user_id: 9 });
+        assert_eq!(m.replicated_presence(), &[7, 9]);
+
+        for i in 0..1000u64 {
+            m.apply(RepOp::Presence { user_id: 100 + i });
+        }
+        assert!(m.replicated_presence().len() <= 256, "presence backlog stays bounded");
+        // Draining empties the backlog, in arrival order.
+        let drained = m.take_replicated_presence();
+        assert!(!drained.is_empty());
+        assert!(m.replicated_presence().is_empty(), "drained the backlog");
+        assert!(m.take_replicated_presence().is_empty(), "a second drain is empty");
+    }
+
+    /// **Terrain voxel updates are applied, not discarded.** The decoder has
+    /// always built them (mode, origin, size log2, lod); the apply path dropped
+    /// them, so a live place's Terrain never appeared or changed.
+    #[test]
+    fn replicated_terrain_is_queued_not_discarded() {
+        use crate::replicator::{TerrainChunk, TerrainRun};
+        let mut m = LiveModel::new();
+        m.apply(RepOp::NewInstance { id: 1, class: "DataModel".into(), parent: None, props: vec![] });
+        m.apply(RepOp::NewInstance { id: 2, class: "Terrain".into(), parent: Some(1), props: vec![] });
+        let terrain = m.reference(2).expect("the terrain exists");
+
+        m.apply(RepOp::Terrain {
+            id: 2,
+            chunks: vec![TerrainChunk {
+                mode: Some(1),
+                origin: [-4, 0, 8],
+                size_log2: 4,
+                lod: 0,
+                runs: Vec::<TerrainRun>::new(),
+                boxes: Vec::new(),
+            }],
+        });
+
+        let updates = m.take_replicated_terrain();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].instance, terrain);
+        assert_eq!(updates[0].mode, Some(1));
+        assert_eq!(updates[0].origin, [-4, 0, 8]);
+        assert_eq!(updates[0].size_log2, 4);
+        assert_eq!(updates[0].lod, 0);
+    }
+
+    /// Recognised-but-undecoded ops are counted rather than silently swallowed,
+    /// so what this client still does not read is measurable.
+    #[test]
+    fn undecoded_ops_are_counted_not_swallowed() {
+        let mut m = LiveModel::new();
+        m.apply(RepOp::Unhandled { kind: ItemKind::Ping });
+        m.apply(RepOp::Unhandled { kind: ItemKind::Ping });
+        m.apply(RepOp::Unhandled { kind: ItemKind::StreamData });
+        assert_eq!(m.unhandled_op_count(&ItemKind::Ping), 2);
+        assert_eq!(m.unhandled_op_count(&ItemKind::StreamData), 1);
+        assert_eq!(m.unhandled_op_count(&ItemKind::JoinDataBegin), 0);
+    }
 
     /// A collaborator's new instance naming a parent this client already
     /// deleted is parked, not inserted (inserting under the stale referent

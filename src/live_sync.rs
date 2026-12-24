@@ -53,6 +53,36 @@ pub struct Plan {
     pub skipped: Vec<String>,
 }
 
+/// Moves what the server replicated but the DOM cannot express on its own
+/// from the live model onto the `Document`, so the runtime can act on it.
+///
+/// The replicator decoder builds three kinds of update that have no DOM
+/// property to land in:
+///
+/// * **events** the server fired on an instance (`BasePart.Touched`,
+///   `RemoteEvent.OnClientEvent`, …) — the real client dispatches these to the
+///   receiving instance's script connections as they arrive, so they are queued
+///   here in receipt order for the runtime to fire at a resumption point;
+/// * **collaborator presence** — recorded, bounded and de-duplicated;
+/// * **Terrain voxel updates** — queued for the terrain consumer.
+///
+/// `LiveModel::apply` used to discard all three. Returns how many records were
+/// moved, so a caller can log a busy frame.
+pub fn drain_replicated(doc: &mut Document, model: &mut LiveModel) -> usize {
+    let events = model.take_replicated_events();
+    let presence = model.take_replicated_presence();
+    let terrain = model.take_replicated_terrain();
+    let moved = events.len() + presence.len() + terrain.len();
+    doc.replicated_events.extend(events);
+    for user_id in presence {
+        doc.note_replicated_presence(user_id);
+    }
+    for update in terrain {
+        doc.note_replicated_terrain(update);
+    }
+    moved
+}
+
 /// Plans one frame's journal marks. `allocate` hands out new instance
 /// referents in this session's namespace.
 pub fn plan(

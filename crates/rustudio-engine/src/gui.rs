@@ -3494,6 +3494,31 @@ mod calibrate {
     }
 }
 
+#[cfg(test)]
+mod layout_slots_tests {
+    use rbx_dom_weak::types::{Enum, Variant};
+    use rbx_dom_weak::InstanceBuilder;
+    use rustudio_core::doc::Document;
+
+    #[test]
+    fn layout_slots_unprimed_does_not_panic_and_does_not_seed_text_ctx() {
+        let mut d = Document::new_place();
+        let pg = d.dom.insert(d.dom.root_ref(), InstanceBuilder::new("StarterGui"));
+        let sg = d.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+        let frame = d.dom.insert(sg, InstanceBuilder::new("Frame"));
+        d.dom.insert(frame, InstanceBuilder::new("UIListLayout"));
+        let lbl = d.dom.insert(
+            frame,
+            InstanceBuilder::new("TextLabel")
+                .with_property("Text", "Hello")
+                .with_property("TextSize", 14.0f32)
+                .with_property("AutomaticSize", Variant::Enum(Enum::from_u32(1))),
+        );
+        let (slots, _) = super::layout_slots(&d, frame, [200.0, 100.0], 1.0);
+        assert!(slots.contains_key(&lbl));
+    }
+}
+
 /// Faces the GUI walk has drawn text with (font -> egui family, em per
 /// TextSize), and its egui context: what `text_bounds_now` measures with.
 pub type FaceKey = (String, u32, bool);
@@ -4053,8 +4078,18 @@ pub(crate) fn layout_slots(
     size: [f32; 2],
     scale: f32,
 ) -> (HashMap<Ref, Rect>, Vec<(Ref, GuiBox)>) {
+    static LAYOUT_CTX: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
     let mut gui = Gui::default();
-    let ctx = egui::Context::default();
+    let ctx = TEXT_CTX.get().cloned().unwrap_or_else(|| {
+        LAYOUT_CTX
+            .get_or_init(|| {
+                let ctx = egui::Context::default();
+                let mut output = ctx.run_ui(Default::default(), |_| {});
+                output.textures_delta.clear();
+                ctx
+            })
+            .clone()
+    });
     let cam = Camera::default();
     let mut store = AssetStore::default();
     let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(size[0], size[1]));
@@ -4066,7 +4101,7 @@ pub(crate) fn layout_slots(
         gui: &mut gui, ctx: &ctx, input: &mut input, items: Vec::new(),
         hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false,
         abs_offset: [0.0; 2], screen: None, cur: parent, rec: Vec::new(),
-        replaying: 0, table_cells: HashMap::new(),
+        replaying: 0, table_cells: HashMap::new(), record_text_faces: false,
     };
     let slots = walk.place_children(parent, rect, scale, true);
     (slots, walk.boxes)

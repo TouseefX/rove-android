@@ -74,6 +74,13 @@ pub enum TransportError {
     DatagramTooLarge,
     TrafficLimit,
     SessionRejected,
+    SessionStatus(u16),
+    HandshakeTimeout,
+    HandshakePeerClosed,
+    HandshakeLocalClosed,
+    HandshakeHttp3,
+    HandshakeQuic,
+    HandshakeSetup,
     InvalidServerCapabilities,
     StreamFailure,
     StreamReset { code: u64 },
@@ -108,7 +115,14 @@ impl std::fmt::Display for TransportError {
             }
             Self::DatagramTooLarge => f.write_str("UDP datagram exceeds configured bound"),
             Self::TrafficLimit => f.write_str("transport session traffic limit reached"),
-            Self::SessionRejected => f.write_str("WebTransport session negotiation failed"),
+            Self::SessionRejected => f.write_str("WebTransport session request rejected"),
+            Self::SessionStatus(status) => write!(f, "WebTransport session request rejected (HTTP {status})"),
+            Self::HandshakeTimeout => f.write_str("WebTransport handshake timed out"),
+            Self::HandshakePeerClosed => f.write_str("peer closed the connection during handshake"),
+            Self::HandshakeLocalClosed => f.write_str("local endpoint closed during handshake"),
+            Self::HandshakeHttp3 => f.write_str("HTTP/3 protocol error during handshake"),
+            Self::HandshakeQuic => f.write_str("QUIC protocol error during handshake"),
+            Self::HandshakeSetup => f.write_str("could not initialize WebTransport handshake"),
             Self::InvalidServerCapabilities => {
                 f.write_str("server capability response is missing or invalid")
             }
@@ -435,6 +449,11 @@ pub enum WebTransportClientSupport {
 #[cfg(feature = "transport")]
 pub mod session;
 
+/// A transport-binding-agnostic game connection: the HTTP/3 WebTransport session
+/// or the raw rbx-rtcio `quic_mux` transport, behind one API `live_session` uses.
+#[cfg(feature = "transport")]
+pub mod game;
+
 /// Bounded, non-secret close metadata for user-facing transport diagnostics.
 /// Peer-controlled reason bytes are deliberately not copied into logs.
 #[cfg(feature = "transport")]
@@ -449,6 +468,26 @@ pub fn close_metadata(error: &wtransport::error::ConnectionError) -> (&'static s
         ConnectionError::LocalH3Error(_) => ("local_http3_error", None),
         ConnectionError::TimedOut => ("transport_timed_out", None),
         ConnectionError::QuicProto(_) => ("quic_protocol_error", None),
+        ConnectionError::CidsExhausted => ("connection_ids_exhausted", None),
+    }
+}
+
+/// The raw `quic_mux` path closes the bare `quinn` connection (no HTTP/3 layer),
+/// so its close is a `quinn::ConnectionError`. Map it to the same stable reason
+/// strings as [`close_metadata`] for the session report.
+#[cfg(all(feature = "transport", feature = "rbx-rtcio"))]
+pub fn quinn_close_metadata(error: &quinn::ConnectionError) -> (&'static str, Option<u64>) {
+    use quinn::ConnectionError;
+    match error {
+        ConnectionError::ConnectionClosed(_) => ("peer_transport_close", None),
+        ConnectionError::ApplicationClosed(close) => {
+            ("peer_application_close", Some(close.error_code.into_inner()))
+        }
+        ConnectionError::LocallyClosed => ("locally_closed", None),
+        ConnectionError::TimedOut => ("transport_timed_out", None),
+        ConnectionError::TransportError(_) => ("quic_protocol_error", None),
+        ConnectionError::Reset => ("connection_reset", None),
+        ConnectionError::VersionMismatch => ("version_mismatch", None),
         ConnectionError::CidsExhausted => ("connection_ids_exhausted", None),
     }
 }
@@ -1046,10 +1085,47 @@ async fn build_quinn_endpoint_detailed(
         .max_concurrent_uni_streams(quinn::VarInt::from_u32(512))
         .max_idle_timeout(Some(quinn::VarInt::from_u32(30_000).into()))
         .keep_alive_interval(Some(std::time::Duration::from_secs(2)));
-    let mut client_config = quinn::ClientConfig::new(std::sync::Arc::new(quic_crypto));
+    // Transport backend. With the `rbx-rtcio` feature the byte-identical Roblox
+    // QUIC/TLS handshake (OpenSSL 3.5 shim) is the default. ROVE_TRANSPORT:
+    //   unset / "rbx-rtcio"  -> OpenSSL handshake, ALPN "h3", wtransport on top
+    //   "rbx-rtcio-raw"      -> OpenSSL handshake, ALPN "rbx-rtcio", quic_mux
+    //   "webtransport"       -> rustls + wtransport, ALPN "h3" (fallback)
+    // All three still pin the server cert via `allocation.certificate_sha256`.
+    let mut client_config = {
+        #[cfg(feature = "rbx-rtcio")]
+        {
+            match transport_mode() {
+                TransportMode::WebTransport => {
+                    quinn::ClientConfig::new(std::sync::Arc::new(quic_crypto))
+                }
+                TransportMode::RbxRtcioRaw => quinn::ClientConfig::new(std::sync::Arc::new(
+                    rbx_transport::RbxClientConfig::raw(),
+                )),
+                TransportMode::RbxRtcioWt => quinn::ClientConfig::new(std::sync::Arc::new(
+                    rbx_transport::RbxClientConfig::webtransport(),
+                )),
+            }
+        }
+        #[cfg(not(feature = "rbx-rtcio"))]
+        {
+            quinn::ClientConfig::new(std::sync::Arc::new(quic_crypto))
+        }
+    };
     client_config.transport_config(std::sync::Arc::new(transport));
+    let mut endpoint_config = quinn::EndpointConfig::default();
+    // The real 0.751 rbx-rtcio client uses a 20-byte source connection id
+    // (confirmed by a live-capture diff: TP 0x0f = 20 bytes, and the long-header
+    // SCID is 20 bytes); quinn defaults to 8. Match it on the raw path so the
+    // QUIC header SCID length and the initial_source_connection_id transport
+    // parameter fingerprint identically to the real client. The WebTransport
+    // path keeps the default.
+    #[cfg(feature = "rbx-rtcio")]
+    if transport_mode() == TransportMode::RbxRtcioRaw {
+        endpoint_config
+            .cid_generator(|| Box::new(quinn_proto::RandomConnectionIdGenerator::new(20)));
+    }
     let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
+        endpoint_config,
         None,
         socket.clone(),
         std::sync::Arc::new(quinn::TokioRuntime),
@@ -1105,6 +1181,93 @@ pub async fn connect_quic(
             .unwrap_or(TransportError::SessionRejected)
         })?;
     Ok((endpoint, connection, socket))
+}
+
+/// Establish the raw `rbx-rtcio` session (the real 0.751 client's default
+/// `RtcIoQuicClientConnection` binding): the byte-identical OpenSSL handshake
+/// negotiates ALPN `rbx-rtcio`, then the channel/RUPP layer is driven directly
+/// over QUIC streams+datagrams by `quic_mux` — no HTTP/3 WebTransport. Channel
+/// payloads are wrapped in the `EXPORTER-RBX-session-crypto` ChaCha20-Poly1305
+/// layer, keyed from the completed TLS session.
+#[cfg(all(feature = "transport", feature = "rbx-rtcio"))]
+pub async fn connect_rbx_rtcio_raw(
+    allocation: &IssuedAllocation,
+    delivery: Option<std::sync::Arc<delivery::DatagramDelivery>>,
+) -> Result<
+    (
+        quinn::Endpoint,
+        rbx_transport::QuicMultiplexedConnection,
+        std::sync::Arc<RuppUdpSocket>,
+    ),
+    TransportError,
+> {
+    // The delivery observer (if any) is OUTGOING-only (sent/acknowledged/lost by
+    // packet number), so it coexists with quic_mux's own incoming-datagram reads;
+    // installing it lets send_tracked correlate our sent input datagrams with
+    // QUIC acks for the client-prediction clock estimator.
+    // Step-by-step diagnostics, gated on ROVE_RAW_DEBUG so production stays quiet.
+    // SessionRejected is a catch-all over three distinct steps; these lines name
+    // the step and surface the real underlying error during bring-up.
+    let dbg = std::env::var_os("ROVE_RAW_DEBUG").is_some();
+    let (endpoint, socket, certificate_failure) =
+        build_quinn_endpoint(allocation, delivery).await?;
+    if dbg {
+        eprintln!("[raw] endpoint built; connecting to {} ...", allocation.endpoint);
+    }
+    let server_name = allocation.endpoint.ip().to_string();
+    let connecting = endpoint
+        .connect(allocation.endpoint, &server_name)
+        .map_err(|e| {
+            if dbg {
+                eprintln!("[raw] connect-setup error: {e:?}");
+            }
+            TransportError::InvalidEndpoint
+        })?;
+    let connection = match connecting.await {
+        Ok(c) => {
+            if dbg {
+                eprintln!("[raw] QUIC+TLS handshake OK (rtt={:?})", c.rtt());
+            }
+            c
+        }
+        Err(e) => {
+            if dbg {
+                eprintln!("[raw] QUIC+TLS handshake FAILED: {e:?}");
+            }
+            let cf = certificate_failure.load(std::sync::atomic::Ordering::Acquire);
+            return Err(certificate_failure_error(cf).unwrap_or(TransportError::SessionRejected));
+        }
+    };
+    if dbg {
+        eprintln!("[raw] handshake complete; bringing up quic_mux ...");
+    }
+    // Channel payloads go out as plain RUPP frames under QUIC's own packet
+    // protection. The raw rbx-rtcio binding reaches full spawn with plaintext
+    // channel bytes (confirmed 2026-12-19: player_spawned, schema, 1000+
+    // replication messages), so the mux uses the identity transform.
+    let config = rbx_transport::MultiplexConfig {
+        capabilities: allocation.capabilities,
+        ..Default::default()
+    };
+    // Capabilities are settled by the gamejoin allocation (the WebTransport path
+    // carries the same mask in the H3 CONNECT request/response, not over a QUIC
+    // stream). The real rbx-rtcio binding has no separate server-initiated
+    // control-stream advertisement — a live join confirmed the server never
+    // opens one — so bring the mux up directly with the allocation's mask and
+    // let the RUPP/replication exchange proceed.
+    let caps = rbx_transport::CapabilityNegotiation::new(
+        allocation.capabilities,
+        allocation.capabilities,
+    );
+    let mux =
+        rbx_transport::QuicMultiplexedConnection::from_parts(connection, Some(caps), config);
+    if dbg {
+        eprintln!(
+            "[raw] quic_mux up (caps negotiated=0x{:016x}); handing to session",
+            caps.negotiated()
+        );
+    }
+    Ok((endpoint, mux, socket))
 }
 
 /// Establish the allocation's actual HTTP/3 WebTransport session. The endpoint,
@@ -1387,6 +1550,30 @@ pub async fn connect_rbx_transport_with_delivery_detailed(
 }
 
 #[cfg(feature = "transport")]
+fn classify_connect_error(error: wtransport::error::ConnectingError) -> TransportError {
+    use wtransport::error::{ConnectingError as Connect, ConnectionError as Conn};
+    // Never forward URLs, endpoint addresses, or peer-controlled reason strings.
+    match error {
+        Connect::ServerCapabilitiesMismatch => TransportError::InvalidServerCapabilities,
+        Connect::SessionRejected => TransportError::SessionRejected,
+        Connect::SessionStatus(status) => TransportError::SessionStatus(status),
+        Connect::ConnectionError(reason) => match reason {
+            Conn::TimedOut => TransportError::HandshakeTimeout,
+            Conn::ConnectionClosed(_) | Conn::ApplicationClosed(_) => TransportError::HandshakePeerClosed,
+            Conn::LocallyClosed => TransportError::HandshakeLocalClosed,
+            Conn::LocalH3Error(_) => TransportError::HandshakeHttp3,
+            Conn::QuicProto(_) => TransportError::HandshakeQuic,
+            Conn::CidsExhausted => TransportError::HandshakeSetup,
+        },
+        Connect::EndpointStopping => TransportError::HandshakeLocalClosed,
+        Connect::InvalidRemoteAddress(_) | Connect::InvalidServerName(_) | Connect::InvalidUrl(_) =>
+            TransportError::InvalidEndpoint,
+        Connect::DnsLookup(_) | Connect::DnsNotFound | Connect::ReservedHeader(_) |
+        Connect::CidsExhausted => TransportError::HandshakeSetup,
+    }
+}
+
+#[cfg(feature = "transport")]
 fn certificate_failure_error(kind: u8) -> Option<TransportError> {
     match kind {
         1 => Some(TransportError::InvalidCertificatePins),
@@ -1560,6 +1747,23 @@ impl rustls::client::danger::ServerCertVerifier for RbxPinnedServerVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "transport")]
+    #[test]
+    fn connection_causes_are_distinct_and_drop_private_details() {
+        use wtransport::error::{ConnectingError as Connect, ConnectionError as Conn};
+        for (error, expected) in [
+            (Connect::SessionRejected, TransportError::SessionRejected),
+            (Connect::ConnectionError(Conn::TimedOut), TransportError::HandshakeTimeout),
+            (Connect::ConnectionError(Conn::LocallyClosed), TransportError::HandshakeLocalClosed),
+            (Connect::InvalidUrl("private-value".into()), TransportError::InvalidEndpoint),
+            (Connect::ReservedHeader("private-value".into()), TransportError::HandshakeSetup),
+        ] {
+            let cause = classify_connect_error(error);
+            assert_eq!(cause, expected);
+            assert!(!cause.to_string().contains("private-value"));
+        }
+    }
 
     fn allocation() -> IssuedAllocation {
         IssuedAllocation {
@@ -1988,7 +2192,14 @@ mod tests {
         server_task.await.unwrap();
     }
 
-    async fn rejection_fixture(bad_pin: bool) -> Result<(), TransportError> {
+    enum Rejection {
+        BadPin,
+        Forbidden,
+        Malformed,
+    }
+
+    async fn rejection_fixture(case: Rejection) -> Result<(), TransportError> {
+        let bad_pin = matches!(case, Rejection::BadPin);
         use sha2::Digest;
         use std::net::Ipv4Addr;
         use tokio::net::UdpSocket;
@@ -2037,6 +2248,11 @@ mod tests {
                 Err(_) => assert!(bad_pin),
                 Ok(request) => {
                     assert!(!bad_pin);
+                    if matches!(case, Rejection::Forbidden) {
+                        request.forbidden().await;
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        return;
+                    }
                     let connection = request
                         .accept_with_headers([("x-rbx-capabilities", "000000000010000g")])
                         .await
@@ -2062,7 +2278,7 @@ mod tests {
     #[tokio::test]
     async fn loopback_rejects_malformed_server_capabilities() {
         assert!(matches!(
-            rejection_fixture(false).await,
+            rejection_fixture(Rejection::Malformed).await,
             Err(TransportError::InvalidServerCapabilities)
         ));
     }
@@ -2138,7 +2354,7 @@ mod tests {
     #[tokio::test]
     async fn loopback_rejects_bad_certificate_pin() {
         assert!(matches!(
-            rejection_fixture(true).await,
+            rejection_fixture(Rejection::BadPin).await,
             Err(TransportError::InvalidCertificatePins)
         ));
     }

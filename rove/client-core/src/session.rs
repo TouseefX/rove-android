@@ -542,6 +542,14 @@ impl SessionCore {
     pub fn last_remote_step(&self) -> Option<u32> {
         self.instance_state.last_remote_step()
     }
+    /// See `instance_state::Receiver::adaptive_pv_sendable`.
+    pub fn instance_state_adaptive_pv_sendable(&self) -> bool {
+        self.instance_state.adaptive_pv_sendable()
+    }
+    /// See `instance_state::Receiver::adaptive_pv_confirmed`.
+    pub fn instance_state_adaptive_pv_confirmed(&self) -> bool {
+        self.instance_state.adaptive_pv_confirmed()
+    }
 
     /// Unreliable movement shares the ordinary world's transaction sequence.
     /// Malformed or stale datagrams are counted without ending the connection.

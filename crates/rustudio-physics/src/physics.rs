@@ -1693,15 +1693,29 @@ impl Physics {
     /// the parts whose ownership changed, and nothing is rebuilt. `true` when
     /// something crossed the line.
     fn set_ownership(&mut self, owner: &rustudio_core::doc::Owner, doc: &Document, parts: &[Ref]) -> bool {
+        let mut expanded: Vec<Ref> = Vec::with_capacity(parts.len());
+        let mut seen: HashSet<Ref> = HashSet::default();
+        let mut queue: Vec<Ref> = parts.to_vec();
+        while let Some(r) = queue.pop() {
+            if !seen.insert(r) || self.hums.of_part.contains_key(&r) {
+                continue;
+            }
+            expanded.push(r);
+            for nb in self.neighbours(r) {
+                if !seen.contains(&nb) && !self.hums.of_part.contains_key(&nb) {
+                    queue.push(nb);
+                }
+            }
+        }
         let mut gained: Vec<Ref> = Vec::new();
         let mut lost: Vec<Ref> = Vec::new();
-        for r in parts {
-            let root = assembly_root(doc, *r);
+        for r in expanded {
+            let root = assembly_root(doc, r);
             // A Humanoid's own parts are its body's, not a loose assembly: the
             // character build keeps them out of `parts` and steps them itself
             // (`ensure_hum_body`), and handing them back here would give the
             // character two bodies. (The player's and every NPC's.)
-            if self.hums.of_part.contains_key(r) || self.hums.of_part.contains_key(&root) {
+            if self.hums.of_part.contains_key(&r) || self.hums.of_part.contains_key(&root) {
                 continue;
             }
             // **Theirs: a fixed collider that follows replication.** Not
@@ -1711,15 +1725,15 @@ impl Physics {
             // `external` is exactly this in the client world
             // (physics_client.rs: `anchored = true` at build, `teleport` on a
             // replicated `CFrame`), so it is what a server-owned part becomes.
-            let mine = owner.owns(doc, *r, root);
-            let following = self.external.contains(r);
+            let mine = owner.owns(doc, r, root);
+            let following = self.external.contains(&r);
             if mine && following {
-                self.external.remove(r);
-                gained.push(*r);
+                self.external.remove(&r);
+                gained.push(r);
             } else if !mine && !following {
-                self.external.insert(*r);
-                self.skip.remove(r);
-                lost.push(*r);
+                self.external.insert(r);
+                self.skip.remove(&r);
+                lost.push(r);
             }
         }
         if gained.is_empty() && lost.is_empty() {
@@ -2041,6 +2055,19 @@ impl Physics {
                 stack.extend(self.neighbours(r));
             }
             group.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
+            // Client-only unanchored parts (e.g. a cutscene CameraRig) welded
+            // to a skipped body (`self.skip`, e.g. player HumanoidRootPart)
+            // ride with that body via `client_joints` instead of becoming a
+            // free-falling dynamic rigid body in Rapier.
+            let client_welded_to_skip = group
+                .iter()
+                .all(|r| !info[r].1.anchored && !doc.replicated_peer.contains_key(r))
+                && group
+                    .iter()
+                    .any(|r| self.neighbours(*r).any(|nb| self.skip.contains(&nb)));
+            if client_welded_to_skip {
+                continue;
+            }
             self.add_assembly(doc, &group, &info, &prev_vel, &prev_asleep);
             self.rebuilt += 1;
         }
@@ -7245,6 +7272,82 @@ mod tests {
             .with_property("Attachment0", a0).with_property("Attachment1", a1));
         let p = Physics::new(&mut doc);
         assert_eq!(p.counts().0, 1, "one assembly");
+    }
+
+    #[test]
+    fn client_rig_welded_to_skipped_humanoid_does_not_fall_and_claim_owned_expands_assembly() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let hrp = doc.dom.insert(ws, part("HumanoidRootPart", Vec3::new(0.0, 20.0, 0.0), false));
+        doc.replicated_peer.insert(hrp, 2);
+        let rig_hrp = doc.dom.insert(ws, part("CamHrp", Vec3::new(0.0, 20.0, 0.0), false));
+        let rig_cam = doc.dom.insert(ws, part("Camera", Vec3::new(0.0, 25.0, 0.0), false));
+        doc.dom.insert(
+            rig_hrp,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", hrp)
+                .with_property("Part1", rig_hrp)
+                .with_property("State", 3i32),
+        );
+        doc.dom.insert(
+            rig_hrp,
+            InstanceBuilder::new("Motor6D")
+                .with_property("Part0", rig_hrp)
+                .with_property("Part1", rig_cam),
+        );
+
+        let mut p = Physics::new(&mut doc);
+        p.skip.insert(hrp);
+        p.refresh(vec![hrp, rig_hrp, rig_cam]);
+        p.sync(&mut doc);
+        assert!(p.body_of(rig_hrp).is_none(), "client rig root welded to skipped hrp must not get a dynamic body");
+        assert!(p.body_of(rig_cam).is_none(), "client rig child welded to skipped hrp must not get a dynamic body");
+
+        // Vehicle assembly ownership expansion: NetworkOwnerV3 changes only on root.
+        let chassis = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Chassis")
+                .with_property("Size", Vector3::new(4.0, 1.0, 6.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(10.0, 10.0, 0.0), CFrame::identity().orientation))
+                .with_property("Anchored", false)
+                .with_property("NetworkOwnerV3", Variant::Int64(99)),
+        );
+        let seat = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("VehicleSeat")
+                .with_name("DriverSeat")
+                .with_property("Size", Vector3::new(2.0, 1.0, 2.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(10.0, 11.0, 0.0), CFrame::identity().orientation))
+                .with_property("Anchored", false)
+                .with_property("AssemblyRootPart", chassis),
+        );
+        doc.replicated_peer.insert(chassis, 2);
+        doc.replicated_peer.insert(seat, 2);
+        let weld = doc.dom.insert(
+            chassis,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", chassis)
+                .with_property("Part1", seat)
+                .with_property("State", 3i32),
+        );
+        let owner = rustudio_core::doc::Owner {
+            self_peer: Some(7),
+            local_character_root: None,
+            server_owner: Some(99),
+        };
+        p.refresh(vec![chassis, seat, weld]);
+        p.sync(&mut doc);
+        // Initially server-owned -> mark external on both.
+        p.claim_owned(&mut doc, owner, &[chassis, seat]);
+        assert!(p.external.contains(&chassis));
+        assert!(p.external.contains(&seat));
+        // Server transfers NetworkOwnerV3 on chassis only; claim_owned(&[chassis]) must claim seat too.
+        doc.dom.get_by_ref_mut(chassis).unwrap().properties.insert(ustr("NetworkOwnerV3"), Variant::Int64(7));
+        p.claim_owned(&mut doc, owner, &[chassis]);
+        assert!(!p.external.contains(&chassis));
+        assert!(!p.external.contains(&seat));
+        assert!(p.body_of(seat).and_then(|h| p.world.bodies.get(h)).is_some_and(|b| b.is_dynamic()));
     }
 }
 
