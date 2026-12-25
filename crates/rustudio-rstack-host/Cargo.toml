@@ -1,9 +1,13 @@
 [package]
 name = "rustudio-rstack-host"
 description = "Hosts a real r-engine instance behind the rstack contract (Spike B: bare client boot proof)"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
+# Explicit, not workspace-inherited: this crate is its own workspace root
+# (below), so there is no parent [workspace.package] to inherit from —
+# `.workspace = true` here fails manifest parsing before anything builds.
+# Values mirror the root workspace's.
+version = "0.5.2"
+edition = "2021"
+license = "GPL-3.0-only"
 
 # Spike B (design §7 step 2, D1/D3/D6): the real engines enter the graph as
 # git dependencies at the exact revisions r-interface itself pins — the
@@ -15,27 +19,25 @@ license.workspace = true
 # non-optionally) even though the engine layer Spike B boots uses none of
 # it — design D6's accepted cost. `desktop` (eframe 0.33 viewer) stays off.
 #
-# This crate is its OWN workspace (the `[workspace]` below, and the root
-# workspace `exclude`s it): r-engine links ~68 functions that exist only
-# in its patched Luau C++ (work counters, profiling, cold tracking, …;
-# declared as externs across its src), which this repo's vendored Luau
-# 745 stack does not export — so it cannot ride the main workspace's
-# `[patch.crates-io]`. Instead this workspace patches luau0-src/mlua-sys
-# to the unified root `vendor/` trees below (../../vendor/), which carry
-# r-engine's patches (applied at vendor time) + rustudio's, reconstructed
-# from pristine
-# sources (luau-src-rs's 0.22.0+luau740 crate logic + Luau 0.751release
-# sources; mlua-sys 0.13.0) by applying r-engine's patch files
-# (`patches/r-engine/mlua-sys.patch` and `patches/r-engine/luau/*.patch` at
-# the repo root, vendored from r-engine at the pinned rev daa1228) —
-# verified byte-identical to r-engine's own `vendor/` output at that rev;
-# see `vendor/luau0-src/PATCHES.md` for the recipe and the bump procedure.
-# Plain
-# path patches (this repo's usual `vendor/` convention) instead of
-# patching-to-git-subdirectories. Two Luau
-# stacks in one repo until the D5 VM decision unifies them (PORT.md
-# §9.1); the main workspace's CI never compiles this crate (a dedicated
-# `rstack-host` job does), so the editor's VM is untouched either way.
+# This crate is its OWN workspace (the `[workspace]` below, and the
+# root workspace `exclude`s it): its lockfile floats within r-engine's
+# exact rev pins and stays out of the root `--locked` graph (and the
+# main workspace's CI never compiles it; a dedicated `rstack-host` job
+# does). r-engine links ~68 functions that exist only in its patched
+# Luau C++ (work counters, profiling, cold tracking, …; declared as
+# externs across its src) — those exports live in the unified root
+# `vendor/` trees, to which this workspace's `[patch.crates-io]` below
+# points by relative path (../../vendor/). Those trees carry r-engine's
+# patches (applied at vendor time) + rustudio's, reconstructed from
+# pristine sources (luau-src-rs's 0.22.0+luau740 crate logic + Luau
+# 0.751 sources; mlua-sys 0.13.0) by applying r-engine's patch files
+# (`patches/r-engine/mlua-sys.patch` and `patches/r-engine/luau/*.patch`
+# at the repo root, vendored from r-engine at the pinned rev daa1228) —
+# verified byte-identical to r-engine's own `vendor/` output at that
+# rev; see `vendor/luau0-src/PATCHES.md` for the recipe and the bump
+# procedure. Plain paths, this repo's usual `vendor/` convention.
+# One Luau stack serves both workspaces (PORT.md §9.1); the D5 VM
+# decision still owns how the production host facades onto r-engine.
 
 [workspace]
 

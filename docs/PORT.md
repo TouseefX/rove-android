@@ -111,9 +111,11 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
       content is fetched from the Player deployment, which CI egress
       cannot reach) through `Emulator::run` and asserts the
       `Engine::missing` census grows; its printed output is the
-      hidden-service worklist. (The `rstack-host` job failed fast at
-      `59ea8b5` with no surfaced output; the job now echoes failure
-      lines as annotations — first read decides boot vs harness.)
+      hidden-service worklist. (The `rstack-host` job had in fact never
+      run: the spike manifest used `edition.workspace = true` etc. as its
+      own workspace root with no `[workspace.package]` to inherit from —
+      manifest parse error, 26s. Fields are now explicit; the job echoes
+      failure lines as annotations.)
 - [ ] VM foundation — luaur ↔ r-engine facade swap + work-clock/interrupt hooks
       (D5; **must precede all integration code** and freezes the dep graph).
 - [ ] rove→`Msg` bridge (inbound translation, `Ids` mapping, join-burst budgets;
