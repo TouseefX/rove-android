@@ -11980,6 +11980,7 @@ mod tests {
             assert(not ok and string.find(tostring(e), "No instances provided for serialization", 1, true), e)
             serialization_probe_service = svc
             serialization_probe_part = part
+            serialization_probe_buffer = buffer
         "#)
                 .exec()
         })
@@ -11987,13 +11988,15 @@ mod tests {
         // The service exists for game scripts, but identity 2 lacks the
         // PluginOrOpenCloud capability its members carry (Studio's dump):
         // a cached reference confers nothing, on either method pair.
+        // (SerializeValue carries no capability in the 0.751 dump and is
+        // not implemented, so it is not asserted here.)
         security::with_main_identity(&rt.lua, security::GAME, || {
             rt.lua
                 .load(r#"
             assert(game:GetService("SerializationService") ~= nil)
             local ok, e = pcall(function() return serialization_probe_service:SerializeInstancesAsync({serialization_probe_part}) end)
             assert(not ok and string.find(tostring(e), "lacking capability PluginOrOpenCloud", 1, true), e)
-            local ok2, e2 = pcall(function() return serialization_probe_service:SerializeValue(1) end)
+            local ok2, e2 = pcall(function() return serialization_probe_service:DeserializeInstancesAsync(serialization_probe_buffer) end)
             assert(not ok2 and string.find(tostring(e2), "lacking capability PluginOrOpenCloud", 1, true), e2)
         "#)
                 .exec()
@@ -17460,7 +17463,11 @@ mod weld_offset_tests {
                 assert(not ok and tostring(err):find("not safe to call in parallel"), tostring(err))
                 task.synchronize()
             end, env)
-            fn()
+            -- On a coroutine, as an Actor script thread runs: coroutine.running()
+            -- is nil on the main thread, and desync keys on the running thread.
+            local co = coroutine.create(fn)
+            local okc, errc = coroutine.resume(co)
+            assert(okc, errc)
         "#).exec().unwrap();
         rt.leave();
         crate::gui::set_device_safe_insets(prev_insets);

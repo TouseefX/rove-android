@@ -828,7 +828,7 @@ mod tests {
         assert!(super::load_rules_from(&missing).is_err());
         let tampered = dir.join("tampered.json");
         std::fs::write(&tampered, r#"{"Classes":[],"Enums":[],"Version":1}"#).unwrap();
-        assert!(super::load_rules_from(&tampered).err().unwrap_or_default().contains("is not Studio"));
+        assert!(super::load_rules_from(&tampered).err().unwrap_or_default().contains("is not client"));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(super::load_rules_from(&rustudio_core::paths::resource("api-dump.json")).is_ok());
         assert!(super::rules_ready());
