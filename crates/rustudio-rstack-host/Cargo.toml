@@ -20,19 +20,23 @@ license.workspace = true
 # in its patched Luau C++ (work counters, profiling, cold tracking, …;
 # declared as externs across its src), which this repo's vendored Luau
 # 745 stack does not export — so it cannot ride the main workspace's
-# `[patch.crates-io]`. Instead it carries the entries r-interface's own
-# manifest carries (the sanctioned pattern, docs/api.md "Use from
-# another crate"): this workspace's root patches luau0-src/mlua-sys to
-# r-engine's vendored pair at the same rev r-interface pins. Two Luau
-# stacks in one repo until the D5 VM decision unifies them (PORT.md §9.1);
-# the main workspace's CI never compiles this crate (a dedicated
+# `[patch.crates-io]`. Instead this workspace patches luau0-src/mlua-sys
+# to the vendored copies under `vendor/` below: r-engine's own patched
+# trees at the rev r-interface pins (its `vendor/` at that commit — the
+# output of its `patches/mlua-sys.patch` and `patches/luau/*.patch`,
+# applied upstream). Vendoring the patched output (this repo's usual
+# `vendor/` convention) instead of patching-to-git-subdirectories keeps
+# resolution to plain path patches. Bumping r-engine = re-copy both
+# trees at the new rev and move the git revs below with them. Two Luau
+# stacks in one repo until the D5 VM decision unifies them (PORT.md
+# §9.1); the main workspace's CI never compiles this crate (a dedicated
 # `rstack-host` job does), so the editor's VM is untouched either way.
 
 [workspace]
 
 [patch.crates-io]
-luau0-src = { git = "https://github.com/Anime-Vanguards/r-engine", rev = "daa122833e8e78bb1208d7f14f59bd99fbbd61b5" }
-mlua-sys = { git = "https://github.com/Anime-Vanguards/r-engine", rev = "daa122833e8e78bb1208d7f14f59bd99fbbd61b5" }
+luau0-src = { path = "vendor/luau0-src" }
+mlua-sys = { path = "vendor/mlua-sys" }
 
 [dependencies]
 r-engine = { git = "https://github.com/Anime-Vanguards/r-engine", rev = "daa122833e8e78bb1208d7f14f59bd99fbbd61b5", default-features = false }

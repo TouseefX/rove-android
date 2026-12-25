@@ -197,7 +197,11 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
   `rstack-host` CI job; the mlua-sys hook port was reverted (it lives in
   git history if the D5 unification wants it). Our production VM stack
   is untouched. Two Luau stacks in one repo is the honest interim shape
-  (§9.1).
+  (§9.1). The spike's `[patch.crates-io]` then moved from git-subdir
+  entries to path patches over vendored copies of the patched trees
+  (`crates/rustudio-rstack-host/vendor/`, re-copied at each rev bump):
+  plain path resolution, this repo's vendor convention, no reliance on
+  cargo finding packages in a git repo's subdirectories.
 - 2026-12-25 — `SignedInSession` gets a manual `Debug` impl redacting the
   secret; `OwnerRegistry` uses `BTreeMap` (deterministic iteration, rustport rule).
 
@@ -205,9 +209,10 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
 
 1. **External engines: carried in an isolated nested workspace.** r-engine
    (`daa1228`) and r-interface (`b3142c0`) build in
-   `crates/rustudio-rstack-host`, its own workspace with its own
-   `[patch.crates-io]` (r-engine's vendored luau0-src/mlua-sys at the same
-   rev) and a dedicated CI job: r-engine links ~68 functions that exist
+   `crates/rustudio-rstack-host`, its own workspace whose
+   `[patch.crates-io]` points at vendored copies of r-engine's patched
+   luau0-src/mlua-sys trees (its `vendor/` at the pinned rev — output of
+   its `patches/` files), with a dedicated CI job: r-engine links ~68 functions that exist
    only in its patched Luau C++ (work counters, profiling, cold tracking,
    thread owners…), which the main workspace's vendored Luau 745 does not
    export, so it cannot share our stack (an earlier attempt to port just
