@@ -39,5 +39,6 @@ pub mod grass_temporal;
 pub mod effects;
 pub mod lighting;
 pub mod scene;
+pub mod scene_from_frame;
 pub mod camera;
 pub mod snapshot;
