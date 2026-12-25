@@ -139,6 +139,36 @@ impl DomView for EngineDomView {
         ]
     }
 
+    fn transformed_world_cframe(&self, id: u64) -> Option<[f32; 12]> {
+        let engine_id = unpack(id);
+        let state = self.engine.state.borrow();
+        if !self
+            .engine
+            .reflection
+            .is_a(state.dom.class_of(engine_id), "Bone")
+        {
+            return None;
+        }
+        let transform =
+            r_engine::world::transformed_world_cframe(&state, &self.engine, engine_id);
+        let m = transform.matrix3;
+        let t = transform.translation;
+        Some([
+            t.x,
+            t.y,
+            t.z,
+            m.x_axis.x,
+            m.y_axis.x,
+            m.z_axis.x,
+            m.x_axis.y,
+            m.y_axis.y,
+            m.z_axis.y,
+            m.x_axis.z,
+            m.y_axis.z,
+            m.z_axis.z,
+        ])
+    }
+
     fn size_of(&self, id: u64) -> Option<[f32; 3]> {
         let value = self.property(unpack(id), self.size)?;
         let v = r_engine::world::frame::vector_of(&value)?;
@@ -172,9 +202,11 @@ mod tests {
     use rustudio_scene_frame::SceneExtractor;
 
     /// Builds a script-owned subtree under Workspace: a Folder holding one
-    /// anchored, yawed, tinted Part — enough to pin the extraction's shape
-    /// (identity, transforms, look properties) without depending on the
-    /// engine-made siblings (Terrain, Camera) the Workspace also holds.
+    /// anchored, yawed, tinted Part and a MeshPart rig with a Bone whose
+    /// Transform shifts it +X — enough to pin the extraction's shape
+    /// (identity, transforms, look properties, transformed bone frames)
+    /// without depending on the engine-made siblings (Terrain, Camera)
+    /// the Workspace also holds.
     const BUILD_TREE: &str = r#"
 local folder = Instance.new("Folder")
 folder.Name = "Golden"
@@ -186,6 +218,13 @@ part.Color = Color3.fromRGB(255, 128, 0)
 part.Transparency = 0.25
 part.Anchored = true
 part.Parent = folder
+local rig = Instance.new("MeshPart")
+rig.Name = "Rig"
+rig.Parent = folder
+local bone = Instance.new("Bone")
+bone.Name = "Spine"
+bone.Transform = CFrame.new(1, 0, 0)
+bone.Parent = rig
 folder.Parent = workspace
 "#;
 
@@ -261,6 +300,20 @@ workspace.Golden.Base:Destroy()
         let cf = base.world_cframe;
         assert_eq!(cf[0..3], [1.0, 2.0, 3.0]);
         assert!((cf[5] - 1.0).abs() < 0.001 && (cf[9] + 1.0).abs() < 0.001);
+
+        // The Bone carries its animated frame: Transform +X under an
+        // identity rig reads back as a transformed origin of (1, 0, 0),
+        // while plain nodes keep tcf empty.
+        let spine = frame.node_by_name("Spine").expect("bone extracted");
+        assert_eq!(spine.class, "Bone");
+        let tcf = spine
+            .transformed_cframe
+            .expect("bone carries a transformed frame");
+        assert!(
+            (tcf[0] - 1.0).abs() < 0.001 && tcf[1].abs() < 0.001 && tcf[2].abs() < 0.001,
+            "bone transformed origin at +X: {tcf:?}"
+        );
+        assert!(base.transformed_cframe.is_none(), "parts reuse the world frame");
 
         // No script, no step: the versions stand still and the cached
         // frame is reused with an empty delta.

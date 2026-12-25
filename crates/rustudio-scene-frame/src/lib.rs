@@ -73,6 +73,11 @@ pub struct ExtractedNode {
     /// three row-major rows — the same layout the bridge's `OwnedValue::CFrame`
     /// and `Msg::Physics` carry.
     pub world_cframe: [f32; 12],
+    /// The animated world frame where it differs from `world_cframe`
+    /// (`Bone.TransformedWorldCFrame`, r-engine's
+    /// `transformed_world_cframe`): skinning and attachment effects read
+    /// this; `None` means "use `world_cframe`".
+    pub transformed_cframe: Option<[f32; 12]>,
     /// `Size` for BaseParts; `None` where the class has no such property.
     pub size: Option<[f32; 3]>,
     /// `Color` (linear RGB in 0–1) where the class has one.
@@ -131,7 +136,7 @@ impl SceneFrame {
         );
         for n in &self.nodes {
             out.push_str(&format!(
-                "{} parent={} {} {:?} v={} cv={} cf={} size={} color={} transparency={} anchored={}\n",
+                "{} parent={} {} {:?} v={} cv={} cf={} size={} color={} transparency={} anchored={} tcf={}\n",
                 n.id,
                 n.parent.map_or_else(|| "-".to_owned(), |p| p.to_string()),
                 n.class,
@@ -143,6 +148,8 @@ impl SceneFrame {
                 n.color.map_or_else(|| "-".to_owned(), |c| fmt_arr(&c)),
                 n.transparency.map_or_else(|| "-".to_owned(), fmt_f),
                 n.anchored.map_or_else(|| "-".to_owned(), |b| b.to_string()),
+                n.transformed_cframe
+                    .map_or_else(|| "-".to_owned(), |c| fmt_arr(&c)),
             ));
         }
         out
@@ -188,6 +195,12 @@ pub trait DomView {
     fn node_versions(&self, id: u64) -> NodeVersions;
     /// `id`'s world CFrame, 12 `f32` row-major 3×4 (see [`ExtractedNode`]).
     fn world_cframe(&self, id: u64) -> [f32; 12];
+    /// `id`'s animated world frame where it differs from [`DomView::world_cframe`]
+    /// (a Bone's `TransformedWorldCFrame`); `None` to reuse the world frame.
+    fn transformed_world_cframe(&self, id: u64) -> Option<[f32; 12]> {
+        let _ = id;
+        None
+    }
     /// `Size` where the class has one.
     fn size_of(&self, id: u64) -> Option<[f32; 3]> {
         let _ = id;
@@ -270,6 +283,7 @@ impl SceneExtractor {
                 name: dom.name_of(id),
                 versions: versions_now,
                 world_cframe: dom.world_cframe(id),
+                transformed_cframe: dom.transformed_world_cframe(id),
                 size: dom.size_of(id),
                 color: dom.color_of(id),
                 transparency: dom.transparency_of(id),
@@ -346,6 +360,7 @@ mod tests {
         name: String,
         versions: NodeVersions,
         cframe: [f32; 12],
+        transformed: Option<[f32; 12]>,
         size: Option<[f32; 3]>,
         color: Option<[f32; 3]>,
         transparency: Option<f32>,
@@ -373,6 +388,7 @@ mod tests {
                         child_version: 0,
                     },
                     cframe: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                    transformed: None,
                     size: None,
                     color: None,
                     transparency: None,
@@ -418,6 +434,9 @@ mod tests {
         }
         fn world_cframe(&self, id: u64) -> [f32; 12] {
             self.nodes[&id].cframe
+        }
+        fn transformed_world_cframe(&self, id: u64) -> Option<[f32; 12]> {
+            self.nodes[&id].transformed
         }
         fn size_of(&self, id: u64) -> Option<[f32; 3]> {
             self.nodes[&id].size
@@ -469,8 +488,21 @@ mod tests {
         let frame = extract_scene(&dom);
         let golden = frame.golden();
         assert!(golden.starts_with("scene structure=3 write=0 direct=0 name=0 root=1\n"));
-        assert!(golden.contains("3 parent=2 Part \"Base\" v=1 cv=0 cf=[1, 2, 3, 0, 0, 1, 0, 1, 0, -1, 0, 0] size=[4, 1, 2] color=[1, 0.502, 0] transparency=0.25 anchored=true\n"));
+        assert!(golden.contains("3 parent=2 Part \"Base\" v=1 cv=0 cf=[1, 2, 3, 0, 0, 1, 0, 1, 0, -1, 0, 0] size=[4, 1, 2] color=[1, 0.502, 0] transparency=0.25 anchored=true tcf=-\n"));
         assert!(golden.contains("2 parent=1 Folder \"Golden\" v=1 cv=1"));
+    }
+
+    #[test]
+    fn transformed_frame_rides_along_when_present() {
+        let mut dom = golden_dom();
+        dom.nodes.get_mut(&3).expect("part").transformed =
+            Some([9.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        let frame = extract_scene(&dom);
+        let base = frame.node_by_name("Base").expect("part extracted");
+        assert_eq!(base.transformed_cframe.expect("tcf present")[0], 9.0);
+        assert!(frame.golden().contains("tcf=[9, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]"));
+        // Nodes without a distinct animated frame keep tcf empty.
+        assert!(frame.node_by_name("Golden").expect("folder").transformed_cframe.is_none());
     }
 
     #[test]
