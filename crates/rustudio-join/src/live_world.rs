@@ -80,9 +80,9 @@ pub(crate) enum ClientRemote {
     HumanoidSit { humanoid: String, root: String, sit: bool },
     /// An ownership physics pose from the bridge's outbound drain
     /// (`Msg::Physics`): wire-ready `$cframe` JSON plus velocity. The
-    /// session acknowledges these at the handover boundary; the ISR pose
-    /// send still runs through `PhysicsWriter` off the Document
-    /// (PORT.md §9), so they are counted refusals there for now.
+    /// session drain decodes it into an ISR part frame (refusing the
+    /// character root, which `PhysicsWriter` owns on the 0x85 uplink)
+    /// and `IsrWriter` sends it as ReplicationPV on its next tick.
     PhysicsPose { node: String, cframe: J, velocity: [f32; 6] },
 }
 

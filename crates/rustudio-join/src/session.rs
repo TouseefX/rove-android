@@ -3312,7 +3312,7 @@ pub async fn run(
                 // Game RemoteEvents use the same received-schema encoder as
                 // rove. Reliable events go on 4/1, unreliable on the existing
                 // 4/3 datagram writer. Socket acceptance is not server receipt.
-                flush_remote_events(&mut session, &sender, &connection, &mut unreliable_writer).await;
+                flush_remote_events(&mut session, &sender, &connection, &mut unreliable_writer, &mut isr).await;
                 // The 20 ms tick is the other place replies go out: a request
                 // queued by a record is answered here when the read loop is
                 // quiet, which is most of a joined session.
@@ -3648,6 +3648,7 @@ async fn flush_remote_events(
     sender: &ReliableSender,
     connection: &Connection,
     unreliable: &mut UnreliableWriter,
+    isr: &mut IsrWriter,
 ) {
     let Some(handover) = session.handover.clone() else { return };
     let messages = handover.take_client_remotes();
@@ -4150,21 +4151,31 @@ async fn flush_remote_events(
                     }
                 }
             }
-            crate::live_world::ClientRemote::PhysicsPose { .. } => {
-                // The bridge's ownership-pose handover exists end to end
-                // (encoder -> queue -> this drain), but the ISR pose send
-                // still runs through `PhysicsWriter` off the Document, so
-                // a bridge-published pose is acknowledged and counted
-                // refused here rather than sent twice. Wiring the writer
-                // to this queue is PORT.md §9 follow-up work; the bounded
-                // counter below makes the refusal visible, and the
-                // rate-limited note keeps it quiet per pose.
-                static POSE_REFUSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-                let n = POSE_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if n < 16 {
-                    log::info!("session: bridge physics pose not yet ISR-sent (PhysicsWriter owns pose sends); counted refused");
+            crate::live_world::ClientRemote::PhysicsPose { node, cframe, velocity } => {
+                // Bridge ownership pose (design §4.1 network audience):
+                // decode to an ISR part frame and queue it on IsrWriter,
+                // whose tick (later this loop iteration) sends it as
+                // ReplicationPV. The character root is refused here:
+                // PhysicsWriter owns it exclusively on the 0x85 uplink,
+                // and ISR-sending it too is the double-send the IsrWriter
+                // doc warns snaps characters into a death loop.
+                match bridge_pose_frame(&node, &cframe, &velocity) {
+                    Ok(frame) if handover.character_pose().map(|pose| pose.root) == Some(frame.id) => {
+                        refused += 1;
+                    }
+                    Ok(frame) => {
+                        if isr.enqueue_pose(frame) {
+                            sent += 1;
+                        } else {
+                            refused += 1;
+                            log::warn!("session: bridge physics pose queue full; counted refused");
+                        }
+                    }
+                    Err(reason) => {
+                        refused += 1;
+                        log::debug!("session: bridge physics pose not decodable: {reason}");
+                    }
                 }
-                refused += 1;
             }
         }
     }
@@ -4521,6 +4532,50 @@ impl PhysicsWriter {
     }
 }
 
+/// Decode a bridge ownership pose (`ClientRemote::PhysicsPose`: rove id
+/// string, `{"$cframe": {position, rotation}}` wire JSON, linear+angular
+/// velocity) into the ISR sender's part frame. Node ids are
+/// `"scope:index"` — the wire instance key `(scope << 32) | index`,
+/// the same key space as `CharacterPose::root` and `IsrPartFrame::id`.
+#[cfg(feature = "transport")]
+fn bridge_pose_frame(
+    node: &str,
+    cframe: &serde_json::Value,
+    velocity: &[f32; 6],
+) -> Result<crate::isr_sender::IsrPartFrame, &'static str> {
+    let (scope, index) = node.split_once(':').ok_or("pose node has no scope")?;
+    let scope: u32 = scope.parse().map_err(|_| "pose node scope invalid")?;
+    let index: u32 = index.parse().map_err(|_| "pose node index invalid")?;
+    let frame = cframe.get("$cframe").ok_or("pose cframe missing")?;
+    let field = |key: &str, len: usize| -> Result<Vec<f64>, &'static str> {
+        let values = frame
+            .get(key)
+            .and_then(|v| v.as_array())
+            .ok_or("pose cframe field invalid")?;
+        if values.len() != len {
+            return Err("pose cframe field length invalid");
+        }
+        values
+            .iter()
+            .map(|v| v.as_f64().filter(|n| n.is_finite()).ok_or("pose cframe value invalid"))
+            .collect()
+    };
+    let position = field("position", 3)?;
+    let rotation: [f64; 9] = field("rotation", 9)?
+        .try_into()
+        .map_err(|_| "pose cframe field length invalid")?;
+    if !velocity.iter().all(|v| v.is_finite()) {
+        return Err("pose velocity invalid");
+    }
+    Ok(crate::isr_sender::IsrPartFrame {
+        id: (u64::from(scope) << 32) | u64::from(index),
+        position: [position[0], position[1], position[2]],
+        rotation,
+        linear: [f64::from(velocity[0]), f64::from(velocity[1]), f64::from(velocity[2])],
+        angular: [f64::from(velocity[3]), f64::from(velocity[4]), f64::from(velocity[5])],
+    })
+}
+
 /// **The ISR owned-part physics uplink** (`(4, 5)` on wire id 10, packet 161).
 ///
 /// Ported from `rove`'s `live_session.rs` + `isr_sender.rs` + `isr_clock.rs`:
@@ -4537,24 +4592,37 @@ impl PhysicsWriter {
 #[cfg(feature = "transport")]
 #[derive(Default)]
 struct IsrWriter {
-    #[allow(dead_code)]
     announced: bool,
     sequence: u64,
     last_step: u32,
     clock: crate::isr_clock::IsrClock,
-    #[allow(dead_code)]
     record_buf: Vec<u8>,
-    #[allow(dead_code)]
     packet_buf: Vec<u8>,
+    /// Bridge ownership poses decoded by the remote-events drain,
+    /// sent by the next `tick` (the drain runs before the tick in
+    /// the same loop iteration). Bounded: a stalled tick must not
+    /// grow this without limit.
+    pending: std::collections::VecDeque<crate::isr_sender::IsrPartFrame>,
 }
 
 #[cfg(feature = "transport")]
 impl IsrWriter {
+    /// Queue one decoded bridge ownership pose for the next tick's
+    /// ISR send. Bounded; `false` when the queue is full (the drain
+    /// counts it refused).
+    fn enqueue_pose(&mut self, frame: crate::isr_sender::IsrPartFrame) -> bool {
+        if self.pending.len() >= 64 {
+            return false;
+        }
+        self.pending.push_back(frame);
+        true
+    }
+
     async fn tick(
         &mut self,
         session: &mut Session,
-        _sender: &ReliableSender,
-        _connection: &Connection,
+        sender: &ReliableSender,
+        connection: &Connection,
         delivery: &DatagramDelivery,
         now_ms: u64,
     ) -> bool {
@@ -4575,17 +4643,30 @@ impl IsrWriter {
         } else {
             self.last_step.wrapping_add(1)
         };
-        let _offset = match self.clock.update(step) {
+        // Unknown offset stays explicit (i32::MAX), never guessed
+        // (isr_sender's contract).
+        let offset = match self.clock.update(step) {
             Ok(off) => off,
             Err(_) => self.clock.offset,
-        };
+        }
+        .unwrap_or(i32::MAX);
         self.last_step = step;
         // Character poses go exclusively through `PhysicsWriter` (`0x85` on
-        // `(4, 6)` wire 8). ISR `161` is reserved for non-character owned parts.
-        false
+        // `(4, 6)` wire 8) — the drain refuses the character root before
+        // enqueueing. ISR `161` here carries bridge ownership poses for
+        // non-character owned parts only.
+        let mut sent_any = false;
+        while let Some(frame) = self.pending.pop_front() {
+            if self
+                .send_part(session, sender, connection, delivery, &frame, step, offset)
+                .await
+            {
+                sent_any = true;
+            }
+        }
+        sent_any
     }
 
-    #[allow(dead_code)]
     async fn send_part(
         &mut self,
         session: &mut Session,
@@ -5971,5 +6052,65 @@ mod worker_timing_tests {
         assert!(session.ping_telemetry().supported_profile);
         session.set_negotiated(0x0000_0000_0000_0001);
         assert!(!session.ping_telemetry().supported_profile);
+    }
+}
+
+#[cfg(all(test, feature = "transport"))]
+mod bridge_pose_tests {
+    use super::{IsrWriter, bridge_pose_frame};
+
+    #[test]
+    fn bridge_pose_frame_decodes_wire_shape() {
+        let cframe = serde_json::json!({
+            "$cframe": {
+                "position": [1.0, 2.0, 3.0],
+                "rotation": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            }
+        });
+        let frame = bridge_pose_frame("3:17", &cframe, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+            .expect("wire pose decodes");
+        assert_eq!(frame.id, (3u64 << 32) | 17);
+        assert_eq!(frame.position, [1.0, 2.0, 3.0]);
+        assert_eq!(frame.rotation[4], 1.0);
+        assert_eq!(frame.linear, [1.0, 2.0, 3.0]);
+        assert_eq!(frame.angular, [4.0, 5.0, 6.0]);
+    }
+
+    #[test]
+    fn bridge_pose_frame_rejects_malformed() {
+        let good = serde_json::json!({
+            "$cframe": {
+                "position": [0.0, 0.0, 0.0],
+                "rotation": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            }
+        });
+        assert!(bridge_pose_frame("nocolon", &good, &[0.0; 6]).is_err());
+        assert!(bridge_pose_frame("x:2", &good, &[0.0; 6]).is_err());
+        assert!(bridge_pose_frame("1:2", &serde_json::json!({}), &[0.0; 6]).is_err());
+        assert!(
+            bridge_pose_frame(
+                "1:2",
+                &serde_json::json!({"$cframe": {"position": [0.0, 0.0], "rotation": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]}}),
+                &[0.0; 6],
+            )
+            .is_err()
+        );
+        assert!(bridge_pose_frame("1:2", &good, &[f32::NAN, 0.0, 0.0, 0.0, 0.0, 0.0]).is_err());
+    }
+
+    #[test]
+    fn isr_writer_pose_queue_is_bounded() {
+        let mut writer = IsrWriter::default();
+        let frame = crate::isr_sender::IsrPartFrame {
+            id: 1,
+            position: [0.0; 3],
+            rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            linear: [0.0; 3],
+            angular: [0.0; 3],
+        };
+        for _ in 0..64 {
+            assert!(writer.enqueue_pose(frame));
+        }
+        assert!(!writer.enqueue_pose(frame));
     }
 }
