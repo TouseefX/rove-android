@@ -22,5 +22,6 @@ license.workspace = true
 # API only — it never references mlua_sys. Unifying the two VM stacks (ours
 # 745 vs r-engine's vendored 751) is future work once real scripts run on
 # the r-engine instance; see docs/PORT.md.
+[dependencies]
 r-engine = { git = "https://github.com/Anime-Vanguards/r-engine", rev = "daa122833e8e78bb1208d7f14f59bd99fbbd61b5", default-features = false }
 r-interface = { git = "https://github.com/Anime-Vanguards/r-interface", rev = "b3142c09dafa0b775abe17632ee608f2fb67d86c", default-features = false, features = ["native"] }
