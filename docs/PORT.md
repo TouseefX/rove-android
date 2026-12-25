@@ -130,7 +130,21 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
 - [ ] rove→`Msg` bridge (inbound translation, `Ids` mapping, join-burst budgets;
       outbound remotes/`Msg::Physics`/`Msg::Tool`).
 - [ ] Physics return path at `Phase::Simulation` (§4.1) on the rapier backend.
-- [ ] Scene-extraction adapter (§4.2) with golden-frame tests.
+      Done so far: the network leg — bridge `Msg::Physics` poses decode
+      in the session drain and ISR-send via `IsrWriter` (character root
+      refused there; `PhysicsWriter` owns its 0x85). Remaining: the
+      `Phase::Simulation` hook itself (sync-out dirty set → rapier step
+      → two-audience write-back) inside the engine host, which needs
+      the D5-shaped VM decision for where it lives.
+- [ ] Scene-extraction adapter (§4.2) with golden-frame tests. Scoped
+      2026-12-25: premise verified against the pinned r-engine — DOM
+      change versions are pub (`dom.rs`: per-instance `version` /
+      `child_version`; globals `structure_version`, `write_version`,
+      `direct_version`, `name_version`), and `world_cframe()` /
+      `transformed_world_cframe()` are the read paths. First step when
+      taken: a spike golden-frame probe (script-built tree → version-
+      keyed extraction → golden snapshot), then rustudio-render's
+      traversal retarget. Not yet built.
 - [ ] Input pipeline (§4.4) — touch/IME/lock mapping.
 - [ ] UniversalApp host port (D3) in a **separate** engine instance under §4.5,
       negative isolation tests passing as part of the step.
@@ -325,10 +339,15 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
 6. Outbound encoder limitations: `Rect`/`Axes`/`NumberRange` have no wire
    encoding in `live_remote` today and are refused+counted outbound —
    they become encodable only if/when the live flush grows those arms.
-   Bridge-published `PhysicsPose` records queue end to end but the
-   session drain counts them refused (rate-limited log): the ISR pose
-   send still runs through `PhysicsWriter` off the Document, and wiring
-   the writer to the handover queue is future work. Remaining refused
+   Bridge-published `PhysicsPose` records are wired end to end:
+   the session drain decodes them (`bridge_pose_frame`: rove id +
+   `$cframe` wire JSON + velocity) into `IsrPartFrame`s queued on
+   `IsrWriter`, whose tick sends them as ISR ReplicationPV — the
+   character root refused at the drain (PhysicsWriter's 0x85 uplink
+   owns it exclusively). One packet per pose for now; batching into
+   multi-record packets is the follow-up. Still open on this leg:
+   nobody calls `queue_physics_pose` yet (the r-engine adapter will;
+   the queue/drain/send path is exercised by unit tests only). Remaining refused
    inbound spellings: the class-typed api-dump reader (`$font`,
    place-file `$number_range`/`$physical_properties` forms, named
    `$faces`/`$enum` forms) — those belong to the live converter's typed
