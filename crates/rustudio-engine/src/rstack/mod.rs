@@ -16,7 +16,9 @@
 //!   isolation tests that must pass as part of the port;
 //! * the physics return path and solver selection (D4, §4.1);
 //! * the `RunContext::Client` + `ClientProfile` bootstrap and the `Msg`
-//!   vocabulary of the rove→r-engine bridge (D1, D2, §4.2).
+//!   vocabulary of the rove→r-engine bridge (D1, D2, §4.2);
+//! * scene extraction (§4.2): the version-keyed pull contract, re-exported
+//!   from `rustudio-scene-frame` (shared with the Spike B host).
 //! * the rove→`Msg` bridge translator (§7 step 4, D2) lives with the
 //!   journals in the `rustudio-bridge` crate.
 //!
@@ -31,6 +33,7 @@
 pub mod bootstrap;
 pub mod ownership;
 pub mod physics;
+pub mod scene;
 pub mod security;
 
 pub use bootstrap::{ClientProfile, ClientProfilePreset, Msg, OwnedValue, RunContext};
@@ -39,6 +42,7 @@ pub use physics::{
     frame_order, DirtySet, FramePhase, PhysicsReturnPath, PhysicsWorld, Solver, SolverChoice,
     SolverSource, WriteBack,
 };
+pub use scene::{extract_scene, DomView, SceneDelta, SceneExtractor, SceneFrame};
 pub use security::{
     exposes_session_secret, Capabilities, Capability, HostCall, HostCallAllowlist, Identity,
     RstackEngineInstance, SignedInSession,

@@ -1,0 +1,9 @@
+[package]
+name = "rustudio-scene-frame"
+description = "Version-keyed scene extraction contract (design §4.2): owned frame snapshots pulled from a DOM view"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
