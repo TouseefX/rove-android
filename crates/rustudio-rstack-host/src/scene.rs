@@ -1,0 +1,309 @@
+//! Scene extraction over the real r-engine DOM (§4.2, Spike B's second
+//! half): [`EngineDomView`] is the first production-shaped `DomView` for the
+//! `rustudio-scene-frame` contract — r-engine's pub DOM versions are the
+//! cache keys, `world_cframe` is the transform read, and BasePart look
+//! properties (`Size`/`Color`/`Transparency`/`Anchored`) ride along through
+//! the reflection name ids it caches at construction.
+//!
+//! The view is valid only while the engine thread is at rest between steps
+//! (the §4.3 rule: extraction happens on the engine thread, between frames,
+//! never concurrently with Luau). `root()` is the engine's Workspace, which
+//! exists only after `Engine.Start` — callers extract after
+//! `Emulator::start`, exactly like the census test's layout assertion.
+
+use std::rc::Rc;
+
+use r_engine::dom::InstanceId as EngineInstanceId;
+use r_engine::reflection::NameId;
+use r_engine::{Engine, Value};
+use rustudio_scene_frame::{DomView, NodeVersions, SceneVersions};
+
+/// Packs an r-engine instance id into the contract's opaque `u64`:
+/// generation above index, so a freed-and-remade slot never aliases the id
+/// the previous frame extracted under. The packing is spike-local — the
+/// contract treats ids as opaque.
+fn pack(id: EngineInstanceId) -> u64 {
+    ((id.generation as u64) << 32) | id.index as u64
+}
+
+fn unpack(packed: u64) -> EngineInstanceId {
+    EngineInstanceId {
+        index: packed as u32,
+        generation: (packed >> 32) as u32,
+    }
+}
+
+/// A `DomView` over a booted r-engine. `Engine::world()` panics before
+/// `Engine.Start`, so every method assumes the started-engine state the
+/// emulator provides.
+pub struct EngineDomView {
+    engine: Rc<Engine>,
+    size: Option<NameId>,
+    color: Option<NameId>,
+    transparency: Option<NameId>,
+    anchored: Option<NameId>,
+}
+
+impl EngineDomView {
+    /// Views `engine`, resolving the look-property names once.
+    pub fn new(engine: Rc<Engine>) -> Self {
+        let reflection = &engine.reflection;
+        Self {
+            size: reflection.name_id("Size"),
+            color: reflection.name_id("Color"),
+            transparency: reflection.name_id("Transparency"),
+            anchored: reflection.name_id("Anchored"),
+            engine,
+        }
+    }
+}
+
+impl EngineDomView {
+    fn property(&self, id: EngineInstanceId, name: Option<NameId>) -> Option<Value> {
+        let name = name?;
+        let state = self.engine.state.borrow();
+        state.dom.raw_get(id, name).cloned()
+    }
+}
+
+impl DomView for EngineDomView {
+    fn versions(&self) -> SceneVersions {
+        let state = self.engine.state.borrow();
+        SceneVersions {
+            structure: state.dom.structure_version,
+            write: state.dom.write_version,
+            direct: state.dom.direct_version,
+            name: state.dom.name_version,
+        }
+    }
+
+    fn root(&self) -> u64 {
+        pack(self.engine.world().workspace)
+    }
+
+    fn class_of(&self, id: u64) -> String {
+        let state = self.engine.state.borrow();
+        let class = state.dom.class_of(unpack(id));
+        self.engine.reflection.class(class).name.to_string()
+    }
+
+    fn name_of(&self, id: u64) -> String {
+        let state = self.engine.state.borrow();
+        state.dom.at(unpack(id)).name.to_string()
+    }
+
+    fn parent_of(&self, id: u64) -> Option<u64> {
+        let state = self.engine.state.borrow();
+        state.dom.parent_of(unpack(id)).map(pack)
+    }
+
+    fn children_of(&self, id: u64) -> Vec<u64> {
+        let state = self.engine.state.borrow();
+        state
+            .dom
+            .children_of(unpack(id))
+            .iter()
+            .map(|child| pack(*child))
+            .collect()
+    }
+
+    fn node_versions(&self, id: u64) -> NodeVersions {
+        let state = self.engine.state.borrow();
+        let node = state.dom.at(unpack(id));
+        NodeVersions {
+            version: node.version,
+            child_version: node.child_version,
+        }
+    }
+
+    fn world_cframe(&self, id: u64) -> [f32; 12] {
+        let state = self.engine.state.borrow();
+        let transform = r_engine::world::world_cframe(&state, &self.engine, unpack(id));
+        let m = transform.matrix3;
+        let t = transform.translation;
+        // Row-major 3×4 (position, then rotation rows) — the bridge's
+        // OwnedValue::CFrame layout, and r-engine frame.rs's from_affine rows.
+        [
+            t.x,
+            t.y,
+            t.z,
+            m.x_axis.x,
+            m.y_axis.x,
+            m.z_axis.x,
+            m.x_axis.y,
+            m.y_axis.y,
+            m.z_axis.y,
+            m.x_axis.z,
+            m.y_axis.z,
+            m.z_axis.z,
+        ]
+    }
+
+    fn size_of(&self, id: u64) -> Option<[f32; 3]> {
+        let value = self.property(unpack(id), self.size)?;
+        let v = r_engine::world::frame::vector_of(&value)?;
+        Some([v.x, v.y, v.z])
+    }
+
+    fn color_of(&self, id: u64) -> Option<[f32; 3]> {
+        match self.property(unpack(id), self.color) {
+            Some(Value::Color3(c)) => Some([c.r, c.g, c.b]),
+            _ => None,
+        }
+    }
+
+    fn transparency_of(&self, id: u64) -> Option<f32> {
+        self.property(unpack(id), self.transparency)?
+            .as_number()
+            .map(|n| n as f32)
+    }
+
+    fn anchored_of(&self, id: u64) -> Option<bool> {
+        self.property(unpack(id), self.anchored)?.as_bool()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boot_client_engine;
+    use r_engine::mount::ProjectSpec;
+    use r_engine::Emulator;
+    use rustudio_scene_frame::SceneExtractor;
+
+    /// Builds a script-owned subtree under Workspace: a Folder holding one
+    /// anchored, yawed, tinted Part — enough to pin the extraction's shape
+    /// (identity, transforms, look properties) without depending on the
+    /// engine-made siblings (Terrain, Camera) the Workspace also holds.
+    const BUILD_TREE: &str = r#"
+local folder = Instance.new("Folder")
+folder.Name = "Golden"
+local part = Instance.new("Part")
+part.Name = "Base"
+part.Size = Vector3.new(4, 1, 2)
+part.CFrame = CFrame.new(1, 2, 3) * CFrame.Angles(0, math.rad(90), 0)
+part.Color = Color3.fromRGB(255, 128, 0)
+part.Transparency = 0.25
+part.Anchored = true
+part.Parent = folder
+folder.Parent = workspace
+"#;
+
+    const MUTATE_PART: &str = r#"
+local part = workspace.Golden.Base
+part.CFrame = CFrame.new(5, 2, 3)
+part.Transparency = 0.5
+"#;
+
+    const DESTROY_PART: &str = r#"
+workspace.Golden.Base:Destroy()
+"#;
+
+    #[test]
+    fn script_tree_extracts_to_golden_frame_and_tracks_versions() {
+        let engine = boot_client_engine().expect("bare client engine boots");
+        let emulator = Emulator::start(engine.clone(), &ProjectSpec::default())
+            .expect("emulator starts on an empty project");
+        let view = EngineDomView::new(engine.clone());
+        let mut extractor = SceneExtractor::new();
+
+        // First frame: a bare Workspace subtree (engine-made Terrain /
+        // Camera included — we assert on our nodes by name, not counts).
+        let (frame, _) = extractor.refresh(&view);
+        let workspace_children = frame.nodes.len();
+        assert!(workspace_children > 1, "workspace holds engine-made nodes");
+
+        // Build the tree from Luau, step once, and pull again: the delta
+        // must name the Folder subtree, and the extracted Part must carry
+        // the scripted transform/look exactly (golden fragments at the
+        // contract's fixed precision; the full frame prints like the
+        // census does, as the record of the pinned rev's output).
+        let call = emulator
+            .run("SceneGoldenProbe", BUILD_TREE)
+            .expect("build script runs");
+        assert!(call.is_finished().expect("build outcome readable"));
+        emulator.step(0.05).expect("frame steps");
+
+        let (frame, delta) = extractor.refresh(&view);
+        eprintln!("scene frame after build:\n{}", frame.golden());
+        let folder = frame.node_by_name("Golden").expect("folder extracted");
+        let base = frame.node_by_name("Base").expect("part extracted");
+        assert_eq!(folder.class, "Folder");
+        assert_eq!(base.class, "Part");
+        assert_eq!(base.parent, Some(folder.id));
+        assert!(delta.changed.contains(&folder.id), "folder reported changed");
+        assert!(delta.changed.contains(&base.id), "part reported changed");
+        // Ids are copied out: later refreshes replace the borrowed frame.
+        let folder_id = folder.id;
+        let base_id = base.id;
+
+        let golden = frame.golden();
+        assert!(
+            golden.contains("Part \"Base\""),
+            "golden names the part:\n{golden}"
+        );
+        assert!(
+            golden.contains("cf=[1, 2, 3, 0, 0, 1, 0, 1, 0, -1, 0, 0]"),
+            "golden carries the yawed CFrame:\n{golden}"
+        );
+        assert!(golden.contains("size=[4, 1, 2]"), "golden carries Size:\n{golden}");
+        assert!(
+            golden.contains("color=[1, 0.502, 0]"),
+            "golden carries Color:\n{golden}"
+        );
+        assert!(
+            golden.contains("transparency=0.25"),
+            "golden carries Transparency:\n{golden}"
+        );
+        assert!(golden.contains("anchored=true"), "golden carries Anchored:\n{golden}");
+        // The yaw is exact, not just formatted near: rotation rows of
+        // Ry(90°) are [0,0,1] / [0,1,0] / [-1,0,0].
+        let cf = base.world_cframe;
+        assert_eq!(cf[0..3], [1.0, 2.0, 3.0]);
+        assert!((cf[5] - 1.0).abs() < 0.001 && (cf[9] + 1.0).abs() < 0.001);
+
+        // No script, no step: the versions stand still and the cached
+        // frame is reused with an empty delta.
+        let (_, delta) = extractor.refresh(&view);
+        assert!(delta.is_empty(), "idle refresh reuses the frame: {delta:?}");
+
+        // A script write moves the Part's version (and only its subtree's):
+        // the next refresh reports the Part changed, not the Folder.
+        let call = emulator
+            .run("SceneMutateProbe", MUTATE_PART)
+            .expect("mutate script runs");
+        assert!(call.is_finished().expect("mutate outcome readable"));
+        emulator.step(0.05).expect("frame steps");
+        let (frame, delta) = extractor.refresh(&view);
+        let base = frame.node_by_name("Base").expect("part still extracted");
+        assert!(delta.changed.contains(&base.id), "written part reported: {delta:?}");
+        assert!(
+            !delta.changed.contains(&folder_id),
+            "folder version untouched by a child property write: {delta:?}"
+        );
+        assert_eq!(base.world_cframe[0..3], [5.0, 2.0, 3.0]);
+        assert_eq!(base.transparency, Some(0.5));
+
+        // Destroying the Part removes it from the frame and reports it in
+        // the delta's removed set; the Folder's child_version moved.
+        let call = emulator
+            .run("SceneDestroyProbe", DESTROY_PART)
+            .expect("destroy script runs");
+        assert!(call.is_finished().expect("destroy outcome readable"));
+        emulator.step(0.05).expect("frame steps");
+        let (frame, delta) = extractor.refresh(&view);
+        eprintln!("scene frame after destroy:\n{}", frame.golden());
+        assert!(frame.node_by_name("Base").is_none(), "part gone from frame");
+        assert!(
+            delta.removed.contains(&base_id),
+            "destroyed part reported removed: {delta:?}"
+        );
+        assert!(
+            delta.changed.contains(&folder_id),
+            "folder child_version moved: {delta:?}"
+        );
+
+        drop(emulator);
+        engine.teardown();
+    }
+}

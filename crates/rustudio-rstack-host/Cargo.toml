@@ -46,5 +46,6 @@ luau0-src = { path = "../../vendor/luau0-src" }
 mlua-sys = { path = "../../vendor/mlua-sys" }
 
 [dependencies]
+rustudio-scene-frame = { path = "../rustudio-scene-frame" }
 r-engine = { git = "https://github.com/Anime-Vanguards/r-engine", rev = "daa122833e8e78bb1208d7f14f59bd99fbbd61b5", default-features = false }
 r-interface = { git = "https://github.com/Anime-Vanguards/r-interface", rev = "b3142c09dafa0b775abe17632ee608f2fb67d86c", default-features = false, features = ["native"] }

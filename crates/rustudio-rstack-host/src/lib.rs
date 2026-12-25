@@ -23,11 +23,17 @@
 //! The census test feeds the emulator probe scripts and asserts the
 //! unemulated-member census grows: the printed census is the
 //! hidden-service worklist for the integration slices.
+//!
+//! [`scene`] is Spike B's second half (§4.2): `EngineDomView`, a real-DOM
+//! implementation of the `rustudio-scene-frame` contract, with a golden-frame
+//! test over a script-built tree.
 
 use std::rc::Rc;
 
 use r_engine::client_profile::{self, ClientProfile};
 use r_engine::{Engine, Options, RunContext};
+
+pub mod scene;
 
 /// Boot a bare client engine: `RunContext::Client`, live (non-Studio)
 /// session, r-interface's `GuiLayer` installed, `phone` client profile
