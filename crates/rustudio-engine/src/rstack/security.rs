@@ -206,8 +206,8 @@ pub struct SignedInSession {
 
 // Manual `Debug` that redacts the secret: the derived impl would print the
 // session token into any log line that formats the session (§4.5 step 2).
-impl fmt::Debug for SignedInSession {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Debug for SignedInSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SignedInSession")
             .field("account_id", &self.account_id)
             .field("secret", &"[redacted]")

@@ -1,8 +1,10 @@
 # PORT.md — living port plan: rove-android × r-engine / r-interface hybrid
 
-Follows the rustport-skill template (`skills/rustport/assets/PORT_TEMPLATE.md`),
-updated as the port proceeds. The design being applied is
-[docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.md) (converged 2026-12-25).
+Updated as the port proceeds. (Working discipline follows the external
+rustport-skill template — original is spec, golden tests first, vertical
+slices always green — consulted as guidance, not vendored into this repo.)
+The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.md)
+(converged 2026-12-25).
 
 ## 1. Source
 
@@ -71,7 +73,7 @@ updated as the port proceeds. The design being applied is
 
 - [x] M0 — design converged, seams verified against source at HEAD (design doc).
 - [x] Slice 1 — cross-cutting contracts as compilable, tested Rust (`rstack/*`),
-      zero new deps, `--locked`-safe; skills vendored into `skills/`; this ledger.
+      zero new deps, `--locked`-safe; this ledger.
 - [ ] Spike B — bare `RunContext::Client` + `ClientProfile(phone)` + `GuiLayer`
       boots (desktop first); `Engine::missing` census → hidden-service worklist.
 - [ ] VM foundation — luaur ↔ r-engine facade swap + work-clock/interrupt hooks
@@ -96,14 +98,15 @@ updated as the port proceeds. The design being applied is
   `Cargo.lock` and break every `--locked` CI job until refreshed; contract types
   + tests are the vertical slice that is green today and compiles CI-only
   (sandbox has no Rust toolchain — push and read `agent-check.yml`/`ci.yml`).
-- 2026-12-25 — Skills integrated: `skills/rustport` (LakoMoor/rustport-skill),
-  `skills/rust-skills` (actionbook/rust-skills), `skills/beautifulrust`
-  (morganlinton/BeautifulRust incl. drop-in `lints.toml`/`clippy.toml`); root
-  `.clippy.toml` from BeautifulRust. Deviations, deliberately: rust-skills asks
-  for edition 2024 + rust-version 1.85 — the workspace stays edition 2021 to keep
-  `--locked` green; skill lint tables are guidance for new code (`rstack` opts
-  into `missing_docs`/`missing_debug_implementations`/`unwrap_used` warns at
-  module level), not a workspace-wide deny that would fail CI on legacy code.
+- 2026-12-25 — Working guidance from three external skills (LakoMoor/rustport-skill,
+  actionbook/rust-skills, morganlinton/BeautifulRust), consulted during the port
+  but **not vendored into this codebase** — an earlier commit copied them under
+  `skills/`; that was wrong for this repo and has been reverted. Deviations from
+  the skills' defaults, deliberately: rust-skills asks for edition 2024 +
+  rust-version 1.85 — the workspace stays edition 2021 to keep `--locked` green;
+  skill lint tables are guidance for new code (`rstack` opts into
+  `missing_docs`/`missing_debug_implementations`/`unwrap_used` warns at module
+  level), not a workspace-wide deny that would fail CI on legacy code.
 - 2026-12-25 — `SignedInSession` gets a manual `Debug` impl redacting the
   secret; `OwnerRegistry` uses `BTreeMap` (deterministic iteration, rustport rule).
 

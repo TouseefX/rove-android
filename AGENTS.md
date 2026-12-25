@@ -65,12 +65,6 @@ The rest of `docs/`:
   is `crates/rustudio-engine/src/rstack/` (`BoundedJournal`, `OwnerRegistry`,
   `rstack::security` negative-isolation tests, physics return path, D1/D2 `Msg`
   bootstrap). Update PORT.md in the same commit as any slice that moves a seam.
-- `skills/`: vendored agent skills — `skills/rustport` (porting discipline:
-  original is spec, golden tests first, vertical slices always green),
-  `skills/rust-skills` (Rust idiom/style guidance), `skills/beautifulrust`
-  (lint config in `skills/beautifulrust/lints/`; root `.clippy.toml`). Guidance
-  for new code, not a CI gate: the workspace stays edition 2021 and `--locked`
-  (see PORT.md §8 for the recorded deviations).
 
 ## How changes should look
 
