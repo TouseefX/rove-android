@@ -4830,6 +4830,7 @@ dependencies = [
  "rustudio-live",
  "rustudio-physics",
  "rustudio-render",
+ "rustudio-scene-frame",
  "rustudio-vm",
  "serde",
  "serde_json",
@@ -4975,6 +4976,13 @@ dependencies = [
  "rustudio-core",
  "serde_json",
  "zstd",
+]
+
+[[package]]
+name = "rustudio-scene-frame"
+version = "0.5.2"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
