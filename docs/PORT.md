@@ -151,10 +151,17 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
       reflection name ids), proven by a golden-frame test — Luau builds
       Folder+Part under Workspace, the frame carries the scripted
       CFrame/Size/Color/Transparency/Anchored, and write/destroy refreshes
-      report exactly the touched node's delta. Remaining: rustudio-render's
-      traversal retarget onto `SceneFrame` (its `Document` walk is still
-      the incumbent), and `transformed_world_cframe` for Bone/Attachment
-      nodes when skinning lands.
+      report exactly the touched node's delta. Step two landed the same
+      day: `transformed_cframe` plumbing (Bone `TransformedWorldCFrame`
+      rides the frame when it differs; spike-proven on a script-built
+      Bone) and `rustudio-render::scene_from_frame` — a `SceneFrame`
+      rebuilds as the play `Document` the incumbent traversal consumes
+      (world CFrames as stored `CFrame` props; a unit test draws the
+      converted Part through `part_draw` with size/pose/alpha intact).
+      Remaining: per-frame incremental application (delta nodes into a
+      retained document for `Scene::sync`, instead of a full rebuild),
+      and skinning/effects reading `transformed_cframe` for
+      Bone/Attachment nodes.
 - [ ] Input pipeline (§4.4) — touch/IME/lock mapping.
 - [ ] UniversalApp host port (D3) in a **separate** engine instance under §4.5,
       negative isolation tests passing as part of the step.
