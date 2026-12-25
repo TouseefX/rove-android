@@ -575,7 +575,15 @@ jobs:
           prefix-key: v2-rstack-host
           cache-on-failure: true
       - name: Boot test (bare r-engine client, phone profile, GuiLayer)
-        run: cargo test --manifest-path crates/rustudio-rstack-host/Cargo.toml -- --nocapture
+        run: |
+          set -o pipefail
+          cargo test --manifest-path crates/rustudio-rstack-host/Cargo.toml -- --nocapture 2>&1 | tee rstack-host-test.log
+      - if: failure()
+        name: Surface the failure
+        run: |
+          grep -E "panicked|FAILED|error\[|^error|failures:|assertion|left:|right:|test result" -A 2 rstack-host-test.log | head -50 | sed 's/^/::error::/' || true
+          echo "--- last 30 lines ---"
+          tail -30 rstack-host-test.log
 
   lockfile:
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}

@@ -105,8 +105,15 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
 - [x] Spike B (boot) — bare `RunContext::Client` + `ClientProfile(phone)` +
       `GuiLayer` boots via `crates/rustudio-rstack-host` (real r-engine +
       r-interface as rev-pinned git deps; boot test is the proof).
-      Remaining: feed UniversalApp content and read the `Engine::missing`
-      census → hidden-service worklist; unify the Luau VM stacks (below).
+      Census feed: the spike test now runs pcall-wrapped probe scripts
+      (services, datatypes, instances, content/http surfaces — the
+      surfaces UniversalApp/CoreScripts reach first; real UniversalApp
+      content is fetched from the Player deployment, which CI egress
+      cannot reach) through `Emulator::run` and asserts the
+      `Engine::missing` census grows; its printed output is the
+      hidden-service worklist. (The `rstack-host` job failed fast at
+      `59ea8b5` with no surfaced output; the job now echoes failure
+      lines as annotations — first read decides boot vs harness.)
 - [ ] VM foundation — luaur ↔ r-engine facade swap + work-clock/interrupt hooks
       (D5; **must precede all integration code** and freezes the dep graph).
 - [ ] rove→`Msg` bridge (inbound translation, `Ids` mapping, join-burst budgets;

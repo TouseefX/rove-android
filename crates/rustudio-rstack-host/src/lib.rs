@@ -16,10 +16,13 @@
 //! enumerates the hidden services it touches, by member and count — the
 //! worklist the design's risk table promises. A bare boot touches none.
 //!
-//! Known debt, stated plainly: this crate is its own nested workspace
-//! carrying r-engine's patched Luau stack (see its Cargo.toml for why it
-//! cannot ride the main workspace's), so two Luau stacks live in this
-//! repo until the D5 VM decision unifies them (docs/PORT.md §9.1).
+//! This crate is its own nested workspace (its lockfile floats within
+//! r-engine's exact pins and stays out of the root `--locked` graph),
+//! but it shares the root `vendor/` Luau stack: r-engine's patches
+//! applied there, with rustudio's on top (see `vendor/luau0-src/PATCHES.md`).
+//! The census test feeds the emulator probe scripts and asserts the
+//! unemulated-member census grows: the printed census is the
+//! hidden-service worklist for the integration slices.
 
 use std::rc::Rc;
 
@@ -53,10 +56,130 @@ pub fn missing_census(engine: &Engine) -> Vec<(String, u64)> {
         .collect()
 }
 
+/// Probe scripts for the census test: one pcall-wrapped touch per member
+/// across the surfaces a real client (UniversalApp, CoreScripts, game
+/// scripts) reaches first — services, datatypes, instances and their
+/// common members, content/marketplace/http surfaces, player and camera.
+/// A probe that errors (absent service, offline) is fine: the touch is
+/// what the census records, and pcall keeps one bad probe from ending
+/// the sweep. Members r-engine emulates record nothing; the census
+/// after the feed is the worklist of the rest.
+const PROBES: &str = r#"
+local function probe(fn)
+    pcall(fn)
+end
+
+-- services, by name and by index
+local services = {
+    "Players", "RunService", "UserInputService", "GuiService", "TweenService",
+    "ContentProvider", "MarketplaceService", "HttpService", "SocialService",
+    "VoiceChatService", "PolicyService", "RecommendationsService", "AdService",
+    "CoreGui", "StarterGui", "StarterPlayer", "ReplicatedStorage", "ReplicatedFirst",
+    "ServerStorage", "ServerScriptService", "Workspace", "Lighting", "SoundService",
+    "PathfindingService", "PhysicsService", "CollectionService", "Chat", "TextChatService",
+    "LocalizationService", "VRService", "HapticService", "MemStorageService",
+    "RobloxReplicatedStorage", "TestService", "Debris", "LogService", "ScriptEditorService",
+    "StudioService", "GenerationService", "AnalyticsService", "GuidRegistryService",
+    "DraggerService", "KeyboardService", "NotificationService", "VideoService",
+}
+for _, name in ipairs(services) do
+    probe(function() return game:GetService(name) end)
+end
+for _, name in ipairs(services) do
+    probe(function() return game[name] end)
+end
+
+-- datatypes: constructors and member reads
+probe(function() local cf = CFrame.new(1, 2, 3) return cf.Position, cf.Rotation, cf.LookVector end)
+probe(function() return CFrame.Angles(0.1, 0.2, 0.3), CFrame.fromEulerAnglesYXZ(0, 0, 0) end)
+probe(function() local v = Vector3.new(1, 2, 3) return v.Magnitude, v.Unit, v.X, v.YAxis, v:Dot(Vector3.yAxis) end)
+probe(function() local v = Vector2.new(1, 2) return v.Magnitude, v.Unit, v.X end)
+probe(function() local c = Color3.fromRGB(10, 20, 30) return c.R, c.G, c.B, c:ToHSV() end)
+probe(function() return Color3.fromHSV(0.5, 0.5, 0.5), Color3.new(0, 0, 0) end)
+probe(function() local u = UDim2.new(0.5, 10, 0.25, -5) return u.X.Scale, u.X.Offset, u.Y.Scale end)
+probe(function() return UDim2.fromScale(1, 1), UDim2.fromOffset(3, 4), UDim.new(0.5, 7) end)
+probe(function() return NumberRange.new(1, 9).Min, NumberRange.new(5).Max end)
+probe(function() return NumberSequence.new(3).Keypoints, NumberSequence.new({NumberKeypoint.new(0, 1)}) end)
+probe(function() return ColorSequence.new(Color3.new(1, 0, 0)).Keypoints, ColorSequenceKeypoint.new(0, Color3.new(0, 1, 0)) end)
+probe(function() return Rect.new(0, 0, 10, 10).Min, Rect.new(Vector2.zero, Vector2.one).Max end)
+probe(function() return Region3.new(Vector3.zero, Vector3.one) end)
+probe(function() return BrickColor.new("Bright red").Color, BrickColor.new(21).Name end)
+probe(function() local t = TweenInfo.new(1, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, 2, true, 0.5) return t.Time, t.RepeatCount end)
+probe(function() local now = DateTime.now() return now.UnixTimestamp, now.UnixTimestampMillis, now:FormatLocalTime("%Y", "UTC") end)
+probe(function() local r = Random.new(42) return r:NextNumber(), r:NextInteger(1, 6), r:NextUnitVector() end)
+probe(function() return Vector3.zero, Vector3.one, Vector2.zero, Vector2.one, CFrame.identity end)
+probe(function() return Enum.Material.Wood, Enum.KeyCode.A, Enum.LeftRight.Left end)
+
+-- instances: classes a client builds, and the members scripts use on them
+local classes = {
+    "Part", "MeshPart", "Model", "Folder", "Script", "ModuleScript", "LocalScript",
+    "BindableEvent", "BindableFunction", "RemoteEvent", "RemoteFunction", "UnreliableRemoteEvent",
+    "Sound", "Decal", "Texture", "Sky", "Atmosphere", "PointLight", "SpotLight", "SurfaceLight",
+    "BillboardGui", "SurfaceGui", "Frame", "TextLabel", "TextButton", "TextBox", "ImageLabel",
+    "ImageButton", "ScrollingFrame", "ViewportFrame", "ProximityPrompt", "Attachment",
+    "WeldConstraint", "Motor6D", "Animation", "Animator", "BodyGyro", "AlignPosition",
+    "Beam", "Trail", "ParticleEmitter", "Fire", "Smoke", "Sparkles", "Highlight",
+    "ClickDetector", "Tool", "Camera", "Humanoid", "Player", "Team", "SpawnLocation",
+    "UnionOperation", "NegateOperation", "IntersectionOperation", "WedgePart", "CornerWedgePart",
+    "FileMesh", "SpecialMesh", "DataStoreService", "MemoryStoreService", "MessagingService",
+}
+for _, class in ipairs(classes) do
+    probe(function()
+        local inst = Instance.new(class)
+        local kids = inst:GetChildren()
+        local desc = inst:GetDescendants()
+        local found = inst:FindFirstChild("Nope")
+        local full = inst:GetFullName()
+        local changed = inst:GetPropertyChangedSignal("Name")
+        local conn = inst.Changed:Connect(function() end)
+        conn:Disconnect()
+        local ancestry = inst.AncestryChanged
+        local ok = inst:IsA("Instance")
+        local attr = inst:GetAttribute("Probe")
+        inst:SetAttribute("Probe", 1)
+        inst:SetAttribute("Probe", nil)
+        local pivot = inst:GetPivot()
+        return kids, desc, found, full, changed, ancestry, ok, attr, pivot
+    end)
+end
+
+-- workspace and game surfaces
+probe(function() return workspace.Gravity, workspace.DistributedGameTime, workspace.CurrentCamera, workspace.Terrain end)
+probe(function() return workspace:Raycast(Vector3.zero, Vector3.yAxis) end)
+probe(function() return workspace:GetPartBoundsInBox(CFrame.identity, Vector3.one) end)
+probe(function() return workspace:GetPartsInPart(Instance.new("Part")) end)
+probe(function() return game.PlaceId, game.GameId, game.JobId, game.IsLoaded(), game.Workspace end)
+probe(function() return game:GetService("Players").LocalPlayer end)
+probe(function() local p = game:GetService("Players").LocalPlayer if p then return p:FindFirstChild("PlayerGui"), p.CameraMode end end)
+probe(function() return workspace.CurrentCamera.ViewportSize, workspace.CurrentCamera.FieldOfView end)
+
+-- content, marketplace, http (offline here: the touch is the record)
+probe(function() return game:GetService("ContentProvider"):PreloadAsync({}) end)
+probe(function() return game:GetService("MarketplaceService"):GetProductInfo(12345) end)
+probe(function() return game:GetService("HttpService"):JSONEncode({a = 1}), game:GetService("HttpService"):GenerateGUID(false) end)
+probe(function() return game:GetService("HttpService"):JSONDecode('{"a":1}').a end)
+probe(function() return game:GetService("PathfindingService"):CreatePath() end)
+probe(function() return game:GetService("TweenService"):Create(Instance.new("Part"), TweenInfo.new(1), {Transparency = 0.5}) end)
+
+-- scheduler surfaces: connect, spawn, delay (flushed by the step after)
+probe(function()
+    local beats = 0
+    local conn = game:GetService("RunService").Heartbeat:Connect(function() beats += 1 end)
+    task.spawn(function() return beats end)
+    task.delay(0, function() return beats end)
+    task.defer(function() return beats end)
+    conn:Disconnect()
+end)
+probe(function() return typeof(game), typeof(CFrame.new()), tostring(game) end)
+probe(function() local m = Instance.new("ModuleScript") return m.Source ~= nil end)
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use r_engine::client_profile::DeviceKind;
+    use r_engine::mount::ProjectSpec;
+    use r_engine::Emulator;
 
     /// Spike B's boot proof: the real engine constructs with a client
     /// run context and a live session, takes the phone profile, has a
@@ -82,6 +205,48 @@ mod tests {
             "a bare boot has touched no unemulated member: {:?}",
             missing_census(&engine)
         );
+        engine.teardown();
+    }
+
+    /// Spike B's census proof: feeding the emulator the probe scripts
+    /// (the surfaces a client reaches first) records unemulated members
+    /// the bare boot never touched. The printed census is the
+    /// hidden-service worklist; the assertion is only that the feed
+    /// grows it (which members land is the engine's business, recorded
+    /// in docs/PORT.md §9.1 as they settle).
+    #[test]
+    fn fed_scripts_populate_missing_census() {
+        let engine = boot_client_engine().expect("bare client engine boots");
+        let before = missing_census(&engine);
+
+        let emulator = Emulator::start(engine.clone(), &ProjectSpec::default())
+            .expect("emulator starts on an empty project");
+        let at_start = missing_census(&engine);
+
+        let call = emulator
+            .run("SpikeCensusProbe", PROBES)
+            .expect("probe script runs on the emulator");
+        assert!(call.is_finished().expect("probe outcome readable"));
+        emulator.step(0.05).expect("frame steps");
+        emulator.step(0.05).expect("frame steps");
+        emulator.run_until(0.2).expect("virtual time advances");
+
+        let after = missing_census(&engine);
+        eprintln!("missing census after feed ({} entries):", after.len());
+        for (member, count) in &after {
+            eprintln!("  {count}x {member}");
+        }
+        let fed: Vec<&(String, u64)> = after
+            .iter()
+            .filter(|(member, _)| !at_start.iter().any(|(m, _)| m == member))
+            .collect();
+        assert!(
+            !fed.is_empty(),
+            "feeding scripts recorded no new unemulated member \
+             (before={before:?}, at_start={at_start:?}, after={after:?})"
+        );
+
+        drop(emulator);
         engine.teardown();
     }
 }
