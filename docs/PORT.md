@@ -163,11 +163,14 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
       walk order, properties for delta-changed nodes via `set_prop_live`,
       and rename/reparent from a parent/name scan (a reparent need not
       bump the moved node's own versions) — so `Scene::sync`'s marks see
-      real edits (unit-tested end to end through `Scene::sync`). Remaining
-      on this leg: a live-replica document kind (no undo entries per
-      frame), skinning/effects reading `transformed_cframe` for
-      Bone/Attachment nodes, and the production loop that drives
-      extractor -> retained scene -> sync from the engine host.
+      real edits (unit-tested end to end through `Scene::sync`). The
+      converter also lands Bone/Attachment frames as skinning stores
+      them — local to their hung frame, with the animated delta in
+      `Transform` — and converted documents are live replicas
+      (`set_live_replica`: no undo entries, removals freed). Remaining
+      on this leg: skinning itself consuming converted rigs end to end,
+      and the production loop that drives extractor -> retained scene
+      -> sync from the engine host.
 - [ ] Input pipeline (§4.4) — touch/IME/lock mapping.
 - [ ] UniversalApp host port (D3) in a **separate** engine instance under §4.5,
       negative isolation tests passing as part of the step.
