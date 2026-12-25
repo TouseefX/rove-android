@@ -109,7 +109,9 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
       (services, datatypes, instances, content/http surfaces — the
       surfaces UniversalApp/CoreScripts reach first; real UniversalApp
       content is fetched from the Player deployment, which CI egress
-      cannot reach) through `Emulator::run` and asserts the
+      cannot reach) through `Emulator::run` (tier 1 inline probes, tier 2
+      spawn-wrapped data/messaging/http/humanoid/sound/terrain/editable
+      surfaces) and asserts the
       `Engine::missing` census grows; its printed output is the
       hidden-service worklist. First real run (2026-12-25): the feed
       passed with exactly one entry — `MarketplaceService.GetProductInfo
@@ -245,6 +247,14 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
   (restored in compat.rs) and `setfenv(0)` main-thread globals (r-engine
   patch 30 otherwise splits them; restored for the main thread in
   lbaselib.cpp).
+- 2026-12-25 — D5 audited against the pinned r-engine source: the luaur
+  facade swap needs 76 patched-VM externs exposed on luaur (32
+  profiler/vm + 44 work/thread/fenv/float/codegen hooks; itemised in
+  §9.2) and up to 126 of r-engine's 147 `mlua::ffi::` uses present in
+  the facade (luaur-rt surface measured; luaur-vm unscanned). The
+  unified C++ stack above settles the one-`luau0-src` graph constraint
+  D5 guarded; the swap itself remains future work, gated on nothing in
+  the bridge slices (they target the `Msg` contract).
 - 2026-12-25 — `SignedInSession` gets a manual `Debug` impl redacting the
   secret; `OwnerRegistry` uses `BTreeMap` (deterministic iteration, rustport rule).
 
@@ -269,8 +279,35 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
    (b) wgpu 27 in the spike graph unused (D6); (c) feeding UniversalApp
    content for the `Engine::missing` census remains the measurement.
    `rstack` stays the contract surface.
-2. **D5 VM decision freezes the graph** before bridge code is written against a
-   VM that changes underneath it (design §7 step 3).
+2. **D5 VM foundation (luaur facade swap) — audited 2026-12-25, not yet
+   built.** The graph constraint D5 guarded (exactly one
+   `luau0-src`/`mlua-sys`) is settled for the C++ backend by the unified
+   root `vendor/` stack (r-engine's patches + rustudio's, one tree both
+   workspaces patch to). What remains is the design's end state:
+   r-engine running on the pure-Rust luaur backend through the
+   rustudio-vm facade. Its cost, measured against the pinned sources:
+   r-engine directly declares **76 patched-VM externs** that exist only
+   in its C++ layer — 32 profiler/vm (`lua_profile*`, `lua_allocblock`,
+   `lua_gcstate`, `lua_enumheap`, …) and 44 hooks (`lua_workcounters`,
+   `lua_setworkcounting/exempt/native`, `lua_setgcclock`,
+   `lua_sethostcfunctions`, `lua_setthreadglobals/getthreadglobals`,
+   `lua_setthreadowner/getthreadowner/threadglobalspointer`,
+   `lua_setfenvguard`, `lua_setfloatmode`, `lua_costatus`,
+   `lua_hasfinalizers`, `lua_pushfinalizerfunction`, `lua_coldframe`,
+   `lua_coldtracking`, `lua_setsafesandbox/safeglobalbase`,
+   `lua_settypeofnames`, `lua_setenginecfunction`,
+   `lua_closelightudkeys`, `lua_setlightudfallbackhook`,
+   `lua_lightudfallbacks`, `lua_ownhashids`, `lua_metamethodname`,
+   `lua_clonetable`, `lua_pushrandomstream`, `lua_pcallyieldable`,
+   `lua_mainthread`, `lua_stackdepth`, `lua_totalbytes`,
+   `luau_codegen_is_native/set_tiered/set_tiered_load/set_work_clocked`,
+   `luau_loadlazy`). Of r-engine's 147 `mlua::ffi::` uses, 126 are absent
+   from the rustudio-vm facade + vendored luaur-rt surface measured
+   locally (luaur-vm itself not scanned). Until the swap lands,
+   integration code must not assume luaur semantics from the spike:
+   the spike runs the C++ backend, whose work-clock/interrupt hooks
+   are the patched externs above. Bridge code against `Msg` (slices
+   1–6) is unaffected — it targets the contract, not the VM.
 3. Humanoid/constraint physics scenarios still unmeasured vs Studio takes
    (design §9); StreamingEnabled adequacy open (D8).
 4. Doom-loop guard (rustport rule): if a slice fails CI three times on the same
