@@ -4759,6 +4759,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustudio-bridge"
+version = "0.5.2"
+dependencies = [
+ "rustudio-engine",
+ "serde_json",
+]
+
+[[package]]
 name = "rustudio-core"
 version = "0.5.2"
 dependencies = [
