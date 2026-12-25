@@ -594,7 +594,7 @@ pub fn prepare_luaur_bytecode(data: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>>
     )?;
     let ops = catalogue();
     let fastpcall = ops.iter().position(|op| op.name == "FASTPCALL")
-        .expect("pinned Luau 745 opcode catalogue");
+        .expect("pinned Luau 751 opcode catalogue");
     require(fastpcall == 89, "luaur-opcode-catalogue-mismatch")?;
     let instructions = decode(&module, 1)?;
     require(instructions.iter().all(|&(_, op)| usize::from(op) <= fastpcall),

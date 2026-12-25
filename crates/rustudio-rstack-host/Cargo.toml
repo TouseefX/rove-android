@@ -21,13 +21,16 @@ license.workspace = true
 # declared as externs across its src), which this repo's vendored Luau
 # 745 stack does not export — so it cannot ride the main workspace's
 # `[patch.crates-io]`. Instead this workspace patches luau0-src/mlua-sys
-# to the trees under `vendor/` below, reconstructed from pristine
+# to the unified root `vendor/` trees below (../../vendor/), which carry
+# r-engine's patches (applied at vendor time) + rustudio's, reconstructed
+# from pristine
 # sources (luau-src-rs's 0.22.0+luau740 crate logic + Luau 0.751release
 # sources; mlua-sys 0.13.0) by applying r-engine's patch files
-# (`patches/mlua-sys.patch` and `patches/luau/*.patch`, vendored in
-# `patches/` beside this manifest) — verified byte-identical to
-# r-engine's own `vendor/` output at the pinned rev; see
-# `vendor/PROVENANCE.md` for the recipe and the bump procedure. Plain
+# (`patches/r-engine/mlua-sys.patch` and `patches/r-engine/luau/*.patch` at
+# the repo root, vendored from r-engine at the pinned rev daa1228) —
+# verified byte-identical to r-engine's own `vendor/` output at that rev;
+# see `vendor/luau0-src/PATCHES.md` for the recipe and the bump procedure.
+# Plain
 # path patches (this repo's usual `vendor/` convention) instead of
 # patching-to-git-subdirectories. Two Luau
 # stacks in one repo until the D5 VM decision unifies them (PORT.md
@@ -37,8 +40,8 @@ license.workspace = true
 [workspace]
 
 [patch.crates-io]
-luau0-src = { path = "vendor/luau0-src" }
-mlua-sys = { path = "vendor/mlua-sys" }
+luau0-src = { path = "../../vendor/luau0-src" }
+mlua-sys = { path = "../../vendor/mlua-sys" }
 
 [dependencies]
 r-engine = { git = "https://github.com/Anime-Vanguards/r-engine", rev = "daa122833e8e78bb1208d7f14f59bd99fbbd61b5", default-features = false }

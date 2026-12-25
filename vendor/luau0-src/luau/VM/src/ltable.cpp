@@ -25,17 +25,23 @@
 
 #include "ltable.h"
 
+#include <stdlib.h>
+#include <vector>
 #include "lobject.h"
+#include "lstate.h"
 #include "ldebug.h"
 #include "lgc.h"
 #include "lmem.h"
 #include "lnumutils.h"
 #include "ltm.h"
+#include "lprofile.h"
 
 #include <string.h>
 
-LUAU_DYNAMIC_FASTFLAG(LuauTableFindImprovement)
-LUAU_DYNAMIC_FASTFLAGVARIABLE(LuauTableRobustOom, false)
+#include <atomic>
+#include <mutex>
+
+LUAU_FASTFLAG(LuauNoOverflows)
 
 // Set this to 1 to change the hash function to something different (and possibly trivial). Useful
 // for checking if a Lua program's behavior depends on the hash function.
@@ -45,12 +51,16 @@ LUAU_DYNAMIC_FASTFLAGVARIABLE(LuauTableRobustOom, false)
 #define MAXBITS 26
 #define MAXSIZE (1 << MAXBITS)
 
+LUAU_FASTFLAGVARIABLE(LuauFastTableClear)
+
 static_assert(offsetof(LuaNode, val) == 0, "Unexpected Node memory layout, pointer cast in gval2slot is incorrect");
 
 // TKey is bitpacked for memory efficiency so we need to validate bit counts for worst case
 static_assert(TKey{{NULL}, {0}, LUA_TDEADKEY, 0}.tt == LUA_TDEADKEY, "not enough bits for tt");
 static_assert(TKey{{NULL}, {0}, LUA_TNIL, MAXSIZE - 1}.next == MAXSIZE - 1, "not enough bits for next");
 static_assert(TKey{{NULL}, {0}, LUA_TNIL, -(MAXSIZE - 1)}.next == -(MAXSIZE - 1), "not enough bits for next");
+
+static_assert(LUA_TNIL == 0, "luaH_clear expects LUA_TNIL to be 0");
 
 // empty hash data points to dummynode so that we can always dereference it
 const LuaNode luaH_dummynode = {
@@ -84,6 +94,492 @@ static LuaNode* hashpointer(const LuaTable* t, const void* p)
     return hashpow2(t, h);
 }
 
+// A key hashes by what it is, not where it lives: an object's address differs between runs, and with it the order `pairs` visits
+// a table keyed by objects (so the order handlers run in, and where each one's work lands in a frame). An Instance (userdata tag 73,
+// lua/raw.rs: slot index, generation, creation serial) hashes by its serial. Any other object (table, function, thread, buffer, userdata) hashes by an
+// id handed out the first time it is a key, from a per-thread counter; the map forgets it when the object is freed (lgc.cpp freeobj,
+// HASHIDBIT marks the objects that have one). R_ENGINE_HASH_ADDRESS=1 hashes by address, as stock Luau does.
+static unsigned int mixid(unsigned int h)
+{
+    // R_ENGINE_HASH_SEED=<n> deals every id a different table order, the same in every run: what a code change that only reorders
+    // handlers writes is measured against (a trace differ's noise floor)
+    static const unsigned int seed = getenv("R_ENGINE_HASH_SEED") ? unsigned(atoi(getenv("R_ENGINE_HASH_SEED"))) * 0x2545f491u : 0u;
+    h += seed;
+    h ^= h >> 16;
+    h *= 0xc2b2ae35u;
+    h ^= h >> 13;
+    return h;
+}
+
+struct HashIds
+{
+    struct Entry
+    {
+        const void* key;
+        unsigned int id;
+    };
+
+    Entry* slots = nullptr;
+    size_t capacity = 0;
+    size_t count = 0;
+    unsigned int next = 1;
+
+    ~HashIds()
+    {
+        free(slots);
+    }
+
+    static LUAU_FORCEINLINE size_t hashptr(const void* p)
+    {
+        uint64_t x = uint64_t(uintptr_t(p)) >> 4;
+        x ^= x >> 30;
+        x *= 0xbf58476d1ce4e5b9ull;
+        x ^= x >> 27;
+        return size_t(x);
+    }
+
+    void grow()
+    {
+        size_t newcap = capacity ? capacity * 2 : 256;
+        Entry* newslots = static_cast<Entry*>(calloc(newcap, sizeof(Entry)));
+        if (!newslots)
+            return;
+        size_t mask = newcap - 1;
+        for (size_t i = 0; i < capacity; ++i)
+        {
+            if (slots[i].key)
+            {
+                size_t idx = hashptr(slots[i].key) & mask;
+                while (newslots[idx].key)
+                    idx = (idx + 1) & mask;
+                newslots[idx] = slots[i];
+            }
+        }
+        free(slots);
+        slots = newslots;
+        capacity = newcap;
+    }
+
+    // the id of o, 0 when it has none
+    unsigned int find(const void* o) const
+    {
+        if (!capacity)
+            return 0;
+        size_t mask = capacity - 1;
+        size_t idx = hashptr(o) & mask;
+        for (;;)
+        {
+            const void* k = slots[idx].key;
+            if (k == o)
+                return slots[idx].id;
+            if (!k)
+                return 0;
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    unsigned int find_or_insert(const void* o, bool& inserted)
+    {
+        if (capacity)
+        {
+            size_t mask = capacity - 1;
+            size_t idx = hashptr(o) & mask;
+            for (;;)
+            {
+                const void* k = slots[idx].key;
+                if (k == o)
+                {
+                    inserted = false;
+                    return slots[idx].id;
+                }
+                if (!k)
+                    break;
+                idx = (idx + 1) & mask;
+            }
+        }
+        // (a thread whose states are all closed starts from 1 again: a second run in one process orders as the first did)
+        if (count == 0)
+            next = 1;
+        if ((count + 1) * 4 > capacity * 3)
+            grow();
+        unsigned int id = next++;
+        if (capacity)
+        {
+            size_t mask = capacity - 1;
+            size_t idx = hashptr(o) & mask;
+            while (slots[idx].key)
+                idx = (idx + 1) & mask;
+            slots[idx].key = o;
+            slots[idx].id = id;
+            count++;
+        }
+        inserted = true;
+        return id;
+    }
+
+    // o keyed by `id` (none yet: [`find`] gave 0)
+    void insert_with(const void* o, unsigned int id)
+    {
+        if ((count + 1) * 4 > capacity * 3)
+            grow();
+        if (!capacity)
+            return;
+        size_t mask = capacity - 1;
+        size_t idx = hashptr(o) & mask;
+        while (slots[idx].key)
+            idx = (idx + 1) & mask;
+        slots[idx].key = o;
+        slots[idx].id = id;
+        count++;
+    }
+
+    void erase(const void* o)
+    {
+        if (!capacity)
+            return;
+        size_t mask = capacity - 1;
+        size_t idx = hashptr(o) & mask;
+        for (;;)
+        {
+            const void* k = slots[idx].key;
+            if (!k)
+                return;
+            if (k == o)
+                break;
+            idx = (idx + 1) & mask;
+        }
+        size_t hole = idx;
+        size_t cur = (hole + 1) & mask;
+        while (slots[cur].key != nullptr)
+        {
+            size_t home = hashptr(slots[cur].key) & mask;
+            if (((hole - home) & mask) < ((cur - home) & mask))
+            {
+                slots[hole] = slots[cur];
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+        slots[hole].key = nullptr;
+        slots[hole].id = 0;
+        count--;
+    }
+};
+
+static thread_local HashIds hashids;
+
+void luaH_forgetid(const void* object)
+{
+    hashids.erase(object);
+}
+
+// A split loopback pair's VMs (r-engine at R_ENGINE_LOOPBACK_CLIENT_LATENCY=2, whose server may step on a thread of its own) hand out
+// ids per VM, when a key is set (luaH_newkey, luaH_setp): an object's id, and with it the order `pairs` visits a table keyed by
+// objects, depends on its own VM's keys alone, the same whether two VMs share this thread and its counter or each has a thread of
+// its own. A lookup of an object no key holds hands it none then (its slot is any: no key is there). The host turns it on for the
+// thread before it makes the pair's VMs (lua_ownhashids); off, ids come from the thread's counter at any hash, as before.
+static thread_local bool ownids = false;
+
+struct VmIds
+{
+    const void* g;
+    unsigned int next;
+    unsigned int nextlightud;
+};
+
+// (a VM's counters on this thread; dropped when it closes: luaH_forgetvm)
+static thread_local std::vector<VmIds> vmids;
+
+static VmIds& idsof(const void* g)
+{
+    for (VmIds& ids : vmids)
+        if (ids.g == g)
+            return ids;
+    vmids.push_back(VmIds{g, 1, 1});
+    return vmids.back();
+}
+
+void luaH_forgetvm(const void* g)
+{
+    for (size_t i = 0; i < vmids.size(); i++)
+        if (vmids[i].g == g)
+        {
+            vmids.erase(vmids.begin() + i);
+            return;
+        }
+}
+
+LUA_API void lua_ownhashids(int on)
+{
+    ownids = on != 0;
+}
+
+// An object about to be a key of a table of L's VM (own ids): its id now, from the VM's counter, unless it has one or hashes by
+// what it holds (an Instance by its serial: hashuserdata)
+static void giveid(lua_State* L, GCObject* o)
+{
+    if (o->gch.tt == LUA_TUSERDATA && gco2u(o)->tag == 73 && gco2u(o)->len >= 12)
+        return;
+    if (hashids.find(o) != 0)
+        return;
+    hashids.insert_with(o, idsof(L->global).next++);
+    o->gch.marked |= cast_byte(bitmask(HASHIDBIT));
+}
+
+static LuaNode* hashgcobject(const LuaTable* t, GCObject* o)
+{
+    static const bool byaddress = getenv("R_ENGINE_HASH_ADDRESS") != nullptr;
+    if (byaddress)
+        return hashpointer(t, o);
+
+    // (own ids: what the VM gave it when it became a key, 0 when no key holds it)
+    if (ownids)
+        return hashpow2(t, mixid(hashids.find(o) * 0x9e3779b1u));
+    bool inserted = false;
+    unsigned int id = hashids.find_or_insert(o, inserted);
+    if (inserted)
+        o->gch.marked |= cast_byte(bitmask(HASHIDBIT));
+    return hashpow2(t, mixid(id * 0x9e3779b1u));
+}
+
+static LuaNode* hashuserdata(const LuaTable* t, Udata* u)
+{
+    if (u->tag != 73 || u->len < 12)
+        return hashgcobject(t, obj2gco(u));
+
+    // (slot index, generation, creation serial): the serial only. A slot is reused when the collector frees an instance, which
+    // depends on the heap, so two runs of one scene give a new instance different slots and a slot hash orders `pairs` differently.
+    unsigned int ids[3];
+    memcpy(ids, u->data, sizeof(ids));
+    return hashpow2(t, mixid(ids[2] * 0x9e3779b1u));
+}
+
+// A light userdata key hashes by what it points at, not by where the program was loaded: mlua and the engine key the registry by the
+// addresses of statics, which move with the image base (ASLR), so the registry's slots, the order the collector marks it in, the work
+// of each of its steps and so GCthreshold differed between two runs of one build. An address inside the module the VM is linked into
+// hashes by its offset from the module's base, the same in every run of one build; any other address by an id handed out the first
+// time it is a key, as an object's is (up to LIGHTUD_IDS a thread; past that, by address). R_ENGINE_HASH_SEED offsets both;
+// R_ENGINE_HASH_ADDRESS=1 hashes by address, as stock Luau does.
+struct LightudHash
+{
+    uintptr_t base; // the module: an address in [base, base + size) hashes by its offset (size 0 under R_ENGINE_HASH_ADDRESS)
+    uintptr_t size;
+    unsigned int seed;
+    bool byaddress;
+    // R_ENGINE_HASH_LIGHTUD_OFFSET=1: a key inside the module hashes by its offset, as before its registration index (lightudindex)
+    bool byoffset;
+};
+
+#if defined(_WIN32)
+extern "C" char __ImageBase;
+
+static void findmodule(LightudHash& h)
+{
+    // the PE headers of the module this file is linked into: e_lfanew at 0x3c, then the PE signature, the 20-byte file header and the
+    // optional header, whose SizeOfImage is at 56 in both PE32 and PE32+
+    const unsigned char* base = reinterpret_cast<const unsigned char*>(&__ImageBase);
+    int32_t lfanew;
+    memcpy(&lfanew, base + 0x3c, sizeof(lfanew));
+    uint32_t size;
+    memcpy(&size, base + lfanew + 4 + 20 + 56, sizeof(size));
+    h.base = uintptr_t(base);
+    h.size = size;
+}
+#elif defined(__linux__)
+#include <link.h>
+
+static int findphdr(struct dl_phdr_info* info, size_t, void* data)
+{
+    LightudHash& h = *static_cast<LightudHash*>(data);
+    uintptr_t anchor = uintptr_t(&luaH_dummynode);
+    uintptr_t lo = UINTPTR_MAX, hi = 0;
+    for (int i = 0; i < info->dlpi_phnum; ++i)
+    {
+        const ElfW(Phdr)& ph = info->dlpi_phdr[i];
+        if (ph.p_type != PT_LOAD)
+            continue;
+        uintptr_t start = info->dlpi_addr + ph.p_vaddr;
+        lo = start < lo ? start : lo;
+        hi = start + ph.p_memsz > hi ? start + ph.p_memsz : hi;
+    }
+    if (lo <= anchor && anchor < hi)
+    {
+        h.base = lo;
+        h.size = hi - lo;
+        return 1;
+    }
+    return 0;
+}
+
+static void findmodule(LightudHash& h)
+{
+    dl_iterate_phdr(findphdr, &h);
+}
+#else
+static void findmodule(LightudHash&)
+{
+    // (no module range here: every light userdata key takes an id)
+}
+#endif
+
+// (filled at the first light userdata key and read with one load after that: a function's own static would cost MSVC a
+// thread-local read on every key)
+static LightudHash lightud;
+static std::atomic<bool> lightudready;
+
+static LUAU_NOINLINE const LightudHash& lightudinit()
+{
+    static std::once_flag once;
+    std::call_once(once, []
+    {
+        lightud.byaddress = getenv("R_ENGINE_HASH_ADDRESS") != nullptr;
+        lightud.byoffset = getenv("R_ENGINE_HASH_LIGHTUD_OFFSET") != nullptr;
+        lightud.seed = getenv("R_ENGINE_HASH_SEED") ? unsigned(atoi(getenv("R_ENGINE_HASH_SEED"))) * 0x2545f491u : 0u;
+        if (!lightud.byaddress)
+            findmodule(lightud);
+        lightudready.store(true, std::memory_order_release);
+    });
+    return lightud;
+}
+
+static const size_t LIGHTUD_IDS = 1 << 16;
+static thread_local HashIds lightudids;
+
+static LUAU_NOINLINE LuaNode* hashlightudoutside(const LuaTable* t, const void* p, const LightudHash& h)
+{
+    if (h.byaddress)
+        return hashpointer(t, p);
+    unsigned int id = lightudids.find(p);
+    // (own ids: the VM gave it one when it became a key; none, and no key holds it: by address, as past LIGHTUD_IDS)
+    if (id == 0 && ownids)
+        return hashpointer(t, p);
+    if (id == 0)
+    {
+        if (lightudids.count >= LIGHTUD_IDS)
+            return hashpointer(t, p);
+        bool inserted = false;
+        id = lightudids.find_or_insert(p, inserted);
+        if (lightudids.capacity == 0)
+            return hashpointer(t, p); // (out of memory: no id was kept)
+    }
+    return hashpow2(t, mixid((id ^ 0x5bd1e995u) * 0x9e3779b1u));
+}
+
+// A light userdata key inside the module (a static mlua or the engine keys the registry by, or a function's code) hashes by its
+// registration index: its place in the order the process first used such keys while registration was open, not its offset in the
+// image, which moves with any change to the build (an unrelated static added moved a client's collector work and heap: the
+// registry's slots, the order the collector marks it in and so when a step comes due). The host closes registration
+// (lua_closelightudkeys) once its first engine VM is made, on one thread before any other VM steps, so the order is the same in every
+// run of every build and on any number of threads; a key first used after that hashes into one shared slot (lua_lightudfallbacks
+// counts them: a test that sees one finds a key the host should register). R_ENGINE_HASH_LIGHTUD_OFFSET=1 hashes by the offset.
+struct LightudKeys
+{
+    static const unsigned int SLOTS = 1024;
+    std::atomic<const void*> keys[SLOTS];
+    unsigned int indices[SLOTS];
+    unsigned int count;
+    std::atomic<bool> closed;
+    std::atomic<unsigned int> fallbacks;
+    std::mutex insert;
+};
+
+static LightudKeys lightudkeys;
+
+static LUAU_FORCEINLINE unsigned int lightudslot(const void* p)
+{
+    uint64_t x = uint64_t(uintptr_t(p)) >> 2;
+    x ^= x >> 29;
+    x *= 0xbf58476d1ce4e5b9ull;
+    x ^= x >> 32;
+    return unsigned(x) & (LightudKeys::SLOTS - 1);
+}
+
+// p's registration index (from 1), registered now while registration is open; 0 when it was closed before p's first use
+static unsigned int lightudindex(const void* p)
+{
+    unsigned int slot = lightudslot(p);
+    for (unsigned int i = 0; i < LightudKeys::SLOTS; i++)
+    {
+        unsigned int at = (slot + i) & (LightudKeys::SLOTS - 1);
+        const void* key = lightudkeys.keys[at].load(std::memory_order_acquire);
+        if (key == p)
+            return lightudkeys.indices[at];
+        if (!key)
+            break;
+    }
+    if (lightudkeys.closed.load(std::memory_order_acquire))
+        return 0;
+    std::lock_guard<std::mutex> lock(lightudkeys.insert);
+    for (unsigned int i = 0; i < LightudKeys::SLOTS; i++)
+    {
+        unsigned int at = (slot + i) & (LightudKeys::SLOTS - 1);
+        const void* key = lightudkeys.keys[at].load(std::memory_order_relaxed);
+        if (key == p)
+            return lightudkeys.indices[at];
+        if (!key)
+        {
+            // (half full: the shared slot from here on)
+            if (lightudkeys.count + 1 >= LightudKeys::SLOTS / 2)
+                return 0;
+            lightudkeys.indices[at] = ++lightudkeys.count;
+            lightudkeys.keys[at].store(p, std::memory_order_release);
+            return lightudkeys.count;
+        }
+    }
+    return 0;
+}
+
+LUA_API void lua_closelightudkeys(void)
+{
+    lightudkeys.closed.store(true, std::memory_order_release);
+}
+
+// (tests: told each key that hashes into the shared slot, to name the path that used it first after registration closed)
+static std::atomic<void (*)(const void*)> lightudfallbackhook;
+
+LUA_API void lua_setlightudfallbackhook(void (*hook)(const void* key))
+{
+    lightudfallbackhook.store(hook, std::memory_order_release);
+}
+
+LUA_API unsigned int lua_lightudfallbacks(void)
+{
+    return lightudkeys.fallbacks.load(std::memory_order_relaxed);
+}
+
+static LUAU_NOINLINE LuaNode* hashlightudinside(const LuaTable* t, const void* p, uintptr_t offset, const LightudHash& h)
+{
+    if (h.byoffset)
+        return hashpointer(t, reinterpret_cast<const void*>(offset + h.seed));
+    unsigned int index = lightudindex(p);
+    if (index == 0)
+    {
+        lightudkeys.fallbacks.fetch_add(1, std::memory_order_relaxed);
+        if (void (*hook)(const void*) = lightudfallbackhook.load(std::memory_order_acquire))
+            hook(p);
+    }
+    return hashpow2(t, mixid((index ^ 0x6a09e667u) * 0x9e3779b1u));
+}
+
+static LuaNode* hashlightud(const LuaTable* t, const void* p)
+{
+    const LightudHash& h = LUAU_LIKELY(lightudready.load(std::memory_order_acquire)) ? lightud : lightudinit();
+    uintptr_t offset = uintptr_t(p) - h.base;
+    if (LUAU_LIKELY(offset < h.size))
+        return hashlightudinside(t, p, offset, h);
+    return hashlightudoutside(t, p, h);
+}
+
+// A light userdata about to be a key of a table of L's VM (own ids): one outside the module its id now, from the VM's counter (up to
+// LIGHTUD_IDS a thread: past that, by address)
+static void giveidlightud(lua_State* L, const void* p)
+{
+    const LightudHash& h = LUAU_LIKELY(lightudready.load(std::memory_order_acquire)) ? lightud : lightudinit();
+    if (h.byaddress || uintptr_t(p) - h.base < h.size || lightudids.find(p) != 0 || lightudids.count >= LIGHTUD_IDS)
+        return;
+    lightudids.insert_with(p, idsof(L->global).nextlightud++);
+}
+
 static LuaNode* hashnum(const LuaTable* t, double n)
 {
     static_assert(sizeof(double) == sizeof(unsigned int) * 2, "expected a 8-byte double");
@@ -93,34 +589,6 @@ static LuaNode* hashnum(const LuaTable* t, double n)
     // mask out sign bit to make sure -0 and 0 hash to the same value
     uint32_t h1 = i[0];
     uint32_t h2 = i[1] & 0x7fffffff;
-
-    // finalizer from MurmurHash64B
-    const uint32_t m = 0x5bd1e995;
-
-    if (!ALT_HASH_FUNCTION)
-    {
-        h1 ^= h2 >> 18;
-        h1 *= m;
-        h2 ^= h1 >> 22;
-        h2 *= m;
-        h1 ^= h2 >> 17;
-        h1 *= m;
-        h2 ^= h1 >> 19;
-        h2 *= m;
-    }
-
-    // ... truncated to 32-bit output (normally hash is equal to (uint64_t(h1) << 32) | h2, but we only really need the lower 32-bit half)
-    return hashpow2(t, h2);
-}
-
-static LuaNode* hashint(const LuaTable* t, int64_t n)
-{
-    static_assert(sizeof(n) == sizeof(unsigned int) * 2, "expected a 8-byte integer");
-    unsigned int i[2];
-    memcpy(i, &n, sizeof(i));
-
-    uint32_t h1 = i[0];
-    uint32_t h2 = i[1];
 
     // finalizer from MurmurHash64B
     const uint32_t m = 0x5bd1e995;
@@ -211,8 +679,6 @@ static LuaNode* mainposition(const LuaTable* t, const TValue* key)
     {
     case LUA_TNUMBER:
         return hashnum(t, nvalue(key));
-    case LUA_TINTEGER:
-        return hashint(t, lvalue(key));
     case LUA_TVECTOR:
         return hashvec(t, vvalue(key));
     case LUA_TSTRING:
@@ -220,9 +686,11 @@ static LuaNode* mainposition(const LuaTable* t, const TValue* key)
     case LUA_TBOOLEAN:
         return hashboolean(t, bvalue(key));
     case LUA_TLIGHTUSERDATA:
-        return hashpointer(t, pvalue(key));
+        return hashlightud(t, pvalue(key));
+    case LUA_TUSERDATA:
+        return hashuserdata(t, uvalue(key));
     default:
-        return hashpointer(t, gcvalue(key));
+        return hashgcobject(t, gcvalue(key));
     }
 }
 
@@ -241,19 +709,13 @@ LUAU_FORCEINLINE LuaNode* mainpositiontagged<LUA_TBOOLEAN>(const LuaTable* t, in
 template<>
 LUAU_FORCEINLINE LuaNode* mainpositiontagged<LUA_TLIGHTUSERDATA>(const LuaTable* t, void* key)
 {
-    return hashpointer(t, key);
+    return hashlightud(t, key);
 }
 
 template<>
 LUAU_FORCEINLINE LuaNode* mainpositiontagged<LUA_TNUMBER>(const LuaTable* t, double key)
 {
     return hashnum(t, key);
-}
-
-template<>
-LUAU_FORCEINLINE LuaNode* mainpositiontagged<LUA_TINTEGER>(const LuaTable* t, int64_t key)
-{
-    return hashint(t, key);
 }
 
 template<>
@@ -271,62 +733,8 @@ LUAU_FORCEINLINE LuaNode* mainpositiontagged<LUA_TSTRING>(const LuaTable* t, TSt
 template<>
 LUAU_FORCEINLINE LuaNode* mainpositiontagged<LUA_TGCO>(const LuaTable* t, GCObject* key)
 {
-    return hashpointer(t, key);
-}
-
-// TODO: remove with FFlagLuauTableFindImprovement
-// For static luaO_rawequalKey dispatch on a known tag (or GCO). Only used specializations are implemented
-template<int Tag, typename T>
-static LUAU_FORCEINLINE int rawequalkeyvalue(const TKey* t1, T key) = delete;
-
-template<>
-LUAU_FORCEINLINE int rawequalkeyvalue<LUA_TBOOLEAN>(const TKey* t1, int key)
-{
-    return bvalue(t1) == key;
-}
-
-template<>
-LUAU_FORCEINLINE int rawequalkeyvalue<LUA_TNUMBER>(const TKey* t1, double key)
-{
-    return luai_numeq(nvalue(t1), key);
-}
-
-template<>
-LUAU_FORCEINLINE int rawequalkeyvalue<LUA_TINTEGER>(const TKey* t1, int64_t key)
-{
-    return luai_inteq(lvalue(t1), key);
-}
-
-template<>
-LUAU_FORCEINLINE int rawequalkeyvalue<LUA_TVECTOR>(const TKey* t1, const LUA_VECTOR_TYPE* key)
-{
-    return luai_veceq(vvalue(t1), key);
-}
-
-template<>
-LUAU_FORCEINLINE int rawequalkeyvalue<LUA_TGCO>(const TKey* t1, GCObject* key)
-{
-    return gcvalue(t1) == key;
-}
-
-// Lookup a node in the main position of the key or look through the node chain
-template<int Tag, typename T>
-static LUAU_FORCEINLINE const TValue* chainsearchtagged_DEPRECATED(const LuaTable* t, T key, int keytag)
-{
-    LuaNode* n = mainpositiontagged<Tag>(t, key);
-
-    // check whether `key' is somewhere in the chain
-    for (;;)
-    {
-        if (ttype(gkey(n)) == keytag && rawequalkeyvalue<Tag>(gkey(n), key))
-            return gval(n);
-
-        if (gnext(n) == 0)
-            break;
-        n += gnext(n);
-    }
-
-    return luaO_nilobject;
+    // (by identity, as mainposition hashes an object: a key must find the slot it was given whichever path set it)
+    return key->gch.tt == LUA_TUSERDATA ? hashuserdata(t, gco2u(key)) : hashgcobject(t, key);
 }
 
 // For static raw equality dispatch on a known tag
@@ -343,12 +751,6 @@ template<typename Obj>
 LUAU_FORCEINLINE int rawequalvalue(const Obj* lhs, double rhs)
 {
     return luai_numeq(nvalue(lhs), rhs);
-}
-
-template<typename Obj>
-LUAU_FORCEINLINE int rawequalvalue(const Obj* lhs, int64_t rhs)
-{
-    return luai_inteq(lvalue(lhs), rhs);
 }
 
 struct LightUserdataVal
@@ -416,15 +818,32 @@ static int rawfindarray(const LuaTable* t, int startpos, T value, int valuetag)
 
 static LUAU_NOINLINE int rawfindnode(const LuaTable* t, int startpos, const TValue* value)
 {
-    for (int i = startpos;; i++)
+    if (FFlag::LuauNoOverflows)
     {
-        const TValue* e = chainsearchtagged<LUA_TNUMBER>(t, cast_num(i), LUA_TNUMBER);
+        // cast to unsigned to avoid a signed integer overflow
+        for (unsigned i = unsigned(startpos); int(i) > 0; i++)
+        {
+            const TValue* e = chainsearchtagged<LUA_TNUMBER>(t, cast_num(i), LUA_TNUMBER);
 
-        if (ttisnil(e))
-            return 0;
+            if (ttisnil(e))
+                return 0;
 
-        if (luaO_rawequalObj(e, value))
-            return i;
+            if (luaO_rawequalObj(e, value))
+                return i;
+        }
+    }
+    else
+    {
+        for (int i = startpos;; i++)
+        {
+            const TValue* e = chainsearchtagged<LUA_TNUMBER>(t, cast_num(i), LUA_TNUMBER);
+
+            if (ttisnil(e))
+                return 0;
+
+            if (luaO_rawequalObj(e, value))
+                return i;
+        }
     }
 
     return 0;
@@ -524,9 +943,6 @@ int luaH_rawfind(LuaTable* t, int startpos, StkId value)
         break;
     case LUA_TNUMBER:
         index = rawfindarray(t, startpos, nvalue(value), LUA_TNUMBER);
-        break;
-    case LUA_TINTEGER:
-        index = rawfindarray(t, startpos, lvalue(value), LUA_TINTEGER);
         break;
     case LUA_TVECTOR:
         index = rawfindarray(t, startpos, (const LUA_VECTOR_TYPE*)vvalue(value), LUA_TVECTOR);
@@ -650,10 +1066,48 @@ static int hashslotsused(const LuaTable* t)
     return totaluse;
 }
 
+// counts the table storage a script's own instruction allocates (lua_WorkCounters)
+static void countstored(lua_State* L, size_t bytes)
+{
+    if (L->global->workoff || !L->stack)
+        return;
+    uint64_t dirty = 0;
+    bool active;
+    if (luaE_scriptinsn(L))
+    {
+        L->global->work.stored += bytes;
+        dirty |= luaE_workbit(LUA_WBIT_STORED);
+        active = true;
+    }
+    else
+    {
+        if (luaP_state)
+            luaP_callstorage(L, bytes);
+        active = luaE_worklib_active(L);
+    }
+    // (a table part a library or engine call allocated for a script counts as its allocation too: table.create, a decoded table)
+    if (active)
+    {
+        L->global->work.hostops[LUA_WORK_ALLOCBYTES] += bytes;
+        dirty |= luaE_workhostopbit(LUA_WORK_ALLOCBYTES);
+        // (a part too large for Luau's own pages is a block of the host's allocator: lmem.cpp kMaxSmallSizeUsed)
+        if (bytes > 1024)
+        {
+            L->global->work.hostops[LUA_WORK_LARGEBLOCKS]++;
+            dirty |= luaE_workhostopbit(LUA_WORK_LARGEBLOCKS);
+        }
+    }
+    if (dirty)
+        luaE_workmark(L->global, dirty);
+}
+
 static void setarrayvector(lua_State* L, LuaTable* t, int size)
 {
     if (size > MAXSIZE)
         luaG_runerror(L, "table overflow");
+    if (size > t->sizearray)
+        countstored(L, size * sizeof(TValue));
+    luaP_allockind = LUA_ALLOC_TABLE;
     luaM_reallocarray(L, t->array, t->sizearray, size, TValue, t->memcat);
     TValue* array = t->array;
     for (int i = t->sizearray; i < size; i++)
@@ -676,6 +1130,8 @@ static void setnodevector(lua_State* L, LuaTable* t, int size)
         if (lsize > MAXBITS)
             luaG_runerror(L, "table overflow");
         size = twoto(lsize);
+        countstored(L, size * sizeof(LuaNode));
+        luaP_allockind = LUA_ALLOC_TABLE;
         t->node = luaM_newarray(L, size, LuaNode, t->memcat);
         for (i = 0; i < size; i++)
         {
@@ -699,168 +1155,111 @@ static void resize(lua_State* L, LuaTable* t, int nasize, int nhsize)
     if (nasize > MAXSIZE || nhsize > MAXSIZE)
         luaG_runerror(L, "table overflow");
 
-    if (DFFlag::LuauTableRobustOom)
+    // check for node size bit mask overflow and round up requested hash size
+    int lsizenode = 0;
+
+    LUAU_ASSERT(nhsize >= 0);
+    if (nhsize != 0)
     {
-        // check for node size bit mask overflow and round up requested hash size
-        int lsizenode = 0;
+        lsizenode = ceillog2(nhsize);
+        if (lsizenode > MAXBITS)
+            luaG_runerror(L, "table overflow");
 
-        LUAU_ASSERT(nhsize >= 0);
-        if (nhsize != 0)
-        {
-            lsizenode = ceillog2(nhsize);
-            if (lsizenode > MAXBITS)
-                luaG_runerror(L, "table overflow");
-
-            nhsize = twoto(lsizenode);
-        }
-
-        int oldsizearray = t->sizearray;
-        int oldsizenode = twoto(t->lsizenode);
-        TValue* oldarray = t->array;
-        LuaNode* oldnode = t->node;
-
-        TValue* newarray = t->array;
-
-        if (nasize != oldsizearray)
-        {
-            newarray = luaM_newarray(L, nasize, TValue, t->memcat);
-
-            if (nasize < oldsizearray)
-            {
-                // copy elements from remaining slice
-                if (nasize != 0)
-                    memcpy(newarray, oldarray, nasize * sizeof(TValue));
-            }
-            else
-            {
-                // copy old elements
-                if (oldsizearray != 0)
-                    memcpy(newarray, oldarray, oldsizearray * sizeof(TValue));
-
-                // clear new elements
-                for (int i = oldsizearray; i < nasize; i++)
-                    setnilvalue(&newarray[i]);
-            }
-        }
-
-        LuaNode* newnode = cast_to(LuaNode*, dummynode);
-
-        if (nhsize != 0)
-        {
-            // if we allocated a new array part, we have to be careful to with hash part allocation failure
-            if (oldarray != newarray)
-            {
-                newnode = luaM_trynewarray(L, nhsize, LuaNode, t->memcat);
-
-                if (newnode == nullptr)
-                {
-                    luaM_freearray(L, newarray, nasize, TValue, t->memcat);
-                    luaD_throw(L, LUA_ERRMEM);
-                }
-            }
-            else
-            {
-                newnode = luaM_newarray(L, nhsize, LuaNode, t->memcat);
-            }
-
-            for (int i = 0; i < nhsize; i++)
-            {
-                LuaNode* n = &newnode[i];
-                gnext(n) = 0;
-                setnilvalue(gkey(n));
-                setnilvalue(gval(n));
-            }
-        }
-
-        // update table structure now that both allocations succeeded
-        t->array = newarray;
-        t->sizearray = nasize;
-
-        t->node = newnode;
-        t->lsizenode = cast_byte(lsizenode);
-        t->nodemask8 = cast_byte((1 << lsizenode) - 1);
-        t->lastfree = nhsize; // all positions are free
-
-        // re-insert elements from vanishing array slice
-        for (int i = nasize; i < oldsizearray; i++)
-        {
-            if (!ttisnil(&oldarray[i]))
-            {
-                TValue ok;
-                setnvalue(&ok, cast_num(i + 1));
-                // integer number keys from a shrinking slice cannot get into the new array part
-                setobjt2t(L, reinsertkey(L, t, &ok, false), &oldarray[i]);
-            }
-        }
-
-        // re-insert elements from hash part
-        for (int i = oldsizenode - 1; i >= 0; i--)
-        {
-            LuaNode* old = oldnode + i;
-            if (!ttisnil(gval(old)))
-            {
-                TValue ok;
-                getnodekey(L, &ok, old);
-                setobjt2t(L, reinsertkey(L, t, &ok, true), gval(old));
-            }
-        }
-
-        // make sure we haven't recursively rehashed during element migration
-        LUAU_ASSERT(newnode == t->node);
-        LUAU_ASSERT(newarray == t->array);
-
-        // free old array
-        if (nasize != oldsizearray)
-            luaM_freearray(L, oldarray, oldsizearray, TValue, t->memcat);
-
-        // free old node
-        if (oldnode != dummynode)
-            luaM_freearray(L, oldnode, oldsizenode, LuaNode, t->memcat);
-
-        return;
+        nhsize = twoto(lsizenode);
     }
 
-    int oldasize = t->sizearray;
-    int oldhsize = t->lsizenode;
-    LuaNode* nold = t->node; // save old hash ...
-    if (nasize > oldasize)   // array part must grow?
-        setarrayvector(L, t, nasize);
-    // create new hash part with appropriate size
-    setnodevector(L, t, nhsize);
-    // used for the migration check at the end
-    LuaNode* nnew = t->node;
-    if (nasize < oldasize)
-    { // array part must shrink?
-        TValue* oldarray = t->array;
+    int oldsizearray = t->sizearray;
+    int oldsizenode = twoto(t->lsizenode);
+    TValue* oldarray = t->array;
+    LuaNode* oldnode = t->node;
 
-        // shrink array
-        t->array = luaM_newarray(L, nasize, TValue, t->memcat);
-        t->sizearray = nasize;
+    TValue* newarray = t->array;
 
-        // copy elements from remaining slice
-        if (nasize != 0)
-            memcpy(t->array, oldarray, nasize * sizeof(TValue));
+    if (nasize != oldsizearray)
+    {
+        luaP_allockind = LUA_ALLOC_TABLE;
+        newarray = luaM_newarray(L, nasize, TValue, t->memcat);
 
-        // re-insert elements from vanishing slice (landing into the hash part)
-        for (int i = nasize; i < oldasize; i++)
+        if (nasize < oldsizearray)
         {
-            if (!ttisnil(&oldarray[i]))
+            // copy elements from remaining slice
+            if (nasize != 0)
+                memcpy(newarray, oldarray, nasize * sizeof(TValue));
+        }
+        else
+        {
+            // copy old elements
+            if (oldsizearray != 0)
+                memcpy(newarray, oldarray, oldsizearray * sizeof(TValue));
+
+            // clear new elements
+            for (int i = oldsizearray; i < nasize; i++)
+                setnilvalue(&newarray[i]);
+        }
+    }
+
+    LuaNode* newnode = cast_to(LuaNode*, dummynode);
+
+    if (nhsize != 0)
+    {
+        // if we allocated a new array part, we have to be careful to with hash part allocation failure
+        if (oldarray != newarray)
+        {
+            luaP_allockind = LUA_ALLOC_TABLE;
+            newnode = luaM_trynewarray(L, nhsize, LuaNode, t->memcat);
+
+            if (newnode == nullptr)
             {
-                TValue ok;
-                setnvalue(&ok, cast_num(i + 1));
-                // integer number keys from a shrinking slice cannot get into the new array part
-                setobjt2t(L, reinsertkey(L, t, &ok, false), &oldarray[i]);
+                luaM_freearray(L, newarray, nasize, TValue, t->memcat);
+                luaD_throw(L, LUA_ERRMEM);
             }
         }
+        else
+        {
+            luaP_allockind = LUA_ALLOC_TABLE;
+            newnode = luaM_newarray(L, nhsize, LuaNode, t->memcat);
+        }
 
-        luaM_freearray(L, oldarray, oldasize, TValue, t->memcat);
+        for (int i = 0; i < nhsize; i++)
+        {
+            LuaNode* n = &newnode[i];
+            gnext(n) = 0;
+            setnilvalue(gkey(n));
+            setnilvalue(gval(n));
+        }
     }
-    // used for the migration check at the end
-    TValue* anew = t->array;
+
+    // (the table storage this resize allocated, counted as setarrayvector and setnodevector count theirs)
+    if (nasize > oldsizearray)
+        countstored(L, nasize * sizeof(TValue));
+    if (nhsize != 0)
+        countstored(L, nhsize * sizeof(LuaNode));
+
+    // update table structure now that both allocations succeeded
+    t->array = newarray;
+    t->sizearray = nasize;
+
+    t->node = newnode;
+    t->lsizenode = cast_byte(lsizenode);
+    t->nodemask8 = cast_byte((1 << lsizenode) - 1);
+    t->lastfree = nhsize; // all positions are free
+
+    // re-insert elements from vanishing array slice
+    for (int i = nasize; i < oldsizearray; i++)
+    {
+        if (!ttisnil(&oldarray[i]))
+        {
+            TValue ok;
+            setnvalue(&ok, cast_num(i + 1));
+            // integer number keys from a shrinking slice cannot get into the new array part
+            setobjt2t(L, reinsertkey(L, t, &ok, false), &oldarray[i]);
+        }
+    }
+
     // re-insert elements from hash part
-    for (int i = twoto(oldhsize) - 1; i >= 0; i--)
+    for (int i = oldsizenode - 1; i >= 0; i--)
     {
-        LuaNode* old = nold + i;
+        LuaNode* old = oldnode + i;
         if (!ttisnil(gval(old)))
         {
             TValue ok;
@@ -870,11 +1269,16 @@ static void resize(lua_State* L, LuaTable* t, int nasize, int nhsize)
     }
 
     // make sure we haven't recursively rehashed during element migration
-    LUAU_ASSERT(nnew == t->node);
-    LUAU_ASSERT(anew == t->array);
+    LUAU_ASSERT(newnode == t->node);
+    LUAU_ASSERT(newarray == t->array);
 
-    if (nold != dummynode)
-        luaM_freearray(L, nold, twoto(oldhsize), LuaNode, t->memcat); // free old array
+    // free old array
+    if (nasize != oldsizearray)
+        luaM_freearray(L, oldarray, oldsizearray, TValue, t->memcat);
+
+    // free old node
+    if (oldnode != dummynode)
+        luaM_freearray(L, oldnode, oldsizenode, LuaNode, t->memcat);
 }
 
 // When we already know that new key is an integer number
@@ -910,7 +1314,18 @@ static void rehash(lua_State* L, LuaTable* t, int newintkey)
     if (!IsIntKey)
     {
         int nh = hashslotsused(t) + 1;
+        // (the keys this rehash moves: the hash part's and the new one; the array part stays)
+        if (luaE_scriptinsn(L))
+        {
+            L->global->work.rehashed += nh;
+            L->global->work.hostops[LUA_WORK_HASHREHASHED] += nh;
+            luaE_workmark(L->global, luaE_workbit(LUA_WBIT_REHASHED) | luaE_workhostopbit(LUA_WORK_HASHREHASHED));
+        }
+        // (the hash part's size before, for a profile's rehash hook)
+        int oldnodes = t->node == dummynode ? 0 : sizenode(t);
         resize(L, t, t->sizearray, nh);
+        if (luaP_state)
+            luaP_rehash(L, t, t->sizearray, oldnodes, nh);
         return;
     }
 
@@ -963,8 +1378,23 @@ static void rehash(lua_State* L, LuaTable* t, int newintkey)
         nasize = adjustasize(t, nasize, newintkey);
     }
 
+    if (luaE_scriptinsn(L))
+    {
+        L->global->work.rehashed += totaluse;
+        // (the keys that do not go to the array part are reinserted into the hash part)
+        L->global->work.hostops[LUA_WORK_HASHREHASHED] += unsigned(nh);
+        luaE_workmark(L->global, luaE_workbit(LUA_WBIT_REHASHED) | luaE_workhostopbit(LUA_WORK_HASHREHASHED));
+    }
+
+    // (the sizes before, for a profile's rehash hook)
+    int oldasize = t->sizearray;
+    int oldnodes = t->node == dummynode ? 0 : sizenode(t);
+
     // resize the table to new computed sizes
     resize(L, t, nasize, nh);
+
+    if (luaP_state)
+        luaP_rehash(L, t, oldasize, oldnodes, totaluse);
 }
 
 /*
@@ -975,6 +1405,9 @@ LuaTable* luaH_new(lua_State* L, int narray, int nhash)
 {
     LuaTable* t = luaM_newgco(L, LuaTable, sizeof(LuaTable), L->activememcat, LUA_TTABLE);
     luaC_init(L, t, LUA_TTABLE);
+    luaC_coldmade(L, obj2gco(t));
+    if (luaP_state)
+        luaP_tablemade(L, t);
     t->metatable = NULL;
     t->tmcache = cast_byte(~0);
     t->array = NULL;
@@ -1184,7 +1617,7 @@ const TValue* luaH_getstr(LuaTable* t, TString* key)
 */
 const TValue* luaH_getp(LuaTable* t, void* key, int tag)
 {
-    LuaNode* n = hashpointer(t, key);
+    LuaNode* n = hashlightud(t, key);
     for (;;)
     { // check whether `key' is somewhere in the chain
         const TKey* nk = gkey(n);
@@ -1202,65 +1635,30 @@ const TValue* luaH_getp(LuaTable* t, void* key, int tag)
 */
 const TValue* luaH_get(LuaTable* t, const TValue* key)
 {
-    if (DFFlag::LuauTableFindImprovement)
+    switch (ttype(key))
     {
-        switch (ttype(key))
-        {
-        case LUA_TNIL:
-            return luaO_nilobject;
-        case LUA_TBOOLEAN:
-            return chainsearchtagged<LUA_TBOOLEAN>(t, bvalue(key), LUA_TBOOLEAN);
-        case LUA_TLIGHTUSERDATA:
-            return luaH_getp(t, pvalue(key), lightuserdatatag(key)); // special search function with tag comparison
-        case LUA_TNUMBER:
-        {
-            int k;
-            double n = nvalue(key);
-            luai_num2int(k, n);
-            if (luai_numeq(cast_num(k), nvalue(key))) // index is int?
-                return luaH_getnum(t, k);             // use specialized version
+    case LUA_TNIL:
+        return luaO_nilobject;
+    case LUA_TBOOLEAN:
+        return chainsearchtagged<LUA_TBOOLEAN>(t, bvalue(key), LUA_TBOOLEAN);
+    case LUA_TLIGHTUSERDATA:
+        return luaH_getp(t, pvalue(key), lightuserdatatag(key)); // special search function with tag comparison
+    case LUA_TNUMBER:
+    {
+        int k;
+        double n = nvalue(key);
+        luai_num2int(k, n);
+        if (luai_numeq(cast_num(k), nvalue(key))) // index is int?
+            return luaH_getnum(t, k);             // use specialized version
 
-            return chainsearchtagged<LUA_TNUMBER>(t, nvalue(key), LUA_TNUMBER);
-        }
-        case LUA_TINTEGER:
-            return chainsearchtagged<LUA_TINTEGER>(t, lvalue(key), LUA_TINTEGER);
-        case LUA_TVECTOR:
-            return chainsearchtagged<LUA_TVECTOR>(t, (const LUA_VECTOR_TYPE*)vvalue(key), LUA_TVECTOR);
-        case LUA_TSTRING:
-            return luaH_getstr(t, tsvalue(key));
-        default:
-            return chainsearchtagged<LUA_TGCO>(t, gcvalue(key), ttype(key));
-        }
+        return chainsearchtagged<LUA_TNUMBER>(t, nvalue(key), LUA_TNUMBER);
     }
-    else
-    {
-        switch (ttype(key))
-        {
-        case LUA_TNIL:
-            return luaO_nilobject;
-        case LUA_TBOOLEAN:
-            return chainsearchtagged_DEPRECATED<LUA_TBOOLEAN>(t, bvalue(key), LUA_TBOOLEAN);
-        case LUA_TLIGHTUSERDATA:
-            return luaH_getp(t, pvalue(key), lightuserdatatag(key)); // special search function with tag comparison
-        case LUA_TNUMBER:
-        {
-            int k;
-            double n = nvalue(key);
-            luai_num2int(k, n);
-            if (luai_numeq(cast_num(k), nvalue(key))) // index is int?
-                return luaH_getnum(t, k);             // use specialized version
-
-            return chainsearchtagged_DEPRECATED<LUA_TNUMBER>(t, nvalue(key), LUA_TNUMBER);
-        }
-        case LUA_TINTEGER:
-            return chainsearchtagged_DEPRECATED<LUA_TINTEGER>(t, lvalue(key), LUA_TINTEGER);
-        case LUA_TVECTOR:
-            return chainsearchtagged_DEPRECATED<LUA_TVECTOR>(t, (const LUA_VECTOR_TYPE*)vvalue(key), LUA_TVECTOR);
-        case LUA_TSTRING:
-            return luaH_getstr(t, tsvalue(key));
-        default:
-            return chainsearchtagged_DEPRECATED<LUA_TGCO>(t, gcvalue(key), ttype(key));
-        }
+    case LUA_TVECTOR:
+        return chainsearchtagged<LUA_TVECTOR>(t, (const LUA_VECTOR_TYPE*)vvalue(key), LUA_TVECTOR);
+    case LUA_TSTRING:
+        return luaH_getstr(t, tsvalue(key));
+    default:
+        return chainsearchtagged<LUA_TGCO>(t, gcvalue(key), ttype(key));
     }
 }
 
@@ -1276,6 +1674,8 @@ TValue* luaH_set(lua_State* L, LuaTable* t, const TValue* key)
 
 TValue* luaH_newkey(lua_State* L, LuaTable* t, const TValue* key)
 {
+    if (LUAU_UNLIKELY(t->safeenv == 2))
+        t->safeenv = 0;
     switch (ttype(key))
     {
     case LUA_TNIL:
@@ -1284,6 +1684,8 @@ TValue* luaH_newkey(lua_State* L, LuaTable* t, const TValue* key)
     case LUA_TBOOLEAN:
         return newkeytagged<LUA_TBOOLEAN, false>(L, t, key, bvalue(key), -1);
     case LUA_TLIGHTUSERDATA:
+        if (ownids)
+            giveidlightud(L, pvalue(key));
         return newkeytagged<LUA_TLIGHTUSERDATA, false>(L, t, key, pvalue(key), -1);
     case LUA_TNUMBER:
     {
@@ -1299,8 +1701,6 @@ TValue* luaH_newkey(lua_State* L, LuaTable* t, const TValue* key)
 
         return newkeytagged<LUA_TNUMBER, false>(L, t, key, n, -1);
     }
-    case LUA_TINTEGER:
-        return newkeytagged<LUA_TINTEGER, false>(L, t, key, lvalue(key), -1);
     case LUA_TVECTOR:
         if (luai_vecisnan(vvalue(key)))
             luaG_runerror(L, "table index contains NaN");
@@ -1309,6 +1709,8 @@ TValue* luaH_newkey(lua_State* L, LuaTable* t, const TValue* key)
     case LUA_TSTRING:
         return newkeytagged<LUA_TSTRING, false>(L, t, key, tsvalue(key), -1);
     default:
+        if (ownids)
+            giveid(L, gcvalue(key));
         return newkeytagged<LUA_TGCO, false>(L, t, key, gcvalue(key), -1);
     }
 }
@@ -1340,6 +1742,8 @@ TValue* luaH_setstr(lua_State* L, LuaTable* t, TString* key)
         return cast_to(TValue*, p);
     else
     {
+        if (LUAU_UNLIKELY(t->safeenv == 2))
+            t->safeenv = 0;
         TValue k;
         setsvalue(L, &k, key);
         return newkeytagged<LUA_TSTRING, false>(L, t, &k, key, -1);
@@ -1355,6 +1759,8 @@ TValue* luaH_setp(lua_State* L, LuaTable* t, void* key, int tag)
     {
         TValue k;
         setpvalue(&k, key, tag);
+        if (ownids)
+            giveidlightud(L, key);
         return newkeytagged<LUA_TLIGHTUSERDATA, false>(L, t, &k, key, -1);
     }
 }
@@ -1427,6 +1833,9 @@ LuaTable* luaH_clone(lua_State* L, LuaTable* tt)
 {
     LuaTable* t = luaM_newgco(L, LuaTable, sizeof(LuaTable), L->activememcat, LUA_TTABLE);
     luaC_init(L, t, LUA_TTABLE);
+    luaC_coldmade(L, obj2gco(t));
+    if (luaP_state)
+        luaP_tablemade(L, t);
     t->metatable = tt->metatable;
     t->tmcache = tt->tmcache;
     t->array = NULL;
@@ -1440,6 +1849,8 @@ LuaTable* luaH_clone(lua_State* L, LuaTable* tt)
 
     if (tt->sizearray)
     {
+        countstored(L, tt->sizearray * sizeof(TValue));
+        luaP_allockind = LUA_ALLOC_TABLE;
         t->array = luaM_newarray(L, tt->sizearray, TValue, t->memcat);
         maybesetaboundary(t, getaboundary(tt));
         t->sizearray = tt->sizearray;
@@ -1450,6 +1861,8 @@ LuaTable* luaH_clone(lua_State* L, LuaTable* tt)
     if (tt->node != dummynode)
     {
         int size = 1 << tt->lsizenode;
+        countstored(L, size * sizeof(LuaNode));
+        luaP_allockind = LUA_ALLOC_TABLE;
         t->node = luaM_newarray(L, size, LuaNode, t->memcat);
         t->lsizenode = tt->lsizenode;
         t->nodemask8 = tt->nodemask8;
@@ -1463,9 +1876,19 @@ LuaTable* luaH_clone(lua_State* L, LuaTable* tt)
 void luaH_clear(LuaTable* tt)
 {
     // clear array part
-    for (int i = 0; i < tt->sizearray; ++i)
+    if (FFlag::LuauFastTableClear)
     {
-        setnilvalue(&tt->array[i]);
+        if (tt->sizearray > 0)
+        {
+            memset(tt->array, 0, sizeof(TValue) * tt->sizearray);
+        }
+    }
+    else
+    {
+        for (int i = 0; i < tt->sizearray; ++i)
+        {
+            setnilvalue(&tt->array[i]);
+        }
     }
 
     maybesetaboundary(tt, 0);
@@ -1475,12 +1898,20 @@ void luaH_clear(LuaTable* tt)
     {
         int size = sizenode(tt);
         tt->lastfree = size;
-        for (int i = 0; i < size; ++i)
+
+        if (FFlag::LuauFastTableClear)
         {
-            LuaNode* n = gnode(tt, i);
-            setnilvalue(gkey(n));
-            setnilvalue(gval(n));
-            gnext(n) = 0;
+            memset(tt->node, 0, sizeof(LuaNode) * size);
+        }
+        else
+        {
+            for (int i = 0; i < size; ++i)
+            {
+                LuaNode* n = gnode(tt, i);
+                setnilvalue(gkey(n));
+                setnilvalue(gval(n));
+                gnext(n) = 0;
+            }
         }
     }
 
@@ -1523,31 +1954,19 @@ void luaH_setreadonly(lua_State* L, LuaTable* t, bool readonly)
         // if there are metamethods, place the metamethod cache before the array elements
         if (found)
         {
-            if (DFFlag::LuauTableRobustOom)
+            // if allocation fails, the optimization is skipped instead of erroring as an error might be unexpected from a table freeze
+            if (TValue* newarray = luaM_trynewarray(L, t->sizearray + TM_N, TValue, t->memcat))
             {
-                // if allocation fails, the optimization is skipped instead of erroring as an error might be unexpected from a table freeze
-                if (TValue* newarray = luaM_trynewarray(L, t->sizearray + TM_N, TValue, t->memcat))
-                {
-                    TValue* oldarray = t->array;
+                TValue* oldarray = t->array;
 
-                    if (t->sizearray != 0)
-                        memcpy(newarray + TM_N, oldarray, t->sizearray * sizeof(TValue));
+                if (t->sizearray != 0)
+                    memcpy(newarray + TM_N, oldarray, t->sizearray * sizeof(TValue));
 
-                    memcpy(newarray, metamethods, sizeof(metamethods));
-                    t->array = newarray + TM_N;
-                    t->readonly |= 2;
-
-                    luaM_freearray(L, oldarray, t->sizearray, TValue, t->memcat);
-                }
-            }
-            else
-            {
-                TValue* array = t->array;
-                luaM_reallocarray(L, array, t->sizearray, t->sizearray + TM_N, TValue, t->memcat);
-                memmove(array + TM_N, array, t->sizearray * sizeof(TValue));
-                memcpy(array, metamethods, sizeof(metamethods));
-                t->array = array + TM_N;
+                memcpy(newarray, metamethods, sizeof(metamethods));
+                t->array = newarray + TM_N;
                 t->readonly |= 2;
+
+                luaM_freearray(L, oldarray, t->sizearray, TValue, t->memcat);
             }
         }
     }

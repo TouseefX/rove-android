@@ -13,18 +13,14 @@
 #include <string.h>
 #include <stdio.h>
 
-LUAU_FASTFLAG(LuauPromoteProto)
 LUAU_FASTFLAGVARIABLE(LuauSkipDebugLocked)
 
 static const char* getfuncname(Closure* cl);
 
 static Proto* getlatestproto(Proto* p)
 {
-    if (FFlag::LuauPromoteProto)
-    {
-        while (p->optimized)
-            p = p->optimized;
-    }
+    while (p->optimized)
+        p = p->optimized;
 
     return p;
 }
@@ -118,6 +114,16 @@ const char* lua_setlocal(lua_State* L, int level, int n)
     return name;
 }
 
+// a breakpoint is set by line in a function and in every function defined in it, so all of them are built first
+static void buildlazytree(lua_State* L, Proto* p)
+{
+    if (p->lazychunk)
+        luaV_buildlazyproto(L, p);
+
+    for (int i = 0; i < p->sizep; ++i)
+        buildlazytree(L, p->p[i]);
+}
+
 bool luaG_isengineproto(const Proto* p)
 {
     const TString* s = p ? p->source : NULL;
@@ -133,6 +139,10 @@ static Closure* auxgetinfo(lua_State* L, const char* what, lua_Debug* ar, Closur
 {
     Closure* cl = NULL;
     bool asC = f->isC || (masq && luaG_isengine(f));
+
+    if (!ci && !f->isC && f->l.p->lazychunk && strpbrk(what, "sln"))
+        luaV_buildlazyproto(L, f->l.p);
+
     for (; *what; what++)
     {
         switch (*what)
@@ -518,6 +528,7 @@ void luaG_breakpoint(lua_State* L, Proto* p, int line, bool enable)
             // lazy copy of the original opcode array; done when the first breakpoint is set
             if (!p->debuginsn)
             {
+                luaC_invalidateblockops(L, p);
                 p->debuginsn = luaM_newarray(L, p->sizecode, uint8_t, p->memcat);
                 for (int j = 0; j < p->sizecode; ++j)
                     p->debuginsn[j] = LUAU_INSN_OP(p->code[j]);
@@ -525,8 +536,8 @@ void luaG_breakpoint(lua_State* L, Proto* p, int line, bool enable)
 
             uint8_t op = enable ? LOP_BREAK : LUAU_INSN_OP(p->debuginsn[i]);
 
-            // patch just the opcode byte, leave arguments alone
-            p->code[i] &= ~0xff;
+            // Keep the cold marker: changing a breakpoint does not execute the instruction.
+            p->code[i] &= ~0x7f;
             p->code[i] |= op;
             LUAU_ASSERT(LUAU_INSN_OP(p->code[i]) == op);
 
@@ -661,7 +672,11 @@ int lua_breakpoint(lua_State* L, int funcindex, int line, int enabled)
     const TValue* func = luaA_toobject(L, funcindex);
     api_check(L, ttisfunction(func) && !clvalue(func)->isC);
 
-    Proto* p = FFlag::LuauSkipDebugLocked ? getlatestproto(clvalue(func)->l.p) : clvalue(func)->l.p;
+    // a build can run Luau code that reallocates the stack, so func is not used past this point
+    Closure* cl = clvalue(func);
+    buildlazytree(L, cl->l.p);
+
+    Proto* p = FFlag::LuauSkipDebugLocked ? getlatestproto(cl->l.p) : cl->l.p;
 
     // set the breakpoint to the next closest line with valid instructions
     int target = getnextline(p, line);

@@ -141,6 +141,17 @@ private:
     // `start` is the location of the already-consumed `while` keyword; the current lexeme is `local`.
     AstStat* parseWhileLocalCondition(const Location& start);
 
+    // try block catch Name then block end
+    // `start` is the location of the already-consumed `try` keyword.
+    AstStat* parseTry(const Location& start);
+
+    // Same as parseBlock, but also ends at a catch clause. Parses the body of a try block.
+    AstStatBlock* parseTryBody();
+
+    // True when the current lexeme begins a `catch` clause: `catch Name` or `catch then`. `catch` is a contextual keyword,
+    // so `catch(x)` and `catch = 1` are still ordinary statements.
+    bool atCatchClause();
+
     // repeat block until exp
     AstStat* parseRepeat();
 
@@ -207,7 +218,11 @@ private:
     // type Name `=' Type
     AstStat* parseTypeAlias(const Location& start, bool exported, Position typeKeywordPosition);
 
-    AstStat* parseClassStat(const Location& start, bool exported, bool open);
+    AstStat* parseClassStat(const Location& start, AstStatClass::DeclModifier declModifier, bool open);
+
+    // True when the current lexeme begins a class declaration: `class Name` or `open class Name`. `class` and `open` are
+    // contextual keywords, so `local class = 5` must still parse as a binding list.
+    bool atClassKeyword();
 
     // type function Name ... end
     AstStat* parseTypeFunction(const Location& start, bool exported, Position typeKeywordPosition);
@@ -569,7 +584,6 @@ private:
 
     DenseHashMap<AstName, AstLocal*> localMap;
     std::vector<AstLocal*> localStack;
-    DenseHashSet<AstName> classesWithinModule;
 
     std::vector<ParseError> parseErrors;
 

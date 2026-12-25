@@ -34,6 +34,8 @@ LUAI_FUNC LuaTable* luaH_clone(lua_State* L, LuaTable* tt);
 LUAI_FUNC void luaH_clear(LuaTable* tt);
 LUAI_FUNC void luaH_setreadonly(lua_State* L, LuaTable* t, bool readonly);
 LUAI_FUNC int luaH_getreadonly(LuaTable* t);
+LUAI_FUNC void luaH_forgetid(const void* object);
+LUAI_FUNC void luaH_forgetvm(const void* g);
 
 #define luaH_setslot(L, t, slot, key) (invalidateTMcache(t), (slot == luaO_nilobject ? luaH_newkey(L, t, key) : cast_to(TValue*, slot)))
 

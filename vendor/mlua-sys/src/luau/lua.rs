@@ -8,8 +8,9 @@ use std::{mem, ptr};
 // Option for multiple returns in 'lua_pcall' and 'lua_call'
 pub const LUA_MULTRET: c_int = -1;
 
-// Max number of Lua stack slots
-const LUAI_MAXCSTACK: c_int = 1000000;
+// Max number of Lua stack slots: LUAI_MAXCSTACK (a C function's) and LUAI_MAXHOSTCSTACK (the host's), the numbers the
+// vendored Luau was built with (build/find_vendored.rs writes them), so the pseudo-indices below are always the C ones
+include!(concat!(env!("OUT_DIR"), "/luau_stack_limits.rs"));
 
 // Number of valid Lua userdata tags
 pub const LUA_UTAG_LIMIT: c_int = 128;
@@ -20,9 +21,9 @@ pub const LUA_LUTAG_LIMIT: c_int = 128;
 //
 // Pseudo-indices
 //
-pub const LUA_REGISTRYINDEX: c_int = -LUAI_MAXCSTACK - 2000;
-pub const LUA_ENVIRONINDEX: c_int = -LUAI_MAXCSTACK - 2001;
-pub const LUA_GLOBALSINDEX: c_int = -LUAI_MAXCSTACK - 2002;
+pub const LUA_REGISTRYINDEX: c_int = -LUAI_MAXHOSTCSTACK - 2000;
+pub const LUA_ENVIRONINDEX: c_int = -LUAI_MAXHOSTCSTACK - 2001;
+pub const LUA_GLOBALSINDEX: c_int = -LUAI_MAXHOSTCSTACK - 2002;
 
 pub const fn lua_upvalueindex(i: c_int) -> c_int {
     LUA_GLOBALSINDEX - i
@@ -65,15 +66,18 @@ pub const LUA_TBOOLEAN: c_int = 1;
 
 pub const LUA_TLIGHTUSERDATA: c_int = 2;
 pub const LUA_TNUMBER: c_int = 3;
-pub const LUA_TINTEGER: c_int = 4;
-pub const LUA_TVECTOR: c_int = 5;
+pub const LUA_TVECTOR: c_int = 4;
 
-pub const LUA_TSTRING: c_int = 6;
-pub const LUA_TTABLE: c_int = 7;
-pub const LUA_TFUNCTION: c_int = 8;
-pub const LUA_TUSERDATA: c_int = 9;
-pub const LUA_TTHREAD: c_int = 10;
-pub const LUA_TBUFFER: c_int = 11;
+pub const LUA_TSTRING: c_int = 5;
+pub const LUA_TTABLE: c_int = 6;
+pub const LUA_TFUNCTION: c_int = 7;
+pub const LUA_TUSERDATA: c_int = 8;
+pub const LUA_TTHREAD: c_int = 9;
+pub const LUA_TBUFFER: c_int = 10;
+
+// Luau 0.747 removed the integer type (its tag, lua_tointeger64, lua_pushinteger64 and the integer library); mlua 0.12
+// still names it, so it keeps a tag no value has
+pub const LUA_TINTEGER: c_int = -2;
 
 /// Guaranteed number of Lua stack slots available to a C function.
 pub const LUA_MINSTACK: c_int = 20;
@@ -127,6 +131,8 @@ unsafe extern "C-unwind" {
     pub fn lua_remove(L: *mut lua_State, idx: c_int);
     pub fn lua_insert(L: *mut lua_State, idx: c_int);
     pub fn lua_replace(L: *mut lua_State, idx: c_int);
+    // (Rust reserves up to the host's limit, LUAI_MAXHOSTCSTACK; Luau's own libraries check LUAI_MAXCSTACK)
+    #[link_name = "lua_hostcheckstack"]
     pub fn lua_checkstack(L: *mut lua_State, sz: c_int) -> c_int;
     pub fn lua_rawcheckstack(L: *mut lua_State, sz: c_int);
 
@@ -154,7 +160,6 @@ unsafe extern "C-unwind" {
     pub fn lua_tounsignedx(L: *mut lua_State, idx: c_int, isnum: *mut c_int) -> lua_Unsigned;
     pub fn lua_tovector(L: *mut lua_State, idx: c_int) -> *const c_float;
     pub fn lua_toboolean(L: *mut lua_State, idx: c_int) -> c_int;
-    pub fn lua_tointeger64(L: *mut lua_State, idx: c_int, isinteger: *mut c_int) -> i64;
     pub fn lua_tolstring(L: *mut lua_State, idx: c_int, len: *mut usize) -> *const c_char;
     pub fn lua_tostringatom(L: *mut lua_State, idx: c_int, atom: *mut c_int) -> *const c_char;
     pub fn lua_tolstringatom(
@@ -184,7 +189,6 @@ unsafe extern "C-unwind" {
     pub fn lua_pushnumber(L: *mut lua_State, n: lua_Number);
     #[link_name = "lua_pushinteger"]
     pub fn lua_pushinteger_(L: *mut lua_State, n: c_int);
-    pub fn lua_pushinteger64(L: *mut lua_State, n: i64);
     pub fn lua_pushunsigned(L: *mut lua_State, n: lua_Unsigned);
     #[cfg(not(feature = "luau-vector4"))]
     pub fn lua_pushvector(L: *mut lua_State, x: c_float, y: c_float, z: c_float);
@@ -305,6 +309,29 @@ unsafe extern "C-unwind" {
 }
 
 //
+// The error hook (r-engine's): a function the host sets, run before `lua_error` raises the value at the top of the stack. mlua
+// raises a Rust callback's error through `lua_error`, as a userdata that holds the Rust error; the host's hook may replace
+// that value (r-engine's engine datatypes raise a script's plain string error, as a client does, from inside a callback)
+//
+static ERROR_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Sets the function [`lua_error`] runs first (None: none). Process-wide: every state's errors pass through it.
+pub fn lua_seterrorhook(hook: Option<unsafe extern "C-unwind" fn(L: *mut lua_State)>) {
+    ERROR_HOOK.store(hook.map_or(0, |hook| hook as usize), std::sync::atomic::Ordering::Release);
+}
+
+/// Raises the value at the top of the stack as an error, after the hook [`lua_seterrorhook`] set (if any) had a look at it.
+#[inline]
+pub unsafe fn lua_error(L: *mut lua_State) -> ! {
+    let hook = ERROR_HOOK.load(std::sync::atomic::Ordering::Acquire);
+    if hook != 0 {
+        let hook: unsafe extern "C-unwind" fn(*mut lua_State) = mem::transmute(hook);
+        hook(L);
+    }
+    lua_error_(L)
+}
+
+//
 // Memory statistics
 //
 unsafe extern "C-unwind" {
@@ -317,7 +344,8 @@ unsafe extern "C-unwind" {
 // Miscellaneous functions
 //
 unsafe extern "C-unwind" {
-    pub fn lua_error(L: *mut lua_State) -> !;
+    #[link_name = "lua_error"]
+    pub fn lua_error_(L: *mut lua_State) -> !;
     pub fn lua_next(L: *mut lua_State, idx: c_int) -> c_int;
     pub fn lua_rawiter(L: *mut lua_State, idx: c_int, iter: c_int) -> c_int;
     pub fn lua_concat(L: *mut lua_State, n: c_int);
@@ -434,9 +462,13 @@ pub unsafe fn lua_isboolean(L: *mut lua_State, n: c_int) -> c_int {
     (lua_type(L, n) == LUA_TBOOLEAN) as c_int
 }
 
+// (no value is an integer: mlua 0.12 calls this only for a value of tag LUA_TINTEGER)
 #[inline(always)]
-pub unsafe fn lua_isinteger64(L: *mut lua_State, n: c_int) -> c_int {
-    (lua_type(L, n) == LUA_TINTEGER) as c_int
+pub unsafe fn lua_tointeger64(_L: *mut lua_State, _idx: c_int, isinteger: *mut c_int) -> i64 {
+    if !isinteger.is_null() {
+        *isinteger = 0;
+    }
+    0
 }
 
 #[inline(always)]

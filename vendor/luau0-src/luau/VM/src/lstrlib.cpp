@@ -1,6 +1,8 @@
 // This file is part of the Luau programming language and is licensed under MIT License; see LICENSE.txt for details
 // This code is based on Lua 5.x implementation licensed under MIT License; see lua_LICENSE.txt for details
 #include "lualib.h"
+#include "lbytecode.h"
+#include "lstate.h"
 
 #include "lstring.h"
 
@@ -8,7 +10,6 @@
 #include <string.h>
 #include <stdio.h>
 
-LUAU_DYNAMIC_FASTFLAGVARIABLE(LuauOptimizeStringSplit, false)
 LUAU_DYNAMIC_FASTFLAGVARIABLE(LuauOptimizeStringGsub, false)
 
 // macro to `unsign' a character
@@ -65,6 +66,7 @@ static int str_lower(lua_State* L)
     const char* s = luaL_checklstring(L, 1, &l);
     luaL_Strbuf b;
     char* ptr = luaL_buffinitsize(L, &b, l);
+    luaE_worklib(L, LUA_WORK_CASEBYTES, l);
     for (size_t i = 0; i < l; i++)
         *ptr++ = tolower(uchar(s[i]));
     luaL_pushresultsize(&b, l);
@@ -77,6 +79,7 @@ static int str_upper(lua_State* L)
     const char* s = luaL_checklstring(L, 1, &l);
     luaL_Strbuf b;
     char* ptr = luaL_buffinitsize(L, &b, l);
+    luaE_worklib(L, LUA_WORK_CASEBYTES, l);
     for (size_t i = 0; i < l; i++)
         *ptr++ = toupper(uchar(s[i]));
     luaL_pushresultsize(&b, l);
@@ -145,6 +148,7 @@ static int str_byte(lua_State* L)
     if (posi + n <= pose) // overflow?
         luaL_error(L, "string slice too long");
     luaL_checkstack(L, n, "string slice too long");
+    luaE_worklib(L, LUA_WORK_BYTEVALUES, n);
     for (i = 0; i < n; i++)
         lua_pushinteger(L, uchar(s[posi + i - 1]));
     return n;
@@ -156,6 +160,7 @@ static int str_char(lua_State* L)
 
     luaL_Strbuf b;
     char* ptr = luaL_buffinitsize(L, &b, n);
+    luaE_worklib(L, LUA_WORK_STRCHARS, n);
 
     for (int i = 1; i <= n; i++)
     {
@@ -190,6 +195,8 @@ typedef struct MatchState
         const char* init;
         ptrdiff_t len;
     } capture[LUA_MAXCAPTURES];
+    uint64_t steps;   // pattern items tried at a position (the work counters' LUA_WORK_MATCHSTEPS)
+    uint64_t classes; // the character class tests among them (LUA_WORK_MATCHCLASSES)
 } MatchState;
 
 // recursive function
@@ -319,22 +326,22 @@ static int matchbracketclass(int c, const char* p, const char* ec)
 
 static int singlematch(MatchState* ms, const char* s, const char* p, const char* ep)
 {
-    if (s >= ms->src_end)
-        return 0;
-    else
+    // The count is made in the switch that tells the kind of pattern item, so a test at the end of the input is counted too.
+    // (a class's test is dearer than a character's: steps count the cheap ones, classes the others)
+    switch (*p)
     {
-        int c = uchar(*s);
-        switch (*p)
-        {
-        case '.':
-            return 1; // matches any char
-        case L_ESC:
-            return match_class(c, uchar(*(p + 1)));
-        case '[':
-            return matchbracketclass(c, p, ep - 1);
-        default:
-            return (uchar(*p) == c);
-        }
+    case '.':
+        ms->steps++;
+        return s < ms->src_end;
+    case L_ESC:
+        ms->classes++;
+        return s < ms->src_end && match_class(uchar(*s), uchar(*(p + 1)));
+    case '[':
+        ms->classes++;
+        return s < ms->src_end && matchbracketclass(uchar(*s), p, ep - 1);
+    default:
+        ms->steps++;
+        return s < ms->src_end && uchar(*p) == uchar(*s);
     }
 }
 
@@ -432,6 +439,7 @@ static const char* match(MatchState* ms, const char* s, const char* p)
 {
     if (ms->matchdepth-- == 0)
         luaL_error(ms->L, "pattern too complex");
+    ms->steps++;
 
     lua_State* L = ms->L;
     void (*interrupt)(lua_State*, int) = L->global->cb.interrupt;
@@ -650,6 +658,8 @@ static int nospecials(const char* p, size_t l)
 
 static void prepstate(MatchState* ms, lua_State* L, const char* s, size_t ls, const char* p, size_t lp)
 {
+    ms->steps = 0;
+    ms->classes = 0;
     ms->L = L;
     ms->matchdepth = LUAI_MAXCCALLS;
     ms->src_init = s;
@@ -681,6 +691,8 @@ static int str_find_aux(lua_State* L, int find)
     {
         // do a plain search
         const char* s2 = lmemfind(s + init - 1, ls - init + 1, p, lp);
+        // (the bytes it read: up to the match's end, or the rest of the string)
+        luaE_worklib(L, LUA_WORK_STRSCANNED, s2 ? size_t(s2 - s) + lp - size_t(init - 1) : ls - size_t(init - 1));
         if (s2)
         {
             lua_pushinteger(L, (int)(s2 - s + 1));
@@ -705,6 +717,8 @@ static int str_find_aux(lua_State* L, int find)
             reprepstate(&ms);
             if ((res = match(&ms, s1, p)) != NULL)
             {
+                luaE_worklib(L, LUA_WORK_MATCHSTEPS, ms.steps);
+                luaE_worklib(L, LUA_WORK_MATCHCLASSES, ms.classes);
                 if (find)
                 {
                     lua_pushinteger(L, (int)(s1 - s + 1)); // start
@@ -715,6 +729,8 @@ static int str_find_aux(lua_State* L, int find)
                     return push_captures(&ms, s1, res);
             }
         } while (s1++ < ms.src_end && !anchor);
+        luaE_worklib(L, LUA_WORK_MATCHSTEPS, ms.steps);
+        luaE_worklib(L, LUA_WORK_MATCHCLASSES, ms.classes);
     }
     lua_pushnil(L); // not found
     return 1;
@@ -749,9 +765,13 @@ static int gmatch_aux(lua_State* L)
                 newstart++; // empty match? go at least one position
             lua_pushinteger(L, newstart);
             lua_replace(L, lua_upvalueindex(3));
+            luaE_worklib(L, LUA_WORK_MATCHSTEPS, ms.steps);
+            luaE_worklib(L, LUA_WORK_MATCHCLASSES, ms.classes);
             return push_captures(&ms, src, e);
         }
     }
+    luaE_worklib(L, LUA_WORK_MATCHSTEPS, ms.steps);
+    luaE_worklib(L, LUA_WORK_MATCHCLASSES, ms.classes);
     return 0; // not found
 }
 
@@ -944,6 +964,10 @@ static int str_gsub(lua_State* L)
 
             src = e + lp;
         }
+
+        // (the search that found no more read the rest of the string: patches/luau/15-input-size-work.patch)
+        if (n < max_s)
+            luaE_worklib(L, LUA_WORK_STRSCANNED, size_t(ms.src_end - src));
     }
     else
     {
@@ -968,6 +992,10 @@ static int str_gsub(lua_State* L)
         }
     }
     luaL_addlstring(&b, src, ms.src_end - src);
+    // (a literal pattern's search read the string's bytes; a pattern counted its steps)
+    luaE_worklib(L, LUA_WORK_STRSCANNED, ms.steps + ms.classes == 0 ? size_t(src - ms.src_init) : 0);
+    luaE_worklib(L, LUA_WORK_MATCHSTEPS, ms.steps);
+    luaE_worklib(L, LUA_WORK_MATCHCLASSES, ms.classes);
     luaL_pushresult(&b);
     lua_pushinteger(L, n); // number of substitutions
     return 2;
@@ -1107,9 +1135,8 @@ static int str_format(lua_State* L)
             case 'd':
             case 'i':
             {
-                long long value = lua_isinteger64(L, arg) ? luaL_checkinteger64(L, arg) : (int64_t)luaL_checknumber(L, arg);
                 addInt64Format(form, formatIndicator, formatItemSize);
-                snprintf(buff, sizeof(buff), form, value);
+                snprintf(buff, sizeof(buff), form, static_cast<long long>(luaL_checknumber(L, arg)));
                 break;
             }
             case 'o':
@@ -1117,17 +1144,9 @@ static int str_format(lua_State* L)
             case 'x':
             case 'X':
             {
-                uint64_t v;
-                if (lua_isinteger64(L, arg))
-                {
-                    v = luaL_checkinteger64(L, arg);
-                }
-                else
-                {
-                    double argValue = luaL_checknumber(L, arg);
-                    v = (argValue < 0) ? (unsigned long long)(long long)argValue : (unsigned long long)argValue;
-                }
+                double argValue = luaL_checknumber(L, arg);
                 addInt64Format(form, formatIndicator, formatItemSize);
+                unsigned long long v = (argValue < 0) ? (unsigned long long)(long long)argValue : (unsigned long long)argValue;
                 snprintf(buff, sizeof(buff), form, v);
                 break;
             }
@@ -1174,6 +1193,12 @@ static int str_format(lua_State* L)
             luaL_addlstring(&b, buff, strlen(buff));
         }
     }
+    if (luaE_scriptwork(L))
+    {
+        L->global->work.formats++;
+        L->global->work.formatspecs += arg - 1;
+        luaE_workmark(L->global, luaE_workbit(LUA_WBIT_FORMATS) | luaE_workbit(LUA_WBIT_FORMATSPECS));
+    }
     luaL_pushresult(&b);
     return 1;
 }
@@ -1184,122 +1209,88 @@ static int str_split(lua_State* L)
     const char* haystack = luaL_checklstring(L, 1, &haystackLen);
     size_t needleLen;
     const char* needle = luaL_optlstring(L, 2, ",", &needleLen);
+    const char* end = haystack + haystackLen;
+    const char* spanStart = haystack;
+    int numMatches = 0;
 
-    if (DFFlag::LuauOptimizeStringSplit)
+    // Use of memchr/memcmp here instead of strchr/strncmp is so that we allow
+    // embedded nulls to be used in either of the haystack or the needle
+    // strings. Most Lua string APIs allow embedded nulls, and this should be
+    // no exception.
+    if (needleLen == 0)
     {
-        const char* end = haystack + haystackLen;
-        const char* spanStart = haystack;
-        int numMatches = 0;
+        // empty separator splits the string into individual characters, so the result size is known up front
+        lua_createtable(L, int(haystackLen), 0);
 
-        // Use of memchr/memcmp here instead of strchr/strncmp is so that we allow
-        // embedded nulls to be used in either of the haystack or the needle
-        // strings. Most Lua string APIs allow embedded nulls, and this should be
-        // no exception.
-        if (needleLen == 0)
+        for (const char* iter = haystack; iter < end; iter++)
         {
-            // empty separator splits the string into individual characters, so the result size is known up front
-            lua_createtable(L, int(haystackLen), 0);
-
-            for (const char* iter = haystack; iter < end; iter++)
-            {
-                lua_pushlstring(L, iter, 1);
-                lua_rawseti(L, -2, ++numMatches);
-            }
-
-            return 1;
-        }
-        else if (needleLen == 1)
-        {
-            // every occurrence of a single character separator is a split, so we can cheaply count them up front
-            // and allocate the result table at its final size
-            char sep = needle[0];
-
-            int count = 1;
-            for (const char* iter = haystack; (iter = (const char*)memchr(iter, sep, end - iter)) != NULL; iter++)
-                count++;
-
-            lua_createtable(L, count, 0);
-
-            for (const char* found; (found = (const char*)memchr(spanStart, sep, end - spanStart)) != NULL; spanStart = found + 1)
-            {
-                lua_pushlstring(L, spanStart, found - spanStart);
-                lua_rawseti(L, -2, ++numMatches);
-            }
-        }
-        else
-        {
-            lua_createtable(L, 0, 0);
-
-            if (needleLen <= haystackLen)
-            {
-                // Don't iterate the last needleLen - 1 bytes of the string - they are
-                // impossible to be splits and would let us memcmp past the end of the
-                // buffer.
-                const char* last = end - needleLen;
-
-                for (const char* iter = haystack; iter <= last;)
-                {
-                    // the first and the last characters are checked inline to avoid a memcmp call at most positions
-                    if (iter[0] == needle[0] && iter[needleLen - 1] == needle[needleLen - 1] && memcmp(iter, needle, needleLen) == 0)
-                    {
-                        lua_pushlstring(L, spanStart, iter - spanStart);
-                        lua_rawseti(L, -2, ++numMatches);
-
-                        spanStart = iter + needleLen;
-                        iter = spanStart;
-                    }
-                    else
-                    {
-                        iter++;
-                    }
-                }
-            }
+            lua_pushlstring(L, iter, 1);
+            lua_rawseti(L, -2, ++numMatches);
         }
 
-        lua_pushlstring(L, spanStart, end - spanStart);
-        lua_rawseti(L, -2, ++numMatches);
+        if (luaE_scriptwork(L))
+        {
+            L->global->work.splitparts += numMatches;
+            luaE_workmarkbit(L->global, LUA_WBIT_SPLITPARTS);
+        }
+        return 1;
+    }
+    else if (needleLen == 1)
+    {
+        // every occurrence of a single character separator is a split, so we can cheaply count them up front
+        // and allocate the result table at its final size
+        char sep = needle[0];
+
+        int count = 1;
+        for (const char* iter = haystack; (iter = (const char*)memchr(iter, sep, end - iter)) != NULL; iter++)
+            count++;
+
+        lua_createtable(L, count, 0);
+
+        for (const char* found; (found = (const char*)memchr(spanStart, sep, end - spanStart)) != NULL; spanStart = found + 1)
+        {
+            lua_pushlstring(L, spanStart, found - spanStart);
+            lua_rawseti(L, -2, ++numMatches);
+        }
     }
     else
     {
-        const char* begin = haystack;
-        const char* end = haystack + haystackLen;
-        const char* spanStart = begin;
-        int numMatches = 0;
-
         lua_createtable(L, 0, 0);
 
-        if (needleLen == 0)
-            begin++;
-
-        // Don't iterate the last needleLen - 1 bytes of the string - they are
-        // impossible to be splits and would let us memcmp past the end of the
-        // buffer.
-        for (const char* iter = begin; iter <= end - needleLen; iter++)
+        if (needleLen <= haystackLen)
         {
-            // Use of memcmp here instead of strncmp is so that we allow embedded
-            // nulls to be used in either of the haystack or the needle strings.
-            // Most Lua string APIs allow embedded nulls, and this should be no
-            // exception.
-            if (memcmp(iter, needle, needleLen) == 0)
+            // Don't iterate the last needleLen - 1 bytes of the string - they are
+            // impossible to be splits and would let us memcmp past the end of the
+            // buffer.
+            const char* last = end - needleLen;
+
+            for (const char* iter = haystack; iter <= last;)
             {
-                lua_pushinteger(L, ++numMatches);
-                lua_pushlstring(L, spanStart, iter - spanStart);
-                lua_settable(L, -3);
+                // the first and the last characters are checked inline to avoid a memcmp call at most positions
+                if (iter[0] == needle[0] && iter[needleLen - 1] == needle[needleLen - 1] && memcmp(iter, needle, needleLen) == 0)
+                {
+                    lua_pushlstring(L, spanStart, iter - spanStart);
+                    lua_rawseti(L, -2, ++numMatches);
 
-                spanStart = iter + needleLen;
-                if (needleLen > 0)
-                    iter += needleLen - 1;
+                    spanStart = iter + needleLen;
+                    iter = spanStart;
+                }
+                else
+                {
+                    iter++;
+                }
             }
-        }
-
-        if (needleLen > 0)
-        {
-            lua_pushinteger(L, ++numMatches);
-            lua_pushlstring(L, spanStart, end - spanStart);
-            lua_settable(L, -3);
         }
     }
 
+    lua_pushlstring(L, spanStart, end - spanStart);
+    lua_rawseti(L, -2, ++numMatches);
+
+    if (luaE_scriptwork(L))
+    {
+        L->global->work.splitparts += numMatches;
+        luaE_workmarkbit(L->global, LUA_WBIT_SPLITPARTS);
+    }
     return 1;
 }
 
@@ -1860,6 +1851,11 @@ static void createmetatable(lua_State* L)
 int luaopen_string(lua_State* L)
 {
     luaL_register(L, LUA_STRLIBNAME, strlib);
+
+    lua_getfield(L, -1, "byte");
+    if (iscfunction(L->top - 1) && clvalue(L->top - 1)->c.f == str_byte)
+        clvalue(L->top - 1)->builtin = LBF_STRING_BYTE;
+    lua_pop(L, 1);
     createmetatable(L);
 
     return 1;

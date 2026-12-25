@@ -3,11 +3,12 @@
 #include "lclass.h"
 #include "lfunc.h"
 #include "lvm.h"
+#include "lprofile.h"
 
 #include "lstate.h"
 #include "lstring.h"
 #include "ltable.h"
-#include "lvector.h"
+#include "lmem.h"
 #include "lgc.h"
 #include "ldo.h"
 #include "lnumutils.h"
@@ -18,7 +19,6 @@
 #define MAXTAGLOOP 100
 
 LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
-LUAU_FASTFLAG(LuauPromoteProto)
 LUAU_FASTFLAG(LuauRuntimeFeedback)
 
 const TValue* luaV_tonumber(const TValue* obj, TValue* n)
@@ -46,6 +46,11 @@ int luaV_tostring(lua_State* L, StkId obj)
         char* e = luai_num2str(s, n);
         LUAU_ASSERT(e < s + sizeof(s));
         setsvalue(L, obj, luaS_newlstr(L, s, e - s));
+        if (luaE_scriptwork(L))
+        {
+            L->global->work.numtostr++;
+            luaE_workmarkbit(L->global, LUA_WBIT_NUMTOSTR);
+        }
         return 1;
     }
 }
@@ -92,6 +97,12 @@ static LUAU_FORCEINLINE void callTMluau(lua_State* L, StkId top, Closure* ccl, i
     if (p->exectarget != 0 && p->execdata)
         ci->flags |= LUA_CALLINFO_NATIVE;
 
+    // a host's profile samples calls here (lprofile.cpp luaP_callenter)
+    if (LUAU_UNLIKELY(L->global->profilecalls))
+        luaP_callenter(L);
+
+    // (an entry from C when a host's lua_gettable meets a Luau __index: ldo.h FloatModeEntry)
+    FloatModeEntry floatmode(L->global);
     luau_execute(L);
 
     // resume_continue is not handled here as metamethods are not yieldable
@@ -168,6 +179,54 @@ static LUAU_NOINLINE void callTM(lua_State* L, const TValue* f, const TValue* p1
     }
 }
 
+// The members of a Vector3 the VM answers itself, where the engine's Luau used to serve them with a function call: a
+// component by a key the compiler could not fold (`v[axis]`), and Magnitude / Unit (either case), computed as the
+// vector library's magnitude and normalize do. Methods and the error for an unknown member come from the metatable's
+// __index table and its metatable. A read for a script's own instruction is counted (lua_WorkCounters).
+static bool luaV_vectormember(lua_State* L, const float* v, const TString* name, StkId res)
+{
+    const char* s = getstr(name);
+    if (s[1] == '\0')
+    {
+        int ic = (s[0] | ' ') - 'x';
+        if (unsigned(ic) >= 3 || (s[0] != 'x' + ic && s[0] != 'X' + ic))
+            return false;
+        setnvalue(res, v[ic]);
+        return true;
+    }
+    if (strcmp(s + 1, "agnitude") == 0 && (s[0] == 'M' || s[0] == 'm'))
+    {
+        if (luaE_interpretedinsn(L))
+        {
+            L->global->work.vectormagnitudes++;
+            luaE_workmarkbit(L->global, LUA_WBIT_VECTORMAGNITUDES);
+        }
+#if LUA_VECTOR_SIZE == 4
+        setnvalue(res, sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]));
+#else
+        setnvalue(res, sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]));
+#endif
+        return true;
+    }
+    if (strcmp(s + 1, "nit") == 0 && (s[0] == 'U' || s[0] == 'u'))
+    {
+        if (luaE_interpretedinsn(L))
+        {
+            L->global->work.vectorunits++;
+            luaE_workmarkbit(L->global, LUA_WBIT_VECTORUNITS);
+        }
+#if LUA_VECTOR_SIZE == 4
+        float invSqrt = 1.0f / sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]);
+        setvvalue(L, res, v[0] * invSqrt, v[1] * invSqrt, v[2] * invSqrt, v[3] * invSqrt);
+#else
+        float invSqrt = 1.0f / sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        setvvalue(L, res, v[0] * invSqrt, v[1] * invSqrt, v[2] * invSqrt, 0.0f);
+#endif
+        return true;
+    }
+    return false;
+}
+
 void luaV_gettable(lua_State* L, const TValue* t, TValue* key, StkId val)
 {
     int loop;
@@ -177,6 +236,7 @@ void luaV_gettable(lua_State* L, const TValue* t, TValue* key, StkId val)
         if (ttistable(t))
         { // `t' is a table?
             LuaTable* h = hvalue(t);
+            luaC_touch(L, h);
 
             const TValue* res = luaH_get(h, key); // do a primitive get
 
@@ -240,6 +300,8 @@ void luaV_gettable(lua_State* L, const TValue* t, TValue* key, StkId val)
             setobj2s(L, val, &lco->staticmembers[offset - lco->numberofinstancemembers]);
             return;
         }
+        else if (ttisvector(t) && ttisstring(key) && luaV_vectormember(L, vvalue(t), tsvalue(key), val))
+            return;
         else if (ttisnil(tm = luaT_gettmbyobj(L, t, TM_INDEX)))
             luaG_indexerror(L, t, key);
         if (ttisfunction(tm))
@@ -262,6 +324,7 @@ void luaV_settable(lua_State* L, const TValue* t, TValue* key, StkId val)
         if (ttistable(t))
         { // `t' is a table?
             LuaTable* h = hvalue(t);
+            luaC_touch(L, h);
 
             const TValue* oldval = luaH_get(h, key);
 
@@ -270,6 +333,20 @@ void luaV_settable(lua_State* L, const TValue* t, TValue* key, StkId val)
             {
                 if (h->readonly)
                     luaG_readonlyerror(L);
+
+                if (LUAU_UNLIKELY(L->global->workoff != 0 && oldval == luaO_nilobject && ttisnil(val)))
+                {
+                    if (ttisnil(key))
+                        luaG_runerror(L, "table index is nil");
+                    if (ttisnumber(key) && luai_numisnan(nvalue(key)))
+                        luaG_runerror(L, "table index is NaN");
+                    if (ttisvector(key) && luai_vecisnan(vvalue(key)))
+                        luaG_runerror(L, "table index contains NaN");
+                    if (LUAU_UNLIKELY(h->safeenv == 2))
+                        h->safeenv = 0;
+                    invalidateTMcache(h);
+                    return;
+                }
 
                 // luaH_set would work but would repeat the lookup so we use luaH_setslot that can reuse oldval if it's safe
                 TValue* newval = luaH_setslot(L, h, oldval, key);
@@ -421,8 +498,6 @@ int luaV_equalval(lua_State* L, const TValue* t1, const TValue* t2)
         return 1;
     case LUA_TNUMBER:
         return luai_numeq(nvalue(t1), nvalue(t2));
-    case LUA_TINTEGER:
-        return luai_inteq(lvalue(t1), lvalue(t2));
     case LUA_TVECTOR:
         return luai_veceq(vvalue(t1), vvalue(t2));
     case LUA_TBOOLEAN:
@@ -761,6 +836,20 @@ LUAU_NOINLINE void luaV_callTM(lua_State* L, int nparams, int res)
     LUAU_ASSERT(L->top == L->base + nparams);
 
     lua_CFunction func = clvalue(fun)->c.f;
+    if (luaE_scriptwork(L))
+    {
+        L->global->work.tmcalls++;
+        luaE_workmarkbit(L->global, LUA_WBIT_TMCALLS);
+        // (an engine function that is a metamethod is priced as the call it stands for, the host's own Luau that served it before
+        // included: lua_setenginecfunction)
+        Closure* ccl = clvalue(fun);
+        if (luaE_cfunctionkind(ccl) >= LUAE_ENGINECFUNCTION)
+        {
+            ci->flags |= LUA_CALLINFO_WORK_CCALL;
+            luaE_workccall(L, ccl);
+            luaC_coldcall(L, ccl, 0, NULL, isLua(ci - 1) ? clvalue((ci - 1)->func)->l.p : NULL);
+        }
+    }
     int n = func(L);
     LUAU_ASSERT(n >= 0); // yields should have been blocked by nCcalls
 

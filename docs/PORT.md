@@ -205,6 +205,20 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
   procedure in `vendor/PROVENANCE.md`, byte-identity against r-engine's
   `vendor/` output verified at the pinned rev. Plain path resolution,
   this repo's vendor convention.
+- 2026-12-25 — Root-vendor unification: the spike-local vendor trees and
+  patch files are deleted; the unified Luau 751 stack (pristine 751 +
+  r-engine's patches + rustudio's patches re-ported from the old 745
+  vendoring) now lives in the root `vendor/luau0-src` / `vendor/mlua-sys`,
+  one stack for both the production host and the spike (whose
+  `[patch.crates-io]` paths now point at `../../vendor/…`). Patches are
+  laid out at the repo root: `patches/r-engine/` (r-engine's files at
+  `daa1228`, unchanged) and `patches/rustudio/` (our delta over the
+  r-engine-only trees: ~860 lines in luau0-src, four files in mlua-sys).
+  Recipe, bump procedure and the ported-symbol inventory live in
+  `vendor/luau0-src/PATCHES.md` and `vendor/mlua-sys/PATCHES.md`. The
+  "two Luau stacks" debt in §9.1 is closed; the production VM stack moves
+  745 → 751 (the register-reuse fix that forced 745 is in 751). Uncompiled
+  from the sandbox — CI is the verifier.
 - 2026-12-25 — `SignedInSession` gets a manual `Debug` impl redacting the
   secret; `OwnerRegistry` uses `BTreeMap` (deterministic iteration, rustport rule).
 
@@ -213,20 +227,22 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
 1. **External engines: carried in an isolated nested workspace.** r-engine
    (`daa1228`) and r-interface (`b3142c0`) build in
    `crates/rustudio-rstack-host`, its own workspace whose
-   `[patch.crates-io]` points at luau0-src/mlua-sys trees reconstructed
-   from pristine sources by applying r-engine's patch files (vendored in
-   the crate's `patches/`, recipe in its `vendor/PROVENANCE.md`, verified
-   byte-identical to r-engine's `vendor/` output at the pinned rev),
-   with a dedicated CI job: r-engine links ~68 functions that exist
-   only in its patched Luau C++ (work counters, profiling, cold tracking,
-   thread owners…), which the main workspace's vendored Luau 745 does not
-   export, so it cannot share our stack (an earlier attempt to port just
-   its mlua-sys error hook died at the next layer — see the correction
-   entry below). Debts: (a) two Luau stacks in one repo until the D5 VM
-   decision unifies them — the spike's lockfile is uncommitted and floats
-   within r-engine's exact pins; (b) wgpu 27 in the spike graph unused
-   (D6); (c) feeding UniversalApp content for the `Engine::missing`
-   census remains the measurement. `rstack` stays the contract surface.
+   `[patch.crates-io]` points (by relative path) at the unified root
+   `vendor/luau0-src` / `vendor/mlua-sys` trees: Luau 751 reconstructed
+   from pristine sources with r-engine's patches applied (patch files in
+   `patches/r-engine/`, recipe in `vendor/luau0-src/PATCHES.md`, verified
+   byte-identical to r-engine's `vendor/` output at the pinned rev) plus
+   rustudio's own patches on top (`patches/rustudio/`, ported from the old
+   745 vendoring). One stack serves both the production host and the
+   spike — r-engine links ~68 functions that exist only in its patched
+   Luau C++ (work counters, profiling, cold tracking, thread owners…),
+   which is why the r-engine layer is in the tree at all (an earlier attempt
+   to port just its mlua-sys error hook onto our 745 stack died at the next
+   layer — see the correction entry below). Debts: (a) the spike's
+   lockfile is uncommitted and floats within r-engine's exact pins;
+   (b) wgpu 27 in the spike graph unused (D6); (c) feeding UniversalApp
+   content for the `Engine::missing` census remains the measurement.
+   `rstack` stays the contract surface.
 2. **D5 VM decision freezes the graph** before bridge code is written against a
    VM that changes underneath it (design §7 step 3).
 3. Humanoid/constraint physics scenarios still unmeasured vs Studio takes

@@ -163,13 +163,15 @@ draco-core = { version = "2.3", default-features = false, features = ["decoder",
 
 [patch.crates-io]
 rustls = { path = "vendor/rustls" }
-# Luau 745 (crates.io luau0-src 0.23.0+luau745): its compiler reuses dead
-# locals' registers, without which Place A' Weapons client (3k lines)
-# runs out of the 200 local registers. mlua-sys 0.13.0 is vendored only to
-# accept it (dep 0.22 -> 0.23, bytecode version max 11 -> 14). See
-# runtime::luau_flags. Also patched (lvmload.cpp resolveImportSafe, marked
-# rustudio): a script's global chains (CFrame.new, math.sin) resolve at load
-# through the environment the chunk is loaded with, as Roblox's do.
+# Luau 751 (luau0-src 0.22.0+luau751) plus two layers of patches: r-engine's
+# (patches/r-engine/, applied at vendor time; see vendor/luau0-src/PATCHES.md)
+# then rustudio's (patches/rustudio/luau0-src.patch, also in vendor/luau0-src/
+# PATCHES.md). The register-reuse compiler fix that forced the 745 upgrade is
+# still there in 751 (dead locals' registers reused, no 200-local exhaustion).
+# mlua-sys's build probes the sibling vendor/luau0-src at run time (see
+# build/find_vendored.rs), so this one stack serves both the production host
+# (rustudio-vm) and the r-engine spike (patches on the spike crate's
+# luau0-src/mlua-sys then point by relative path at these trees).
 luau0-src = { path = "vendor/luau0-src" }
 mlua-sys = { path = "vendor/mlua-sys" }
 # parry3d 0.31.1 with one change (shape/convex_polyhedron.rs,

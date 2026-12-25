@@ -10,6 +10,8 @@
 #include "ldo.h"
 #include "ldebug.h"
 #include "ludata.h"
+#include "lprofile.h"
+#include "Luau/LuauFlags.h"
 
 #include <string.h>
 
@@ -28,11 +30,13 @@ typedef struct LG
 static void stack_init(lua_State* L1, lua_State* L)
 {
     // initialize CallInfo array
+    luaP_allockind = LUA_ALLOC_THREAD;
     L1->base_ci = luaM_newarray(L, BASIC_CI_SIZE, CallInfo, L1->memcat);
     L1->ci = L1->base_ci;
     L1->size_ci = BASIC_CI_SIZE;
     L1->end_ci = L1->base_ci + L1->size_ci - 1;
     // initialize stack array
+    luaP_allockind = LUA_ALLOC_THREAD;
     L1->stack = luaM_newarray(L, BASIC_STACK_SIZE + EXTRA_STACK, TValue, L1->memcat);
     L1->stacksize = BASIC_STACK_SIZE + EXTRA_STACK;
     TValue* stack = L1->stack;
@@ -88,7 +92,9 @@ static void f_luaopen(lua_State* L, void* ud)
 static void close_state(lua_State* L)
 {
     global_State* g = L->global;
+    luaH_forgetvm(g); // (its own ids' counters: ltable.cpp)
     luaF_close(L, L->stack); // close all upvalues for this thread
+    luaC_coldfree(L);        // pages are freed at once from here on
     luaC_freeall(L);         // collect all objects
     LUAU_ASSERT(g->strt.nuse == 0);
     luaM_freearray(L, L->global->strt.hash, L->global->strt.size, TString*, 0);
@@ -130,6 +136,8 @@ lua_State* luaE_newthread(lua_State* L)
     L1->activememcat = L->activememcat; // inherit the active memory category
     stack_init(L1, L);                  // init stack
     L1->gt = L->gt;                     // share table of globals
+    L1->sgt = L->sgt;                   // and the script globals and owner of the thread that made it
+    L1->owner = L->owner;
     L1->singlestep = L->singlestep;
     LUAU_ASSERT(iswhite(obj2gco(L1)));
     return L1;
@@ -141,6 +149,8 @@ void luaE_freethread(lua_State* L, lua_State* L1, lua_Page* page)
     if (g->cb.userthread)
         g->cb.userthread(NULL, L1);
 
+    if (luaP_state)
+        luaP_threadgone(L, L1);
     freestack(L, L1);
     luaM_freegco(L, L1, sizeof(lua_State), L1->memcat, page);
 }
@@ -150,6 +160,11 @@ void lua_resetthread(lua_State* L)
     api_check(L, !L->isactive);
     api_check(L, L->status != LUA_OK || L->ci == L->base_ci);
 
+    // (its sampled calls leave before its frames go: lprofile.cpp)
+    if (L->global->profilecalls)
+        luaP_callsunwound(L, L->base_ci);
+    if (luaP_state)
+        luaP_threadgone(L, L);
     // close upvalues before clearing anything
     luaF_close(L, L->stack);
 
@@ -190,6 +205,9 @@ void lua_setmemorycage(lua_State* L, lua_CageAlloc alloc, void* ud)
 
 lua_State* lua_newstate(lua_Alloc allocator, void* ud)
 {
+    // (the flags this host runs with, before anything reads them: LuauFlags.h)
+    Luau::applyLuauFlags();
+
     void* l = allocator(ud, nullptr, 0, sizeof(LG));
     if (l == nullptr)
         return nullptr;
@@ -211,8 +229,9 @@ lua_State* lua_newstate(lua_Alloc allocator, void* ud)
     g->uvhead.u.open.prev = &g->uvhead;
     g->uvhead.u.open.next = &g->uvhead;
 
-
     g->ptrenckey[0] = 1;
+
+    g->strt.saltmult = 0x9e3779b9u; // default string table salt provides additional Fibonacci hash mixing
 
     g->totalbytes = sizeof(LG);
     g->memcatbytes[0] = sizeof(LG);
@@ -225,6 +244,26 @@ lua_State* lua_newstate(lua_Alloc allocator, void* ud)
     g->cb = lua_Callbacks();
     g->ecb = lua_ExecutionCallbacks();
     g->gcstats = GCStats();
+    g->work = lua_WorkCounters();
+    g->workdirty = 0;
+    g->gcclock = NULL;
+    g->gcclockud = NULL;
+    g->typeofnames = NULL;
+    g->vectortypename = NULL;
+    g->safebase = NULL;
+    g->floatmode = LUA_FLOATMODE_THREAD;
+    g->floatchanged = false;
+    g->floatsaved = 0;
+    g->floatdepth = 0;
+    g->coldon = 0;
+    g->profilecalls = 0;
+    g->workoff = 0;
+    g->worknativeoff = 0;
+    g->coldslot = 0;
+    g->tiered_threshold = 0;
+    g->tiered_on_load = false;
+    g->tiered_work_clocked = false;
+    g->tiered_compile = NULL;
 
     g->lastprotoid = 1;
     g->lastclassid = 1;

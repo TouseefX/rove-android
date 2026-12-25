@@ -21,3 +21,15 @@ LUACODEGEN_API void luau_codegen_compile(lua_State* L, int idx);
 // module is marked --!native or the function @native, as Roblox does
 // (CodeGen_OnlyNativeModules); a no-op for any other chunk
 LUACODEGEN_API void luau_codegen_compile_native(lua_State* L, int idx);
+
+// enable on-demand single-proto native compilation after `threshold` calls (0 disables)
+LUACODEGEN_API void luau_codegen_set_tiered(lua_State* L, unsigned int threshold);
+
+// control whether newly loaded protos arm for tiered compilation (keeps already-armed protos active)
+LUACODEGEN_API void luau_codegen_set_tiered_load(lua_State* L, int enabled);
+
+// control whether tiered non-exempt protos compile with exact work-clock and cold-tracking instrumentation
+LUACODEGEN_API void luau_codegen_set_work_clocked(lua_State* L, int enabled);
+
+// whether the function at idx runs native code (compiled eagerly, or tiered up since)
+LUACODEGEN_API int luau_codegen_is_native(lua_State* L, int idx);

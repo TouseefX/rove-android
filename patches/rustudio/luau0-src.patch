@@ -1,0 +1,864 @@
+diff -ruN '--exclude=.cargo_vcs_info.json' a/PATCHES.md b/PATCHES.md
+--- a/PATCHES.md	1970-01-01 00:00:00.000000000 +0000
++++ b/PATCHES.md	2026-12-25 10:07:09.582541094 +0000
+@@ -0,0 +1,65 @@
++# Provenance of `vendor/luau0-src` (version 0.22.0+luau751)
++
++This is the repo's single Luau stack, shared by the production host
++(`rustudio-vm` via the root workspace's `[patch.crates-io]`) and the r-engine
++spike (`crates/rustudio-rstack-host`, whose `[patch.crates-io]` points here by
++relative path). It is Luau **0.751** with two layers of patches applied, in
++order:
++
++1. **r-engine's patches** — from `Anime-Vanguards/r-engine@daa1228`
++   (the rev `r-interface@b3142c09` pins). The patch files are vendored at
++   `patches/r-engine/luau/NN-*.patch` (repo root) with pins in
++   `patches/r-engine/luau/upstream.json`.
++2. **rustudio's patches** — the delta over the r-engine-only tree, recorded as
++   `patches/rustudio/luau0-src.patch` (repo root). Every rustudio change is
++   additionally marked `rustudio` in the source. What it carries (ported from
++   the old Luau 745 vendoring, see git history):
++
++   - `lua_hostcall` (lapi.cpp/laux.cpp declared via lua.h): the host-callback
++     entry the engine's direct `Instance` bridge calls Rust through.
++   - `luau_load` error reporting (lvmload.cpp): resolveImportSafe resolves a
++     script's global chains through the environment the chunk is loaded with,
++     as Roblox's do (r-engine patch 07 already does this for the loader; the
++     rustudio hunk is the error-reporting side).
++   - `lua_setcfunctionname` (lapi.cpp) and the getfenv engine-function guard
++     (lbaselib.cpp): engine/host functions are rejected by `setfenv` and
++     `getfenv` does not leak the real script environment for engine protos
++     (`luaG_isengineproto`/`luaG_isengine` in ldebug.cpp; `=rustudio.` script
++     names are treated as engine code).
++   - Script-profiler hooks: `lua_rs_setcallhook` / `lua_rs_callname`
++     (ldebug.cpp, lua.h) and `rustudio_callhook` single-step sites in
++     lvmexecute.cpp around the interpreter's C-call entries.
++   - CodeGen: `luau_codegen_compile_native` (luacodegen.h, lcodegen.cpp) —
++     compiles only --!native / @native functions, as Roblox does; Android
++     `__clear_cache` note in CodeAllocator.cpp.
++   - Build (`src/lib.rs`): `LUAI_MAXCCALLS=300` define; debug-assertions
++     detection via `CARGO_CFG_DEBUG_ASSERTIONS`; Android
++     `LUAU_ENABLE_REGISTER_FRAME` on the codegen build.
++
++## Reconstruction recipe (r-engine layer)
++
++Verified byte-identical to r-engine's committed `vendor/` trees at the pinned
++rev (except `.cargo_vcs_info.json`, crates.io publish metadata, omitted):
++
++1. Base: the `luau0-src` crate at `mlua-rs/luau-src-rs@70d93d0…` (its
++   `Cargo.toml` reads `0.22.0+luau740` there) — build logic, manifest,
++   `luau/Custom/`. Its published form is cargo's publish normalization of
++   that manifest (generated header, explicit `auto* = false`, `[workspace]`
++   and `testcrate/` dropped); `Cargo.toml.orig` is the git manifest verbatim.
++2. Replace every `luau/<dir>/` except `Custom/` with the same-named directory
++   from `luau-lang/luau@0.751`; copy that release's `LICENSE.txt` and
++   `lua_LICENSE.txt` into `luau/`.
++3. Rewrite `version = "…"` to `0.22.0+luau751` in both manifests
++   (`patches/r-engine/luau/upstream.json` is upstream's pin record).
++4. Apply `patches/r-engine/luau/NN-*.patch` in filename order (`patch -p1`).
++5. Apply `patches/rustudio/luau0-src.patch`.
++
++## Bumping
++
++Re-run the same reconstruction at the new r-engine rev: new patch files from
++that rev, new pins from its `patches/luau/upstream.json` + `tools/vendor.mjs`,
++pristine bases at the matching upstream tags/commits. Then move the
++`r-engine`/`r-interface` git revs in `crates/rustudio-rstack-host/Cargo.toml`
++to match, re-verify byte-identity of the r-engine layer against the new rev's
++`vendor/` trees, and re-port `patches/rustudio/luau0-src.patch` (regenerate it
++as the diff over the r-engine-only tree).
+diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/CodeGen/include/luacodegen.h b/luau/CodeGen/include/luacodegen.h
+--- a/luau/CodeGen/include/luacodegen.h	2026-12-25 10:07:09.566540885 +0000
++++ b/luau/CodeGen/include/luacodegen.h	2026-12-25 10:07:09.574540989 +0000
+@@ -17,6 +17,11 @@
+ // build target function and all inner functions
+ LUACODEGEN_API void luau_codegen_compile(lua_State* L, int idx);
+ 
++// rustudio: build target function and its inner functions only when its
++// module is marked --!native or the function @native, as Roblox does
++// (CodeGen_OnlyNativeModules); a no-op for any other chunk
++LUACODEGEN_API void luau_codegen_compile_native(lua_State* L, int idx);
++
+ // enable on-demand single-proto native compilation after `threshold` calls (0 disables)
+ LUACODEGEN_API void luau_codegen_set_tiered(lua_State* L, unsigned int threshold);
+ 
+diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/CodeGen/src/CodeAllocator.cpp b/luau/CodeGen/src/CodeAllocator.cpp
+--- a/luau/CodeGen/src/CodeAllocator.cpp	2026-12-25 10:07:09.566540885 +0000
++++ b/luau/CodeGen/src/CodeAllocator.cpp	2026-12-25 10:07:09.578541042 +0000
+@@ -146,6 +146,55 @@
+ #ifdef __EMSCRIPTEN__
+ #elif defined(__APPLE__)
+     sys_icache_invalidate(mem, size);
++#elif defined(__ANDROID__) && defined(__aarch64__)
++    // rustudio: on AArch64 the builtin below is a call to __clear_cache in
++    // the compiler's runtime library (compiler-rt's builtins, libgcc), which
++    // the Rust link of the Android library has no copy of: rustc links with
++    // -nodefaultlibs, and the NDK sysroot xbuild builds against carries no
++    // libclang_rt.builtins-aarch64-android.a. The reference then stays
++    // undefined (a shared library links anyway) and the phone's dlopen
++    // refuses the whole library: "cannot locate symbol __clear_cache". The
++    // same maintenance inline, compiler-rt's clear_cache.c for AArch64:
++    // clean the data cache lines to the point of unification, invalidate the
++    // instruction cache lines, with the line sizes CTR_EL0 reports (the
++    // kernel lets user code read it) and skipping a step its IDC / DIC bits
++    // declare unnecessary.
++    uint64_t xstart = (uint64_t)(uintptr_t)mem;
++    uint64_t xend = (uint64_t)(uintptr_t)(mem + size);
++
++    static uint64_t ctr_el0 = 0;
++    if (ctr_el0 == 0)
++        __asm__ __volatile__("mrs %0, ctr_el0" : "=r"(ctr_el0));
++
++    // The DC and IC instructions take 64-bit registers.
++    uint64_t addr;
++
++    // CTR_EL0.IDC: data cache cleaning to the point of unification is not
++    // required for instruction to data coherence.
++    if (((ctr_el0 >> 28) & 0x1) == 0x0)
++    {
++        const uint64_t dcache_line_size = uint64_t(4) << ((ctr_el0 >> 16) & 15);
++        for (addr = xstart & ~(dcache_line_size - 1); addr < xend; addr += dcache_line_size)
++            __asm__ __volatile__("dc cvau, %0" ::"r"(addr));
++    }
++    __asm__ __volatile__("dsb ish");
++
++    // CTR_EL0.DIC: instruction cache invalidation to the point of
++    // unification is not required for instruction to data coherence.
++    if (((ctr_el0 >> 29) & 0x1) == 0x0)
++    {
++        const uint64_t icache_line_size = uint64_t(4) << ((ctr_el0 >> 0) & 15);
++        for (addr = xstart & ~(icache_line_size - 1); addr < xend; addr += icache_line_size)
++            __asm__ __volatile__("ic ivau, %0" ::"r"(addr));
++        __asm__ __volatile__("dsb ish");
++    }
++    __asm__ __volatile__("isb sy");
++#elif defined(__ANDROID__) && defined(__arm__)
++    // rustudio: Luau CodeGen is unsupported on 32-bit ARM (isSupported() returns false),
++    // but mlua_c compiles CodeAllocator.cpp anyway. Avoid emitting an undefined
++    // __clear_cache reference (which fails crates/rustudio-android/build.rs
++    // -Wl,--no-undefined) by invoking Bionic's cacheflush(2) directly.
++    cacheflush((long)(uintptr_t)mem, (long)(uintptr_t)(mem + size), 0);
+ #else
+     __builtin___clear_cache((char*)mem, (char*)mem + size);
+ #endif
+diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/CodeGen/src/lcodegen.cpp b/luau/CodeGen/src/lcodegen.cpp
+--- a/luau/CodeGen/src/lcodegen.cpp	2026-12-25 10:07:09.566540885 +0000
++++ b/luau/CodeGen/src/lcodegen.cpp	2026-12-25 10:07:09.578541042 +0000
+@@ -48,3 +48,11 @@
+         return 0;
+     return clvalue(func)->l.p->execdata != nullptr;
+ }
++
++// rustudio: see luacodegen.h
++void luau_codegen_compile_native(lua_State* L, int idx)
++{
++    Luau::CodeGen::CompilationOptions options;
++    options.flags = Luau::CodeGen::CodeGen_OnlyNativeModules;
++    Luau::CodeGen::compile(L, idx, options);
++}
+diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/include/lua.h b/luau/VM/include/lua.h
+--- a/luau/VM/include/lua.h	2026-12-25 10:07:09.570540937 +0000
++++ b/luau/VM/include/lua.h	2026-12-25 10:07:09.582541094 +0000
+@@ -282,6 +282,12 @@
+ LUA_API int lua_resumeerror(lua_State* L, lua_State* from);
+ LUA_API int lua_status(lua_State* L);
+ LUA_API int lua_isyieldable(lua_State* L);
++// rustudio: enter (1) / leave (-1) a stretch of a C function where the host
++// runs its own code directly (cmeta.rs fast paths): Lua called from there
++// is never yieldable, as from an ordinary C function, even when the C
++// function has a continuation (luaD_callint would otherwise count a call
++// made from it as yieldable, and a script pcall inside schedules reentry).
++LUA_API void lua_hostcall(lua_State* L, int delta);
+ LUA_API void* lua_getthreaddata(lua_State* L);
+ LUA_API void lua_setthreaddata(lua_State* L, void* data);
+ // A thread's script globals (getfenv(0)) and owner tag, inherited by the threads made from it: set pops a table (or nil, none)
+@@ -818,6 +824,8 @@
+ 
+ LUA_API void lua_setpointerencodekey(lua_State* L, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
+ LUA_API uintptr_t lua_encodepointer(lua_State* L, uintptr_t p);
++// rustudio: sets a C closure's debug name (no-op for Lua functions)
++LUA_API void lua_setcfunctionname(lua_State* L, int idx, const char* name);
+ 
+ LUA_API double lua_clock();
+ 
+@@ -1004,6 +1012,16 @@
+ 
+ LUA_API int lua_stackdepth(lua_State* L);
+ LUA_API int lua_getinfo(lua_State* L, int level, const char* what, lua_Debug* ar);
++// rustudio: lua_getinfo as scripts see it (engine "=rustudio.*" closures read as C)
++LUA_API int lua_getinfoscript(lua_State* L, int level, const char* what, lua_Debug* ar);
++// rustudio (script profiler): the name a C function at stack `level` was
++// called by (its Lua caller's NAMECALL method or global / import path).
++LUA_API const char* lua_rs_callname(lua_State* L, int level);
++// rustudio (script profiler, exact mode): a hook the single-step interpreter
++// calls on Lua function entry (0) / return (1) with the Proto and around C
++// calls (2 / 3) with the C function and its name. NULL to remove.
++typedef void (*lua_RsCallHook)(lua_State* L, int event, const void* key, const char* name);
++LUA_API void lua_rs_setcallhook(lua_RsCallHook hook);
+ LUA_API int lua_getargument(lua_State* L, int level, int n);
+ LUA_API const char* lua_getlocal(lua_State* L, int level, int n);
+ LUA_API const char* lua_setlocal(lua_State* L, int level, int n);
+diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/lapi.cpp b/luau/VM/src/lapi.cpp
+--- a/luau/VM/src/lapi.cpp	2026-12-25 10:07:09.570540937 +0000
++++ b/luau/VM/src/lapi.cpp	2026-12-25 10:07:09.582541094 +0000
+@@ -2165,6 +2165,18 @@
+     }
+ }
+ 
++void lua_setcfunctionname(lua_State* L, int idx, const char* name)
++{
++    StkId o = index2addr(L, idx);
++    api_check(L, ttisfunction(o));
++    Closure* cl = clvalue(o);
++    if (!cl->isC)
++        return;
++    TString* s = luaS_new(L, name);
++    cl->c.debugname = s;
++    luaC_objbarrier(L, cl, s);
++}
++
+ uintptr_t lua_encodepointer(lua_State* L, uintptr_t p)
+ {
+     global_State* g = L->global;
+diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/laux.cpp b/luau/VM/src/laux.cpp
+--- a/luau/VM/src/laux.cpp	2026-12-25 10:07:09.570540937 +0000
++++ b/luau/VM/src/laux.cpp	2026-12-25 10:07:09.582541094 +0000
+@@ -72,7 +72,7 @@
+ void luaL_where(lua_State* L, int level)
+ {
+     lua_Debug ar;
+-    if (lua_getinfo(L, level, "sl", &ar) && ar.currentline > 0)
++    if (lua_getinfoscript(L, level, "sl", &ar) && ar.currentline > 0)
+     {
+         lua_pushfstring(L, "%s:%d: ", ar.short_src, ar.currentline);
+         return;
+@@ -376,7 +376,7 @@
+     }
+ 
+     lua_Debug ar;
+-    for (int i = level; lua_getinfo(L1, i, "sln", &ar); ++i)
++    for (int i = level; lua_getinfoscript(L1, i, "sln", &ar); ++i)
+     {
+         if (strcmp(ar.what, "C") == 0)
+             continue;
+diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/lbaselib.cpp b/luau/VM/src/lbaselib.cpp
+--- a/luau/VM/src/lbaselib.cpp	2026-12-25 10:07:09.570540937 +0000
++++ b/luau/VM/src/lbaselib.cpp	2026-12-25 10:07:09.582541094 +0000
+@@ -9,6 +9,7 @@
+ #include "ltable.h"
+ #include "ltm.h"
+ #include "ludata.h"
++#include "ldebug.h"
+ 
+ #include <atomic>
+ #include <ctype.h>
+@@ -163,8 +164,83 @@
+     fenvguard.store(guard, std::memory_order_release);
+ }
+ 
++static bool isengineat(lua_State* L, int idx)
++{
++    const TValue* o = luaA_toobject(L, idx);
++    return o && ttisfunction(o) && luaG_isengine(clvalue(o));
++}
++
++// rustudio: the host's own globals table is never handed to a script. Threads
++// keep it as their globals (the host reads it from whichever thread runs), so
++// where getfenv would answer it, it answers the environment of the nearest
++// script (non-engine Lua) frame, else registry "rs_public_env".
++static void publicenv(lua_State* L)
++{
++    global_State* g = L->global;
++    const TValue* o = luaA_toobject(L, -1);
++    if (!g->mainthread || !o || !ttistable(o) || hvalue(o) != g->mainthread->gt)
++        return;
++    for (CallInfo* ci = L->ci; ci > L->base_ci; ci--)
++    {
++        if (!ttisfunction(ci->func))
++            continue;
++        Closure* cl = clvalue(ci->func);
++        if (cl->isC || luaG_isengine(cl) || !cl->env || cl->env == g->mainthread->gt)
++            continue;
++        luaC_threadbarrier(L);
++        sethvalue(L, L->top - 1, cl->env);
++        return;
++    }
++    lua_getfield(L, LUA_REGISTRYINDEX, "rs_public_env");
++    if (lua_istable(L, -1))
++        lua_remove(L, -2);
++    else
++        lua_pop(L, 1);
++}
++
++// rustudio: getfenv(0) is the thread's environment as Roblox gives it: the
++// script whose code the thread runs (a ModuleScript while it is being
++// required, even from a helper another script defined: Moon Animator's
++// loader writes `getfenv(0).super`; measured in Studio,
++// checks/plugins/services/probes/SvcF_fenv.rbxmx). That is the env of the
++// outermost script frame above the innermost engine frame (require).
++static bool threadenv(lua_State* L)
++{
++    global_State* g = L->global;
++    LuaTable* found = NULL;
++    for (CallInfo* ci = L->ci; ci > L->base_ci; ci--)
++    {
++        if (!ttisfunction(ci->func))
++            continue;
++        Closure* cl = clvalue(ci->func);
++        if (cl->isC)
++            continue;
++        if (luaG_isengine(cl))
++        {
++            if (found)
++                break;
++            continue;
++        }
++        if (cl->env && g->mainthread && cl->env != g->mainthread->gt)
++            found = cl->env;
++    }
++    if (!found)
++        return false;
++    luaC_threadbarrier(L);
++    sethvalue(L, L->top, found);
++    incr_top(L);
++    return true;
++}
++
+ static int luaB_getfenv(lua_State* L)
+ {
++    if (lua_isnumber(L, 1) && lua_tonumber(L, 1) == 0 && threadenv(L))
++    {
++        if (lua_FenvGuard guard = fenvguard.load(std::memory_order_acquire))
++            guard(L, 0);
++        lua_setsafeenv(L, -1, false);
++        return 1;
++    }
+     getfunc(L, 1);
+     if (lua_iscfunction(L, -1)) // is a C function?
+         pushscriptenv(L);       // return the thread's global env.
+@@ -178,6 +254,8 @@
+             pushscriptenv(L);
+         }
+     }
++    if (lua_istable(L, -1))
++        publicenv(L);
+     // (the host's check: it may answer another environment, or raise)
+     if (lua_FenvGuard guard = fenvguard.load(std::memory_order_acquire))
+         guard(L, 0);
+@@ -260,7 +338,7 @@
+         lua_setthreadglobals(L, L);
+         return 0;
+     }
+-    else if (lua_iscfunction(L, -2))
++    else if (lua_iscfunction(L, -2) || isengineat(L, -2))
+         luaL_error(L, "'setfenv' cannot change environment of given object");
+     else
+     {
+diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/ldblib.cpp b/luau/VM/src/ldblib.cpp
+--- a/luau/VM/src/ldblib.cpp	2026-12-25 10:07:09.570540937 +0000
++++ b/luau/VM/src/ldblib.cpp	2026-12-25 10:07:09.582541094 +0000
+@@ -54,7 +54,7 @@
+     const char* options = luaL_checkstring(L, arg + 2);
+ 
+     lua_Debug ar;
+-    if (!lua_getinfo(L1, level, options, &ar))
++    if (!lua_getinfoscript(L1, level, options, &ar))
+         return 0;
+ 
+     int results = 0;
+diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/ldebug.cpp b/luau/VM/src/ldebug.cpp
+--- a/luau/VM/src/ldebug.cpp	2026-12-25 10:07:09.570540937 +0000
++++ b/luau/VM/src/ldebug.cpp	2026-12-25 10:07:09.582541094 +0000
+@@ -124,9 +124,21 @@
+         buildlazytree(L, p->p[i]);
+ }
+ 
+-static Closure* auxgetinfo(lua_State* L, const char* what, lua_Debug* ar, Closure* f, CallInfo* ci)
++bool luaG_isengineproto(const Proto* p)
++{
++    const TString* s = p ? p->source : NULL;
++    return s && s->len >= 10 && memcmp(getstr(s), "=rustudio.", 10) == 0;
++}
++
++bool luaG_isengine(const Closure* cl)
++{
++    return cl && !cl->isC && luaG_isengineproto(cl->l.p);
++}
++
++static Closure* auxgetinfo(lua_State* L, const char* what, lua_Debug* ar, Closure* f, CallInfo* ci, bool masq)
+ {
+     Closure* cl = NULL;
++    bool asC = f->isC || (masq && luaG_isengine(f));
+ 
+     if (!ci && !f->isC && f->l.p->lazychunk && strpbrk(what, "sln"))
+         luaV_buildlazyproto(L, f->l.p);
+@@ -137,7 +149,7 @@
+         {
+         case 's':
+         {
+-            if (f->isC)
++            if (asC)
+             {
+                 ar->source = "=[C]";
+                 ar->what = "C";
+@@ -158,11 +170,11 @@
+         {
+             if (ci)
+             {
+-                ar->currentline = isLua(ci) ? currentline(L, ci) : -1;
++                ar->currentline = isLua(ci) && !asC ? currentline(L, ci) : -1;
+             }
+             else
+             {
+-                ar->currentline = f->isC ? -1 : f->l.p->linedefined;
++                ar->currentline = asC ? -1 : f->l.p->linedefined;
+             }
+ 
+             break;
+@@ -174,7 +186,7 @@
+         }
+         case 'a':
+         {
+-            if (f->isC)
++            if (asC)
+             {
+                 ar->isvararg = 1;
+                 ar->nparams = 0;
+@@ -211,12 +223,96 @@
+             cl = f;
+             break;
+         }
++        case 'N':
++        {
++            // rustudio (script profiler): userdata = 1 when the function
++            // runs as native code, 0 when it is interpreted (or C).
++            const Proto* p = f->isC ? NULL : (ci != nullptr ? ci->p : f->l.p);
++            ar->userdata = (void*)(uintptr_t)(p && p->execdata ? 1 : 0);
++            break;
++        }
+         default:;
+         }
+     }
+     return cl;
+ }
+ 
++// rustudio (script profiler): the name a C function was called by at
++// stack `level`, read from its Lua caller's code: the method of the
++// NAMECALL / NAMECALLUDATA, or the global / import path, that loaded the
++// called register. NULL when the caller isn't Lua or nothing matches.
++const char* lua_rs_callname(lua_State* L, int level)
++{
++    static thread_local char buf[96];
++    if (level < 0 || unsigned(level + 1) >= unsigned(L->ci - L->base_ci))
++        return NULL;
++    CallInfo* ci = L->ci - (level + 1);
++    if (!isLua(ci) || !ci->savedpc)
++        return NULL;
++    Proto* p = ci->p;
++    const Instruction* pc = ci->savedpc;
++    // (native frames and metamethod calls can leave savedpc anywhere)
++    if (!p || !p->code || pc < p->code || pc > p->code + p->sizecode)
++        return NULL;
++    int at = int(pc - p->code);
++    int call = -1;
++    if (at >= 1 && LUAU_INSN_OP(p->code[at - 1]) == LOP_CALL)
++        call = at - 1;
++    else if (at >= 2 && LUAU_INSN_OP(p->code[at - 2]) == LOP_CALLFB)
++        call = at - 2;
++    if (call < 0)
++        return NULL;
++    int ra = LUAU_INSN_A(p->code[call]);
++    for (int i = call - 2; i >= 0 && i >= call - 96; i--)
++    {
++        Instruction insn = p->code[i];
++        if (LUAU_INSN_A(insn) != ra)
++            continue;
++        int op = LUAU_INSN_OP(insn);
++        if ((op == LOP_NAMECALL || op == LOP_NAMECALLUDATA) && i + 1 < p->sizecode)
++        {
++            uint32_t aux = p->code[i + 1];
++            int kidx = op == LOP_NAMECALLUDATA ? int(aux & 0xffff) : int(aux);
++            if (kidx < p->sizek && ttisstring(&p->k[kidx]))
++                return getstr(tsvalue(&p->k[kidx]));
++            return NULL;
++        }
++        if (op == LOP_GETGLOBAL && i + 1 < p->sizecode)
++        {
++            uint32_t aux = p->code[i + 1];
++            if (int(aux) < p->sizek && ttisstring(&p->k[aux]))
++                return getstr(tsvalue(&p->k[aux]));
++            return NULL;
++        }
++        if (op == LOP_GETIMPORT && i + 1 < p->sizecode)
++        {
++            uint32_t aux = p->code[i + 1];
++            int count = int(aux >> 30);
++            int ids[3] = {int(aux >> 20) & 1023, int(aux >> 10) & 1023, int(aux) & 1023};
++            size_t n = 0;
++            buf[0] = 0;
++            for (int j = 0; j < count && j < 3; j++)
++            {
++                if (ids[j] >= p->sizek || !ttisstring(&p->k[ids[j]]))
++                    return NULL;
++                const char* part = getstr(tsvalue(&p->k[ids[j]]));
++                size_t len = strlen(part);
++                if (n + len + 2 >= sizeof(buf))
++                    break;
++                if (j)
++                    buf[n++] = '.';
++                memcpy(buf + n, part, len);
++                n += len;
++                buf[n] = 0;
++            }
++            return n ? buf : NULL;
++        }
++        // Anything else writing the call register: unknown origin.
++        return NULL;
++    }
++    return NULL;
++}
++
+ void lua_callhook(lua_State* L, lua_Hook hook, void* userdata)
+ {
+     api_check(L, hook != nullptr);
+@@ -230,8 +326,22 @@
+     return int(L->ci - L->base_ci);
+ }
+ 
++static int getinfo(lua_State* L, int level, const char* what, lua_Debug* ar, bool masq);
++
+ int lua_getinfo(lua_State* L, int level, const char* what, lua_Debug* ar)
+ {
++    return getinfo(L, level, what, ar, false);
++}
++
++// rustudio: as lua_getinfo, but engine closures read as C functions (what
++// scripts see through debug.info, debug.traceback and error positions).
++int lua_getinfoscript(lua_State* L, int level, const char* what, lua_Debug* ar)
++{
++    return getinfo(L, level, what, ar, true);
++}
++
++static int getinfo(lua_State* L, int level, const char* what, lua_Debug* ar, bool masq)
++{
+     Closure* f = NULL;
+     CallInfo* ci = NULL;
+     if (level < 0)
+@@ -257,7 +367,7 @@
+     if (f)
+     {
+         // auxgetinfo fills ar and optionally requests to put closure on stack
+-        if (Closure* fcl = auxgetinfo(L, what, ar, f, ci))
++        if (Closure* fcl = auxgetinfo(L, what, ar, f, ci, masq))
+         {
+             luaC_threadbarrier(L);
+             setclvalue(L, L->top, fcl);
+@@ -364,7 +474,7 @@
+ static void pusherror(lua_State* L, const char* msg)
+ {
+     CallInfo* ci = L->ci;
+-    if (isLua(ci))
++    if (isLua(ci) && !luaG_isengineproto(getluaproto(ci)))
+     {
+         TString* source = getluaproto(ci)->source;
+         char chunkbuf[LUA_IDSIZE]; // add file:line information
+diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/ldebug.h b/luau/VM/src/ldebug.h
+--- a/luau/VM/src/ldebug.h	2026-12-25 10:07:09.570540937 +0000
++++ b/luau/VM/src/ldebug.h	2026-12-25 10:07:09.582541094 +0000
+@@ -32,4 +32,10 @@
+ LUAI_FUNC int luaG_getline(Proto* p, int pc);
+ 
+ LUAI_FUNC int luaG_isnative(lua_State* L, int level);
++
++// rustudio: closures compiled from an engine chunk ("=rustudio.*") present as C
++// functions to scripts (debug.info, tracebacks, getfenv/setfenv, error positions),
++// as Roblox's own engine functions are native.
++LUAI_FUNC bool luaG_isengineproto(const Proto* p);
++LUAI_FUNC bool luaG_isengine(const Closure* cl);
+ LUAI_FUNC int luaG_hasnative(lua_State* L, int level);
+diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/ldo.cpp b/luau/VM/src/ldo.cpp
+--- a/luau/VM/src/ldo.cpp	2026-12-25 10:07:09.570540937 +0000
++++ b/luau/VM/src/ldo.cpp	2026-12-25 10:07:09.582541094 +0000
+@@ -1027,6 +1027,12 @@
+     return -1;
+ }
+ 
++// rustudio: see lua.h
++void lua_hostcall(lua_State* L, int delta)
++{
++    L->nCcalls = (unsigned short)(L->nCcalls + delta);
++}
++
+ int lua_isyieldable(lua_State* L)
+ {
+     LUAU_ASSERT(L->nCcalls >= L->baseCcalls);
+diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/lvmexecute.cpp b/luau/VM/src/lvmexecute.cpp
+--- a/luau/VM/src/lvmexecute.cpp	2026-12-25 10:07:09.570540937 +0000
++++ b/luau/VM/src/lvmexecute.cpp	2026-12-25 10:07:09.582541094 +0000
+@@ -28,6 +28,33 @@
+ #endif
+ LUAU_FASTFLAG(LuauRuntimeFeedback)
+ 
++// rustudio (script profiler, exact mode): called on Lua function entry (0)
++// and return (1) with the Proto, and around C function calls (2 call,
++// 3 return) with the C function and a name (the __namecall method, or the
++// function's debug name; may be NULL). Only the single-step interpreter
++// calls it: exact mode runs the profiled threads with lua_singlestep on,
++// so the normal and native paths pay nothing.
++static lua_RsCallHook rustudio_callhook = NULL;
++
++void lua_rs_setcallhook(lua_RsCallHook hook)
++{
++    rustudio_callhook = hook;
++}
++
++
++// A C function's name for the hook: the call site's method / global, else
++// its debug name.
++static const char* rs_cname(lua_State* L, Closure* ccl)
++{
++    if (const char* n = lua_rs_callname(L, 0))
++        return n;
++    return ccl->c.debugname ? getstr(ccl->c.debugname) : NULL;
++}
++
++#define RS_CALLHOOK(event, key, name) \
++    if (SingleStep && rustudio_callhook) \
++        rustudio_callhook(L, event, key, name);
++
+ // Disable c99-designator to avoid the warning in computed goto dispatch table
+ #ifdef __clang__
+ #if __has_warning("-Wc99-designator")
+@@ -1343,6 +1370,7 @@
+                         setobj2s(L, ra, fn);
+ 
+                         L->namecall = tsvalue(kv);
++
+                     }
+                     else if ((tmi = fasttm(L, mt, TM_INDEX)) && ttistable(tmi))
+                     {
+@@ -1468,6 +1496,7 @@
+                     while (argi < argend)
+                         setnilvalue(argi++); // complete missing arguments
+                     L->top = p->is_vararg ? argi : ci->top;
++                    RS_CALLHOOK(0, p, NULL)
+ 
+                     // a host's profile samples calls here (lprofile.cpp luaP_callenter)
+                     if (ProfileCalls && LUAU_UNLIKELY(L->global->profilecalls))
+@@ -1509,7 +1538,9 @@
+                         luaE_workccall(L, ccl);
+                         luaC_coldcall(L, ccl, 0, L->base < L->top ? L->base : NULL, cl->l.p);
+                     }
++                    RS_CALLHOOK(2, (const void*)func, rs_cname(L, ccl))
+                     int n = func(L);
++                    RS_CALLHOOK(3, (const void*)func, NULL)
+ 
+                     // yield
+                     if (n < 0)
+@@ -1612,6 +1643,7 @@
+                     while (argi < argend)
+                         setnilvalue(argi++); // complete missing arguments
+                     L->top = p->is_vararg ? argi : ci->top;
++                    RS_CALLHOOK(0, p, NULL)
+ 
+                     // a host's profile samples calls here (lprofile.cpp luaP_callenter)
+                     if (ProfileCalls && LUAU_UNLIKELY(L->global->profilecalls))
+@@ -1656,7 +1688,9 @@
+                         luaE_workccall(L, ccl);
+                         luaC_coldcall(L, ccl, 0, L->base < L->top ? L->base : NULL, cl->l.p);
+                     }
++                    RS_CALLHOOK(2, (const void*)func, rs_cname(L, ccl))
+                     int n = func(L);
++                    RS_CALLHOOK(3, (const void*)func, NULL)
+ 
+                     // yield
+                     if (n < 0)
+@@ -1696,6 +1730,7 @@
+             {
+                 VM_FLUSH_BLOCK(pc + 1);
+                 VM_INTERRUPT();
++                RS_CALLHOOK(1, L->ci->p, NULL)
+                 VM_CASE_INSTRUCTION insn = *pc++;
+                 VM_CASE_STKID ra = &base[LUAU_INSN_A(insn)]; // note: this can point to L->top if b == LUA_MULTRET making VM_REG unsafe to use
+                 int b = LUAU_INSN_B(insn) - 1;
+@@ -4054,7 +4089,9 @@
+                         LUAU_ASSERT(tsvalue(kv)->atom >= 0);
+ 
+                         uint16_t cachedslot = LUAU_INSN_AUX_SLOT(aux);
++                        RS_CALLHOOK(2, (const void*)onudatanamecall, getstr(tsvalue(kv)))
+                         int results = onudatanamecall(L, udata, tsvalue(kv)->atom, &cachedslot, utag);
++                        RS_CALLHOOK(3, (const void*)onudatanamecall, NULL)
+ 
+                         // update cached slot if instruction didn't deoptimize
+                         if (cachedslot != LUAU_INSN_AUX_SLOT(aux) && LUAU_INSN_OP(*(ncslot - 1)) == LOP_NAMECALLUDATA)
+@@ -4593,6 +4630,9 @@
+ 
+         ci->savedpc = p->code;
+ 
++        if (LUAU_UNLIKELY(L->singlestep) && rustudio_callhook)
++            rustudio_callhook(L, 0, p, NULL);
++
+         bool allowWorkClocked = !L->singlestep && !L->global->profilecalls && (!luaP_state || !luaP_stepping(L));
+         if (p->exectarget != 0 && p->execdata && (allowWorkClocked || (p->execflags & PEF_WORK_CLOCKED) == 0))
+             ci->flags = LUA_CALLINFO_NATIVE;
+diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/lvmload.cpp b/luau/VM/src/lvmload.cpp
+--- a/luau/VM/src/lvmload.cpp	2026-12-25 10:07:09.570540937 +0000
++++ b/luau/VM/src/lvmload.cpp	2026-12-25 10:07:09.582541094 +0000
+@@ -1069,17 +1069,33 @@
+         env,
+     };
+ 
++    ptrdiff_t oldtop = savestack(L, L->top);
+     int status = luaD_rawrunprotected(L, &LoadContext::run, &ctx);
+ 
+-    // load can either succeed or get an OOM error, any other errors should be handled internally
+-    LUAU_ASSERT(status == LUA_OK || status == LUA_ERRMEM);
+-
+     if (status == LUA_ERRMEM)
+     {
+         lua_pushstring(L, LUA_MEMERRMSG); // out-of-memory error message doesn't require an allocation
+         return 1;
+     }
+ 
++    // rustudio: any other error raised while loading (malformed bytecode:
++    // a constant table keyed by a nil constant raises "table index is nil")
++    // fails the load with that message. Upstream asserts it can't happen
++    // and, in a release build, returned success with the message where the
++    // closure should be, which native code generation then read as one.
++    if (status != LUA_OK)
++    {
++        StkId base = restorestack(L, oldtop);
++        const char* what = L->top > base && ttisstring(L->top - 1) ? svalue(L->top - 1) : "malformed bytecode";
++        char chunkbuf[LUA_IDSIZE];
++        const char* name = chunkname ? chunkname : "?";
++        const char* chunkid = luaO_chunkid(chunkbuf, sizeof(chunkbuf), name, strlen(name));
++        lua_pushfstring(L, "%s: %s", chunkid, what);
++        setobj2s(L, base, L->top - 1);
++        L->top = base + 1;
++        return 1;
++    }
++
+     return ctx.result;
+ }
+ 
+diff -ruN '--exclude=.cargo_vcs_info.json' a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs	2026-12-25 10:07:09.570540937 +0000
++++ b/src/lib.rs	2026-12-25 10:07:09.582541094 +0000
+@@ -27,6 +27,10 @@
+     release_asserts: bool,
+     // Vector size, must be 3 (default) or 4
+     vector_size: usize,
++    // rustudio: where the luau/ tree is (default: this crate's directory as
++    // it was when the crate compiled, which goes stale when a target dir is
++    // copied between checkouts).
++    source_dir: Option<PathBuf>,
+ }
+ 
+ /// Represents the artifacts produced by the build process.
+@@ -50,6 +54,7 @@
+             enable_codegen: false,
+             release_asserts: false,
+             vector_size: 3,
++            source_dir: None,
+         }
+     }
+ }
+@@ -112,6 +117,12 @@
+     /// Sets whether to enable the code generator (JIT).
+     ///
+     /// Default is false.
++    /// rustudio: build the luau/ tree in `dir` (this crate's checkout).
++    pub fn source_dir(&mut self, dir: PathBuf) -> &mut Build {
++        self.source_dir = Some(dir);
++        self
++    }
++
+     pub fn enable_codegen(&mut self, enable: bool) -> &mut Build {
+         self.enable_codegen = enable;
+         self
+@@ -141,7 +152,8 @@
+         let out_dir = self.out_dir.as_ref().expect("OUT_DIR is not set");
+         let build_dir = out_dir.join("luau-build");
+ 
+-        let source_base_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
++        let source_base_dir = self.source_dir.clone().unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
++        let source_base_dir = source_base_dir.as_path();
+         let luau_source_dir = source_base_dir.join("luau");
+         let common_include_dir = luau_source_dir.join("Common").join("include");
+         let vm_source_dir = luau_source_dir.join("VM").join("src");
+@@ -194,12 +206,23 @@
+         config.define("LUAI_MAXHOSTCSTACK", &*max_host_cstack_size.to_string());
+         config.define("LUA_VECTOR_SIZE", &*self.vector_size.to_string());
+         config.define("LUA_API", "extern \"C\"");
++        // rustudio: Instance/Enum metamethods are C closures over the real
++        // implementation (app/src/cmeta.rs), one more nested C call per
++        // level; Studio's Immediate signal re-entrancy reaches depth 80
++        // (runtime_signals.rs), which needs ~240 of the default 200.
++        config.define("LUAI_MAXCCALLS", "300");
+ 
+         if self.use_longjmp {
+             config.define("LUA_USE_LONGJMP", "1");
+         }
+ 
+-        if cfg!(debug_assertions) {
++        // rustudio: the *target* profile, not this build script's own
++        // (`cfg!(debug_assertions)` here is the build script's, which is on
++        // for `--release` too). With asserts on, a script that calls a C
++        // function it captured (debug.info(2, "f")) with no arguments, e.g.
++        // mlua's internal `error`, trips api_checknelems -> LUAU_DEBUGBREAK
++        // -> SIGILL (tools/parity_probe/datatypes/crash.txt).
++        if std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_some() {
+             config.define("LUAU_ENABLE_ASSERT", None);
+         } else {
+             // (cc defines no NDEBUG itself, and without it Luau/Common.h compiles every LUAU_ASSERT in)
+@@ -262,6 +285,17 @@
+                 panic!("codegen (jit) is not supported on emscripten");
+             }
+             let mut b = config.clone();
++            if target.contains("android") {
++                // rustudio: CodeBlockUnwind.cpp declares __register_frame /
++                // __deregister_frame weak, so that a platform without them
++                // runs without native code. On Android they live in the
++                // libunwind.a every library links statically (Rust's std
++                // brings it in), and a weak reference pulls nothing out of
++                // an archive: strong references, so the link takes them (or
++                // says so: crates/rustudio-android/build.rs --no-undefined),
++                // instead of native code silently staying off.
++                b.define("LUAU_ENABLE_REGISTER_FRAME", None);
++            }
+             b.include(&codegen_include_dir)
+                 .include(&vm_include_dir)
+                 .include(&vm_source_dir)
+@@ -402,6 +436,17 @@
+     fn get_cpp_link_stdlib(target: &str, host: &str) -> Option<String> {
+         // Try to get value from the `CXXSTDLIB` env variable
+         let kind = if host == target { "HOST" } else { "TARGET" };
++        // rustudio: the Android build sets these (.cargo/config.toml [env],
++        // c++_static); a change must rerun this script, or a cached build
++        // keeps linking the other library.
++        for name in [
++            format!("CXXSTDLIB_{target}"),
++            format!("CXXSTDLIB_{}", target.replace('-', "_")),
++            format!("{kind}_CXXSTDLIB"),
++            "CXXSTDLIB".to_string(),
++        ] {
++            println!("cargo:rerun-if-env-changed={name}");
++        }
+         let res = env::var(format!("CXXSTDLIB_{target}"))
+             .or_else(|_| env::var(format!("CXXSTDLIB_{}", target.replace('-', "_"))))
+             .or_else(|_| env::var(format!("{kind}_CXXSTDLIB")))
+@@ -451,6 +496,14 @@
+         }
+         if let Some(ref cpp_stdlib) = self.cpp_stdlib {
+             println!("cargo:rustc-link-lib={cpp_stdlib}");
++            // rustudio: the NDK's static libc++ is two archives; libc++abi
++            // (__cxa_throw, the personality routine, typeinfo) is the part
++            // that makes a Luau error unwind inside this library, with the
++            // libunwind.a the library carries (docs/ANDROID.md "Luau native
++            // code"). The NDK's clang adds it itself; a Rust link doesn't.
++            if cpp_stdlib == "c++_static" {
++                println!("cargo:rustc-link-lib=c++abi");
++            }
+         }
+         if let Some(version) = self.version() {
+             println!("cargo:rustc-env=LUAU_VERSION={version}");

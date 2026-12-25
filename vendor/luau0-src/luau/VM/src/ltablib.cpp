@@ -1,6 +1,7 @@
 // This file is part of the Luau programming language and is licensed under MIT License; see LICENSE.txt for details
 // This code is based on Lua 5.x implementation licensed under MIT License; see lua_LICENSE.txt for details
 #include "lualib.h"
+#include "lbytecode.h"
 
 #include "lapi.h"
 #include "lnumutils.h"
@@ -11,7 +12,7 @@
 #include "ldebug.h"
 #include "lvm.h"
 
-LUAU_DYNAMIC_FASTFLAGVARIABLE(LuauTableFindImprovement, false)
+LUAU_FASTFLAG(LuauNoOverflows)
 
 static int foreachi(lua_State* L)
 {
@@ -234,7 +235,10 @@ static int tinsert(lua_State* L)
 
         // move up elements if necessary
         if (1 <= pos && pos <= n)
+        {
+            luaE_worklib(L, LUA_WORK_MOVED, n - pos + 1);
             moveelements(L, 1, 1, pos, n, pos + 1, /* sparsemove */ false);
+        }
         break;
     }
     default:
@@ -256,6 +260,7 @@ static int tremove(lua_State* L)
         return 0;                // nothing to remove
     lua_rawgeti(L, 1, pos);      // result = t[pos]
 
+    luaE_worklib(L, LUA_WORK_MOVED, n - pos);
     moveelements(L, 1, 1, pos + 1, n, pos, /* sparsemove */ false);
 
     lua_pushnil(L);
@@ -290,6 +295,7 @@ static int tmove(lua_State* L)
             luaG_readonlyerror(L);
 
         bool sparsemove = shouldsparsemove(hvalue(L->base), dst, n);
+        luaE_worklib(L, LUA_WORK_MOVED, n);
 
         if (t > 0 && (t - 1) <= dst->sizearray && (t - 1 + n) > dst->sizearray)
         { // grow the destination table array
@@ -304,7 +310,7 @@ static int tmove(lua_State* L)
 
 static void addfield(lua_State* L, luaL_Strbuf* b, int i, LuaTable* t)
 {
-    if (t && unsigned(i - 1) < unsigned(t->sizearray) && ttisstring(&t->array[i - 1]))
+    if (t && (FFlag::LuauNoOverflows ? unsigned(i) - 1 : unsigned(i - 1)) < unsigned(t->sizearray) && ttisstring(&t->array[i - 1]))
     {
         TString* ts = tsvalue(&t->array[i - 1]);
         luaL_addlstring(b, getstr(ts), ts->len);
@@ -327,6 +333,11 @@ static int tconcat(lua_State* L)
     int last = luaL_opt(L, luaL_checkinteger, 4, lua_objlen(L, 1));
 
     LuaTable* t = hvalue(L->base);
+    if (last >= i && luaE_scriptwork(L))
+    {
+        L->global->work.concatitems += unsigned(last - i + 1);
+        luaE_workmarkbit(L->global, LUA_WBIT_CONCATITEMS);
+    }
 
     luaL_Strbuf b;
     luaL_buffinit(L, &b);
@@ -345,6 +356,7 @@ static int tconcat(lua_State* L)
 static int tpack(lua_State* L)
 {
     int n = lua_gettop(L);    // number of elements to pack
+    luaE_worklib(L, LUA_WORK_MOVED, n);
     lua_createtable(L, n, 1); // create result table
 
     LuaTable* t = hvalue(L->top - 1);
@@ -374,6 +386,7 @@ static int tunpack(lua_State* L)
     unsigned n = (unsigned)e - i; // number of elements minus 1 (avoid overflows)
     if (n >= (unsigned int)INT_MAX || !lua_checkstack(L, (int)(++n)))
         luaL_error(L, "too many results to unpack");
+    luaE_worklib(L, LUA_WORK_MOVED, n);
 
     // fast-path: direct array-to-stack copy
     if (i == 1 && int(n) <= t->sizearray)
@@ -402,6 +415,11 @@ static int sort_func(lua_State* L, const TValue* l, const TValue* r)
     setobj2s(L, L->top + 1, l);
     setobj2s(L, L->top + 2, r);
     L->top += 3; // safe because of LUA_MINSTACK guarantee
+    if (!L->global->workoff)
+    {
+        L->global->work.sortcalls++;
+        luaE_workmarkbit(L->global, LUA_WBIT_SORTCALLS);
+    }
     luaD_call(L, L->top - 3, 1);
     L->top -= 1; // maintain stack depth
 
@@ -427,6 +445,11 @@ inline int sort_less(lua_State* L, LuaTable* t, int i, int j, SortPredicate pred
     int n = t->sizearray;
     LUAU_ASSERT(unsigned(i) < unsigned(n) && unsigned(j) < unsigned(n)); // contract maintained in sort_less after predicate call
 
+    if (!L->global->workoff)
+    {
+        L->global->work.sortcompares++;
+        luaE_workmarkbit(L->global, LUA_WBIT_SORTCOMPARES);
+    }
     int res = pred(L, &arr[i], &arr[j]);
 
     // predicate call may resize the table, which is invalid
@@ -564,7 +587,25 @@ static int tsort(lua_State* L)
     lua_settop(L, 2); // make sure there are two arguments
 
     if (n > 0)
-        sort_rec(L, t, 0, n - 1, n, pred);
+    {
+        if (L->global->workoff)
+        {
+            sort_rec(L, t, 0, n - 1, n, pred);
+        }
+        else
+        {
+            // (sort_less and sort_func count as they go: a sort no script asked for gives its counts back)
+            uint64_t compares = L->global->work.sortcompares, calls = L->global->work.sortcalls;
+            bool counted = luaE_scriptwork(L);
+            sort_rec(L, t, 0, n - 1, n, pred);
+            if (!counted)
+            {
+                L->global->work.sortcompares = compares;
+                L->global->work.sortcalls = calls;
+                luaE_workmark(L->global, luaE_workbit(LUA_WBIT_SORTCOMPARES) | luaE_workbit(LUA_WBIT_SORTCALLS));
+            }
+        }
+    }
     return 0;
 }
 
@@ -573,6 +614,11 @@ static int tcreate(lua_State* L)
     int size = luaL_checkinteger(L, 1);
     if (size < 0)
         luaL_argerror(L, 1, "size out of range");
+    if (luaE_scriptwork(L))
+    {
+        L->global->work.createitems += unsigned(size);
+        luaE_workmarkbit(L->global, LUA_WBIT_CREATEITEMS);
+    }
 
     if (!lua_isnoneornil(L, 2))
     {
@@ -598,62 +644,86 @@ static int tcreate(lua_State* L)
 static int tfind(lua_State* L)
 {
     int init = 1;
+    int nargs = int(L->top - L->base);
 
-    if (DFFlag::LuauTableFindImprovement)
-    {
-        int nargs = int(L->top - L->base);
-
-        if (nargs < 1 || !ttistable(L->base))
-            luaL_checktype(L, 1, LUA_TTABLE);
-        if (nargs < 2)
-            luaL_checkany(L, 2);
-        if (nargs >= 3 && !ttisnil(L->base + 2))
-            init = luaL_checkinteger(L, 3);
-    }
-    else
-    {
+    if (nargs < 1 || !ttistable(L->base))
         luaL_checktype(L, 1, LUA_TTABLE);
+    if (nargs < 2)
         luaL_checkany(L, 2);
-        init = luaL_optinteger(L, 3, 1);
-    }
+    if (nargs >= 3 && !ttisnil(L->base + 2))
+        init = luaL_checkinteger(L, 3);
 
     if (init < 1)
         luaL_argerror(L, 3, "index out of range");
 
     LuaTable* t = hvalue(L->base);
 
-    if (DFFlag::LuauTableFindImprovement)
+    if (init > t->sizearray && t->node == &luaH_dummynode)
     {
-        if (init > t->sizearray && t->node == &luaH_dummynode)
-        {
-            lua_pushnil(L);
-            return 1;
-        }
-
-        // Fast array search can only be performed when metamethod is absent/not used, as it can mutate table and relocate stack
-        if (!iscollectable(L->base + 1) || ttisnil(luaT_gettmbyobj(L, L->base + 1, TM_EQ)))
-        {
-            if (int index = luaH_rawfind(t, init, L->base + 1))
-                lua_pushinteger(L, index);
-            else
-                lua_pushnil(L);
-
-            return 1;
-        }
+        lua_pushnil(L);
+        return 1;
     }
 
-    for (int i = init;; ++i)
+    // Fast array search can only be performed when metamethod is absent/not used, as it can mutate table and relocate stack
+    if (!iscollectable(L->base + 1) || ttisnil(luaT_gettmbyobj(L, L->base + 1, TM_EQ)))
     {
-        const TValue* e = luaH_getnum(t, i);
-        if (ttisnil(e))
-            break;
-
-        StkId v = L->base + 1;
-
-        if (equalobj(L, v, e))
+        if (int index = luaH_rawfind(t, init, L->base + 1))
         {
-            lua_pushinteger(L, i);
-            return 1;
+            luaE_worklib(L, LUA_WORK_SCANNED, index - init + 1);
+            lua_pushinteger(L, index);
+        }
+        else
+        {
+            // (a miss read the array part from init on, and the integer keys of the hash part after it)
+            int scanned = t->sizearray >= init ? t->sizearray - init + 1 : 0;
+            luaE_worklib(L, LUA_WORK_SCANNED, scanned + (t->node == &luaH_dummynode ? 0 : sizenode(t)));
+            lua_pushnil(L);
+        }
+
+        return 1;
+    }
+
+    if (FFlag::LuauNoOverflows)
+    {
+        // cast to unsigned to avoid a signed integer overflow
+        for (unsigned i = unsigned(init); int(i) > 0; ++i)
+        {
+            const TValue* e = luaH_getnum(t, i);
+            if (ttisnil(e))
+            {
+                luaE_worklib(L, LUA_WORK_SCANNED, int(i - unsigned(init)));
+                break;
+            }
+
+            StkId v = L->base + 1;
+
+            if (equalobj(L, v, e))
+            {
+                luaE_worklib(L, LUA_WORK_SCANNED, int(i - unsigned(init)) + 1);
+                lua_pushinteger(L, i);
+                return 1;
+            }
+        }
+    }
+    else
+    {
+        for (int i = init;; ++i)
+        {
+            const TValue* e = luaH_getnum(t, i);
+            if (ttisnil(e))
+            {
+                luaE_worklib(L, LUA_WORK_SCANNED, i - init);
+                break;
+            }
+
+            StkId v = L->base + 1;
+
+            if (equalobj(L, v, e))
+            {
+                luaE_worklib(L, LUA_WORK_SCANNED, i - init + 1);
+                lua_pushinteger(L, i);
+                return 1;
+            }
         }
     }
 
@@ -669,6 +739,7 @@ static int tclear(lua_State* L)
     if (tt->readonly)
         luaG_readonlyerror(L);
 
+    luaE_worklib(L, LUA_WORK_MOVED, tt->sizearray + (tt->node == &luaH_dummynode ? 0 : sizenode(tt)));
     luaH_clear(tt);
     return 0;
 }
@@ -698,7 +769,13 @@ static int tclone(lua_State* L)
     luaL_checktype(L, 1, LUA_TTABLE);
     luaL_argcheck(L, !luaL_getmetafield(L, 1, "__metatable"), 1, "table has a protected metatable");
 
-    LuaTable* tt = luaH_clone(L, hvalue(L->base));
+    LuaTable* source = hvalue(L->base);
+    if (luaE_scriptwork(L))
+    {
+        L->global->work.cloneitems += unsigned(source->sizearray) + (source->node == &luaH_dummynode ? 0u : unsigned(sizenode(source)));
+        luaE_workmarkbit(L->global, LUA_WBIT_CLONEITEMS);
+    }
+    LuaTable* tt = luaH_clone(L, source);
 
     TValue v;
     sethvalue(L, &v, tt);
@@ -731,6 +808,11 @@ static const luaL_Reg tab_funcs[] = {
 int luaopen_table(lua_State* L)
 {
     luaL_register(L, LUA_TABLIBNAME, tab_funcs);
+
+    lua_getfield(L, -1, "insert");
+    if (iscfunction(L->top - 1) && clvalue(L->top - 1)->c.f == tinsert)
+        clvalue(L->top - 1)->builtin = LBF_TABLE_INSERT;
+    lua_pop(L, 1);
 
     // Lua 5.1 compat
     lua_pushcfunction(L, tunpack, "unpack");

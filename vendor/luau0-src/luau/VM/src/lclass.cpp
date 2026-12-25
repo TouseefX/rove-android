@@ -100,7 +100,7 @@ LuauClass* luaR_newclass(
     LuaTable* envt
 )
 {
-    LUAU_ASSERT(L->global->GCthreshold == SIZE_MAX && "GC must be paused");
+    LUAU_ASSERT(L->global->gcdisabled && "GC must be paused");
     LuauClass* classobject = luaR_newblankclass(L, name, false);
 
     classobject->staticmembers = luaM_newarray(L, numberofstaticmembers, TValue, classobject->memcat);

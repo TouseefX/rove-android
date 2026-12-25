@@ -34,6 +34,10 @@ void emitInstCall(IrRegAllocX64& regs, AssemblyBuilderX64& build, ModuleHelpers&
     callWrapper.call(qword[rNativeContext + offsetof(NativeContext, callProlog)]);
     RegisterX64 ccl = rax; // Returned from callProlog
 
+    Label builtinDone;
+    build.test(ccl, ccl);
+    build.jcc(ConditionX64::Zero, builtinDone);
+
     emitUpdateBase(build);
 
     Label cFuncCall;
@@ -98,14 +102,12 @@ void emitInstCall(IrRegAllocX64& regs, AssemblyBuilderX64& build, ModuleHelpers&
         // Switch current constants
         build.mov(rConstants, qword[proto + offsetof(Proto, k)]);
 
-        // Get native function entry
-        build.mov(rax, qword[proto + offsetof(Proto, exectarget)]);
-        build.test(rax, rax);
+        // Check if callProlog permitted native execution for this call frame
+        build.test(dword[ci + offsetof(CallInfo, flags)], LUA_CALLINFO_NATIVE);
         build.jcc(ConditionX64::Zero, helpers.exitContinueVm);
 
-        // Mark call frame as native
-        build.mov(dword[ci + offsetof(CallInfo, flags)], LUA_CALLINFO_NATIVE);
-
+        // Jump to native function entry
+        build.mov(rax, qword[proto + offsetof(Proto, exectarget)]);
         build.jmp(rax);
     }
 
@@ -132,6 +134,7 @@ void emitInstCall(IrRegAllocX64& regs, AssemblyBuilderX64& build, ModuleHelpers&
             callWrapper.addArgument(SizeX64::dword, results);
             callWrapper.call(qword[rNativeContext + offsetof(NativeContext, callEpilogC)]);
             emitUpdateBase(build);
+            build.setLabel(builtinDone);
             return;
         }
 
@@ -171,6 +174,7 @@ void emitInstCall(IrRegAllocX64& regs, AssemblyBuilderX64& build, ModuleHelpers&
         build.mov(rax, qword[cip + offsetof(CallInfo, top)]);
         build.mov(qword[rState + offsetof(lua_State, top)], rax);
     }
+    build.setLabel(builtinDone);
 }
 
 void emitInstReturn(AssemblyBuilderX64& build, ModuleHelpers& helpers, int ra, int actualResults, bool functionVariadic)

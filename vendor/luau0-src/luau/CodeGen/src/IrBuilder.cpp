@@ -3,6 +3,7 @@
 
 #include "Luau/Bytecode.h"
 #include "Luau/BytecodeAnalysis.h"
+#include "Luau/Common.h"
 #include "Luau/IrData.h"
 #include "Luau/IrUtils.h"
 
@@ -12,9 +13,8 @@
 
 #include <string.h>
 
-LUAU_FASTFLAGVARIABLE(LuauCodeGenFastpcall)
-LUAU_FLAGVERSION(LuauCodeGenFastpcall, 2)
-LUAU_FASTFLAG(LuauCodegenMarkUsed)
+LUAU_FASTFLAG(LuauCodegenRuntimeFeedback)
+LUAU_FASTFLAG(DebugLuauUserDefinedClassesRuntime)
 
 namespace Luau
 {
@@ -83,9 +83,6 @@ static void buildArgumentTypeChecks(IrBuilder& build, IrOp entry)
         case LBC_TYPE_NUMBER:
             build.inst(IrCmd::CHECK_TAG, load, build.constTag(LUA_TNUMBER), build.vmExit(kVmExitEntryGuardPc));
             break;
-        case LBC_TYPE_INTEGER:
-            build.inst(IrCmd::CHECK_TAG, load, build.constTag(LUA_TINTEGER), build.vmExit(kVmExitEntryGuardPc));
-            break;
         case LBC_TYPE_STRING:
             build.inst(IrCmd::CHECK_TAG, load, build.constTag(LUA_TSTRING), build.vmExit(kVmExitEntryGuardPc));
             break;
@@ -145,6 +142,101 @@ static void buildArgumentTypeChecks(IrBuilder& build, IrOp entry)
     }
 }
 
+static bool isPureWorkStraightLineOp(LuauOpcode op, Instruction insn)
+{
+    switch (int(op))
+    {
+    case LOP_NOP:
+    case LOP_LOADNIL:
+    case LOP_LOADN:
+    case LOP_LOADK:
+    case LOP_LOADKX:
+    case LOP_MOVE:
+    case LOP_GETUPVAL:
+    case LOP_SETUPVAL:
+    case LOP_CLOSEUPVALS:
+    case LOP_NOT:
+    case LOP_AND:
+    case LOP_ANDK:
+    case LOP_OR:
+    case LOP_ORK:
+    case LOP_COVERAGE:
+        return true;
+    case LOP_LOADB:
+        return LUAU_INSN_C(insn) == 0;
+    default:
+        return false;
+    }
+}
+
+static bool isPreExitWorkOp(Proto* proto, LuauOpcode op, Instruction insn)
+{
+    switch (int(op))
+    {
+    case LOP_NEWCLASSMEMBER:
+    case LOP_NEWCLASS:
+    case LOP_GETPRIVATEFIELD:
+    case LOP_SETPRIVATEFIELD:
+    case LOP_FORNPREP:
+        return true;
+    case LOP_GETIMPORT:
+        return !ttisnil(&proto->k[LUAU_INSN_D(insn)]);
+    default:
+        return false;
+    }
+}
+
+void IrBuilder::addPendingWorkOp(uint8_t op, uint32_t pcpos, uint32_t nextPc)
+{
+    if (!function.workClocked || op == LOP_CAPTURE)
+        return;
+
+    if (pendingWorkUsed == 0)
+        pendingWorkStartPc = pcpos;
+    pendingWorkEndPc = nextPc;
+
+    if (pendingWorkCounts[op] == 0)
+        pendingWorkOps[pendingWorkUsed++] = op;
+    pendingWorkCounts[op]++;
+}
+
+void IrBuilder::flushPendingWork()
+{
+    if (!function.workClocked || pendingWorkUsed == 0)
+        return;
+
+    IrWorkBlock wb;
+    wb.startPc = pendingWorkStartPc;
+    wb.endPc = pendingWorkEndPc;
+    wb.coldBlockIdx = uint32_t(function.workBlocks.size());
+    wb.pairs.reserve(pendingWorkUsed);
+
+    for (uint32_t k = 0; k < pendingWorkUsed; ++k)
+    {
+        uint8_t op = pendingWorkOps[k];
+        wb.pairs.push_back(IrWorkOpPair{uint16_t(op), pendingWorkCounts[op]});
+        pendingWorkCounts[op] = 0;
+    }
+
+    pendingWorkUsed = 0;
+    pendingWorkStartPc = ~0u;
+    pendingWorkEndPc = ~0u;
+
+    uint32_t idx = uint32_t(function.workBlocks.size());
+    function.workBlocks.push_back(std::move(wb));
+    inst(IrCmd::ADD_WORK_BLOCK, constUint(idx));
+}
+
+void IrBuilder::emitSingleWorkOp(uint8_t op, uint32_t pcpos, uint32_t nextPc)
+{
+    if (!function.workClocked || op == LOP_CAPTURE)
+        return;
+
+    CODEGEN_ASSERT(pendingWorkUsed == 0);
+    addPendingWorkOp(op, pcpos, nextPc);
+    flushPendingWork();
+}
+
 void IrBuilder::buildFunctionIr(Proto* proto)
 {
     function.proto = proto;
@@ -193,6 +285,7 @@ void IrBuilder::buildFunctionIr(Proto* proto)
         // Begin new block at this instruction if it was in the bytecode or requested during translation
         if (instIndexToBlock[i] != kNoAssociatedBlockIndex)
         {
+            CODEGEN_ASSERT(pendingWorkUsed == 0);
             IrOp block = blockAtInst(i);
 
             beginBlock(block);
@@ -214,6 +307,39 @@ void IrBuilder::buildFunctionIr(Proto* proto)
                 inst(IrCmd::INTERRUPT, constUint(i));
             }
 
+            if (function.workClocked)
+            {
+                // Speculative userdata opcodes backpatch to table/namecall forms on first miss;
+                // bake the steady-state opcode into ADD_WORK_BLOCK and adjust once on backpatch.
+                uint8_t workOp = uint8_t(op);
+                if (int(op) == LOP_GETUDATAKS)
+                    workOp = uint8_t(LOP_GETTABLEKS);
+                else if (int(op) == LOP_SETUDATAKS)
+                    workOp = uint8_t(LOP_SETTABLEKS);
+                else if (int(op) == LOP_NAMECALLUDATA)
+                    workOp = uint8_t(LOP_NAMECALL);
+
+                if (int(op) == LOP_CAPTURE)
+                {
+                    // CAPTURE is data consumed by NEWCLOSURE/DUPCLOSURE, never dispatched in VM
+                }
+                else if (isPreExitWorkOp(proto, op, *pc))
+                {
+                    // Flush ops strictly before i so a vmExit(i) does not double-count i;
+                    // FORNPREP and resolved GETIMPORT emit their own work op after vmExit guards.
+                    flushPendingWork();
+                }
+                else if (isPureWorkStraightLineOp(op, *pc))
+                {
+                    addPendingWorkOp(workOp, uint32_t(i), uint32_t(nexti));
+                }
+                else
+                {
+                    addPendingWorkOp(workOp, uint32_t(i), uint32_t(nexti));
+                    flushPendingWork();
+                }
+            }
+
             translateInst(op, pc, i);
 
             if (cmdSkipTarget != -1)
@@ -233,20 +359,22 @@ void IrBuilder::buildFunctionIr(Proto* proto)
         // If we are going into a new block at the next instruction and it's a fallthrough, jump has to be placed to mark block termination
         if (i < int(instIndexToBlock.size()) && instIndexToBlock[i] != kNoAssociatedBlockIndex)
         {
+            if (!inTerminatedBlock)
+                flushPendingWork();
             if (!isBlockTerminator(function.instructions.back().cmd))
                 inst(IrCmd::JUMP, blockAtInst(i));
         }
     }
 
+    if (!inTerminatedBlock)
+        flushPendingWork();
+
     // Now that all has been generated, compute use counts
     updateUseCounts(function);
 
-    if (FFlag::LuauCodegenCmpAnySideEffecting)
-    {
-        // Check that no instructions with a result have been generated without a use
-        for (IrInst& inst : function.instructions)
-            CODEGEN_ASSERT(inst.useCount != 0 || !hasResult(inst.cmd));
-    }
+    // Check that no instructions with a result have been generated without a use
+    for (IrInst& inst : function.instructions)
+        CODEGEN_ASSERT(inst.useCount != 0 || !hasResult(inst.cmd));
 }
 
 void IrBuilder::rebuildBytecodeBasicBlocks(Proto* proto)
@@ -394,7 +522,7 @@ void IrBuilder::translateInst(LuauOpcode op, const Instruction* pc, int i)
         translateInstJumpIf(*this, pc, i, /* not_ */ true);
         break;
     case LOP_JUMPIFEQ:
-        if (isDirectCompare(function.proto, pc, i))
+        if (!function.workClocked && isDirectCompare(function.proto, pc, i))
         {
             translateInstJumpIfEqShortcut(*this, pc, i, /* not_ */ false);
 
@@ -413,7 +541,7 @@ void IrBuilder::translateInst(LuauOpcode op, const Instruction* pc, int i)
         translateInstJumpIfCond(*this, pc, i, IrCondition::Less);
         break;
     case LOP_JUMPIFNOTEQ:
-        if (isDirectCompare(function.proto, pc, i))
+        if (!function.workClocked && isDirectCompare(function.proto, pc, i))
         {
             translateInstJumpIfEqShortcut(*this, pc, i, /* not_ */ true);
 
@@ -435,7 +563,7 @@ void IrBuilder::translateInst(LuauOpcode op, const Instruction* pc, int i)
         translateInstJumpX(*this, pc, i);
         break;
     case LOP_JUMPXEQKNIL:
-        if (isDirectCompare(function.proto, pc, i))
+        if (!function.workClocked && isDirectCompare(function.proto, pc, i))
         {
             translateInstJumpxEqNilShortcut(*this, pc, i);
 
@@ -448,7 +576,7 @@ void IrBuilder::translateInst(LuauOpcode op, const Instruction* pc, int i)
         translateInstJumpxEqNil(*this, pc, i);
         break;
     case LOP_JUMPXEQKB:
-        if (isDirectCompare(function.proto, pc, i))
+        if (!function.workClocked && isDirectCompare(function.proto, pc, i))
         {
             translateInstJumpxEqBShortcut(*this, pc, i);
 
@@ -461,7 +589,7 @@ void IrBuilder::translateInst(LuauOpcode op, const Instruction* pc, int i)
         translateInstJumpxEqB(*this, pc, i);
         break;
     case LOP_JUMPXEQKN:
-        if (isDirectCompare(function.proto, pc, i))
+        if (!function.workClocked && isDirectCompare(function.proto, pc, i))
         {
             translateInstJumpxEqNShortcut(*this, pc, i);
 
@@ -474,7 +602,7 @@ void IrBuilder::translateInst(LuauOpcode op, const Instruction* pc, int i)
         translateInstJumpxEqN(*this, pc, i);
         break;
     case LOP_JUMPXEQKS:
-        if (isDirectCompare(function.proto, pc, i))
+        if (!function.workClocked && isDirectCompare(function.proto, pc, i))
         {
             translateInstJumpxEqSShortcut(*this, pc, i);
 
@@ -606,6 +734,12 @@ void IrBuilder::translateInst(LuauOpcode op, const Instruction* pc, int i)
 
             loadAndCheckTag(vmReg(ra), LUA_TNIL, fallback);
 
+            if (function.workClocked)
+            {
+                IrOp table = inst(IrCmd::LOAD_POINTER, vmReg(ra + 1));
+                inst(IrCmd::TOUCH_COLD_TABLE, table);
+            }
+
             inst(IrCmd::FORGLOOP, vmReg(ra), constInt(aux), loopRepeat, loopExit);
 
             beginBlock(fallback);
@@ -676,13 +810,27 @@ void IrBuilder::translateInst(LuauOpcode op, const Instruction* pc, int i)
         inst(IrCmd::FALLBACK_FORGPREP, constUint(i), vmReg(LUAU_INSN_A(*pc)), loopStart);
         break;
     }
-    // We do not support classes in NCG at the moment, so if we see a class
-    // operation then unconditionally exit to the VM.
-    case LOP_NEWCLASSMEMBER:
     case LOP_NEWCLASS:
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
+        inst(IrCmd::FALLBACK_NEWCLASS, constUint(i), vmReg(LUAU_INSN_A(*pc)), LUAU_INSN_B(*pc) == 0xFF ? undef() : vmReg(LUAU_INSN_B(*pc)));
+        break;
+    case LOP_NEWCLASSMEMBER:
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
+        inst(IrCmd::FALLBACK_NEWCLASSMEMBER, constUint(i), vmReg(LUAU_INSN_A(*pc)), vmReg(LUAU_INSN_C(*pc)));
+        break;
     case LOP_GETPRIVATEFIELD:
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
+        inst(
+            IrCmd::FALLBACK_GETPRIVATEFIELD,
+            constUint(i),
+            vmReg(LUAU_INSN_A(*pc)),
+            vmReg(LUAU_INSN_B(*pc)),
+            constUint(LUAU_INSN_AUX_NAMECALL(*(pc + 1)) != 0 ? 1 : 0)
+        );
+        break;
     case LOP_SETPRIVATEFIELD:
-        inst(IrCmd::JUMP, vmExit(i));
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClassesRuntime);
+        inst(IrCmd::FALLBACK_SETPRIVATEFIELD, constUint(i), vmReg(LUAU_INSN_A(*pc)), vmReg(LUAU_INSN_B(*pc)));
         break;
 
     case LOP_CMPPROTO:
@@ -690,15 +838,6 @@ void IrBuilder::translateInst(LuauOpcode op, const Instruction* pc, int i)
         break;
 
     case LOP_FASTPCALL:
-        // When flag is disabled, by skipping the translation we execute the fallback path
-        if (!FFlag::LuauCodeGenFastpcall)
-        {
-            IrOp next = blockAtInst(i + getOpLength(op));
-            inst(IrCmd::JUMP, next);
-            beginBlock(next);
-            break;
-        }
-
         if (std::optional<IrOp> block = translateFastPcall(*this, pc, i))
         {
             handleFastcallFallback(*block, pc, i);
@@ -760,6 +899,23 @@ void IrBuilder::beginBlock(IrOp block)
     target.sortkey = target.start;
 
     inTerminatedBlock = false;
+
+    if (FFlag::LuauCodegenRuntimeFeedback && target.counterSet != ~0u && !function.counterSets[target.counterSet].counters.empty())
+        inst(IrCmd::UPDATE_COUNTERS, constUint(target.counterSet));
+}
+
+IrCounterSet& IrBuilder::getBlockCounterSet(IrOp block)
+{
+    IrBlock& target = function.blockOp(block);
+    CODEGEN_ASSERT(target.start == ~0u && "block counters should only be reserved before building the block");
+
+    if (target.counterSet == ~0u)
+    {
+        target.counterSet = uint32_t(function.counterSets.size());
+        function.counterSets.emplace_back();
+    }
+
+    return function.counterSets[target.counterSet];
 }
 
 void IrBuilder::loadAndCheckTag(IrOp loc, uint8_t tag, IrOp fallback)
@@ -780,6 +936,16 @@ void IrBuilder::checkSafeEnv(int pcpos)
     }
 
     inst(IrCmd::CHECK_SAFE_ENV, vmExit(pcpos));
+}
+
+IrCounterSet& IrBuilder::addUpdateCounters()
+{
+    uint32_t index = uint32_t(function.counterSets.size());
+    function.counterSets.emplace_back();
+
+    inst(IrCmd::UPDATE_COUNTERS, constUint(index));
+
+    return function.counterSets[index];
 }
 
 void IrBuilder::clone(std::vector<uint32_t> sourceIdxs, bool removeCurrentTerminator)
@@ -824,7 +990,7 @@ void IrBuilder::clone(std::vector<uint32_t> sourceIdxs, bool removeCurrentTermin
 
             // Skip pseudo instructions to make clone more compact, but validate that they have no users
             // Also keep instructions marking register liveness
-            if (isPseudo(clone.cmd) && (!FFlag::LuauCodegenMarkUsed || (clone.cmd != IrCmd::MARK_DEAD && clone.cmd != IrCmd::MARK_USED)))
+            if (isPseudo(clone.cmd) && (clone.cmd != IrCmd::MARK_DEAD && clone.cmd != IrCmd::MARK_USED))
             {
                 CODEGEN_ASSERT(clone.useCount == 0);
                 continue;

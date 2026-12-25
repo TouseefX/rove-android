@@ -4,6 +4,7 @@
 
 #include "lua.h"
 #include "lcommon.h"
+#include "lbytecode.h"
 
 /*
 ** Union of all collectible objects
@@ -35,7 +36,6 @@ typedef union
     void* p;
     double n;
     int b;
-    int64_t l;
     float v[2]; // v[0], v[1] live here; v[2] lives in TValue::extra
 } Value;
 
@@ -65,7 +65,6 @@ typedef struct lua_TValue
 // Macros to test type
 #define ttisnil(o) (ttype(o) == LUA_TNIL)
 #define ttisnumber(o) (ttype(o) == LUA_TNUMBER)
-#define ttisinteger(o) (ttype(o) == LUA_TINTEGER)
 #define ttisstring(o) (ttype(o) == LUA_TSTRING)
 #define ttistable(o) (ttype(o) == LUA_TTABLE)
 #define ttisfunction(o) (ttype(o) == LUA_TFUNCTION)
@@ -84,7 +83,6 @@ typedef struct lua_TValue
 #define gcvalue(o) check_exp(iscollectable(o), (o)->value.gc)
 #define pvalue(o) check_exp(ttislightuserdata(o), (o)->value.p)
 #define nvalue(o) check_exp(ttisnumber(o), (o)->value.n)
-#define lvalue(o) check_exp(ttisinteger(o), (o)->value.l)
 #define vvalue(o) check_exp(ttisvector(o), condvectordouble((o)->value.gc->vec.v, (o)->value.v))
 #define tsvalue(o) check_exp(ttisstring(o), &(o)->value.gc->ts)
 #define uvalue(o) check_exp(ttisuserdata(o), &(o)->value.gc->u)
@@ -121,18 +119,11 @@ typedef struct lua_TValue
         i_o->tt = LUA_TNUMBER; \
     }
 
-#define setlvalue(obj, x) \
-    { \
-        TValue* i_o = (obj); \
-        i_o->value.l = (x); \
-        i_o->tt = LUA_TINTEGER; \
-    }
-
 #if LUA_VECTOR_DOUBLE == 1
 #define setvvalue(L, obj, x, y, z, w) \
     { \
         TValue* i_o = (obj); \
-        LuauVector* i_vec = luaVec_newvector((L), double(x), double(y), double(z), condvector4(double(w), 0)); \
+        LuauVector* i_vec = luaM_newvector((L), double(x), double(y), double(z), condvector4(double(w), 0)); \
         i_o->value.gc = cast_to(GCObject*, i_vec); \
         i_o->tt = LUA_TVECTOR; \
         checkliveness((L)->global, i_o); \
@@ -302,7 +293,6 @@ typedef struct TString
     char data[1]; // string data is allocated right after the header
 } TString;
 
-
 #define getstr(ts) (ts)->data
 #define svalue(o) getstr(tsvalue(o))
 
@@ -375,13 +365,22 @@ struct FeedbackVectorSlot
 
 enum ProtoExecFlag
 {
-    PEF_EXECLOCKED = 1 << 0,  // function will no longer be examined by custom execution
-    PEF_DEBUGLOCKED = 1 << 1, // bytecode can have breakpoints in it
+    PEF_EXECLOCKED = 1 << 0,   // function will no longer be examined by custom execution
+    PEF_DEBUGLOCKED = 1 << 1,  // bytecode can have breakpoints in it
+    PEF_WORK_CLOCKED = 1 << 2, // native code is instrumented for exact work/cold/FP parity
 };
 
 /*
 ** Function Prototypes
 */
+// Proto flags bit of a host's own function (lua_setworkexempt): its work is not counted as a script's
+#define LUAU_PROTO_WORK_EXEMPT (1 << 7)
+// Proto flags bit of a function a code generator would compile natively (luau_load: a --!native module's but its cold ones, an
+// @native one): its instructions count in nativeops (lua_WorkCounters)
+#define LUAU_PROTO_WORK_NATIVE (1 << 6)
+// Proto flags bit of a chunk compiled with mutable sandbox globals so setfenv can preserve safeenv on verified sandbox envs
+#define LUAU_PROTO_SAFE_SANDBOX (1 << 5)
+
 // clang-format off
 typedef struct Proto
 {
@@ -403,6 +402,7 @@ typedef struct Proto
 
     uint32_t execcount;
     uint8_t execflags;
+    uint16_t coldslot; // whether cold tracking has armed its code; in padding so the VM's heap size stays the same
 
     uint8_t* lineinfo;      // for each instruction, line number as a delta from baseline
     int* abslineinfo;       // baseline line info, one entry for each 1<<linegaplog2 instructions; allocated after lineinfo
@@ -436,8 +436,37 @@ typedef struct Proto
     Proto* optimized;
     Proto* deoptimized;
     uint64_t cost;
+
+    // Set while the proto is a lazy-load stub (luau_loadlazy)
+    struct LuauLazyChunk* lazychunk;
 } Proto;
 // clang-format on
+
+static const uint32_t userdataTypeLimit = LBC_TYPE_TAGGED_USERDATA_END - LBC_TYPE_TAGGED_USERDATA_BASE;
+
+// The bytecode of a luau_loadlazy chunk, shared by all of its stubs
+typedef struct LuauLazyChunk
+{
+    const char* data;
+    size_t size;
+    void* owner;
+    void (*release)(void* owner);
+
+    uint32_t refs; // the load, every stub and every build in progress
+
+    struct LuaTable* envt;
+    struct LuaTable* importenv;
+
+    uint8_t memcat;
+    uint8_t version;
+    uint8_t typesversion;
+    uint8_t userdataRemapping[userdataTypeLimit];
+
+    uint32_t* stringOffsets; // offset of each string's length
+    uint32_t stringCount;
+    uint32_t* protoOffsets; // offset of each function's maxstacksize byte
+    uint32_t protoCount;
+} LuauLazyChunk;
 
 typedef struct LocVar
 {
@@ -488,6 +517,7 @@ typedef struct Closure
     uint8_t nupvalues;
     uint8_t stacksize;
     uint8_t preload;
+    uint8_t builtin; // Canonical C closure fastcall ID; zero for all other closures.
 
     GCObject* gclist;
     struct LuaTable* env;
@@ -509,6 +539,9 @@ typedef struct Closure
         } l;
     };
 } Closure;
+
+static_assert(offsetof(Closure, builtin) == 7, "builtin tag must use existing closure padding");
+static_assert(offsetof(Closure, gclist) == 8, "closure pointer layout must remain unchanged");
 
 #define iscfunction(o) (ttype(o) == LUA_TFUNCTION && clvalue(o)->isC)
 #define isLfunction(o) (ttype(o) == LUA_TFUNCTION && !clvalue(o)->isC)
@@ -678,7 +711,6 @@ LUAI_FUNC int luaO_log2(unsigned int x);
 LUAI_FUNC int luaO_rawequalObj(const TValue* t1, const TValue* t2);
 LUAI_FUNC int luaO_rawequalKey(const TKey* t1, const TValue* t2);
 LUAI_FUNC int luaO_str2d(const char* s, double* result);
-LUAI_FUNC int luaO_str2l(const char* s, int64_t* result, int base = 10);
 LUAI_FUNC const char* luaO_pushvfstring(lua_State* L, const char* fmt, va_list argp);
 LUAI_FUNC const char* luaO_pushfstring(lua_State* L, const char* fmt, ...);
 LUAI_FUNC const char* luaO_chunkid(char* buf, size_t buflen, const char* source, size_t srclen);

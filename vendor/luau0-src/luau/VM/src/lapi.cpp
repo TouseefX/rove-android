@@ -2,6 +2,12 @@
 // This code is based on Lua 5.x implementation licensed under MIT License; see lua_LICENSE.txt for details
 #include "lapi.h"
 
+#include "Luau/FloatMode.h"
+
+#include <atomic>
+#include <mutex>
+#include <type_traits>
+
 #include "lbytecode.h"
 #include "lobject.h"
 #include "lstate.h"
@@ -10,17 +16,35 @@
 #include "lfunc.h"
 #include "lgc.h"
 #include "ldo.h"
+#include "lmem.h"
 #include "ltm.h"
 #include "ludata.h"
 #include "lvm.h"
 #include "lnumutils.h"
 #include "lbuffer.h"
-#include "lvector.h"
 
 #include <string.h>
 
+namespace
+{
+// Any host C/Rust frame calling unprotected C API hooks that can re-enter Luau (metamethods, callbacks) may hold
+// live C++/Rust locals expecting stack unwinding; clearing errorjmp forces luaD_throw to throw lua_exception.
+struct SuppressFastJmp
+{
+    global_State* g;
+    struct lua_jmpbuf* prev;
+    explicit SuppressFastJmp(lua_State* L)
+        : g(L->global)
+        , prev(L->global->errorjmp)
+    {
+        g->errorjmp = NULL;
+    }
+    ~SuppressFastJmp() { g->errorjmp = prev; }
+};
+} // namespace
+
 LUAU_FASTFLAG(LuauGcTraceUdata)
-LUAU_FASTFLAGVARIABLE(LuauCoroutineFinally)
+LUAU_FASTFLAG(LuauSaltedInterningTable)
 
 /*
  * This file contains most implementations of core Lua APIs from lua.h.
@@ -153,12 +177,14 @@ void luaA_pushclass(lua_State* L, LuauClass* lco)
     api_incr_top(L);
 }
 
-int lua_checkstack(lua_State* L, int size)
+static_assert(LUAI_MAXHOSTCSTACK >= LUAI_MAXCSTACK, "the host may reserve at least what a C function may use");
+
+static int checkstack(lua_State* L, int size, int limit)
 {
     api_check(L, size >= 0);
 
     int res = 1;
-    if (size > LUAI_MAXCSTACK || (L->top - L->base + size) > LUAI_MAXCSTACK)
+    if (size > limit || (L->top - L->base + size) > limit)
         res = 0; // stack overflow
     else if (size > 0)
     {
@@ -188,6 +214,16 @@ int lua_checkstack(lua_State* L, int size)
         expandstacklimit(L, L->top + size);
     }
     return res;
+}
+
+int lua_checkstack(lua_State* L, int size)
+{
+    return checkstack(L, size, LUAI_MAXCSTACK);
+}
+
+int lua_hostcheckstack(lua_State* L, int size)
+{
+    return checkstack(L, size, LUAI_MAXHOSTCSTACK);
 }
 
 void lua_rawcheckstack(lua_State* L, int size)
@@ -475,23 +511,6 @@ int lua_toboolean(lua_State* L, int idx)
     return !l_isfalse(o);
 }
 
-int64_t lua_tointeger64(lua_State* L, int idx, int* isinteger)
-{
-    const TValue* o = index2addr(L, idx);
-    if (ttisinteger(o))
-    {
-        if (isinteger)
-            *isinteger = 1;
-        return lvalue(o);
-    }
-    else
-    {
-        if (isinteger)
-            *isinteger = 0;
-        return 0;
-    }
-}
-
 const char* lua_tolstring(lua_State* L, int idx, size_t* len)
 {
     StkId o = index2addr(L, idx);
@@ -699,13 +718,6 @@ void lua_pushinteger(lua_State* L, int n)
     api_incr_top(L);
 }
 
-void lua_pushinteger64(lua_State* L, int64_t n)
-{
-    ensure_stack(L, 1);
-    setlvalue(L->top, n);
-    api_incr_top(L);
-}
-
 void lua_pushunsigned(lua_State* L, unsigned u)
 {
     ensure_stack(L, 1);
@@ -831,6 +843,7 @@ int lua_gettable(lua_State* L, int idx)
     luaC_threadbarrier(L);
     StkId t = index2addr(L, idx);
     api_checkvalidindex(L, t);
+    SuppressFastJmp suppress(L);
     luaV_gettable(L, t, L->top - 1, L->top - 1);
     return ttype(L->top - 1);
 }
@@ -843,6 +856,7 @@ int lua_getfield(lua_State* L, int idx, const char* k)
     api_checkvalidindex(L, t);
     TValue key;
     setsvalue(L, &key, luaS_new(L, k));
+    SuppressFastJmp suppress(L);
     luaV_gettable(L, t, &key, L->top);
     api_incr_top(L);
     return ttype(L->top - 1);
@@ -988,6 +1002,7 @@ void lua_settable(lua_State* L, int idx)
     api_checknelems(L, 2);
     StkId t = index2addr(L, idx);
     api_checkvalidindex(L, t);
+    SuppressFastJmp suppress(L);
     luaV_settable(L, t, L->top - 2, L->top - 1);
     L->top -= 2; // pop index and value
 }
@@ -999,6 +1014,7 @@ void lua_setfield(lua_State* L, int idx, const char* k)
     api_checkvalidindex(L, t);
     TValue key;
     setsvalue(L, &key, luaS_new(L, k));
+    SuppressFastJmp suppress(L);
     luaV_settable(L, t, &key, L->top - 1);
     L->top--;
 }
@@ -1068,6 +1084,8 @@ int lua_setmetatable(lua_State* L, int objindex)
     {
         if (hvalue(obj)->readonly)
             luaG_readonlyerror(L);
+        if (LUAU_UNLIKELY(hvalue(obj)->safeenv == 2))
+            hvalue(obj)->safeenv = 0;
         hvalue(obj)->metatable = mt;
         if (mt)
             luaC_objbarrier(L, hvalue(obj), mt);
@@ -1139,6 +1157,7 @@ void lua_call(lua_State* L, int nargs, int nresults)
 
     StkId func = L->top - (nargs + 1);
 
+    SuppressFastJmp suppress(L);
     luaD_call(L, func, nresults);
 
     adjustresults(L, nresults);
@@ -1305,8 +1324,6 @@ int lua_costatus(lua_State* L, lua_State* co)
 
 int lua_hasfinalizers(lua_State* L)
 {
-    LUAU_ASSERT(FFlag::LuauCoroutineFinally);
-
     return L->finalizers ? 1 : 0;
 }
 
@@ -1354,8 +1371,6 @@ static int runfinalizercont(lua_State* L, int status)
 
 void lua_pushfinalizerfunction(lua_State* L, lua_State* co, int toclose)
 {
-    LUAU_ASSERT(FFlag::LuauCoroutineFinally);
-
     api_check(L, L->status == LUA_OK);
     api_check(L, co != nullptr && co != L);
     api_check(L, L->global == co->global);
@@ -1379,8 +1394,6 @@ void lua_pushfinalizerfunction(lua_State* L, lua_State* co, int toclose)
 
 void lua_addfinalizer(lua_State* L, lua_State* co, int idx)
 {
-    LUAU_ASSERT(FFlag::LuauCoroutineFinally);
-
     api_check(L, co != nullptr);
     api_check(L, !lua_isnoneornil(L, idx));
 
@@ -1419,9 +1432,306 @@ void lua_setthreaddata(lua_State* L, void* data)
     L->userdata = data;
 }
 
+void lua_setthreadglobals(lua_State* L, lua_State* thread)
+{
+    api_checknelems(L, 1);
+    const TValue* o = L->top - 1;
+    api_check(L, ttistable(o) || ttisnil(o));
+    if (ttistable(o))
+    {
+        thread->sgt = hvalue(o);
+        luaC_objbarrier(L, thread, hvalue(o));
+    }
+    else
+        thread->sgt = NULL;
+    L->top--;
+}
+
+int lua_getthreadglobals(lua_State* L, lua_State* thread)
+{
+    if (thread->sgt)
+    {
+        sethvalue(L, L->top, thread->sgt);
+    }
+    else
+    {
+        setnilvalue(L->top);
+    }
+    api_incr_top(L);
+    return thread->sgt ? LUA_TTABLE : LUA_TNIL;
+}
+
+const void* lua_threadglobalspointer(lua_State* thread)
+{
+    return thread->sgt;
+}
+
+void lua_setthreadowner(lua_State* thread, unsigned int owner)
+{
+    thread->owner = owner;
+}
+
+unsigned int lua_getthreadowner(lua_State* thread)
+{
+    return thread->owner;
+}
+
 /*
 ** Garbage-collection function
 */
+
+// The host's own C functions (lua_sethostcfunction) are kept in a chain of fixed-size blocks.
+// Layout: entry i is slot i % kHostFunctionsPerBlock of block i / kHostFunctionsPerBlock. The first block is static; each
+// later block is allocated when the one before it is full, and linked behind it.
+// Lifetime: a block never moves and is never freed, so a reader can scan while a writer appends. That includes exit: an embedder
+// may still run Lua from its own static destructors, so the list has no destructor and the operating system reclaims the blocks.
+// Publishing: a writer holds hostcfunctionlock, fills slots and links, then stores the new count with release. A reader loads the
+// count with acquire and scans only that many entries, so it never reads a slot or a link the writer has not finished.
+static const size_t kHostFunctionsPerBlock = 256;
+
+struct HostFunctionBlock
+{
+    lua_CFunction functions[kHostFunctionsPerBlock] = {};
+    HostFunctionBlock* next = nullptr;
+};
+
+struct HostFunctionList
+{
+    HostFunctionBlock first;
+    HostFunctionBlock* last = &first;
+};
+
+// (a destructor here would free blocks that a host call during another object's static destructor still reads)
+static_assert(std::is_trivially_destructible<HostFunctionList>::value, "the host function list must outlive every static destructor");
+
+static HostFunctionList hostcfunctions;
+static std::atomic<size_t> hostcfunctioncount{0};
+static std::mutex hostcfunctionlock;
+
+// whether `function` is among the first `registered` entries
+static bool hostfunctionregistered(lua_CFunction function, size_t registered)
+{
+    const HostFunctionBlock* block = &hostcfunctions.first;
+    while (registered > 0)
+    {
+        size_t inblock = registered < kHostFunctionsPerBlock ? registered : kHostFunctionsPerBlock;
+        for (size_t i = 0; i < inblock; ++i)
+            if (block->functions[i] == function)
+                return true;
+        registered -= inblock;
+        // (the link is followed only when entries remain beyond this block, so it has been published)
+        if (registered > 0)
+            block = block->next;
+    }
+    return false;
+}
+
+// adds `function` after the `registered` entries unless it is there; returns the new number of entries. Holds the writer lock; the
+// caller publishes the count once its whole batch is in.
+static size_t appendhostfunction(lua_CFunction function, size_t registered)
+{
+    if (hostfunctionregistered(function, registered))
+        return registered;
+    size_t slot = registered % kHostFunctionsPerBlock;
+    // the last block is full: start the next one
+    if (slot == 0 && registered > 0)
+    {
+        HostFunctionBlock* block = new HostFunctionBlock;
+        hostcfunctions.last->next = block;
+        hostcfunctions.last = block;
+    }
+    hostcfunctions.last->functions[slot] = function;
+    return registered + 1;
+}
+
+void lua_sethostcfunction(lua_CFunction f)
+{
+    std::lock_guard<std::mutex> guard(hostcfunctionlock);
+    size_t registered = hostcfunctioncount.load(std::memory_order_relaxed);
+    registered = appendhostfunction(f, registered);
+    hostcfunctioncount.store(registered, std::memory_order_release);
+}
+
+void lua_sethostcfunctions(const lua_CFunction* functions, int count, lua_CFunction trampoline)
+{
+    // a host registers its bindings together at startup, before a script can have a closure classified
+    std::lock_guard<std::mutex> guard(hostcfunctionlock);
+    size_t registered = hostcfunctioncount.load(std::memory_order_relaxed);
+    for (int i = 0; i < count; ++i)
+        registered = appendhostfunction(functions[i], registered);
+    registered = appendhostfunction(trampoline, registered);
+    hostcfunctioncount.store(registered, std::memory_order_release);
+}
+
+// The host's engine functions (lua_setenginecfunction), with their kinds: a fixed list, published as the host functions are
+static const int kEngineFunctions = 8;
+static lua_CFunction enginecfunctions[kEngineFunctions] = {};
+static uint8_t enginecfunctionkinds[kEngineFunctions] = {};
+static std::atomic<int> enginecfunctioncount{0};
+
+void lua_setenginecfunction(lua_CFunction f, int served)
+{
+    {
+        std::lock_guard<std::mutex> guard(hostcfunctionlock);
+        int count = enginecfunctioncount.load(std::memory_order_relaxed);
+        for (int i = 0; i < count; ++i)
+            if (enginecfunctions[i] == f)
+                return;
+        LUAU_ASSERT(count < kEngineFunctions);
+        if (count == kEngineFunctions)
+            return;
+        enginecfunctions[count] = f;
+        enginecfunctionkinds[count] = served ? LUAE_SERVEDCFUNCTION : LUAE_ENGINECFUNCTION;
+        enginecfunctioncount.store(count + 1, std::memory_order_release);
+    }
+    lua_sethostcfunction(f);
+}
+
+int luaE_cfunctionkind(Closure* cl)
+{
+    // (the answer is kept in the C closure's preload byte, which only Luau closures use and luaF_newCclosure zeroes; a host marks
+    // its functions before its scripts run, as the closures it checks are its scripts')
+    if (cl->preload)
+        return cl->preload;
+    int engines = enginecfunctioncount.load(std::memory_order_acquire);
+    for (int i = 0; i < engines; ++i)
+        if (enginecfunctions[i] == cl->c.f)
+            return cl->preload = enginecfunctionkinds[i];
+    size_t count = hostcfunctioncount.load(std::memory_order_acquire);
+    cl->preload = hostfunctionregistered(cl->c.f, count) ? LUAE_HOSTCFUNCTION : LUAE_LIBRARYCFUNCTION;
+    return cl->preload;
+}
+
+bool luaE_hostcall(lua_State* L)
+{
+    if (!L->stack || L->ci <= L->base_ci || !ttisfunction(L->ci->func))
+        return false;
+    Closure* cl = clvalue(L->ci->func);
+    if (!cl->isC)
+        return false;
+    return luaE_cfunctionkind(cl) >= LUAE_HOSTCFUNCTION;
+}
+
+const lua_WorkCounters* lua_workcounters(lua_State* L)
+{
+    return &L->global->work;
+}
+
+static void setworkexempt(lua_State* L, Proto* p)
+{
+    p->flags |= LUAU_PROTO_WORK_EXEMPT;
+    luaC_coldprepare(L, p);
+    for (int i = 0; i < p->sizep; ++i)
+        setworkexempt(L, p->p[i]);
+}
+
+void lua_setworkexempt(lua_State* L, int idx)
+{
+    const TValue* o = index2addr(L, idx);
+    api_check(L, isLfunction(o));
+    setworkexempt(L, clvalue(o)->l.p);
+}
+
+int lua_isworkexempt(lua_State* L, int idx)
+{
+    const TValue* o = index2addr(L, idx);
+    return isLfunction(o) && (clvalue(o)->l.p->flags & LUAU_PROTO_WORK_EXEMPT) != 0;
+}
+
+void lua_workhostcalls(lua_State* L, int calls)
+{
+    if (L->global->workoff)
+        return;
+    if (luaE_scriptwork(L))
+    {
+        L->global->work.hostcalls += calls;
+        luaE_workmarkbit(L->global, LUA_WBIT_HOSTCALLS);
+    }
+}
+
+void lua_workhostnanos(lua_State* L, int nanos)
+{
+    if (L->global->workoff)
+        return;
+    // (also for a constructor the engine's wrapper calls for a script: the host's work for a script)
+    if (L->global->work.muted == 0 && luaE_workframe(L, L->ci) != 0)
+    {
+        L->global->work.hostnanos += nanos;
+        luaE_workmarkbit(L->global, LUA_WBIT_HOSTNANOS);
+    }
+}
+
+void lua_workmute(lua_State* L, int on)
+{
+    uint64_t& muted = L->global->work.muted;
+    if (on)
+    {
+        ++muted;
+        luaE_workmarkbit(L->global, LUA_WBIT_MUTED);
+    }
+    else if (muted > 0)
+    {
+        --muted;
+        luaE_workmarkbit(L->global, LUA_WBIT_MUTED);
+    }
+}
+
+void lua_setworknative(lua_State* L, int on)
+{
+    L->global->worknativeoff = on ? 0 : 1;
+}
+
+void lua_setworkcounting(lua_State* L, int on)
+{
+    L->global->workoff = on ? 0 : 1;
+}
+
+static void setsafesandbox(Proto* p)
+{
+    p->flags |= LUAU_PROTO_SAFE_SANDBOX;
+    for (int i = 0; i < p->sizep; ++i)
+        setsafesandbox(p->p[i]);
+}
+
+void lua_setsafesandbox(lua_State* L, int idx)
+{
+    const TValue* o = index2addr(L, idx);
+    api_check(L, isLfunction(o));
+    setsafesandbox(clvalue(o)->l.p);
+}
+
+void lua_setsafeglobalbase(lua_State* L, int idx)
+{
+    const TValue* o = index2addr(L, idx);
+    if (ttisnil(o))
+    {
+        L->global->safebase = NULL;
+        return;
+    }
+    api_check(L, ttistable(o));
+    L->global->safebase = hvalue(o);
+}
+
+void lua_setgcclock(lua_State* L, double (*clock)(void* ud), void* ud)
+{
+    L->global->gcclock = clock;
+    L->global->gcclockud = ud;
+}
+
+int lua_setfloatmode(lua_State* L, int mode)
+{
+    api_check(L, mode == LUA_FLOATMODE_THREAD || mode == LUA_FLOATMODE_FLUSH || mode == LUA_FLOATMODE_KEEP);
+    L->global->floatmode = uint8_t(mode);
+    return LUAU_FLOATMODE_SUPPORTED;
+}
+
+void lua_settypeofnames(lua_State* L, int idx, const char* vectorname)
+{
+    const TValue* names = index2addr(L, idx);
+    api_check(L, ttistable(names));
+    L->global->typeofnames = hvalue(names);
+    L->global->vectortypename = vectorname ? luaS_new(L, vectorname) : NULL;
+}
 
 int lua_gc(lua_State* L, int what, int data)
 {
@@ -1442,6 +1752,9 @@ int lua_gc(lua_State* L, int what, int data)
     }
     case LUA_GCCOLLECT:
     {
+        if (g->gcdisabled != 0)
+            break;
+
         luaC_fullgc(L);
         break;
     }
@@ -1463,6 +1776,9 @@ int lua_gc(lua_State* L, int what, int data)
     }
     case LUA_GCSTEP:
     {
+        if (g->gcdisabled != 0)
+            break;
+
         size_t amount = (cast_to(size_t, data) << 10);
         ptrdiff_t oldcredit = g->gcstate == GCSpause ? 0 : g->GCthreshold - g->totalbytes;
 
@@ -1839,6 +2155,13 @@ void lua_setpointerencodekey(lua_State* L, uint64_t a, uint64_t b, uint64_t c, u
     {
         g->ptrenckeynew[2 * i + 0] = siphash24(a, b, i);
         g->ptrenckeynew[2 * i + 1] = siphash24(c, d, i);
+    }
+
+    // Derive an additional key for the string interning table
+    if (FFlag::LuauSaltedInterningTable && g->ptrencactive)
+    {
+        uint64_t salt = siphash24(a, b, 4);
+        luaS_sethashsalt(L, uint32_t(salt), uint32_t(salt >> 32));
     }
 }
 
@@ -2265,12 +2588,6 @@ void lua_userdatadirectfield_setboolean(void* result, int b)
 {
     TValue* slot = LUA_VECTOR_DOUBLE ? static_cast<DirectFieldResult*>(result)->slot : static_cast<TValue*>(result);
     setbvalue(slot, b);
-}
-
-void lua_userdatadirectfield_setinteger64(void* result, int64_t n)
-{
-    TValue* slot = LUA_VECTOR_DOUBLE ? static_cast<DirectFieldResult*>(result)->slot : static_cast<TValue*>(result);
-    setlvalue(slot, n);
 }
 
 void lua_userdatadirectfield_setnil(void* result)

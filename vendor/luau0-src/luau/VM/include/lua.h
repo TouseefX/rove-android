@@ -16,9 +16,9 @@
 /*
 ** pseudo-indices
 */
-#define LUA_REGISTRYINDEX (-LUAI_MAXCSTACK - 2000)
-#define LUA_ENVIRONINDEX (-LUAI_MAXCSTACK - 2001)
-#define LUA_GLOBALSINDEX (-LUAI_MAXCSTACK - 2002)
+#define LUA_REGISTRYINDEX (-LUAI_MAXHOSTCSTACK - 2000)
+#define LUA_ENVIRONINDEX (-LUAI_MAXHOSTCSTACK - 2001)
+#define LUA_GLOBALSINDEX (-LUAI_MAXHOSTCSTACK - 2002)
 #define lua_upvalueindex(i) (LUA_GLOBALSINDEX - (i))
 #define lua_ispseudo(i) ((i) <= LUA_REGISTRYINDEX)
 
@@ -78,7 +78,6 @@ enum lua_Type
 
     LUA_TLIGHTUSERDATA,
     LUA_TNUMBER,
-    LUA_TINTEGER,
 
     // When vector components are 'float', vector fits into the TValue
 #if LUA_VECTOR_DOUBLE == 0
@@ -148,6 +147,7 @@ LUA_API void lua_remove(lua_State* L, int idx);
 LUA_API void lua_insert(lua_State* L, int idx);
 LUA_API void lua_replace(lua_State* L, int idx);
 LUA_API int lua_checkstack(lua_State* L, int sz);
+LUA_API int lua_hostcheckstack(lua_State* L, int sz); // lua_checkstack up to LUAI_MAXHOSTCSTACK slots
 LUA_API void lua_rawcheckstack(lua_State* L, int sz); // allows for unlimited stack frames
 
 LUA_API void lua_xmove(lua_State* from, lua_State* to, int n);
@@ -159,7 +159,6 @@ LUA_API void lua_xpush(lua_State* from, lua_State* to, int idx);
 
 LUA_API int lua_isnumber(lua_State* L, int idx);
 LUA_API int lua_isstring(lua_State* L, int idx);
-LUA_API int lua_isinteger64(lua_State* L, int idx);
 LUA_API int lua_iscfunction(lua_State* L, int idx);
 LUA_API int lua_isLfunction(lua_State* L, int idx);
 LUA_API int lua_isuserdata(lua_State* L, int idx);
@@ -175,7 +174,6 @@ LUA_API int lua_tointegerx(lua_State* L, int idx, int* isnum);
 LUA_API unsigned lua_tounsignedx(lua_State* L, int idx, int* isnum);
 LUA_API const LUA_VECTOR_TYPE* lua_tovector(lua_State* L, int idx);
 LUA_API int lua_toboolean(lua_State* L, int idx);
-LUA_API int64_t lua_tointeger64(lua_State* L, int idx, int* isinteger);
 LUA_API const char* lua_tolstring(lua_State* L, int idx, size_t* len);
 LUA_API const char* lua_tostringatom(lua_State* L, int idx, int* atom);
 LUA_API const char* lua_tolstringatom(lua_State* L, int idx, size_t* len, int* atom);
@@ -198,7 +196,6 @@ LUA_API const void* lua_topointer(lua_State* L, int idx);
 LUA_API void lua_pushnil(lua_State* L);
 LUA_API void lua_pushnumber(lua_State* L, double n);
 LUA_API void lua_pushinteger(lua_State* L, int n);
-LUA_API void lua_pushinteger64(lua_State* L, int64_t n);
 LUA_API void lua_pushunsigned(lua_State* L, unsigned n);
 #if LUA_VECTOR_SIZE == 4
 LUA_API void lua_pushvector(lua_State* L, LUA_VECTOR_TYPE x, LUA_VECTOR_TYPE y, LUA_VECTOR_TYPE z, LUA_VECTOR_TYPE w);
@@ -256,6 +253,18 @@ LUA_API int lua_setfenv(lua_State* L, int idx);
 ** `load' and `call' functions (load and run Luau bytecode)
 */
 LUA_API int luau_load(lua_State* L, const char* chunkname, const char* data, size_t size, int env);
+// Same result as luau_load, but every function other than the main one is built on its first access, so functions that never run save
+// memory. Takes ownership of owner: data must stay valid and unchanged until release(owner) is called, when no unbuilt function of the
+// chunk is left (possibly before luau_loadlazy returns). release may be NULL.
+LUA_API int luau_loadlazy(
+    lua_State* L,
+    const char* chunkname,
+    const char* data,
+    size_t size,
+    int env,
+    void* owner,
+    void (*release)(void* owner)
+);
 LUA_API void lua_call(lua_State* L, int nargs, int nresults);
 LUA_API int lua_pcall(lua_State* L, int nargs, int nresults, int errfunc);
 LUA_API int lua_cpcall(lua_State* L, lua_CFunction func, void* ud);
@@ -281,6 +290,14 @@ LUA_API int lua_isyieldable(lua_State* L);
 LUA_API void lua_hostcall(lua_State* L, int delta);
 LUA_API void* lua_getthreaddata(lua_State* L);
 LUA_API void lua_setthreaddata(lua_State* L, void* data);
+// A thread's script globals (getfenv(0)) and owner tag, inherited by the threads made from it: set pops a table (or nil, none)
+LUA_API void lua_setthreadglobals(lua_State* L, lua_State* thread);
+LUA_API int lua_getthreadglobals(lua_State* L, lua_State* thread);
+LUA_API const void* lua_threadglobalspointer(lua_State* thread);
+LUA_API void lua_setthreadowner(lua_State* thread, unsigned int owner);
+LUA_API unsigned int lua_getthreadowner(lua_State* thread);
+// Pushes an independent math.random / math.randomseed pair backed by its own 64-bit PCG32 state (upvalue userdata)
+LUA_API void lua_pushrandomstream(lua_State* L);
 LUA_API int lua_costatus(lua_State* L, lua_State* co);
 LUA_API int lua_hasfinalizers(lua_State* L);
 LUA_API void lua_pushfinalizerfunction(lua_State* L, lua_State* co, int toclose);
@@ -349,11 +366,445 @@ typedef const char* (*lua_CategoryName)(lua_State* L, uint8_t memcat);
 LUA_API void lua_memorydump(lua_State* L, void* file, lua_CategoryName categoryName);
 
 /*
+** work counters: what scripts made the interpreter do since the state began (the counts only grow);
+** functions marked with lua_setworkexempt (a host's own Luau) count apart, in hostops only
+*/
+typedef struct lua_WorkCounters
+{
+    uint64_t ops[256]; // instructions dispatched by the interpreter, by opcode (native code counts none)
+    uint64_t allocated; // bytes of the collectable objects a script function's own instructions allocated (not its C calls)
+    uint64_t ccalls; // C functions a script function called
+    uint64_t tmcalls; // C functions called as metamethods of a script function's instructions
+    uint64_t hostops[256]; // instructions of exempt functions
+    uint64_t hostcalls; // exempt functions a script function called (directly or through a C function)
+    uint64_t objects; // collectable objects a script function's own instructions allocated (tables, closures, strings, upvalues)
+    uint64_t stored; // bytes of table storage they allocated (array and hash parts, a grown array's new size)
+    uint64_t rehashed; // keys a script function's own instructions made a table rehash (its growth)
+    int64_t hostnanos; // nanoseconds a native datatype operation charged the script (lua_workhostnanos; may be negative: a correction to what its instructions counted)
+    uint64_t muted; // while above 0 the engine's Luau prices a whole call itself (lua_workmute): lua_workhostnanos charges nothing
+    uint64_t vectormagnitudes; // .Magnitude reads the VM answered on a vector for a script's own instruction
+    uint64_t vectorunits; // .Unit reads the same way
+    uint64_t vectormethods; // method calls (NAMECALL) a script's own instruction made on a vector
+    uint64_t slowimports; // GETIMPORTs of a script's instructions that looked the global up (an unsafe environment's, an unresolved import)
+    uint64_t nativeops[256]; // instructions of the functions a code generator would compile (a --!native module's but its cold ones, @native ones): counted apart from ops
+    uint64_t numtostr; // numbers a script's work turned into strings (concatenation, tostring)
+    uint64_t sortcompares; // comparisons table.sort made for a script
+    uint64_t sortcalls; // calls table.sort made to a script's comparison function
+    uint64_t createitems; // elements table.create filled for a script
+    uint64_t cloneitems; // array and hash slots table.clone copied for a script
+    uint64_t concatitems; // items table.concat joined for a script
+    uint64_t splitparts; // parts string.split made for a script
+    uint64_t formats; // string.format calls for a script (an interpolated string is one)
+    uint64_t formatspecs; // the % specifiers they formatted
+    uint64_t newstrings; // strings a script's work made that the VM did not hold already (an equal string alive is reused)
+    uint64_t coldtables; // tables a script's work touched first in a frame (lua_coldframe), made before the frame began
+    uint64_t coldclosures; // Luau closures a script's work called first in a frame, made before it
+    uint64_t coldprotos; // functions whose code a script's work ran first in a frame, loaded before it
+    uint64_t coldcode; // the instructions of those functions (their code's size)
+} lua_WorkCounters;
+
+LUA_API const lua_WorkCounters* lua_workcounters(lua_State* L);
+// marks the Luau function at idx and every function defined in it as the host's own (not counted as script work)
+LUA_API void lua_setworkexempt(lua_State* L, int idx);
+// counts host calls for the script below the native function that asks, as if it had called exempt functions (a datatype operation served natively)
+LUA_API void lua_workhostcalls(lua_State* L, int calls);
+// whether the value at idx is a Luau function a host marked as its own (lua_setworkexempt)
+LUA_API int lua_isworkexempt(lua_State* L, int idx);
+
+// a host's check of what the base library's getfenv answers and what its setfenv changes, for the whole process (NULL, the start:
+// none). getfenv calls it with 0 and its answer at the top of the stack, which it may replace; setfenv calls it with 1 and the
+// function whose environment changes below the new environment at the top, or with 2 and the new environment at the top for level 0
+// (the running thread's globals). It runs in the library function's own frame, after the function's own checks, so an error it
+// raises is positioned at the function's caller.
+typedef void (*lua_FenvGuard)(lua_State* L, int change);
+LUA_API void lua_setfenvguard(lua_FenvGuard guard);
+// charges nanoseconds to the script below the native function that asks (a datatype operation priced from Studio's own cost; negative when
+// the instructions that called it already count more than Studio spent on the whole operation)
+LUA_API void lua_workhostnanos(lua_State* L, int nanos);
+// on: one more level of muting; off: one less (the engine's Luau prices a whole call itself, as Scheduler.muted does for the host's charges)
+LUA_API void lua_workmute(lua_State* L, int on);
+// turns the VM's work counters on or off (default on); off, scripts run without per-instruction or per-allocation counting
+LUA_API void lua_setworkcounting(lua_State* L, int on);
+// whether chunks loaded from here on count the functions a code generator would compile as native code (nativeops, the default);
+// off, they count as interpreted ones: a VM for a device that runs no native code (LUAU_PROTO_WORK_NATIVE)
+LUA_API void lua_setworknative(lua_State* L, int on);
+// marks a Luau function and its nested protos as compiled for safe-sandbox setfenv preservation (mutable sandbox globals)
+LUA_API void lua_setsafesandbox(lua_State* L, int idx);
+// sets the immutable shared global base table for safe-sandbox setfenv preservation (nil disables)
+LUA_API void lua_setsafeglobalbase(lua_State* L, int idx);
+// the clock the garbage collector paces itself by, in seconds (it measures the allocation rate and the mark phase's length with it to
+// set the next cycle's trigger): the wall clock (lua_clock) by default, so where it steps depends on how fast the host ran; a host
+// that must collect at the same points in every run gives it a clock of the work done instead. NULL restores the wall clock.
+LUA_API void lua_setgcclock(lua_State* L, double (*clock)(void* ud), void* ud);
+
+// the float mode the interpreter runs in, from its outermost entry until that returns (Luau/FloatMode.h): FLUSH makes a subnormal result zero
+// and still reads a subnormal operand as itself (x86 flush-to-zero without denormals-are-zero), KEEP keeps subnormals (IEEE 754),
+// THREAD (the default) leaves the calling thread's mode as it is. The caller's mode is back when the interpreter returns or once
+// an error is caught, so the host's own code outside the interpreter never runs in it; the C functions a script calls do,
+// as an engine's own code runs in its scripts' mode. Native code is compiled in it too (luau_codegen_compile folds constants). A
+// change takes effect at the next outermost entry (a host that runs one phase of its frame in another mode sets it between them).
+// Returns 0 where the target has no such mode (all but x86-64: the mode is then the thread's), else 1.
+#define LUA_FLOATMODE_THREAD 0
+#define LUA_FLOATMODE_FLUSH 1
+#define LUA_FLOATMODE_KEEP 2
+LUA_API int lua_setfloatmode(lua_State* L, int mode);
+
+// cold touches (the work counters' cold*): a client runs a frame's engine work between two frames' scripts, so a table, closure or
+// function a frame's script work touches first finds it out of the CPU's caches. On, the VM marks each table, Luau closure and
+// function its instructions touch, in the object's header (a bit no other use has; nothing a script reads changes), and counts the
+// first touch in a frame of one made before the frame; lua_coldframe begins a frame (every object is cold again). Off (the default),
+// a touch only sets the mark once. Pages of collected objects are returned to the allocator at the next frame while it is on.
+LUA_API void lua_coldtracking(lua_State* L, int on);
+LUA_API void lua_coldframe(lua_State* L);
+// cold calls: while cold touches are tracked, a script's first call in a frame of a C function and of a function of the host's own
+// Luau (work exempt), made before the frame, is counted in these slots of the work counters' hostops, which no opcode reaches (the
+// counters keep their size: the state's size counts in totalbytes)
+#define LUA_WORK_COLDCFUNCS 255
+#define LUA_WORK_COLDHOSTFUNCS 254
+// and of those functions a script's work ran first in a frame (coldprotos), the ones whose code did not run in the frame before
+#define LUA_WORK_RAREPROTOS 253
+// work that grows with a library or engine function's input, counted for a script in more slots of hostops no opcode reaches:
+#define LUA_WORK_SCANNED 252 // table elements a library function compared (table.find)
+#define LUA_WORK_MOVED 251 // table elements or values a library function moved, copied, cleared or pushed (table.insert and table.remove at a position, table.move, table.unpack, table.pack, table.clear)
+#define LUA_WORK_STRBYTES 250 // bytes of the strings a script's work made or looked up: built, hashed and compared (concatenation, the string library, the engine's strings)
+#define LUA_WORK_STRSCANNED 249 // bytes a library function read from a string without making one (a plain string.find or gsub)
+#define LUA_WORK_MATCHSTEPS 248 // steps of the pattern matcher: each pattern item tried at a position (string.find / match / gmatch / gsub with a pattern)
+#define LUA_WORK_BUFBYTES 247 // bytes a buffer function zeroed, filled, copied or wrote
+#define LUA_WORK_ALLOCBYTES 246 // bytes of every object and table part a script's work allocated: its instructions' and those of the library and engine calls it made
+#define LUA_WORK_GCOBJECTS 245 // objects a script's work allocated, its instructions' and its calls' alike: what the collector sweeps (a host prices it apart)
+#define LUA_WORK_LIBOBJECTS 244 // objects library and engine calls allocated for a script (its own instructions' are `objects`)
+#define LUA_WORK_CASEBYTES 243 // bytes string.upper and string.lower converted
+#define LUA_WORK_UTF8BYTES 242 // bytes a utf8 function decoded or stepped over (utf8.len, codepoint, offset, codes)
+#define LUA_WORK_UTF8CHARS 241 // codepoints utf8.char encoded
+#define LUA_WORK_STRCHARS 240 // characters string.char made from its arguments
+#define LUA_WORK_BYTEVALUES 239 // values string.byte pushed
+#define LUA_WORK_BUFFERS 238 // buffers made (buffer.create, buffer.fromstring)
+#define LUA_WORK_MATCHCLASSES 237 // steps of the pattern matcher that tested a character class (%d, %a, [...]); the others are LUA_WORK_MATCHSTEPS
+#define LUA_WORK_HASHREHASHED 236 // of the keys a script's table growth rehashed (the counters' `rehashed`), those it put in a hash part
+#define LUA_WORK_LARGEBLOCKS 235 // allocations of a script's work too large for Luau's own pages (over 1,024 bytes: lmem.cpp kMaxSmallSizeUsed), each one the host's allocator makes
+#define LUA_WORK_BUFFRESH 234 // bytes of a new buffer too large for Luau's own pages (over 1,024 bytes): fresh memory its zeroing touches first
+#define LUA_WORK_BUFBIGCOPY 233 // bytes one buffer.copy, buffer.fill or buffer.writestring moved, of a call that moved over 64 KB (past a core's nearest caches)
+#define LUA_WORK_LARGEBUFFER 232 // new buffers of at least 64 KB: OS/allocator segment commit overhead beyond per-byte zeroing
+#define LUA_WORK_BUFDRAMCOPY 231 // bytes one buffer.copy, buffer.fill or buffer.writestring moved, of a call that moved over 1 MB (DRAM bandwidth tier)
+#define LUA_WORK_SCRIPTERRORS 230 // errors thrown while a script's Luau is the innermost Luau frame (luaD_throw): its own error(), assert or failed instruction, a library's, a datatype's or an engine call's error
+// the first of these slots: a profile books each slot from here up at every step, as it books the scalar counters
+#define LUA_WORK_FIRSTSLOT 230
+// marks `f` as one of the host's own C functions (process-wide): an object a host function makes for a script is part of the
+// operation the host prices itself, so the library counts above (LUA_WORK_LIBOBJECTS, ALLOCBYTES, GCOBJECTS) leave it out
+LUA_API void lua_sethostcfunction(lua_CFunction f);
+// marks `count` functions at once, and `trampoline` (the one C function a host's closures made from Rust share), taking the lock once
+LUA_API void lua_sethostcfunctions(const lua_CFunction* functions, int count, lua_CFunction trampoline);
+// marks `f` as a host's engine function (process-wide, a host function too): a C function each closure of which stands for one
+// function of the engine a script calls, doing its work from inside (a host's callback, its own Luau). A script's call of one is
+// one C call: the host's own Luau it runs for that call is part of it (no host call of its own, and no first call in a frame of its
+// own), and so is a C function it calls, however it was called. `served` marks one standing for an operation the host serves rather
+// than a library function (a datatype's constructor, an object's method): a script's call of it is counted as the host call
+// (work.hostcalls) and its first call in a frame as the host Luau's first call (LUA_WORK_COLDHOSTFUNCS) the host's own Luau that
+// stood for it was. A host has a few: at most 8.
+LUA_API void lua_setenginecfunction(lua_CFunction f, int served);
+
+// the names a host's typeof gives its own values, for the builtin typeof (a script's fast call) to give them too: the table at
+// `idx` maps a table or a userdata to its name, looked up before the value's own type name, and `vectorname` (NULL: none) names
+// every vector. The VM's and the libraries' messages name a table or a userdata by the table too ("attempt to get length of a
+// RaycastParams value", "number expected, got RaycastParams"). The table is held for the collector (a weak-keyed one keeps its
+// weak keys).
+LUA_API void lua_settypeofnames(lua_State* L, int idx, const char* vectorname);
+
+/*
+** profiling (lprofile.cpp): a host's profile of this thread's VM. Off, the interpreter pays one thread-local load per entry,
+** and the VM one test of it where C allocates or rehashes, at a table's first touch in a frame, a chunk's load and a caught
+** error (lprofile.h lists them).
+** While a profile steps, every thread runs the interpreter's single-step variant: each instruction it dispatches is counted,
+** what the work counters (priced by `prices`, one price per 8-byte slot of lua_WorkCounters) and the host's own charges
+** (`*hostwork + *hostdrained`) moved since the previous instruction is booked to that instruction, a calling-context tree
+** is kept (a C function a CALL reaches is a node of its own there, with what was booked until it returned), and the
+** instructions with an inline cache and the builtin calls record what they did. Native code keeps running natively, unseen.
+*/
+#define LUA_PROFILE_EXEMPT 1 // a host's own function (lua_setworkexempt)
+#define LUA_PROFILE_NATIVE 2 // compiled to native code
+
+// what an instruction with an inline cache did, as the interpreter did it (lua_ProfileCacheSite outcomes)
+#define LUA_PROFILE_HIT 0 // the cached slot served it (an import: resolved at load, in a safe environment)
+#define LUA_PROFILE_REPREDICTED 1 // the key was found elsewhere in the table (a method: in its first __index table): the slot is repatched
+#define LUA_PROFILE_ABSENT 2 // the key is absent and nothing else was looked at: it reads nil (an import: not resolved at load, looked up)
+#define LUA_PROFILE_INSERTED 3 // a new key was inserted into the table
+#define LUA_PROFILE_REHASHED 4 // a new key was inserted, and the table rehashed to fit it
+#define LUA_PROFILE_METATABLE 5 // __index / __newindex tables were walked (lua_ProfileCacheSite depths)
+#define LUA_PROFILE_METAFUNCTION 6 // an __index / __newindex function was called
+#define LUA_PROFILE_UNSAFEENV 7 // the environment is unsafe (getfenv / setfenv): the import is looked up every time
+#define LUA_PROFILE_NOTTABLE 8 // the value is not a table: its type's own metamethod served it (lua_ProfileCacheSite handlers)
+#define LUA_PROFILE_READONLY 9 // a store into a read-only table (an error)
+#define LUA_PROFILE_CACHES 10
+#define LUA_PROFILE_DEPTHS 4 // METATABLE outcomes by the __index / __newindex tables consulted: 1, 2, 3, 4 or more
+#define LUA_PROFILE_HANDLERS 4 // the types whose metamethods served NOTTABLE outcomes: three, and the rest (-2) in the last
+
+// an instruction with an inline cache that ran (GETGLOBAL, SETGLOBAL, GETIMPORT, GETTABLEKS, SETTABLEKS, NAMECALL and their
+// userdata forms GETUDATAKS, SETUDATAKS, NAMECALLUDATA)
+typedef struct lua_ProfileCacheSite
+{
+    int pc;
+    int op; // the opcode as it ran: a userdata form the interpreter rewrote to the table access it fell back to is that access
+    int key; // the key it uses (lua_profilename; -1 for none): a table key, a method, a global, an import's path (math.floor)
+    int phase; // the phase it ran in (lua_profilephase)
+    int node; // the call-tree node it ran in (lua_profilenodes' index): an instruction has a record for each node and phase it ran in
+    double charged; // what the host's prices charged the instruction past its dispatch there (a rehash's keys and storage, a looked-up import, a metamethod's engine price): part of its function's work
+    double firsttouch; // of `charged`, the first touch in a frame of the table it reaches (its operand's, the environment's for a global), which any change to it still pays
+    double presized; // its inserts' rehashes: what allocating the tables' storage at the size each rehash made, up front, would have charged beyond the storage they had (the host's price for table storage)
+    uint64_t outcomes[LUA_PROFILE_CACHES];
+    uint64_t depths[LUA_PROFILE_DEPTHS];
+    int handlers[LUA_PROFILE_HANDLERS]; // lua_profilename ids (-1: none, -2: other types)
+    uint64_t handlercounts[LUA_PROFILE_HANDLERS];
+} lua_ProfileCacheSite;
+
+// why a builtin's fast path declined a call (lua_ProfileBuiltinSite declines): the first of its conditions that failed
+#define LUA_PROFILE_DECLINE_ARGS 0 // the argument count is one the fast path does not take
+#define LUA_PROFILE_DECLINE_TYPES 1 // an argument's type is one it does not take
+#define LUA_PROFILE_DECLINE_RESULTS 2 // the call asks for results it does not give (several; a fixed count of a vararg one)
+#define LUA_PROFILE_DECLINE_GCDEBT 3 // a collector step was owed: the fast path cannot run the collector
+#define LUA_PROFILE_DECLINE_UNSAFEENV 4 // the environment is unsafe (getfenv / setfenv): no builtin takes its fast path there
+#define LUA_PROFILE_DECLINE_VALUES 5 // the argument values are out of its range (every condition listed for it held)
+#define LUA_PROFILE_DECLINES 6
+
+// a builtin call (the FASTCALL family) that ran
+typedef struct lua_ProfileBuiltinSite
+{
+    int pc;
+    int builtin; // its LBF_* id (lua_profilebuiltinname)
+    int phase; // the phase it ran in (lua_profilephase)
+    int node; // the call-tree node it ran in (lua_profilenodes' index): an instruction has a record for each node and phase it ran in
+    double charged; // what the host's prices charged its declined calls: their fast call's dispatch, their fallback's instructions and the function those reached (a C function's work and its cold first call, the host's own Luau's)
+    double fastequivalent; // what they would charge the same calls on the fast path: the fast call's dispatch and the work the builtin counts there (a new string, a number made a string, the objects and table storage it allocates, the keys its tables' rehashes move), which both paths pay
+    uint64_t fast; // calls its fast path served
+    uint64_t declines[LUA_PROFILE_DECLINES]; // calls that went the full way (the CALL after it), by reason
+} lua_ProfileBuiltinSite;
+
+// a copy of a function Luau's compiler inlined into another (-O2): the function, its instructions there, and the calls it
+// stood for (the times its frame stepped into it from outside it)
+typedef struct lua_ProfileInline
+{
+    int function; // the inlined function, a lua_ProfileFunction id
+    int firstpc; // its first and last instruction in the function it was inlined into
+    int lastpc;
+    int parent; // the copy it sits in (an index into the same inlines; -1 for none), when the copied function had it inlined too
+    uint64_t entries;
+} lua_ProfileInline;
+
+// a function's own lines in one phase (lua_profilephase): dispatches, work and cold work per instruction
+typedef struct lua_ProfilePhaseLines
+{
+    int phase;
+    const uint64_t* counts;
+    const double* work;
+    const double* cold;
+} lua_ProfilePhaseLines;
+
+typedef struct lua_ProfileFunction
+{
+    const char* source; // the chunk's name as lua_getinfo's short_src gives it
+    const char* name; // "" when anonymous
+    int linedefined;
+    int flags; // LUA_PROFILE_EXEMPT, LUA_PROFILE_NATIVE
+    int sizecode;
+    const uint32_t* code; // its instructions as they ran (a rewritten opcode as it ran; as first seen until it runs)
+    const int* lines; // the line of each instruction
+    const uint64_t* counts; // dispatches per instruction (NULL without stepping)
+    const double* work; // what was booked to each instruction, in the prices' unit
+    int ncaches; // its instructions with an inline cache that ran
+    const lua_ProfileCacheSite* caches;
+    int nbuiltins; // its builtin calls that ran
+    const lua_ProfileBuiltinSite* builtins;
+    uint64_t nativeentries; // entries into its native code
+    double nativework; // booked while its native code ran
+    int ninlines; // copies of other functions inlined into it (while stepping)
+    const lua_ProfileInline* inlines;
+    // what of `work` was of each kind lua_profilesplit names (LUA_PROFILE_SPLITS a instruction, NULL without), and of the cold
+    // charges booked to each instruction, those for objects nothing but this function touched in the frame (NULL without)
+    const double* split;
+    const double* exclusive;
+    // its lines in each phase that ran it (sizecode entries each)
+    int nphaselines;
+    const lua_ProfilePhaseLines* phaselines;
+    // a helper chunk of the host's binding ("=__mlua..."): its work is booked to the script instruction that called it
+    int binding;
+} lua_ProfileFunction;
+
+typedef struct lua_ProfileNode
+{
+    int parent; // -1 for the root (0)
+    int function; // >= 0 a lua_ProfileFunction; -1 the root; < -1 the C function -2 - index (lua_profilecfunction)
+    int callpc; // the parent function's instruction that made the call, -1 when not known (a C or native caller)
+    uint64_t calls;
+    uint64_t insns; // instructions this node executed itself
+    double work; // booked to this node itself
+    double split[5]; // what of its work was of each kind lua_profilesplit names (LUA_PROFILE_SPLITS)
+    double exclusive; // of its cold charges, those for objects nothing but its function touched in the frame
+} lua_ProfileNode;
+
+// the kinds of work a profile keeps apart in each instruction's and node's booking, besides the total (lua_profilesplit): cold and
+// first-use charges, the collector's, prices of a Studio-era measurement, borrowed prices, and the engine's dispatch of a handler
+// or resumption of a thread
+#define LUA_PROFILE_SPLITS 5
+#define LUA_PROFILE_COLD 0
+#define LUA_PROFILE_COLLECTOR 1
+#define LUA_PROFILE_STUDIO 2
+#define LUA_PROFILE_DEFAULTED 3
+#define LUA_PROFILE_DISPATCH 4
+// the kinds of each slot of the work counters (`kinds`, one mask per 8-byte slot: bit k for kind k, 0 for none; a price can be of one
+// kind of each axis, what it is (cold, the collector's, dispatch) and where it came from (Studio-era, defaulted)), and the host's
+// running totals of its own charges of each kind (`hostkinds`, LUA_PROFILE_SPLITS of them, read like hostwork; NULL for none). Call
+// after lua_profilestart.
+LUA_API void lua_profilesplit(lua_State* L, const signed char* kinds, int nkinds, const double* hostkinds);
+
+// a cold or first-use charge for an object, as a profile kept them (lua_profilecoldobjects): the object (a table by the instruction
+// that made it, a C function, a function of the host's Luau), what it cost, in how many frames, and in how many of those something
+// besides the function that paid also touched it (a cut of the payer leaves the charge to the other), and who paid
+#define LUA_COLD_TABLE 0
+#define LUA_COLD_CFUNCTION 1
+#define LUA_COLD_HOSTFUNCTION 2
+typedef struct lua_ProfileColdPayer
+{
+    int function; // a lua_ProfileFunction id
+    int pc;
+    double cost;
+} lua_ProfileColdPayer;
+typedef struct lua_ProfileColdObject
+{
+    int kind; // LUA_COLD_*
+    int function; // a table's maker (-1: made before the profile) or a host function: a lua_ProfileFunction id; a C function: a lua_profilecfunction index
+    int pc; // the instruction that made a table, -1 for the others
+    double cost;
+    uint64_t frames;
+    uint64_t sharedframes;
+    int npayers;
+    const lua_ProfileColdPayer* payers;
+} lua_ProfileColdObject;
+LUA_API int lua_profilecoldobjects(lua_State* L, void (*each)(void* ud, const lua_ProfileColdObject* o), void* ud);
+// what a profile's next booking goes to until an instruction runs: `co`'s current frame (a thread about to resume: the instruction it
+// yielded at), or the Luau function on top of its stack when it has not started (a handler's new thread: its first instruction). The
+// host books its dispatch of a handler or a resumption of a thread to the code that pays it
+LUA_API void lua_profilebooknext(lua_State* L, lua_State* co);
+// the instruction the running booking goes to: its function (-1: the engine), pc and tree node, and the node's calls so far (an
+// invocation's number); 0 when no profile steps
+LUA_API int lua_profilecurrent(int* function, int* pc, int* node, unsigned long long* calls);
+// how many times L was resumed while a profile stepped: two of its readings with a resumption between straddle a yield (0 when no
+// profile steps)
+LUA_API unsigned long long lua_profileresumes(lua_State* L);
+
+// starts a profile of L's VM on this thread (0: one runs already). Without `stepping` it only names functions for lua_profilestack
+LUA_API int lua_profilestart(lua_State* L, int stepping, const double* prices, int nprices, const double* hostwork, const double* hostdrained);
+// stops stepping (the last instruction's booking is made); the results stay until lua_profilefree
+LUA_API void lua_profilestop(lua_State* L);
+LUA_API int lua_profilefunctions(lua_State* L, void (*each)(void* ud, int id, const lua_ProfileFunction* f), void* ud);
+LUA_API int lua_profilenodes(lua_State* L, void (*each)(void* ud, int id, const lua_ProfileNode* n), void* ud);
+// a C function's name: where the globals hold it (table.sort, print), else the method a NAMECALL looked up (Instance:GetAttribute),
+// else its own debug name
+LUA_API const char* lua_profilecfunction(lua_State* L, int index);
+// a name a cache site's handlers give (the type whose metamethod served it)
+LUA_API const char* lua_profilename(lua_State* L, int id);
+// a builtin's name by its LBF_* id (math.floor), NULL for none
+LUA_API const char* lua_profilebuiltinname(int id);
+// the metamethod (__index, __newindex, __namecall; by its debug name any other) the C function running at `level` is of its first
+// argument, a userdata, though it has no name of its own; NULL for none. Needs no profile
+LUA_API const char* lua_metamethodname(lua_State* L, int level);
+// told when the interpreter is entered from outside it (entered 1) and left back to it (0), while any profile runs
+LUA_API void lua_setprofilevm(lua_State* L, void (*vm)(void* ud, lua_State* L, int entered), void* ud);
+// the opcode of the instruction L's innermost frame is at (in an interrupt: the one about to run), -1 when that is not a Luau frame
+LUA_API int lua_profileop(lua_State* L);
+// the phase what follows belongs to: frames hang from a node of their own (function -1, callpc the phase; phase 0 is the root)
+LUA_API void lua_profilephase(lua_State* L, int phase);
+// what was charged while no instruction ran (between resumptions)
+LUA_API double lua_profileengine(lua_State* L);
+LUA_API void lua_profilefree(lua_State* L);
+// the frames of L, innermost first: function ids as lua_ProfileNode's, and their current lines (-1 for C and native frames); a
+// nameless C function the host called, nothing below it, is left out
+LUA_API int lua_profilestack(lua_State* L, int* functions, int* lines, int max);
+// the instruction L's innermost Luau frame is at (in an interrupt: the one about to run) and its function's id; -1 for none
+// (no Luau frame, or a native one)
+LUA_API int lua_profilepc(lua_State* L, int* function);
+// the interpreter's entries open (C entered it for each: a script's call of a C function that calls back into Luau is one more), and
+// whether L's innermost frame is a C function's (an interrupt from inside one, as the string library's matcher sends)
+LUA_API int lua_profileentries(lua_State* L, int* incfunction);
+// whether each chunk's functions, and the copies its compiler inlined, are registered as it loads (off by default): a profile
+// that names samples without stepping needs them (a function that only ever runs as copies, a sample in a copy); stepping
+// registers a chunk's functions when it first runs one
+LUA_API void lua_profilechunks(lua_State* L, int on);
+
+// a host's hook around the Luau calls it samples (a running profile's; NULL turns it off): LUA_PROFILECALL_ENTER as a
+// sampled call's first instruction is about to run (its frame in place, so lua_profilestack sees it on top), and
+// LUA_PROFILECALL_LEAVE as it returns, as an error unwinds it in a protected call, or as its thread is ended by an error
+// or reset (its frame still in place). Each
+// call of a function is drawn on its own, with a chance of one in `every` (lua_setprofilecallevery; 1 until set: every
+// call), except that a call inside a sampled call of its own function on the same thread is sampled too (up to 64 such
+// calls a sampled call, then they are drawn again), so a recursion is read as a whole; with `every` 0 none is sampled,
+// and one call after every `remeasure` calls is read around for its length alone. The hook is told the `every` its call
+// was drawn with (1 for a call sampled inside its function's, 0 for a call read for its length only) and the frame's
+// depth (lua_stackdepth). Calls into native code are not sampled.
+#define LUA_PROFILECALL_ENTER 0
+#define LUA_PROFILECALL_LEAVE 1
+LUA_API void lua_setprofilecalls(lua_State* L, void (*hook)(void* ud, lua_State* L, int event, int function, int every, int depth), void* ud);
+LUA_API void lua_setprofilecallevery(lua_State* L, int function, int every, int remeasure);
+
+// what the memory an onallocate callback reports is for (lua_allocblock)
+#define LUA_ALLOC_OTHER 0
+#define LUA_ALLOC_OBJECT 1 // a collectable object: lua_allocblock returns its block
+#define LUA_ALLOC_TABLE 2 // a table's array or hash part
+#define LUA_ALLOC_THREAD 3 // a thread's stack or call frames
+#define LUA_ALLOC_STRINGS 4 // the string table
+#define LUA_ALLOC_PROTO 5 // a loaded function's arrays (code, constants, line info)
+
+// during an onallocate callback: the collectable object allocated (NULL for other memory) and what the memory is for
+LUA_API void* lua_allocblock(lua_State* L, int* kind);
+// an object's type (LUA_T*), and for a userdata its tag, its data and its metatable's __type
+LUA_API int lua_profileobject(void* block, int* tag, void** data, const char** type);
+// where a userdata's data starts in its block (lua_enumheap names a userdata by its data)
+LUA_API size_t lua_profileudataoffset(void);
+// marks an object: the profile's `freed` hook is called when the collector frees it
+LUA_API void lua_profilemark(void* block);
+LUA_API void lua_setprofilefreed(lua_State* L, void (*freed)(void* ud, void* block), void* ud);
+// a table rehashed to fit a new key: the table, its array and hash sizes (nodes, 0 for none) before and after, the keys it
+// moved with the new one (what the work counters' `rehashed` counts: a key that is not an integer leaves the array part in
+// place) and whether a script's own instruction made it
+LUA_API void lua_setprofilerehash(lua_State* L,
+    void (*rehash)(void* ud, lua_State* L, void* table, int oldarray, int oldnodes, int newarray, int newnodes, int keys, int script), void* ud);
+// a table's shape (ptr as lua_enumheap names it: the table): its array part's slots and how many hold a value, its hash part's
+// nodes (0: none) and how many hold a value; 0 when ptr is not a table. Any out-pointer may be NULL; the sizes alone are read at
+// once, the used counts walk the parts
+LUA_API int lua_profiletable(void* ptr, int* arrayslots, int* arrayused, int* nodes, int* nodesused);
+// the bytes of a table itself, of an array slot and of a hash node
+LUA_API void lua_profiletablebytes(size_t* header, size_t* slot, size_t* node);
+// what the instructions with an inline cache did, summed over the profile's functions (a host's own and its tools' aside:
+// lua_profiletoolchunks), by kind: global slot (GETGLOBAL, SETGLOBAL), import (GETIMPORT), method slot (NAMECALL,
+// NAMECALLUDATA), table key slot (GETTABLEKS, SETTABLEKS, GETUDATAKS, SETUDATAKS), LUA_PROFILE_CACHES outcomes each; then the
+// builtin calls: served by the fast path, then declined by reason (LUA_PROFILE_DECLINES); then each kind's metatable walks by
+// depth (LUA_PROFILE_DEPTHS each): into out[4 * LUA_PROFILE_CACHES + 1 + LUA_PROFILE_DECLINES + 4 * LUA_PROFILE_DEPTHS]
+LUA_API int lua_profilecachetotals(lua_State* L, uint64_t* out);
+// the chunks a host's tools run (their names begin with one of `prefixes`): their caches and builtin calls are left out of
+// lua_profilecachetotals, as the host's own functions are
+LUA_API void lua_profiletoolchunks(lua_State* L, const char* const* prefixes, int n);
+// every collectable object (as luaC_enumheap gives them, lgcdebug.cpp) and every reference the collector follows between
+// them, with the collector's roots as edges from NULL (the main thread, the registry, the basic types' metatables, the
+// fixed objects): what no edge reaches is garbage the next collection frees. Objects a sweep has yet to free go to `dead`
+// (type and size; NULL: left out)
+LUA_API void lua_enumheap(lua_State* L, void* context, void (*node)(void* context, void* ptr, uint8_t tt, uint8_t memcat, size_t size, const char* name),
+    void (*edge)(void* context, void* from, void* to, const char* name), void (*dead)(void* context, uint8_t tt, size_t size));
+// the collector's state: GCSpause 0, GCSpropagate 1, GCSpropagateagain 2, GCSatomic 3, GCSsweep 4 (lgc.h)
+LUA_API int lua_gcstate(lua_State* L);
+
+/*
 ** memory statistics
 ** all allocated bytes are attributed to the memory category of the running thread (0..LUA_MEMORY_CATEGORIES-1)
 */
 
 LUA_API void lua_setmemcat(lua_State* L, int category);
+// Light userdata keys inside the module registered so far keep their place; any first used from now on hashes into one shared slot
+// (r-engine closes it once its first engine VM is made: ltable.cpp)
+LUA_API void lua_closelightudkeys(void);
+// How many hashes of a key inside the module used that shared slot (a key the host did not register before it closed)
+LUA_API unsigned int lua_lightudfallbacks(void);
+// Tests: `hook` is told each key that hashes into that shared slot
+LUA_API void lua_setlightudfallbackhook(void (*hook)(const void* key));
+// This thread's VMs hand out a table key's id per VM, when the key is set, from now on (r-engine's split loopback pairs: ltable.cpp)
+LUA_API void lua_ownhashids(int on);
 LUA_API size_t lua_totalbytes(lua_State* L, int category);
 
 // measure the allocation rate in bytes/sec
@@ -476,7 +927,6 @@ LUA_API void lua_userdatadirectfield_setvector(void* result, LUA_VECTOR_TYPE x, 
 LUA_API void lua_userdatadirectfield_setvector(void* result, LUA_VECTOR_TYPE x, LUA_VECTOR_TYPE y, LUA_VECTOR_TYPE z);
 #endif
 LUA_API void lua_userdatadirectfield_setboolean(void* result, int b);
-LUA_API void lua_userdatadirectfield_setinteger64(void* result, int64_t n);
 LUA_API void lua_userdatadirectfield_setnil(void* result);
 
 LUA_API void lua_setlightuserdataname(lua_State* L, int tag, const char* name);
@@ -522,7 +972,6 @@ LUA_API int lua_unref(lua_State* L, int ref);
 #define lua_islightuserdata(L, n) (lua_type(L, (n)) == LUA_TLIGHTUSERDATA)
 #define lua_isnil(L, n) (lua_type(L, (n)) == LUA_TNIL)
 #define lua_isboolean(L, n) (lua_type(L, (n)) == LUA_TBOOLEAN)
-#define lua_isinteger64(L, n) (lua_type(L, (n)) == LUA_TINTEGER)
 #define lua_isvector(L, n) (lua_type(L, (n)) == LUA_TVECTOR)
 #define lua_isthread(L, n) (lua_type(L, (n)) == LUA_TTHREAD)
 #define lua_isbuffer(L, n) (lua_type(L, (n)) == LUA_TBUFFER)

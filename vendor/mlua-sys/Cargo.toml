@@ -15,7 +15,7 @@ rust-version = "1.88"
 name = "mlua-sys"
 version = "0.13.0"
 authors = ["Aleksandr Orlenko <zxteam@pm.me>"]
-build = "build_support/main.rs"
+build = "build/main.rs"
 links = "lua"
 autolib = false
 autobins = false
@@ -51,6 +51,7 @@ lua55 = []
 luajit = []
 luajit52 = ["luajit"]
 luau = ["luau0-src"]
+luau-asserts = ["luau"]
 luau-codegen = ["luau"]
 luau-vector4 = ["luau"]
 module = []
@@ -81,7 +82,7 @@ version = ">= 210.7.0, < 210.8.0"
 optional = true
 
 [build-dependencies.luau0-src]
-version = "0.23.0"
+version = "0.22.0"
 optional = true
 
 [build-dependencies.pkg-config]

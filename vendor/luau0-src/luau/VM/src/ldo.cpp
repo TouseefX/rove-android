@@ -8,9 +8,27 @@
 #include "lmem.h"
 #include "ltable.h"
 #include "lvm.h"
+#include "lprofile.h"
 
-#if LUA_USE_LONGJMP
+#include "Luau/FloatMode.h"
+
+// After an error caught by a protected call entered with `depth` interpreter entries in progress: the entries it unwound did not
+// count their exits, and when it unwound the outermost one, the caller's float mode is put back (lua_setfloatmode)
+static void luaD_floatunwound(lua_State* L, int depth)
+{
+    global_State* g = L->global;
+    if (g->floatdepth == depth)
+        return;
+    g->floatdepth = depth;
+    if (depth == 0 && g->floatchanged)
+    {
+        Luau::floatModeRestore(g->floatsaved);
+        g->floatchanged = false;
+    }
+}
+
 #include <setjmp.h>
+#if LUA_USE_LONGJMP
 #include <stdlib.h>
 #else
 #include <stdexcept>
@@ -18,9 +36,7 @@
 
 #include <string.h>
 
-LUAU_FASTFLAG(LuauFastpcall)
-LUAU_FASTFLAGVARIABLE(LuauPcallErrorContinuationReentry)
-LUAU_FASTFLAGVARIABLE(LuauIsYieldableSimplify)
+LUAU_FASTFLAGVARIABLE(LuauProtectedErrorBeforeHandler)
 
 // keep max stack allocation request under 1GB
 #define MAX_STACK_SIZE (int(1024 / sizeof(TValue)) * 1024 * 1024)
@@ -31,7 +47,6 @@ LUAU_FASTFLAGVARIABLE(LuauIsYieldableSimplify)
 ** =======================================================
 */
 
-#if LUA_USE_LONGJMP
 struct lua_jmpbuf
 {
     lua_jmpbuf* volatile prev;
@@ -48,15 +63,32 @@ struct lua_jmpbuf
 #define LUAU_LONGJMP(buf, code) longjmp(buf, code)
 #endif
 
+#if LUA_USE_LONGJMP
+
 int luaD_rawrunprotected(lua_State* L, Pfunc f, void* ud)
 {
     lua_jmpbuf jb;
     jb.prev = L->global->errorjmp;
     jb.status = 0;
     L->global->errorjmp = &jb;
+    // (the interpreter's entries in progress: an error that unwinds some skips their exits, luaD_floatunwound)
+    const int floatdepth = L->global->floatdepth;
 
-    if (LUAU_SETJMP(jb.buf) == 0)
+    int jumped = LUAU_SETJMP(jb.buf);
+#if defined(_WIN64) && defined(_MSC_VER)
+    // Clear Frame so MSVC x64 longjmp restores registers directly like POSIX _longjmp instead of walking SEH tables.
+    if (jumped == 0)
+        reinterpret_cast<_JUMP_BUFFER*>(jb.buf)->Frame = 0;
+#endif
+
+    if (jumped == 0)
         f(L, ud);
+    else
+    {
+        luaD_floatunwound(L, floatdepth);
+        if (luaP_state)
+            luaP_unwound(L, &jb);
+    }
 
     L->global->errorjmp = jb.prev;
     return jb.status;
@@ -64,6 +96,7 @@ int luaD_rawrunprotected(lua_State* L, Pfunc f, void* ud)
 
 l_noret luaD_throw(lua_State* L, int errcode)
 {
+    luaE_workerror(L, errcode);
     if (lua_jmpbuf* jb = L->global->errorjmp)
     {
         jb->status = errcode;
@@ -122,14 +155,56 @@ private:
     int status;
 };
 
+static LUAU_NOINLINE int luaD_rawrunprotected_fast(lua_State* L, Pfunc f, void* ud, lua_jmpbuf* jb)
+{
+    jb->prev = L->global->errorjmp;
+    jb->status = 0;
+    L->global->errorjmp = jb;
+
+    int jumped = LUAU_SETJMP(jb->buf);
+#if defined(_WIN64) && defined(_MSC_VER)
+    // Clear Frame so MSVC x64 longjmp restores registers directly like POSIX _longjmp instead of walking SEH tables.
+    if (jumped == 0)
+        reinterpret_cast<_JUMP_BUFFER*>(jb->buf)->Frame = 0;
+#endif
+
+    if (jumped == 0)
+    {
+        f(L, ud);
+        L->global->errorjmp = jb->prev;
+        return 0;
+    }
+
+    L->global->errorjmp = jb->prev;
+    return jb->status;
+}
+
+struct ErrorJmpRestore
+{
+    global_State* g;
+    lua_jmpbuf* prev;
+    ~ErrorJmpRestore() { g->errorjmp = prev; }
+};
+
 int luaD_rawrunprotected(lua_State* L, Pfunc f, void* ud)
 {
     int status = 0;
+    // The interpreter's entries in progress: an error that unwinds some skips their exits, built without unwind semantics (no /EHsc),
+    // so the count and the float mode are put back once it is caught (luaD_floatunwound)
+    const int floatdepth = L->global->floatdepth;
+    lua_jmpbuf jb;
+    ErrorJmpRestore restore{L->global, L->global->errorjmp};
 
     try
     {
-        f(L, ud);
-        return 0;
+        status = luaD_rawrunprotected_fast(L, f, ud, &jb);
+        if (status != 0)
+        {
+            luaD_floatunwound(L, floatdepth);
+            if (luaP_state)
+                luaP_unwound(L, &jb);
+        }
+        return status;
     }
     catch (lua_exception& e)
     {
@@ -140,9 +215,15 @@ int luaD_rawrunprotected(lua_State* L, Pfunc f, void* ud)
         LUAU_ASSERT(e.getThread() == L);
 
         status = e.getStatus();
+        // (the interpreter's entries the error unwound: a profile's nesting of them)
+        if (luaP_state)
+            luaP_unwound(L, &status);
     }
     catch (std::exception& e)
     {
+        // (the interpreter's entries the exception unwound, as for a Luau error)
+        if (luaP_state)
+            luaP_unwound(L, &status);
         // Luau will never throw this, but this can catch exceptions that escape from C++ implementations of external functions
         try
         {
@@ -157,11 +238,21 @@ int luaD_rawrunprotected(lua_State* L, Pfunc f, void* ud)
         }
     }
 
+    // (here, not in the catch: on Windows a catch block runs before the unwind ends, which then restores the registers the error
+    // was raised with, the float mode's among them)
+    luaD_floatunwound(L, floatdepth);
     return status;
 }
 
 l_noret luaD_throw(lua_State* L, int errcode)
 {
+    luaE_workerror(L, errcode);
+    if (lua_jmpbuf* jb = L->global->errorjmp)
+    {
+        jb->status = errcode;
+        LUAU_LONGJMP(jb->buf, 1);
+    }
+
     throw lua_exception(L, errcode);
 }
 #endif
@@ -180,6 +271,23 @@ static void correctstack(lua_State* L, TValue* oldstack)
         ci->func = (ci->func - oldstack) + L->stack;
     }
     L->base = (L->base - oldstack) + L->stack;
+}
+
+// reports a growth of this thread's own stack or CallInfo array to the allocation callback, which walks the
+// frames: only once the thread points at the new block (luaM_realloc_ skips these), and a frame being set up
+// for the call that needs the room has no pc yet, so it is reported from its caller's
+static void reportthreadalloc(lua_State* L, void* block, size_t osize, size_t nsize, int fornewci)
+{
+    if (LUAU_LIKELY(!L->global->cb.onallocate))
+        return;
+
+    if (fornewci)
+        L->ci--;
+    luaP_allockind = LUA_ALLOC_THREAD;
+    L->global->cb.onallocate(L, block, osize, nsize, L->memcat, LUA_T_ALL, 0);
+    luaP_allockind = 0;
+    if (fornewci)
+        L->ci++;
 }
 
 void luaD_reallocstack(lua_State* L, int newsize, int fornewci)
@@ -202,6 +310,7 @@ void luaD_reallocstack(lua_State* L, int newsize, int fornewci)
 
     TValue* oldstack = L->stack;
     int realsize = newsize + EXTRA_STACK;
+    int oldsize = L->stacksize;
     LUAU_ASSERT(L->stack_last - L->stack == L->stacksize - EXTRA_STACK);
     luaM_reallocarray(L, L->stack, L->stacksize, realsize, TValue, L->memcat);
     TValue* newstack = L->stack;
@@ -210,15 +319,18 @@ void luaD_reallocstack(lua_State* L, int newsize, int fornewci)
     L->stacksize = realsize;
     L->stack_last = newstack + newsize;
     correctstack(L, oldstack);
+    reportthreadalloc(L, L->stack, size_t(oldsize) * sizeof(TValue), size_t(realsize) * sizeof(TValue), fornewci);
 }
 
 void luaD_reallocCI(lua_State* L, int newsize)
 {
     CallInfo* oldci = L->base_ci;
+    int oldsize = L->size_ci;
     luaM_reallocarray(L, L->base_ci, L->size_ci, newsize, CallInfo, L->memcat);
     L->size_ci = newsize;
     L->ci = (L->ci - oldci) + L->base_ci;
     L->end_ci = L->base_ci + L->size_ci - 1;
+    reportthreadalloc(L, L->base_ci, size_t(oldsize) * sizeof(CallInfo), size_t(newsize) * sizeof(CallInfo), 0);
 }
 
 void luaD_growstack(lua_State* L, int n)
@@ -272,15 +384,15 @@ static void performcall(lua_State* L, StkId func, int nresults, bool preparereen
         }
         else
         {
-            ptrdiff_t basecioffset = FFlag::LuauFastpcall ? saveci(L, L->ci - 1) : 0;
+            ptrdiff_t basecioffset = saveci(L, L->ci - 1);
+            FloatModeEntry floatmode(L->global);
 
             luau_execute(L);
 
             // process continuations up to the caller frame
             // this is needed because even when 'preparereentry' is false, current thread might be yieldable
             // in that case, luau_execute might exit with unfinished C continuation frames (e.g. pcall)
-            if (FFlag::LuauFastpcall)
-                resume_continue(L, basecioffset);
+            resume_continue(L, basecioffset);
         }
 
         if (!oldactive)
@@ -296,31 +408,14 @@ bool luaD_performcally(lua_State* L, StkId func, int nresults)
 
     L->baseCcalls++; // Allow yielding across this C call
 
-    if (FFlag::LuauFastpcall)
-    {
-        L->ci->flags |= LUA_CALLINFO_OPYIELD;
+    L->ci->flags |= LUA_CALLINFO_OPYIELD;
 
-        performcall(L, func, nresults, /* preparereentry */ false);
+    performcall(L, func, nresults, /* preparereentry */ false);
 
-        if (L->status != LUA_OK)
-            return true;
+    if (L->status != LUA_OK)
+        return true;
 
-        L->ci->flags &= ~LUA_CALLINFO_OPYIELD;
-    }
-    else
-    {
-        ptrdiff_t cioffset = saveci(L, L->ci);
-
-        performcall(L, func, nresults, /* preparereentry */ false);
-
-        if (L->status != LUA_OK)
-        {
-            CallInfo* caller = restoreci(L, cioffset);
-
-            caller->flags |= LUA_CALLINFO_OPYIELD;
-            return true;
-        }
-    }
+    L->ci->flags &= ~LUA_CALLINFO_OPYIELD;
 
     L->baseCcalls--;
     L->nCcalls--;
@@ -503,7 +598,7 @@ int luaD_runfinalizers(lua_State* L, bool returnstatus)
 static void resume_continue(lua_State* L, ptrdiff_t basecioffset)
 {
     // unroll Luau/C combined stack, processing continuations
-    while ((L->status == LUA_OK || L->status == SCHEDULED_REENTRY) && L->ci > (FFlag::LuauFastpcall ? restoreci(L, basecioffset) : L->base_ci))
+    while ((L->status == LUA_OK || L->status == SCHEDULED_REENTRY) && L->ci > restoreci(L, basecioffset))
     {
         LUAU_ASSERT(L->baseCcalls == L->nCcalls);
 
@@ -516,7 +611,7 @@ static void resume_continue(lua_State* L, ptrdiff_t basecioffset)
             LUAU_ASSERT(cl->c.cont);
 
             // fast continuation path for the synthetic pcall/xpcall frame
-            if (FFlag::LuauFastpcall && (L->ci->flags & LUA_CALLINFO_PCALL) != 0)
+            if ((L->ci->flags & LUA_CALLINFO_PCALL) != 0)
             {
                 luau_pospcallsuccess(L);
                 continue;
@@ -653,6 +748,11 @@ static void callerrfunc(lua_State* L, void* ud)
     luaD_callny(L, L->top - 2, 1);
 }
 
+static void calldebugprotectedbreak(lua_State* L, void*)
+{
+    L->global->cb.debugprotectederror(L);
+}
+
 static void resume_handle(lua_State* L, void* ud)
 {
     CallInfo* ci = (CallInfo*)ud;
@@ -671,7 +771,7 @@ static void resume_handle(lua_State* L, void* ud)
     L->status = LUA_OK;
 
     // push error object to stack top if it's not already there
-    if (status != LUA_ERRRUN)
+    if (!FFlag::LuauProtectedErrorBeforeHandler && status != LUA_ERRRUN)
         luaD_seterrorobj(L, status, L->top);
 
     // call user-defined error function
@@ -701,6 +801,10 @@ static void resume_handle(lua_State* L, void* ud)
     // restore nCcalls to base for the continuation
     L->nCcalls = L->baseCcalls;
 
+    // (a profile's sampled calls the error unwound leave: lprofile.cpp)
+    if (LUAU_UNLIKELY(L->global->profilecalls))
+        luaP_callsunwound(L, ci);
+
     // restore the stack frame to the frame with continuation
     L->ci = ci;
 
@@ -715,7 +819,7 @@ static void resume_handle(lua_State* L, void* ud)
 
     int n = cl->c.cont(L, status);
 
-    if (FFlag::LuauPcallErrorContinuationReentry && L->status == SCHEDULED_REENTRY)
+    if (L->status == SCHEDULED_REENTRY)
     {
         // continuation scheduled a reentry into a nested call
         resume_continue(L, /* basecioffset */ 0);
@@ -765,15 +869,37 @@ static int resume_finish(lua_State* L, int status, int oldnCcalls)
     CallInfo* ch = NULL;
     while (status != LUA_OK && (ch = resume_findhandler(L)) != NULL)
     {
+        if (FFlag::LuauProtectedErrorBeforeHandler && status != LUA_ERRRUN)
+            luaD_seterrorobj(L, status, L->top);
+
         if (lua_isyieldable(L) != 0 && L->global->cb.debugprotectederror)
         {
-            L->global->cb.debugprotectederror(L);
-
-            // debug hook is only allowed to break
-            if (L->status == LUA_BREAK)
+            if (FFlag::LuauProtectedErrorBeforeHandler)
             {
-                status = LUA_OK;
-                break;
+                int err = luaD_rawrunprotected(L, calldebugprotectedbreak, nullptr);
+
+                if (err != LUA_OK) // debug hook error causes an error in error handling
+                {
+                    status = LUA_ERRERR;
+                    ch->errfunc = 0;
+                    luaD_seterrorobj(L, status, L->top);
+                }
+                else if (L->status == LUA_BREAK) // debug hook is only allowed to break
+                {
+                    status = LUA_OK;
+                    break;
+                }
+            }
+            else
+            {
+                L->global->cb.debugprotectederror(L);
+
+                // debug hook is only allowed to break
+                if (L->status == LUA_BREAK)
+                {
+                    status = LUA_OK;
+                    break;
+                }
             }
         }
 
@@ -794,6 +920,8 @@ static int resume_finish(lua_State* L, int status, int oldnCcalls)
 
     if (status != LUA_OK)
     {
+
+
         L->status = cast_byte(status);
         luaD_seterrorobj(L, status, L->top);
         L->ci->top = L->top;
@@ -816,14 +944,25 @@ int lua_resume(lua_State* L, lua_State* from, int nargs)
     if (int starterror = resume_start(L, from, nargs))
         return starterror;
 
+    // (frames that continue when a call returns get their runs for the frame: lgc.h)
+
+    // (a profile tells readings a yield came between: lua_profileresumes)
+    if (luaP_state)
+        luaP_resumed(L);
+
     if (LUAU_UNLIKELY(!!L->global->cb.preresume))
         L->global->cb.preresume(L);
 
     int oldnCcalls = L->nCcalls;
+    FloatModeEntry floatmode(L->global);
 
     int status = luaD_rawrunprotected(L, resume, L->top - nargs);
 
     int result = resume_finish(L, status, oldnCcalls);
+
+    // (an error ended the thread: its sampled calls leave, lprofile.cpp)
+    if (LUAU_UNLIKELY(L->global->profilecalls) && result >= LUA_ERRRUN && result <= LUA_ERRERR)
+        luaP_callsunwound(L, L->base_ci);
 
     if (LUAU_UNLIKELY(!!L->global->cb.postresume))
         L->global->cb.postresume(L);
@@ -836,10 +975,17 @@ int lua_resumeerror(lua_State* L, lua_State* from)
     if (int starterror = resume_start(L, from, 1))
         return starterror;
 
+    // (frames that continue when a call returns get their runs for the frame: lgc.h)
+
+    // (a profile tells readings a yield came between: lua_profileresumes)
+    if (luaP_state)
+        luaP_resumed(L);
+
     if (LUAU_UNLIKELY(!!L->global->cb.preresume))
         L->global->cb.preresume(L);
 
     int oldnCcalls = L->nCcalls;
+    FloatModeEntry floatmode(L->global);
 
     int status = LUA_ERRRUN;
 
@@ -850,6 +996,10 @@ int lua_resumeerror(lua_State* L, lua_State* from)
     }
 
     int result = resume_finish(L, status, oldnCcalls);
+
+    // (an error ended the thread: its sampled calls leave, lprofile.cpp)
+    if (LUAU_UNLIKELY(L->global->profilecalls) && result >= LUA_ERRRUN && result <= LUA_ERRERR)
+        luaP_callsunwound(L, L->base_ci);
 
     if (LUAU_UNLIKELY(!!L->global->cb.postresume))
         L->global->cb.postresume(L);
@@ -885,9 +1035,6 @@ void lua_hostcall(lua_State* L, int delta)
 
 int lua_isyieldable(lua_State* L)
 {
-    if (!FFlag::LuauIsYieldableSimplify)
-        return L->nCcalls <= L->baseCcalls;
-
     LUAU_ASSERT(L->nCcalls >= L->baseCcalls);
     return L->nCcalls == L->baseCcalls;
 }
@@ -903,11 +1050,32 @@ int luaD_pcall(lua_State* L, Pfunc func, void* u, ptrdiff_t old_top, ptrdiff_t e
     {
         int errstatus = status;
 
+        if (FFlag::LuauProtectedErrorBeforeHandler)
+        {
+            if (status != LUA_ERRRUN)
+                luaD_seterrorobj(L, status, L->top);
+
+            if (lua_isyieldable(L) && L->global->cb.debugprotectederror)
+            {
+                int err = luaD_rawrunprotected(L, calldebugprotectedbreak, nullptr);
+
+                if (err != LUA_OK) // debug hook error causes an error in error handling
+                {
+                    status = errstatus = LUA_ERRERR;
+                    ef = 0;
+                }
+                else if (L->status == LUA_BREAK) // debug hook is only allowed to break
+                {
+                    return 0;
+                }
+            }
+        }
+
         // call user-defined error function (used in xpcall)
         if (ef)
         {
             // push error object to stack top if it's not already there
-            if (status != LUA_ERRRUN)
+            if (!FFlag::LuauProtectedErrorBeforeHandler && status != LUA_ERRRUN)
                 luaD_seterrorobj(L, status, L->top);
 
             // if errfunc fails, we fail with "error in error handling" or "not enough memory"
@@ -927,14 +1095,14 @@ int luaD_pcall(lua_State* L, Pfunc func, void* u, ptrdiff_t old_top, ptrdiff_t e
         if (!oldactive)
             L->isactive = false;
 
-        bool yieldable = FFlag::LuauIsYieldableSimplify ? lua_isyieldable(L) : (L->nCcalls <= L->baseCcalls);
+        bool yieldable = lua_isyieldable(L);
 
         // restore nCcalls and baseCcalls before calling the debugprotectederror callback which may rely on the proper value to have been restored.
         L->nCcalls = oldnCcalls;
         L->baseCcalls = oldbaseCcalls;
 
         // an error occurred, check if we have a protected error callback
-        if (yieldable && L->global->cb.debugprotectederror)
+        if (!FFlag::LuauProtectedErrorBeforeHandler && yieldable && L->global->cb.debugprotectederror)
         {
             L->global->cb.debugprotectederror(L);
 
@@ -946,6 +1114,9 @@ int luaD_pcall(lua_State* L, Pfunc func, void* u, ptrdiff_t old_top, ptrdiff_t e
         StkId oldtop = restorestack(L, old_top);
         luaF_close(L, oldtop); // close eventual pending closures
         luaD_seterrorobj(L, errstatus, oldtop);
+        // (a profile's sampled calls the error unwound leave: lprofile.cpp)
+        if (LUAU_UNLIKELY(L->global->profilecalls))
+            luaP_callsunwound(L, restoreci(L, old_ci));
         L->ci = restoreci(L, old_ci);
         L->base = L->ci->base;
         restore_stack_limit(L);

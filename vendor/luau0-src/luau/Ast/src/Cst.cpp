@@ -50,12 +50,6 @@ CstExprConstantString::CstExprConstantString(AstArray<char> sourceString, QuoteS
     LUAU_ASSERT(blockDepth == 0 || quoteStyle == QuoteStyle::QuotedRaw);
 }
 
-CstExprConstantInteger::CstExprConstantInteger(const AstArray<char>& value)
-    : CstNode(CstClassIndex())
-    , value(value)
-{
-}
-
 CstExprCall::CstExprCall(Position openParens, Position closeParens, AstArray<Position> commaPositions)
     : CstNode(CstClassIndex())
     , openParens(openParens)
@@ -177,6 +171,14 @@ CstStatIf::CstStatIf(Position annotationColonPosition)
 CstStatWhile::CstStatWhile(Position annotationColonPosition)
     : CstNode(CstClassIndex())
     , annotationColonPosition(annotationColonPosition)
+{
+}
+
+CstStatTryCatch::CstStatTryCatch(Position catchPosition, Position thenPosition, Position endPosition)
+    : CstNode(CstClassIndex())
+    , catchPosition(catchPosition)
+    , thenPosition(thenPosition)
+    , endPosition(endPosition)
 {
 }
 

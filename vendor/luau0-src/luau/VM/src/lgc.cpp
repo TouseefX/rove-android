@@ -2,6 +2,16 @@
 // This code is based on Lua 5.x implementation licensed under MIT License; see lua_LICENSE.txt for details
 #include "lgc.h"
 
+#include "Luau/BytecodeUtils.h"
+
+#include <algorithm>
+#include <mutex>
+#include <new>
+#include <unordered_map>
+#include <vector>
+#include <stdlib.h>
+#include <stddef.h>
+
 #include "lobject.h"
 #include "lstate.h"
 #include "ltable.h"
@@ -12,7 +22,7 @@
 #include "ludata.h"
 #include "lbuffer.h"
 #include "lclass.h"
-#include "lvector.h"
+#include "lprofile.h"
 
 #include <string.h>
 
@@ -20,11 +30,9 @@
 
 LUAU_FASTFLAGVARIABLE(LuauGcTraceUdata)
 LUAU_FLAGVERSION(LuauGcTraceUdata, 5)
-LUAU_FASTFLAG(LuauFastpcall)
-LUAU_FASTFLAG(LuauCoroutineFinally)
 LUAU_DYNAMIC_FASTFLAGVARIABLE(LuauGcHeapShrinkFix, false)
 LUAU_FASTFLAGVARIABLE(LuauRuntimeFeedback)
-LUAU_FASTFLAG(LuauBufferSweep)
+LUAU_FLAGVERSION(LuauRuntimeFeedback, 2)
 
 /*
  * Luau uses an incremental non-generational non-moving mark&sweep garbage collector.
@@ -132,8 +140,6 @@ LUAU_FASTFLAG(LuauBufferSweep)
         if (LUAU_UNLIKELY(!!interrupt)) \
             interrupt(L, state); \
     }
-
-#define maskmarks cast_byte(~(bitmask(BLACKBIT) | WHITEBITS))
 
 #define makewhite(g, x) ((x)->gch.marked = cast_byte(((x)->gch.marked & maskmarks) | luaC_white(g)))
 
@@ -422,7 +428,14 @@ static void traverseproto(global_State* g, Proto* f)
     if (f->deoptimized)
         markobject(g, f->deoptimized);
 
-    if (FFlag::LuauRuntimeFeedback && g->ecb.examinefunction)
+    if (f->lazychunk)
+    {
+        markobject(g, f->lazychunk->envt);
+        markobject(g, f->lazychunk->importenv);
+    }
+
+    // a lazy-load stub has no code to compile yet; it is examined once built
+    if (FFlag::LuauRuntimeFeedback && g->ecb.examinefunction && !f->lazychunk)
     {
         if ((f->execflags & PEF_EXECLOCKED) == 0)
             g->ecb.examinefunction(g->mainthread, f);
@@ -454,11 +467,13 @@ static void traverseclosure(global_State* g, Closure* cl)
 static void traversestack(global_State* g, lua_State* l)
 {
     markobject(g, l->gt);
+    if (l->sgt)
+        markobject(g, l->sgt);
 
     if (l->namecall)
         stringmark(l->namecall);
 
-    if (FFlag::LuauCoroutineFinally && l->finalizers)
+    if (l->finalizers)
         markobject(g, l->finalizers);
 
     for (StkId o = l->stack; o < l->top; o++)
@@ -779,6 +794,11 @@ static size_t cleartable(lua_State* L, GCObject* l)
 
 static void freeobj(lua_State* L, GCObject* o, lua_Page* page)
 {
+    if (o->gch.marked & bitmask(HASHIDBIT))
+        luaH_forgetid(o);
+    if (o->gch.marked & bitmask(PROFBIT))
+        luaP_freed(L, o);
+
     switch (o->gch.tt)
     {
     case LUA_TPROTO:
@@ -804,7 +824,7 @@ static void freeobj(lua_State* L, GCObject* o, lua_Page* page)
         luaU_freeudata(L, gco2u(o), page);
         break;
     case LUA_TVECTOR:
-        luaVec_freevector(L, gco2vec(o), page);
+        luaM_freevector(L, gco2vec(o), page);
         break;
     case LUA_TBUFFER:
         luaB_freebuffer(L, gco2buf(o), page);
@@ -826,6 +846,10 @@ static void freeobjtagged(lua_State* L, GCObject* o, lua_Page* page);
 template<>
 void freeobjtagged<LUA_TBUFFER>(lua_State* L, GCObject* o, lua_Page* page)
 {
+    if (o->gch.marked & bitmask(HASHIDBIT))
+        luaH_forgetid(o);
+    if (o->gch.marked & bitmask(PROFBIT))
+        luaP_freed(L, o);
     luaB_freebuffer(L, gco2buf(o), page);
 }
 
@@ -961,13 +985,17 @@ static void markroot(lua_State* L)
 
     markudatadirectfields(g);
 
-    if (FFlag::LuauFastpcall)
-        markfastpcalls(g);
+    markfastpcalls(g);
 
     markmt(g);
 
     marktaggetmt(g);
 
+    // (a host's typeof names: lua_settypeofnames)
+    if (g->typeofnames)
+        markobject(g, g->typeofnames);
+    if (g->vectortypename)
+        markobject(g, g->vectortypename);
     g->gcstate = GCSpropagate;
 }
 
@@ -1058,8 +1086,7 @@ static size_t atomic(lua_State* L)
 
     markudatadirectfields(g); // mark direct field dispatch tables (again)
 
-    if (FFlag::LuauFastpcall)
-        markfastpcalls(g);
+    markfastpcalls(g);
 
     work += propagateall(g);
 
@@ -1110,13 +1137,10 @@ static size_t atomic(lua_State* L)
     g->sweepgcopage = g->allgcopages;
     g->sweepgcopage_cage = g->allgcopages_cage;
 
-    if (FFlag::LuauBufferSweep)
-    {
-        g->sweeppageset = 0;
+    g->sweeppageset = 0;
 
-        for (int i = 0; i < TAGGED_PAGESET_SIZE; i++)
-            g->taggedpageset[i].sweeppage = g->taggedpageset[i].allpages;
-    }
+    for (int i = 0; i < TAGGED_PAGESET_SIZE; i++)
+        g->taggedpageset[i].sweeppage = g->taggedpageset[i].allpages;
 
     g->gcstate = GCSsweep;
 
@@ -1161,17 +1185,10 @@ static int sweepgcopage(lua_State* L, lua_Page* page)
         {
             LUAU_ASSERT(isdead(g, gco));
 
-            if (FFlag::LuauBufferSweep)
-            {
-                if (Type == -1)
-                    freeobj(L, gco, page);
-                else
-                    freeobjtagged<Type>(L, gco, page);
-            }
-            else
-            {
+            if (Type == -1)
                 freeobj(L, gco, page);
-            }
+            else
+                freeobjtagged<Type>(L, gco, page);
 
             // if the last block was removed, page would be removed as well
             if (--busyBlocks == 0)
@@ -1198,6 +1215,9 @@ static size_t sweeppageset(lua_State* L, lua_Page*& pageset, size_t cost, size_t
         case LUA_TBUFFER:
             steps = sweepgcopage<LUA_TBUFFER>(L, pageset);
             break;
+        case LUA_TVECTOR:
+            steps = luaM_sweepvectorpage(L, pageset, otherwhite(L->global), luaC_white(L->global));
+            break;
         default:
             LUAU_ASSERT(!"unexpected sweep pageset type");
             break;
@@ -1208,6 +1228,12 @@ static size_t sweeppageset(lua_State* L, lua_Page*& pageset, size_t cost, size_t
     }
 
     return cost;
+}
+
+// the collector's clock: the host's (lua_setgcclock) when it gave one, else the wall clock
+static double gcclock(global_State* g)
+{
+    return g->gcclock ? g->gcclock(g->gcclockud) : lua_clock();
 }
 
 static size_t gcstep(lua_State* L, size_t limit)
@@ -1268,7 +1294,7 @@ static size_t gcstep(lua_State* L, size_t limit)
         g->gcmetrics.currcycle.atomicstarttotalsizebytes = g->totalbytes;
 #endif
 
-        g->gcstats.atomicstarttimestamp = lua_clock();
+        g->gcstats.atomicstarttimestamp = gcclock(g);
         g->gcstats.atomicstarttotalsizebytes = g->totalbytes;
 
         cost = atomic(L); // finish mark phase
@@ -1278,75 +1304,35 @@ static size_t gcstep(lua_State* L, size_t limit)
     }
     case GCSsweep:
     {
-        if (FFlag::LuauBufferSweep)
+        bool done = false;
+
+        while (cost < limit && !done)
         {
-            bool done = false;
-
-            while (cost < limit && !done)
-            {
-                if (g->sweepgcopage)
-                    cost = sweeppageset(L, g->sweepgcopage, cost, limit, -1);
-                else if (g->sweepgcopage_cage)
-                    cost = sweeppageset(L, g->sweepgcopage_cage, cost, limit, -1);
-                else if (g->sweeppageset < TAGGED_PAGESET_SIZE && g->taggedpageset[g->sweeppageset].sweeppage)
-                    cost = sweeppageset(L, g->taggedpageset[g->sweeppageset].sweeppage, cost, limit, g->sweeppageset + TAGGED_PAGESET_BASE);
-                else if (g->sweeppageset < TAGGED_PAGESET_SIZE)
-                    g->sweeppageset++;
-                else
-                    done = true;
-            }
-
-            // nothing more to sweep?
-            if (done)
-            {
-                // don't forget to visit main thread, it's the only object not allocated in GCO pages
-                LUAU_ASSERT(!isdead(g, obj2gco(g->mainthread)));
-                makewhite(g, obj2gco(g->mainthread)); // make it white (for next cycle)
-
-                shrinkbuffers(L);
-
-                g->gcstate = GCSpause; // end collection
-
-                if (FFlag::LuauRuntimeFeedback && g->ecb.commitfunctions)
-                    g->ecb.commitfunctions(g->mainthread);
-            }
+            if (g->sweepgcopage)
+                cost = sweeppageset(L, g->sweepgcopage, cost, limit, -1);
+            else if (g->sweepgcopage_cage)
+                cost = sweeppageset(L, g->sweepgcopage_cage, cost, limit, -1);
+            else if (g->sweeppageset < TAGGED_PAGESET_SIZE && g->taggedpageset[g->sweeppageset].sweeppage)
+                cost = sweeppageset(L, g->taggedpageset[g->sweeppageset].sweeppage, cost, limit, g->sweeppageset + TAGGED_PAGESET_BASE);
+            else if (g->sweeppageset < TAGGED_PAGESET_SIZE)
+                g->sweeppageset++;
+            else
+                done = true;
         }
-        else
+
+        // nothing more to sweep?
+        if (done)
         {
-            while (g->sweepgcopage && cost < limit)
-            {
-                lua_Page* next = luaM_getnextpage(g->sweepgcopage); // page sweep might destroy the page
+            // don't forget to visit main thread, it's the only object not allocated in GCO pages
+            LUAU_ASSERT(!isdead(g, obj2gco(g->mainthread)));
+            makewhite(g, obj2gco(g->mainthread)); // make it white (for next cycle)
 
-                int steps = sweepgcopage(L, g->sweepgcopage);
+            shrinkbuffers(L);
 
-                g->sweepgcopage = next;
-                cost += static_cast<size_t>(steps * GC_SWEEPPAGESTEPCOST);
-            }
+            g->gcstate = GCSpause; // end collection
 
-            while (g->sweepgcopage_cage && cost < limit)
-            {
-                lua_Page* next = luaM_getnextpage(g->sweepgcopage_cage); // page sweep might destroy the page
-
-                int steps = sweepgcopage(L, g->sweepgcopage_cage);
-
-                g->sweepgcopage_cage = next;
-                cost += static_cast<size_t>(steps * GC_SWEEPPAGESTEPCOST);
-            }
-
-            // nothing more to sweep?
-            if (g->sweepgcopage == NULL && g->sweepgcopage_cage == NULL)
-            {
-                // don't forget to visit main thread, it's the only object not allocated in GCO pages
-                LUAU_ASSERT(!isdead(g, obj2gco(g->mainthread)));
-                makewhite(g, obj2gco(g->mainthread)); // make it white (for next cycle)
-
-                shrinkbuffers(L);
-
-                g->gcstate = GCSpause; // end collection
-
-                if (FFlag::LuauRuntimeFeedback && g->ecb.commitfunctions)
-                    g->ecb.commitfunctions(g->mainthread);
-            }
+            if (FFlag::LuauRuntimeFeedback && g->ecb.commitfunctions)
+                g->ecb.commitfunctions(g->mainthread);
         }
         break;
     }
@@ -1424,6 +1410,9 @@ size_t luaC_step(lua_State* L, bool assist)
 {
     global_State* g = L->global;
 
+    if (g->gcdisabled != 0)
+        return 0;
+
     size_t lim = g->gcstepsize * g->gcstepmul / 100; // how much to work
     LUAU_ASSERT(g->totalbytes >= g->GCthreshold);
     size_t debt = g->totalbytes - g->GCthreshold;
@@ -1432,7 +1421,7 @@ size_t luaC_step(lua_State* L, bool assist)
 
     // at the start of the new cycle
     if (g->gcstate == GCSpause)
-        g->gcstats.starttimestamp = lua_clock();
+        g->gcstats.starttimestamp = gcclock(g);
 
 #ifdef LUAI_GCMETRICS
     if (g->gcstate == GCSpause)
@@ -1470,7 +1459,7 @@ size_t luaC_step(lua_State* L, bool assist)
         g->GCthreshold = heaptrigger;
 
         g->gcstats.heapgoalsizebytes = heapgoal;
-        g->gcstats.endtimestamp = lua_clock();
+        g->gcstats.endtimestamp = gcclock(g);
         g->gcstats.endtotalsizebytes = g->totalbytes;
 
 #ifdef LUAI_GCMETRICS
@@ -1506,13 +1495,10 @@ void luaC_fullgc(lua_State* L)
         g->sweepgcopage = g->allgcopages;
         g->sweepgcopage_cage = g->allgcopages_cage;
 
-        if (FFlag::LuauBufferSweep)
-        {
-            g->sweeppageset = 0;
+        g->sweeppageset = 0;
 
-            for (int i = 0; i < TAGGED_PAGESET_SIZE; i++)
-                g->taggedpageset[i].sweeppage = g->taggedpageset[i].allpages;
-        }
+        for (int i = 0; i < TAGGED_PAGESET_SIZE; i++)
+            g->taggedpageset[i].sweeppage = g->taggedpageset[i].allpages;
 
         // reset other collector lists
         g->gray = NULL;
@@ -1567,7 +1553,7 @@ void luaC_fullgc(lua_State* L)
     if (DFFlag::LuauGcHeapShrinkFix)
     {
         // full collection ends a cycle, so the heap growth is measured from this point
-        g->gcstats.endtimestamp = lua_clock();
+        g->gcstats.endtimestamp = gcclock(g);
         g->gcstats.endtotalsizebytes = g->totalbytes;
     }
 
@@ -1650,7 +1636,7 @@ int64_t luaC_allocationrate(lua_State* L)
 
     if (g->gcstate <= GCSatomic)
     {
-        double duration = lua_clock() - g->gcstats.endtimestamp;
+        double duration = gcclock(g) - g->gcstats.endtimestamp;
 
         if (duration < durationthreshold)
             return -1;
@@ -1695,4 +1681,1147 @@ const char* luaC_statename(int state)
     default:
         return NULL;
     }
+}
+
+/*
+** Cold touches (lua_coldtracking). A client runs a frame's engine work (layout, rendering, physics) between two frames' scripts, so a
+** table, Luau closure or function a frame's script work touches first is out of the CPU's caches: once a frame over many such objects
+** costs a client several cache misses each, which a hot loop never pays. The first touch in a frame marks the object (COLDBIT, a bit of
+** its header no other use has) and, if the object was made before the frame began and the work is a script's, counts it; lua_coldframe
+** clears the marks of every object marked since the last one. The marked objects' list and the state live outside the VM's heap, so the
+** heap's size, the collector's pace and every value a script reads stay the same. A collected object's page goes back to the allocator
+** only after the marks are cleared (luaC_colddefer), so the list never points into freed memory.
+*/
+static const uint16_t kColdOverflowSlot = 0xffffu;
+
+struct ColdCode
+{
+    std::vector<int> ran;
+    std::vector<uint32_t> ranBlocks;
+    uint8_t* nativeColdBlocks = nullptr;
+    uint32_t nativeColdBlockCount = 0;
+    size_t active = SIZE_MAX;
+};
+
+struct ColdProtoSlot
+{
+    Proto* proto = nullptr;
+    std::vector<int> ran;
+    std::vector<uint32_t> ranBlocks;
+    uint8_t* nativeColdBlocks = nullptr;
+    uint32_t nativeColdBlockCount = 0;
+    size_t active = SIZE_MAX;
+    uint32_t lastframe = 0;
+    bool blockopsTried = false;
+    WorkBlockTable* blockops = nullptr;
+};
+
+struct NativeColdBlocks
+{
+    uint8_t* blocks = nullptr;
+    uint32_t count = 0;
+};
+
+struct ColdState
+{
+    GCObject** touched = nullptr;
+    size_t touchedcount = 0;
+    size_t touchedcapacity = 0;
+    lua_Page** pages = nullptr;
+    size_t pagecount = 0;
+    size_t pagecapacity = 0;
+    // the kept pages' bytes (coldtrim gives them back once they pass coldtrimbytes)
+    size_t pagebytes = 0;
+    // the frames lua_coldframe began, and the last of them each function's code ran in (LUA_WORK_RAREPROTOS)
+    uint32_t frame = 0;
+    // direct-indexed slots keyed by 1-based Proto::coldslot (1..65534); avoids per-instruction hash lookups
+    std::vector<ColdProtoSlot> slots;
+    std::vector<uint16_t> freeslots;
+    std::vector<uint16_t> activeSlots;
+    // rare fallbacks: protos touched before coldprepare (lazy stubs / toggle-off), or >65534 live armed protos
+    std::unordered_map<const void*, uint32_t>* protolast = nullptr;
+    std::unordered_map<Proto*, ColdCode>* overflow = nullptr;
+    std::vector<Proto*> activeOverflow;
+};
+
+// the states that track cold touches, by global_State::coldslot (0: none); slots are taken and given back under the lock, and each
+// state reads only its own slot
+static const unsigned int kColdSlots = 4096;
+static ColdState* coldstates[kColdSlots];
+static std::unordered_map<Proto*, NativeColdBlocks> nativeColdRegistry;
+static std::mutex coldlock;
+
+static bool lookupNativeColdBlocks(Proto* p, uint8_t** outBlocks, uint32_t* outCount)
+{
+    std::lock_guard<std::mutex> guard(coldlock);
+    auto it = nativeColdRegistry.find(p);
+    if (it == nativeColdRegistry.end())
+        return false;
+    *outBlocks = it->second.blocks;
+    *outCount = it->second.count;
+    return true;
+}
+
+// coldon and coldslot sit in padding: the state's size (counted in totalbytes) is the stock one, whatever the release's layout
+#define LUAI_COLDALIGNUP(x, a) (((x) + (a) - 1) / (a) * (a))
+#if UINTPTR_MAX > 0xffffffffu
+static_assert(offsetof(global_State, coldon) == offsetof(global_State, gcdisabled) + 1 &&
+                  offsetof(global_State, gray) == LUAI_COLDALIGNUP(offsetof(global_State, gcdisabled) + 1, alignof(GCObject*)),
+    "coldon must sit in the padding before gray");
+static_assert(offsetof(global_State, coldslot) == offsetof(global_State, gcstepsize) + sizeof(int) &&
+                  offsetof(global_State, freepages) == LUAI_COLDALIGNUP(offsetof(global_State, gcstepsize) + sizeof(int), alignof(lua_Page*)),
+    "coldslot must sit in the padding before freepages");
+// Cold code's marker also uses padding: the prototype keeps its size, counted in the heap.
+static_assert(offsetof(Proto, coldslot) == offsetof(Proto, execflags) + 2 &&
+                  offsetof(Proto, lineinfo) == LUAI_COLDALIGNUP(offsetof(Proto, execflags) + 1, alignof(uint8_t*)),
+    "Proto::coldslot must sit in the padding after execflags");
+#endif
+#undef LUAI_COLDALIGNUP
+
+static bool coldgrow(void** items, size_t* capacity, size_t itemsize)
+{
+    size_t wanted = *capacity ? *capacity * 2 : 4096;
+    void* grown = realloc(*items, wanted * itemsize);
+    if (!grown)
+        return false;
+    *items = grown;
+    *capacity = wanted;
+    return true;
+}
+
+static void coldtrim(lua_State* L, ColdState* c);
+
+// a full list of at least this many entries is trimmed (coldtrim) before it grows, and grows only if it is still over half full: a
+// frame that makes objects without end (a loop that never yields) keeps a list of about twice its marked objects, trimmed after as
+// many pushes as it kept
+static const size_t kColdTrimEntries = size_t(1) << 20;
+
+static void coldpush(lua_State* L, GCObject* o)
+{
+    global_State* g = L->global;
+    ColdState* c = coldstates[g->coldslot];
+    if (c->touchedcount == c->touchedcapacity)
+    {
+        bool trimmed = c->touchedcapacity >= kColdTrimEntries;
+        if (trimmed)
+            coldtrim(L, c);
+        if ((!trimmed || c->touchedcount * 2 > c->touchedcapacity) && !coldgrow((void**)&c->touched, &c->touchedcapacity, sizeof(GCObject*)) &&
+            c->touchedcount == c->touchedcapacity)
+        {
+            // (out of memory: stop tracking; the marks already set stay, so those objects read touched from now on)
+            g->coldon = 0;
+            return;
+        }
+    }
+    c->touched[c->touchedcount++] = o;
+}
+
+// a function whose code runs first in this frame and did not run in the frame before: a client finds its code out of every cache
+// (LUA_WORK_RAREPROTOS); the stamps live outside the VM's heap
+static void coldrecent(global_State* g, GCObject* o, bool charge = true)
+{
+    ColdState* c = coldstates[g->coldslot];
+    Proto* p = gco2p(o);
+    uint16_t slot = p->coldslot;
+    if (slot != 0 && slot != kColdOverflowSlot)
+    {
+        uint32_t& last = c->slots[slot - 1].lastframe;
+        if (charge && (last == 0 || last + 1 < c->frame))
+        {
+            g->work.hostops[LUA_WORK_RAREPROTOS]++;
+            luaE_workmarkhostop(g, LUA_WORK_RAREPROTOS);
+        }
+        last = c->frame;
+        return;
+    }
+    if (!c->protolast)
+        c->protolast = new (std::nothrow) std::unordered_map<const void*, uint32_t>();
+    if (!c->protolast)
+        return;
+    uint32_t& last = (*c->protolast)[o];
+    if (charge && (last == 0 || last + 1 < c->frame))
+    {
+        g->work.hostops[LUA_WORK_RAREPROTOS]++;
+        luaE_workmarkhostop(g, LUA_WORK_RAREPROTOS);
+    }
+    last = c->frame;
+}
+
+// Code is armed once, and only the instructions that actually execute are rearmed at
+// frame boundaries. No execution cursor belongs to a coroutine or to a call frame.
+static void coldunarm(Proto* p)
+{
+    for (int pc = 0; pc < p->sizecode;)
+    {
+        int op = LUAU_INSN_OP(p->code[pc]);
+        p->code[pc] &= ~Instruction(LUAU_INSN_COLD);
+        pc += Luau::getOpLength(LuauOpcode(op));
+    }
+}
+
+void luaC_coldprepare(lua_State* L, Proto* p)
+{
+    if (!L->global->coldon)
+        return;
+    // A lazy-load stub's code is one static instruction every stub shares (luau_loadlazy):
+    // nothing to arm until the function is built, from its next frame on.
+    if (p->lazychunk)
+        return;
+    // The host marks engine chunks after loading them. Revoke their markers too,
+    // so code whose operation the host prices does not trap once per frame.
+    if (p->flags & LUAU_PROTO_WORK_EXEMPT)
+    {
+        if (p->coldslot)
+        {
+            coldunarm(p);
+            luaC_coldfreed(L, p);
+        }
+        return;
+    }
+    if (p->coldslot)
+        return;
+    ColdState* c = coldstates[L->global->coldslot];
+    uint32_t prevLast = 0;
+    if (c->protolast)
+    {
+        auto it = c->protolast->find(p);
+        if (it != c->protolast->end())
+        {
+            prevLast = it->second;
+            c->protolast->erase(it);
+        }
+    }
+    uint16_t slotId;
+    if (!c->freeslots.empty())
+    {
+        slotId = c->freeslots.back();
+        c->freeslots.pop_back();
+        ColdProtoSlot& s = c->slots[slotId - 1];
+        s.proto = p;
+        s.ran.clear();
+        s.ranBlocks.clear();
+        s.nativeColdBlocks = nullptr;
+        s.nativeColdBlockCount = 0;
+        s.active = SIZE_MAX;
+        s.lastframe = prevLast;
+    }
+    else if (c->slots.size() < size_t(kColdOverflowSlot) - 1)
+    {
+        slotId = uint16_t(c->slots.size() + 1);
+        ColdProtoSlot s;
+        s.proto = p;
+        s.lastframe = prevLast;
+        c->slots.push_back(std::move(s));
+    }
+    else
+    {
+        slotId = kColdOverflowSlot;
+        if (!c->overflow)
+            c->overflow = new std::unordered_map<Proto*, ColdCode>();
+        c->overflow->emplace(p, ColdCode{});
+        if (prevLast != 0)
+        {
+            if (!c->protolast)
+                c->protolast = new (std::nothrow) std::unordered_map<const void*, uint32_t>();
+            if (c->protolast)
+                (*c->protolast)[p] = prevLast;
+        }
+    }
+    p->coldslot = slotId;
+    if ((p->execflags & PEF_WORK_CLOCKED) != 0)
+    {
+        uint8_t* blocks = nullptr;
+        uint32_t count = 0;
+        if (lookupNativeColdBlocks(p, &blocks, &count) && blocks && count > 0)
+        {
+            memset(blocks, 0, count);
+            if (slotId != kColdOverflowSlot)
+            {
+                ColdProtoSlot& s = c->slots[slotId - 1];
+                s.nativeColdBlocks = blocks;
+                s.nativeColdBlockCount = count;
+            }
+            else if (c->overflow)
+            {
+                ColdCode& code = c->overflow->at(p);
+                code.nativeColdBlocks = blocks;
+                code.nativeColdBlockCount = count;
+            }
+        }
+    }
+    for (int pc = 0; pc < p->sizecode;)
+    {
+        int op = LUAU_INSN_OP(p->code[pc]);
+        // CAPTURE is data consumed by a closure instruction, not a dispatch.
+        if (op != LOP_CAPTURE)
+            p->code[pc] |= LUAU_INSN_COLD;
+        pc += Luau::getOpLength(LuauOpcode(op));
+    }
+}
+
+void luaC_coldinstruction(lua_State* L, Closure* cl, const Instruction* pc)
+{
+    Proto* p = L->ci->p;
+    *const_cast<Instruction*>(pc) &= ~Instruction(LUAU_INSN_COLD);
+    ColdState* c = coldstates[L->global->coldslot];
+    uint16_t slotId = p->coldslot;
+    int at = int(pc - p->code);
+    bool first;
+    if (slotId != 0 && slotId != kColdOverflowSlot)
+    {
+        ColdProtoSlot& s = c->slots[slotId - 1];
+        first = s.active == SIZE_MAX;
+        if (first)
+        {
+            s.active = c->activeSlots.size();
+            c->activeSlots.push_back(slotId);
+        }
+        s.ran.push_back(at);
+    }
+    else
+    {
+        ColdCode& code = c->overflow->at(p);
+        first = code.active == SIZE_MAX;
+        if (first)
+        {
+            code.active = c->activeOverflow.size();
+            c->activeOverflow.push_back(p);
+        }
+        code.ran.push_back(at);
+    }
+    if (luaE_scriptwork(L))
+    {
+        luaC_touch(L, cl);
+        luaC_touch(L, p);
+        // A new prototype is already marked warm as an object. Remember that its
+        // code ran too, so its first old-object touch next frame is not rare.
+        if (first)
+            coldrecent(L->global, obj2gco(p), false);
+        L->global->work.coldcode++;
+        luaE_workmarkbit(L->global, LUA_WBIT_COLDCODE);
+        if (luaP_state)
+            luaP_coldcode(L, p, at);
+    }
+}
+
+void luaC_registercoldblocks(lua_State* L, Proto* p, uint8_t* blocks, uint32_t count)
+{
+    if (!p || !blocks || count == 0)
+        return;
+    {
+        std::lock_guard<std::mutex> guard(coldlock);
+        nativeColdRegistry[p] = NativeColdBlocks{blocks, count};
+    }
+    global_State* g = L->global;
+    if (!g->coldslot)
+        return;
+    ColdState* c = coldstates[g->coldslot];
+    uint16_t slotId = p->coldslot;
+    if (slotId != 0 && slotId != kColdOverflowSlot)
+    {
+        ColdProtoSlot& s = c->slots[slotId - 1];
+        if (s.proto == p)
+        {
+            s.nativeColdBlocks = blocks;
+            s.nativeColdBlockCount = count;
+        }
+    }
+    else if (slotId == kColdOverflowSlot && c->overflow)
+    {
+        auto it = c->overflow->find(p);
+        if (it != c->overflow->end())
+        {
+            it->second.nativeColdBlocks = blocks;
+            it->second.nativeColdBlockCount = count;
+        }
+    }
+}
+
+void luaC_unregistercoldblocks(lua_State* L, Proto* p)
+{
+    if (!p)
+        return;
+    {
+        std::lock_guard<std::mutex> guard(coldlock);
+        nativeColdRegistry.erase(p);
+    }
+    global_State* g = L->global;
+    if (!g->coldslot)
+        return;
+    ColdState* c = coldstates[g->coldslot];
+    uint16_t slotId = p->coldslot;
+    if (slotId != 0 && slotId != kColdOverflowSlot)
+    {
+        ColdProtoSlot& s = c->slots[slotId - 1];
+        if (s.proto == p)
+        {
+            s.nativeColdBlocks = nullptr;
+            s.nativeColdBlockCount = 0;
+            s.ranBlocks.clear();
+        }
+    }
+    else if (slotId == kColdOverflowSlot && c->overflow)
+    {
+        auto it = c->overflow->find(p);
+        if (it != c->overflow->end())
+        {
+            it->second.nativeColdBlocks = nullptr;
+            it->second.nativeColdBlockCount = 0;
+            it->second.ranBlocks.clear();
+        }
+    }
+}
+
+void luaC_coldblock(lua_State* L, Closure* cl, Proto* p, uint32_t startPc, uint32_t endPc, uint32_t blkIdx)
+{
+    global_State* g = L->global;
+    if (!g->coldon)
+    {
+        uint8_t* blocks = nullptr;
+        uint32_t count = 0;
+        if (lookupNativeColdBlocks(p, &blocks, &count) && blocks && blkIdx < count)
+            blocks[blkIdx] = 1;
+        return;
+    }
+
+    if (!g->coldslot)
+        return;
+
+    if (p->coldslot == 0)
+    {
+        // Proto was created in the current frame (or is not yet armed for cold code):
+        // match the interpreter, which charges 0 coldcode until luaC_coldprepare runs on a later frame.
+        uint8_t* blocks = nullptr;
+        uint32_t count = 0;
+        if (lookupNativeColdBlocks(p, &blocks, &count) && blocks && blkIdx < count)
+            blocks[blkIdx] = 1;
+        return;
+    }
+
+    uint16_t slotId = p->coldslot;
+    if (slotId == 0)
+        return;
+
+    ColdState* c = coldstates[g->coldslot];
+    uint32_t coldCount = 0;
+    bool first = false;
+
+    if (slotId != kColdOverflowSlot)
+    {
+        ColdProtoSlot& s = c->slots[slotId - 1];
+        first = s.active == SIZE_MAX;
+        if (first)
+        {
+            s.active = c->activeSlots.size();
+            c->activeSlots.push_back(slotId);
+        }
+        if (s.nativeColdBlocks && blkIdx < s.nativeColdBlockCount && s.nativeColdBlocks[blkIdx] == 0)
+        {
+            s.nativeColdBlocks[blkIdx] = 1;
+            s.ranBlocks.push_back(blkIdx);
+        }
+        for (uint32_t pc = startPc; pc < endPc;)
+        {
+            Instruction insn = p->code[pc];
+            int op = LUAU_INSN_OP(insn);
+            if (op == LOP_CAPTURE)
+            {
+                pc += 1;
+                continue;
+            }
+            if (insn & LUAU_INSN_COLD)
+            {
+                p->code[pc] = insn & ~Instruction(LUAU_INSN_COLD);
+                s.ran.push_back(int(pc));
+                coldCount++;
+            }
+            pc += uint32_t(Luau::getOpLength(LuauOpcode(op)));
+        }
+    }
+    else if (c->overflow)
+    {
+        ColdCode& code = c->overflow->at(p);
+        first = code.active == SIZE_MAX;
+        if (first)
+        {
+            code.active = c->activeOverflow.size();
+            c->activeOverflow.push_back(p);
+        }
+        if (code.nativeColdBlocks && blkIdx < code.nativeColdBlockCount && code.nativeColdBlocks[blkIdx] == 0)
+        {
+            code.nativeColdBlocks[blkIdx] = 1;
+            code.ranBlocks.push_back(blkIdx);
+        }
+        for (uint32_t pc = startPc; pc < endPc;)
+        {
+            Instruction insn = p->code[pc];
+            int op = LUAU_INSN_OP(insn);
+            if (op == LOP_CAPTURE)
+            {
+                pc += 1;
+                continue;
+            }
+            if (insn & LUAU_INSN_COLD)
+            {
+                p->code[pc] = insn & ~Instruction(LUAU_INSN_COLD);
+                code.ran.push_back(int(pc));
+                coldCount++;
+            }
+            pc += uint32_t(Luau::getOpLength(LuauOpcode(op)));
+        }
+    }
+
+    if (coldCount > 0 && luaE_scriptwork(L))
+    {
+        luaC_touch(L, cl);
+        luaC_touch(L, p);
+        if (first)
+            coldrecent(g, obj2gco(p), false);
+        g->work.coldcode += coldCount;
+        luaE_workmarkbit(g, LUA_WBIT_COLDCODE);
+    }
+}
+
+void luaC_coldtouch(lua_State* L, GCObject* o)
+{
+    global_State* g = L->global;
+    // a function the host's own Luau runs is not marked: a script's first call of it in the frame finds its code as cold as a client's
+    // script binding does (luaC_coldcall), whatever the host ran before
+    if (g->coldon && o->gch.tt != LUA_TTABLE && !luaE_scriptwork(L))
+        return;
+    l_setbit(o->gch.marked, COLDBIT);
+    if (!g->coldon)
+        return;
+    coldpush(L, o);
+    // counted for a script's work: its instruction (or a C function it called) touched the table, or the function it runs is a script's
+    if (!luaE_scriptwork(L))
+        return;
+    switch (o->gch.tt)
+    {
+    case LUA_TTABLE:
+        g->work.coldtables++;
+        luaE_workmarkbit(g, LUA_WBIT_COLDTABLES);
+        if (luaP_state)
+        {
+            luaP_coldtouch(L, o);
+            luaP_cold(L, o, LUA_COLD_TABLE, int(offsetof(lua_WorkCounters, coldtables) / sizeof(uint64_t)));
+        }
+        break;
+    case LUA_TFUNCTION:
+        g->work.coldclosures++;
+        luaE_workmarkbit(g, LUA_WBIT_COLDCLOSURES);
+        break;
+    case LUA_TPROTO:
+        g->work.coldprotos++;
+        luaE_workmarkbit(g, LUA_WBIT_COLDPROTOS);
+        coldrecent(g, o);
+        luaC_coldprepare(L, gco2p(o));
+        break;
+    }
+}
+
+void luaC_coldfreed(lua_State* L, Proto* p)
+{
+    if ((p->execflags & PEF_WORK_CLOCKED) != 0)
+    {
+        std::lock_guard<std::mutex> guard(coldlock);
+        nativeColdRegistry.erase(p);
+    }
+    if (!L->global->coldslot)
+    {
+        p->coldslot = 0;
+        return;
+    }
+    ColdState* c = coldstates[L->global->coldslot];
+    uint16_t slotId = p->coldslot;
+    if (slotId != 0 && slotId != kColdOverflowSlot)
+    {
+        ColdProtoSlot& s = c->slots[slotId - 1];
+        if (s.active != SIZE_MAX)
+            c->activeSlots[s.active] = 0;
+        s.proto = nullptr;
+        s.ran.clear();
+        s.ranBlocks.clear();
+        s.nativeColdBlocks = nullptr;
+        s.nativeColdBlockCount = 0;
+        s.active = SIZE_MAX;
+        s.lastframe = 0;
+        s.blockopsTried = false;
+        free(s.blockops);
+        s.blockops = nullptr;
+        c->freeslots.push_back(slotId);
+    }
+    else if (slotId == kColdOverflowSlot && c->overflow)
+    {
+        auto found = c->overflow->find(p);
+        if (found != c->overflow->end())
+        {
+            if (found->second.active != SIZE_MAX)
+                c->activeOverflow[found->second.active] = NULL;
+            c->overflow->erase(found);
+        }
+    }
+    if (c->protolast)
+        c->protolast->erase(p);
+    p->coldslot = 0;
+}
+
+void luaC_coldcall(lua_State* L, Closure* cl, int host, const TValue* self, const Proto* caller)
+{
+    global_State* g = L->global;
+    if (!g->coldon || testbit(cl->marked, COLDBIT))
+        return;
+    l_setbit(cl->marked, COLDBIT);
+    coldpush(L, obj2gco(cl));
+    // a C function the host's own code calls (a method its __namecall dispatches to, the binding's calls while it serves a
+    // script's read, a getter its helper chunks call) runs inside an engine path the host prices where the script called it
+    if (!host && (!caller || (caller->source && strncmp(getstr(caller->source), "=__mlua", 7) == 0)))
+        return;
+    // (a method call dispatched by its object's __namecall: the host prices a member's first use itself)
+    if (!host && self && ttisuserdata(self))
+    {
+        const TValue* tm = luaT_gettmbyobj(L, self, TM_NAMECALL);
+        if (ttisfunction(tm) && clvalue(tm) == cl)
+            return;
+    }
+    // (an engine function the host serves, a datatype's constructor or an object's method, is priced as the host's own Luau that
+    // stood for it, and booked as the C function it is: lua_setenginecfunction)
+    bool served = !host && cl->isC && luaE_cfunctionkind(cl) == LUAE_SERVEDCFUNCTION;
+    int slot = host || served ? LUA_WORK_COLDHOSTFUNCS : LUA_WORK_COLDCFUNCS;
+    g->work.hostops[slot]++;
+    luaE_workmarkhostop(g, slot);
+    if (luaP_state)
+        luaP_cold(L, obj2gco(cl), host ? LUA_COLD_HOSTFUNCTION : LUA_COLD_CFUNCTION, int(offsetof(lua_WorkCounters, hostops) / sizeof(uint64_t)) + slot);
+}
+
+void luaC_coldmade(lua_State* L, GCObject* o)
+{
+    l_setbit(o->gch.marked, COLDBIT);
+    global_State* g = L->global;
+    if (g->coldon)
+        coldpush(L, o);
+}
+
+// the kept pages' bytes past which they go back before the frame ends (coldtrim): at least 8 MiB, so a frame of a game's usual work
+// keeps its pages to its end as before, and 64 bytes an entry of the list, so trimming a long list stays a small share of the work
+// that freed the pages
+static const size_t kColdTrimBytes = size_t(8) << 20;
+
+static size_t coldtrimbytes(ColdState* c)
+{
+    size_t perentry = c->touchedcount * 64;
+    return perentry > kColdTrimBytes ? perentry : kColdTrimBytes;
+}
+
+bool luaC_colddefer(lua_State* L, lua_Page* page)
+{
+    global_State* g = L->global;
+    if (!g->coldon)
+        return false;
+    ColdState* c = coldstates[g->coldslot];
+    if (c->pagecount == c->pagecapacity && !coldgrow((void**)&c->pages, &c->pagecapacity, sizeof(lua_Page*)))
+    {
+        // (out of memory for the list: the kept pages go back now, which makes room)
+        if (c->pagecount == 0)
+            return false;
+        coldtrim(L, c);
+    }
+    int pageblocks, busyblocks, blocksize, pagesize;
+    luaM_getpageinfo(page, &pageblocks, &busyblocks, &blocksize, &pagesize);
+    c->pages[c->pagecount++] = page;
+    c->pagebytes += size_t(pagesize);
+    if (c->pagebytes >= coldtrimbytes(c))
+        coldtrim(L, c);
+    return true;
+}
+
+// Gives the pages kept since the frame began back to the allocator before the frame ends. Upstream frees a collected object's page at
+// once; r-engine keeps it to the frame's end, while the list of marked objects may point into it, so a frame that never ends (a loop that
+// never yields until the script timeout) kept every page the collector freed: a string grown one letter at a time took a process past
+// 2 GB in about a second while the heap (totalbytes, gcinfo) stayed at 2 MB, where a playing client and a server keep their memory flat
+// (Roblox 0.747). The list's entries into the kept pages go first (their objects are collected), and so do its entries for a free
+// block (an object collected in a page still in use: its header reads LUA_TNIL until the block is made again, and a block made again
+// has its header written whole), for an object no mark is on (a block made again into an object of a kind no touch marks) and repeats
+// (a block made again into a marked object); what is left is each marked object once, so the marks coldclear clears and every count
+// stay as they were. Nothing the VM counts moves: the pages left the heap's totals when their objects were freed.
+static void coldtrim(lua_State* L, ColdState* c)
+{
+    struct Range
+    {
+        uintptr_t begin;
+        uintptr_t end;
+    };
+    std::vector<Range> ranges;
+    ranges.reserve(c->pagecount);
+    for (size_t i = 0; i < c->pagecount; ++i)
+    {
+        int pageblocks, busyblocks, blocksize, pagesize;
+        luaM_getpageinfo(c->pages[i], &pageblocks, &busyblocks, &blocksize, &pagesize);
+        uintptr_t begin = uintptr_t(c->pages[i]);
+        ranges.push_back({begin, begin + uintptr_t(pagesize)});
+    }
+    std::sort(ranges.begin(), ranges.end(), [](const Range& a, const Range& b) {
+        return a.begin < b.begin;
+    });
+    size_t kept = 0;
+    for (size_t i = 0; i < c->touchedcount; ++i)
+    {
+        GCObject* o = c->touched[i];
+        uintptr_t at = uintptr_t(o);
+        auto next = std::upper_bound(ranges.begin(), ranges.end(), at, [](uintptr_t value, const Range& range) {
+            return value < range.begin;
+        });
+        if (next != ranges.begin() && at < (next - 1)->end)
+            continue;
+        if (o->gch.tt == LUA_TNIL || !testbit(o->gch.marked, COLDBIT))
+            continue;
+        // (cleared while the list is walked, so a repeat finds it clear; set again below)
+        o->gch.marked &= cast_byte(~bitmask(COLDBIT));
+        c->touched[kept++] = o;
+    }
+    for (size_t i = 0; i < kept; ++i)
+        l_setbit(c->touched[i]->gch.marked, COLDBIT);
+    c->touchedcount = kept;
+    for (size_t i = 0; i < c->pagecount; ++i)
+        luaM_releasepage(L, c->pages[i]);
+    c->pagecount = 0;
+    c->pagebytes = 0;
+}
+
+// clears the marks of the objects marked since the last frame and returns the pages freed since then to the allocator
+static void coldclear(lua_State* L, ColdState* c)
+{
+    for (uint16_t slotId : c->activeSlots)
+    {
+        if (!slotId)
+            continue;
+        ColdProtoSlot& s = c->slots[slotId - 1];
+        Proto* p = s.proto;
+        for (int pc : s.ran)
+            p->code[pc] |= LUAU_INSN_COLD;
+        s.ran.clear();
+        if (s.nativeColdBlocks)
+        {
+            for (uint32_t bi : s.ranBlocks)
+                if (bi < s.nativeColdBlockCount)
+                    s.nativeColdBlocks[bi] = 0;
+        }
+        s.ranBlocks.clear();
+        s.active = SIZE_MAX;
+    }
+    c->activeSlots.clear();
+    if (!c->activeOverflow.empty())
+    {
+        for (Proto* p : c->activeOverflow)
+        {
+            if (!p)
+                continue;
+            ColdCode& code = c->overflow->at(p);
+            for (int pc : code.ran)
+                p->code[pc] |= LUAU_INSN_COLD;
+            code.ran.clear();
+            if (code.nativeColdBlocks)
+            {
+                for (uint32_t bi : code.ranBlocks)
+                    if (bi < code.nativeColdBlockCount)
+                        code.nativeColdBlocks[bi] = 0;
+            }
+            code.ranBlocks.clear();
+            code.active = SIZE_MAX;
+        }
+        c->activeOverflow.clear();
+    }
+    // (a marked object may have been collected since: its block is still in a page of the VM's, kept by luaC_colddefer, and a mark
+    // written into a free block or a new object of another kind means nothing)
+    for (size_t i = 0; i < c->touchedcount; ++i)
+        c->touched[i]->gch.marked &= cast_byte(~bitmask(COLDBIT));
+    c->touchedcount = 0;
+    for (size_t i = 0; i < c->pagecount; ++i)
+        luaM_releasepage(L, c->pages[i]);
+    c->pagecount = 0;
+    c->pagebytes = 0;
+}
+
+static void coldrestore(ColdState* c, bool preserveLast)
+{
+    for (ColdProtoSlot& s : c->slots)
+    {
+        s.blockopsTried = false;
+        if (s.blockops)
+        {
+            free(s.blockops);
+            s.blockops = nullptr;
+        }
+        if (s.proto)
+        {
+            if (preserveLast && s.lastframe != 0)
+            {
+                if (!c->protolast)
+                    c->protolast = new (std::nothrow) std::unordered_map<const void*, uint32_t>();
+                if (c->protolast)
+                    (*c->protolast)[s.proto] = s.lastframe;
+            }
+            coldunarm(s.proto);
+            s.proto->coldslot = 0;
+        }
+    }
+    c->slots.clear();
+    c->freeslots.clear();
+    c->activeSlots.clear();
+    if (c->overflow)
+    {
+        for (auto& entry : *c->overflow)
+        {
+            Proto* p = entry.first;
+            coldunarm(p);
+            p->coldslot = 0;
+        }
+        c->overflow->clear();
+    }
+    c->activeOverflow.clear();
+}
+
+void luaC_coldfree(lua_State* L)
+{
+    global_State* g = L->global;
+    if (!g->coldslot)
+        return;
+    ColdState* c = coldstates[g->coldslot];
+    coldclear(L, c);
+    coldrestore(c, false);
+    free(c->touched);
+    free(c->pages);
+    delete c->protolast;
+    delete c->overflow;
+    delete c;
+    {
+        std::lock_guard<std::mutex> guard(coldlock);
+        coldstates[g->coldslot] = NULL;
+    }
+    g->coldslot = 0;
+    g->coldon = 0;
+}
+
+static bool coldunmark(void* context, lua_Page* page, GCObject* gco)
+{
+    gco->gch.marked &= cast_byte(~bitmask(COLDBIT));
+    if (gco->gch.tt == LUA_TPROTO)
+        luaC_coldprepare(static_cast<lua_State*>(context), gco2p(gco));
+    return false;
+}
+
+LUA_API void lua_coldtracking(lua_State* L, int on)
+{
+    global_State* g = L->global;
+    if (on && !g->coldon)
+    {
+        if (!g->coldslot)
+        {
+            ColdState* c = new (std::nothrow) ColdState();
+            if (!c)
+                return;
+            c->frame = 1;
+            std::lock_guard<std::mutex> guard(coldlock);
+            for (unsigned int slot = 1; slot < kColdSlots; ++slot)
+                if (!coldstates[slot])
+                {
+                    coldstates[slot] = c;
+                    g->coldslot = slot;
+                    break;
+                }
+            if (!g->coldslot)
+            {
+                delete c;
+                return;
+            }
+        }
+        // every object is cold: the marks set while tracking was off are not in the list
+        g->coldon = 1;
+        luaM_visitgco(L, L, coldunmark);
+    }
+    else if (!on && g->coldon)
+    {
+        coldclear(L, coldstates[g->coldslot]);
+        coldrestore(coldstates[g->coldslot], true);
+        g->coldon = 0;
+    }
+}
+
+LUA_API void lua_coldframe(lua_State* L)
+{
+    global_State* g = L->global;
+    if (luaP_state)
+        luaP_coldframe(L);
+    if (g->coldon)
+    {
+        ColdState* c = coldstates[g->coldslot];
+        coldclear(L, c);
+        c->frame++;
+    }
+}
+
+static const WorkBlockTable kNoWorkBlockTable = {0, nullptr, nullptr, nullptr};
+
+static WorkBlockTable* buildWorkBlockTable(const Proto* p)
+{
+    const int sizecode = p->sizecode;
+    const Instruction* code = p->code;
+    if (sizecode < 8 || sizecode > 65534 || !code)
+        return nullptr;
+
+    std::vector<uint8_t> isLeader(size_t(sizecode) + 1, 0);
+    isLeader[0] = 1;
+
+    for (int pc = 0; pc < sizecode;)
+    {
+        Instruction insn = code[pc];
+        LuauOpcode op = LuauOpcode(LUAU_INSN_OP(insn));
+        if (op == LOP_CAPTURE)
+        {
+            pc += 1;
+            continue;
+        }
+        int len = Luau::getOpLength(op);
+        int next = pc + len;
+        if (next > sizecode)
+            return nullptr;
+
+        int target = Luau::getJumpTarget(insn, uint32_t(pc));
+        if (target >= 0 && target <= sizecode)
+            isLeader[target] = 1;
+
+        switch (op)
+        {
+        case LOP_CALL:
+        case LOP_CALLFB:
+        case LOP_RETURN:
+        case LOP_JUMP:
+        case LOP_JUMPBACK:
+        case LOP_JUMPX:
+        case LOP_FORNLOOP:
+        case LOP_FORGLOOP:
+        case LOP_FORGPREP:
+        case LOP_FORGPREP_INEXT:
+        case LOP_FORGPREP_NEXT:
+        case LOP_FASTCALL:
+        case LOP_FASTCALL1:
+        case LOP_FASTCALL2:
+        case LOP_FASTCALL2K:
+        case LOP_FASTCALL3:
+        case LOP_FASTPCALL:
+        case LOP_GETUDATAKS:
+        case LOP_SETUDATAKS:
+        case LOP_NAMECALLUDATA:
+        case LOP_BREAK:
+            isLeader[next] = 1;
+            break;
+        case LOP_LOADB:
+            if (LUAU_INSN_C(insn) != 0)
+                isLeader[next] = 1;
+            break;
+        case LOP_NEWCLOSURE:
+        case LOP_DUPCLOSURE:
+        {
+            int after = next;
+            while (after < sizecode && LUAU_INSN_OP(code[after]) == LOP_CAPTURE)
+                after++;
+            isLeader[after] = 1;
+            break;
+        }
+        default:
+            break;
+        }
+
+        pc = next;
+    }
+
+    std::vector<int16_t> blockAtEnd(size_t(sizecode) + 1, -1);
+    std::vector<WorkBlock> blocks;
+    std::vector<WorkOpPair> pairs;
+
+    uint16_t counts[LOP__COUNT] = {};
+    uint8_t usedOps[LOP__COUNT];
+    uint32_t nUsed = 0;
+    int blockStart = 0;
+    bool blockValid = true;
+
+    auto resetBlock = [&](int nextStart) {
+        for (uint32_t i = 0; i < nUsed; ++i)
+            counts[usedOps[i]] = 0;
+        nUsed = 0;
+        blockStart = nextStart;
+        blockValid = true;
+    };
+
+    auto recordBlock = [&](int endIdx) {
+        if (!blockValid || endIdx - blockStart < 4 || nUsed == 0)
+            return;
+        if (blocks.size() >= 32767 || pairs.size() + nUsed > 65535)
+            return;
+        int16_t bi = int16_t(blocks.size());
+        WorkBlock b;
+        b.start = uint16_t(blockStart);
+        b.first = uint16_t(pairs.size());
+        b.npairs = uint16_t(nUsed);
+        b._pad = 0;
+        blocks.push_back(b);
+        for (uint32_t i = 0; i < nUsed; ++i)
+        {
+            uint8_t uo = usedOps[i];
+            pairs.push_back(WorkOpPair{uint16_t(uo), counts[uo]});
+        }
+        blockAtEnd[endIdx] = bi;
+    };
+
+    for (int pc = 0; pc < sizecode;)
+    {
+        if (isLeader[pc] && pc > blockStart)
+            resetBlock(pc);
+
+        Instruction insn = code[pc];
+        uint8_t op = uint8_t(LUAU_INSN_OP(insn));
+        if (op == LOP_CAPTURE)
+        {
+            resetBlock(pc + 1);
+            pc += 1;
+            continue;
+        }
+
+        int len = Luau::getOpLength(LuauOpcode(op));
+        int next = pc + len;
+        if (op == LOP_GETUDATAKS || op == LOP_SETUDATAKS || op == LOP_NAMECALLUDATA || op == LOP_BREAK)
+            blockValid = false;
+
+        if (counts[op] == 0)
+            usedOps[nUsed++] = op;
+        counts[op]++;
+
+        switch (LuauOpcode(op))
+        {
+        case LOP_CALL:
+        case LOP_CALLFB:
+        case LOP_RETURN:
+        case LOP_JUMP:
+        case LOP_JUMPBACK:
+        case LOP_JUMPX:
+        case LOP_FORNLOOP:
+        case LOP_FORGLOOP:
+        case LOP_FORGPREP:
+        case LOP_FORGPREP_INEXT:
+        case LOP_FORGPREP_NEXT:
+        case LOP_FASTCALL:
+        case LOP_FASTCALL1:
+        case LOP_FASTCALL2:
+        case LOP_FASTCALL2K:
+        case LOP_FASTCALL3:
+        case LOP_FASTPCALL:
+            recordBlock(next);
+            resetBlock(next);
+            break;
+        case LOP_LOADB:
+            if (LUAU_INSN_C(insn) != 0)
+            {
+                recordBlock(next);
+                resetBlock(next);
+            }
+            break;
+        case LOP_NEWCLOSURE:
+        case LOP_DUPCLOSURE:
+        {
+            int after = next;
+            while (after < sizecode && LUAU_INSN_OP(code[after]) == LOP_CAPTURE)
+                after++;
+            resetBlock(after);
+            pc = after;
+            continue;
+        }
+        case LOP_GETUDATAKS:
+        case LOP_SETUDATAKS:
+        case LOP_NAMECALLUDATA:
+        case LOP_BREAK:
+            resetBlock(next);
+            break;
+        case LOP_JUMPIF:
+        case LOP_JUMPIFNOT:
+        case LOP_JUMPIFEQ:
+        case LOP_JUMPIFNOTEQ:
+        case LOP_JUMPIFLE:
+        case LOP_JUMPIFNOTLE:
+        case LOP_JUMPIFLT:
+        case LOP_JUMPIFNOTLT:
+        case LOP_JUMPXEQKNIL:
+        case LOP_JUMPXEQKB:
+        case LOP_JUMPXEQKN:
+        case LOP_JUMPXEQKS:
+        case LOP_FORNPREP:
+        case LOP_CMPPROTO:
+        case LOP_FINCONSTRUCT:
+            // If taken, flushes up to `next`; if not taken, continues accumulating straight-line!
+            recordBlock(next);
+            break;
+        default:
+            break;
+        }
+
+        pc = next;
+    }
+
+    if (blocks.empty())
+        return nullptr;
+
+    size_t blocksBytes = blocks.size() * sizeof(WorkBlock);
+    size_t pairsBytes = pairs.size() * sizeof(WorkOpPair);
+    size_t endBytes = (size_t(sizecode) + 1) * sizeof(int16_t);
+    size_t totalBytes = sizeof(WorkBlockTable) + blocksBytes + pairsBytes + endBytes;
+
+    char* mem = static_cast<char*>(malloc(totalBytes));
+    if (!mem)
+        return nullptr;
+
+    WorkBlockTable* tbl = reinterpret_cast<WorkBlockTable*>(mem);
+    WorkBlock* outBlocks = reinterpret_cast<WorkBlock*>(mem + sizeof(WorkBlockTable));
+    WorkOpPair* outPairs = reinterpret_cast<WorkOpPair*>(mem + sizeof(WorkBlockTable) + blocksBytes);
+    int16_t* outEnd = reinterpret_cast<int16_t*>(mem + sizeof(WorkBlockTable) + blocksBytes + pairsBytes);
+
+    memcpy(outBlocks, blocks.data(), blocksBytes);
+    memcpy(outPairs, pairs.data(), pairsBytes);
+    memcpy(outEnd, blockAtEnd.data(), endBytes);
+
+    tbl->sizecode = uint32_t(sizecode);
+    tbl->blockAtEnd = outEnd;
+    tbl->blocks = outBlocks;
+    tbl->pairs = outPairs;
+    return tbl;
+}
+
+const WorkBlockTable* luaC_getblockops(lua_State* L, Proto* p)
+{
+    global_State* g = L->global;
+    if (!g->coldslot || p->coldslot == 0 || p->coldslot == kColdOverflowSlot || p->debuginsn != nullptr || p->lazychunk != nullptr ||
+        p->sizecode < 8 || p->sizecode > 65534)
+        return &kNoWorkBlockTable;
+
+    ColdState* c = coldstates[g->coldslot];
+    ColdProtoSlot& s = c->slots[p->coldslot - 1];
+    if (s.blockops != nullptr)
+        return s.blockops;
+    if (s.blockopsTried)
+        return &kNoWorkBlockTable;
+
+    s.blockopsTried = true;
+    s.blockops = buildWorkBlockTable(p);
+    return s.blockops ? s.blockops : &kNoWorkBlockTable;
+}
+
+void luaC_invalidateblockops(lua_State* L, Proto* p)
+{
+    global_State* g = L->global;
+    if (!g->coldslot || p->coldslot == 0 || p->coldslot == kColdOverflowSlot)
+        return;
+
+    ColdState* c = coldstates[g->coldslot];
+    ColdProtoSlot& s = c->slots[p->coldslot - 1];
+    free(s.blockops);
+    s.blockops = nullptr;
+    s.blockopsTried = false;
 }

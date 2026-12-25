@@ -2,9 +2,9 @@
 #include "TValueVmConstImpl.h"
 
 #include "lnumutils.h"
+#include "lmem.h"
 #include "lgc.h"
 #include "lobject.h"
-#include "lvector.h"
 #include "lvm.h"
 
 namespace Luau
@@ -27,6 +27,10 @@ std::optional<BcOp> TValueVmConstImpl::evaluate(const BcOp& lhsOp, const BcOp& r
     }
 
     if (lhsOp.kind != BcOpKind::VmConst || rhsOp.kind != BcOpKind::VmConst)
+        return std::nullopt;
+
+    if(LUA_VECTOR_DOUBLE)
+        // Vector doubles are heap-allocated and there is no collector root for scratch constants during inlining.
         return std::nullopt;
 
     TValue* lhs = func.constOp(lhsOp);
@@ -261,9 +265,6 @@ std::optional<bool> TValueVmConstImpl::eq(const BcOp& lhsOp, const BcOp& rhsOp) 
 
         if (ttype(lhs) != ttype(rhs))
             return false;
-
-        if (ttisinteger(lhs))
-            return lvalue(lhs) == lvalue(rhs);
 
         if (ttisstring(lhs))
             return tsvalue(lhs) == tsvalue(rhs); // strings are interned

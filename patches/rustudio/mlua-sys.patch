@@ -1,0 +1,117 @@
+diff -ruN '--exclude=.cargo_vcs_info.json' a/PATCHES.md b/PATCHES.md
+--- a/PATCHES.md	1970-01-01 00:00:00.000000000 +0000
++++ b/PATCHES.md	2026-12-25 10:07:09.586541147 +0000
+@@ -0,0 +1,41 @@
++# Provenance of `vendor/mlua-sys` (version 0.13.0)
++
++mlua-sys 0.13.0 (from `mlua-rs/mlua@v0.12.2`), published form (cargo's publish
++normalization; `Cargo.toml.orig` is the git manifest verbatim), with two
++layers of patches applied, in order:
++
++1. **r-engine's patches** — `patches/r-engine/mlua-sys.patch` (repo root),
++   from `Anime-Vanguards/r-engine@daa1228`: this crate is the one r-engine's
++   `[patch.crates-io]` names, and its build script probes the luau0-src tree
++   next to it and writes the stack limits (`luau_stack_limits.rs`) the Rust
++   bindings read, so the Rust pseudo-indices always match the C ones.
++2. **rustudio's patches** — `patches/rustudio/mlua-sys.patch` (repo root),
++   over the r-engine-only tree; every rustudio change is marked `rustudio` in
++   the source:
++
++   - `build/main_inner.rs`: `cargo:rerun-if-changed=../luau0-src/luau/VM` —
++     the vendored Luau carries engine patches; rebuild it when they change.
++   - `build/find_vendored.rs`: `.source_dir(…)` override to the sibling
++     `../luau0-src` tree, found at build-script run time (the luau0-src
++     crate's compile-time path goes stale when a target dir is copied between
++     checkouts: a build slot can compile another tree's older Luau); and
++     `.set_max_cstack_size(1000000)` — our host pushes far past Luau's
++     default 8,000 C slots (cmeta fast paths nest C calls per metamethod
++     level). The stack limits written to `$OUT_DIR` take the built values, so
++     the Rust binds stay true either way.
++   - `src/luau/lua.rs`: `lua_rs_callname` / `lua_rs_setcallhook` bindings
++     (script-profiler hooks in the vendored ldebug.cpp).
++   - `src/luau/luacodegen.rs`: `luau_codegen_compile_native` binding
++     (--!native / @native modules only).
++
++Bytecode range: `LBC_VERSION_MAX` / `LBC_TYPE_VERSION_MIN` /
++`LBC_TYPE_VERSION_MAX` in `src/luau/compat.rs` are kept in sync with the
++vendored tree's `luau/Common/include/Luau/Bytecode.h` (14 / 1 / 3 at Luau
++0.751).
++
++## Bumping
++
++Re-run the reconstruction at the new r-engine rev (pristine mlua-sys 0.13.0 +
++mlua's `LICENSE` beside it, no `Cargo.lock`, then r-engine's patch file, then
++the compat.rs sync), then re-apply the rustudio delta above and regenerate
++`patches/rustudio/mlua-sys.patch` as the diff over the r-engine-only tree.
+diff -ruN '--exclude=.cargo_vcs_info.json' a/build/find_vendored.rs b/build/find_vendored.rs
+--- a/build/find_vendored.rs	2026-12-25 10:07:09.586541147 +0000
++++ b/build/find_vendored.rs	2026-12-25 10:07:09.586541147 +0000
+@@ -25,6 +25,18 @@
+     // keeps every value Rust holds on one thread's stack; src/luau/lua.rs takes the numbers the libraries were built with)
+     #[cfg(feature = "luau")]
+     let artifacts = luau0_src::Build::new()
++        // rustudio: the vendored tree next to this crate, found at run time
++        // (the luau0-src crate's compile-time path is stale when a target
++        // dir was copied from another checkout: a build slot compiled
++        // another tree's older Luau).
++        .source_dir(
++            std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../luau0-src"),
++        )
++        // rustudio: our host pushes far past Luau's default 8,000 C slots
++        // (cmeta fast paths nest C calls per metamethod level, and the
++        // stack limits written below take the built values, so the Rust
++        // binds stay true either way).
++        .set_max_cstack_size(1000000)
+         .enable_codegen(cfg!(feature = "luau-codegen"))
+         .keep_asserts(cfg!(feature = "luau-asserts"))
+         .set_vector_size(if cfg!(feature = "luau-vector4") { 4 } else { 3 })
+diff -ruN '--exclude=.cargo_vcs_info.json' a/build/main_inner.rs b/build/main_inner.rs
+--- a/build/main_inner.rs	2026-12-25 10:07:09.586541147 +0000
++++ b/build/main_inner.rs	2026-12-25 10:07:09.586541147 +0000
+@@ -22,6 +22,9 @@
+     compile_error!("`vendored`, `external` and `module` features are mutually exclusive");
+ 
+     println!("cargo:rerun-if-changed=build");
++    // rustudio: the vendored Luau carries engine patches (vendor/luau0-src);
++    // rebuild it when they change.
++    println!("cargo:rerun-if-changed=../luau0-src/luau/VM");
+ 
+     // Check if compilation and linking is handled by external crate
+     if cfg!(not(feature = "external")) {
+diff -ruN '--exclude=.cargo_vcs_info.json' a/src/luau/lua.rs b/src/luau/lua.rs
+--- a/src/luau/lua.rs	2026-12-25 10:07:09.586541147 +0000
++++ b/src/luau/lua.rs	2026-12-25 10:07:09.586541147 +0000
+@@ -563,12 +563,20 @@
+ pub type lua_CounterFunction =
+     unsafe extern "C-unwind" fn(context: *mut c_void, function: *const c_char, linedefined: c_int);
+ 
++/// rustudio: see `lua_rs_setcallhook`.
++pub type lua_RsCallHook =
++    unsafe extern "C" fn(L: *mut lua_State, event: c_int, key: *const c_void, name: *const c_char);
++
+ pub type lua_CounterValue =
+     unsafe extern "C-unwind" fn(context: *mut c_void, kind: c_int, line: c_int, hits: u64);
+ 
+ unsafe extern "C-unwind" {
+     pub fn lua_callhook(L: *mut lua_State, hook: lua_Hook, userdata: *mut c_void);
+     pub fn lua_stackdepth(L: *mut lua_State) -> c_int;
++    /// rustudio (script profiler): a C frame's call-site name (vendored ldebug.cpp).
++    pub fn lua_rs_callname(L: *mut lua_State, level: c_int) -> *const c_char;
++    /// rustudio (script profiler, exact mode): the single-step call/return hook.
++    pub fn lua_rs_setcallhook(hook: Option<lua_RsCallHook>);
+     pub fn lua_getinfo(L: *mut lua_State, level: c_int, what: *const c_char, ar: *mut lua_Debug) -> c_int;
+     pub fn lua_getargument(L: *mut lua_State, level: c_int, n: c_int) -> c_int;
+     pub fn lua_getlocal(L: *mut lua_State, level: c_int, n: c_int) -> *const c_char;
+diff -ruN '--exclude=.cargo_vcs_info.json' a/src/luau/luacodegen.rs b/src/luau/luacodegen.rs
+--- a/src/luau/luacodegen.rs	2026-12-25 10:07:09.586541147 +0000
++++ b/src/luau/luacodegen.rs	2026-12-25 10:07:09.586541147 +0000
+@@ -8,6 +8,9 @@
+     pub fn luau_codegen_supported() -> c_int;
+     pub fn luau_codegen_create(state: *mut lua_State);
+     pub fn luau_codegen_compile(state: *mut lua_State, idx: c_int);
++    /// rustudio: `luau_codegen_compile` for --!native modules / @native
++    /// functions only (vendor luau0-src lcodegen.cpp).
++    pub fn luau_codegen_compile_native(state: *mut lua_State, idx: c_int);
+ 
+     pub fn luau_enable_jit_inliner(state: *mut lua_State);
+     pub fn luau_disable_jit_inliner(state: *mut lua_State);

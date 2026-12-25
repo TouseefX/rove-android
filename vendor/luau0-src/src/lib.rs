@@ -2,6 +2,14 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Luau's own limit on the stack slots a C function can use (luaconf.h's LUAI_MAXCSTACK), the default: what a script's
+/// calls reach, as in Roblox (`table.unpack`, `string.byte`, `coroutine.resume` past it raise their errors).
+pub const MAX_CSTACK_SIZE: usize = 8000;
+
+/// The stack slots the host can reserve with `lua_hostcheckstack` (LUAI_MAXHOSTCSTACK), the default: mlua keeps every value
+/// Rust holds on one thread's stack. The pseudo-indices (`LUA_REGISTRYINDEX` and those after it) lie past it.
+pub const MAX_HOST_CSTACK_SIZE: usize = 1_000_000;
+
 /// Represents the configuration for building Luau artifacts.
 pub struct Build {
     out_dir: Option<PathBuf>,
@@ -9,10 +17,14 @@ pub struct Build {
     host: Option<String>,
     // Max number of Lua stack slots that a C function can use
     max_cstack_size: usize,
+    // Max number of Lua stack slots that the host can reserve (at least max_cstack_size)
+    max_host_cstack_size: usize,
     // Use longjmp instead of C++ exceptions
     use_longjmp: bool,
     // Enable code generator (jit)
     enable_codegen: bool,
+    // Keep the VM's assertions (LUAU_ASSERT, api_check) in a release build
+    release_asserts: bool,
     // Vector size, must be 3 (default) or 4
     vector_size: usize,
     // rustudio: where the luau/ tree is (default: this crate's directory as
@@ -26,6 +38,8 @@ pub struct Artifacts {
     lib_dir: PathBuf,
     libs: Vec<String>,
     cpp_stdlib: Option<String>,
+    max_cstack_size: usize,
+    max_host_cstack_size: usize,
 }
 
 impl Default for Build {
@@ -34,9 +48,11 @@ impl Default for Build {
             out_dir: env::var_os("OUT_DIR").map(PathBuf::from),
             target: env::var("TARGET").ok(),
             host: env::var("HOST").ok(),
-            max_cstack_size: 1000000,
+            max_cstack_size: MAX_CSTACK_SIZE,
+            max_host_cstack_size: MAX_HOST_CSTACK_SIZE,
             use_longjmp: false,
             enable_codegen: false,
+            release_asserts: false,
             vector_size: 3,
             source_dir: None,
         }
@@ -75,9 +91,18 @@ impl Build {
 
     /// Sets the maximum number of Lua stack slots that a C function can use.
     ///
-    /// Default is 1,000,000.
+    /// Default is [`MAX_CSTACK_SIZE`] (8,000, Luau's own).
     pub fn set_max_cstack_size(&mut self, size: usize) -> &mut Build {
         self.max_cstack_size = size;
+        self
+    }
+
+    /// Sets the maximum number of Lua stack slots that the host can reserve with `lua_hostcheckstack` (raised to the
+    /// C functions' limit if below it). The pseudo-indices lie past it.
+    ///
+    /// Default is [`MAX_HOST_CSTACK_SIZE`] (1,000,000).
+    pub fn set_max_host_cstack_size(&mut self, size: usize) -> &mut Build {
+        self.max_host_cstack_size = size;
         self
     }
 
@@ -100,6 +125,14 @@ impl Build {
 
     pub fn enable_codegen(&mut self, enable: bool) -> &mut Build {
         self.enable_codegen = enable;
+        self
+    }
+
+    /// Sets whether a release build keeps the VM's assertions (`LUAU_ASSERT`, `api_check`). A debug build always does.
+    ///
+    /// Default is false.
+    pub fn keep_asserts(&mut self, keep: bool) -> &mut Build {
+        self.release_asserts = keep;
         self
     }
 
@@ -168,7 +201,9 @@ impl Build {
         }
 
         // Common defines
+        let max_host_cstack_size = self.max_host_cstack_size.max(self.max_cstack_size);
         config.define("LUAI_MAXCSTACK", &*self.max_cstack_size.to_string());
+        config.define("LUAI_MAXHOSTCSTACK", &*max_host_cstack_size.to_string());
         config.define("LUA_VECTOR_SIZE", &*self.vector_size.to_string());
         config.define("LUA_API", "extern \"C\"");
         // rustudio: Instance/Enum metamethods are C closures over the real
@@ -186,41 +221,70 @@ impl Build {
         // for `--release` too). With asserts on, a script that calls a C
         // function it captured (debug.info(2, "f")) with no arguments, e.g.
         // mlua's internal `error`, trips api_checknelems -> LUAU_DEBUGBREAK
-        // -> SIGILL (tools/parity_probe/datatypes/crash.txt). Release
-        // builds also need NDEBUG (below).
+        // -> SIGILL (tools/parity_probe/datatypes/crash.txt).
         if std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_some() {
             config.define("LUAU_ENABLE_ASSERT", None);
         } else {
-            // Luau/Common.h turns LUAU_ASSERT on whenever NDEBUG is unset,
-            // and cc never sets it.
-            config.define("NDEBUG", None);
+            // (cc defines no NDEBUG itself, and without it Luau/Common.h compiles every LUAU_ASSERT in)
+            if !self.release_asserts {
+                config.define("NDEBUG", None);
+            }
             // this flag allows compiler to lower sqrt() into a single CPU instruction
             config.flag_if_supported("-fno-math-errno");
+            if target.contains("msvc") {
+                config.flag_if_supported("/Ob3");
+                config.flag_if_supported("/Gw");
+            }
         }
 
         config.include(&common_include_dir);
 
-        // Build `Ast` library
         let ast_lib_name = "luauast";
         let ast_source_dir = luau_source_dir.join("Ast").join("src");
         let ast_include_dir = luau_source_dir.join("Ast").join("include");
-        config
-            .clone()
-            .include(&ast_include_dir)
-            .add_files_by_ext_sorted(&ast_source_dir, "cpp")
-            .out_dir(&build_dir)
-            .compile(ast_lib_name);
 
-        // Build `CodeGen` library
         let codegen_lib_name = "luaucodegen";
         let codegen_source_dir = luau_source_dir.join("CodeGen").join("src");
         let codegen_include_dir = luau_source_dir.join("CodeGen").join("include");
+
+        let common_lib_name = "luaucommon";
+        let common_source_dir = luau_source_dir.join("Common").join("src");
+
+        let bytecode_lib_name = "luaubytecode";
+        let bytecode_source_dir = luau_source_dir.join("Bytecode").join("src");
+        let bytecode_include_dir = luau_source_dir.join("Bytecode").join("include");
+
+        let inliner_lib_name = "luauinliner";
+        let inliner_source_dir = luau_source_dir.join("Inliner").join("src");
+        let inliner_include_dir = luau_source_dir.join("Inliner").join("include");
+
+        let compiler_lib_name = "luaucompiler";
+        let compiler_source_dir = luau_source_dir.join("Compiler").join("src");
+        let compiler_include_dir = luau_source_dir.join("Compiler").join("include");
+
+        let config_lib_name = "luauconfig";
+        let config_source_dir = luau_source_dir.join("Config").join("src");
+        let config_include_dir = luau_source_dir.join("Config").join("include");
+
+        let custom_lib_name = "luaucustom";
+        let custom_source_dir = luau_source_dir.join("Custom").join("src");
+
+        let require_lib_name = "luaurequire";
+        let require_source_dir = luau_source_dir.join("Require").join("src");
+        let require_include_dir = luau_source_dir.join("Require").join("include");
+
+        let vm_lib_name = "luauvm";
+
+        // Configure every Luau static library into its own output subfolder and compile them
+        // concurrently so heavy translation units across libraries overlap instead of hitting
+        // nine serial barriers. cc shares one process-wide Cargo jobserver across all threads.
+        let mut jobs: Vec<(&str, cc::Build)> = Vec::with_capacity(10);
+
         if self.enable_codegen {
             if target.ends_with("emscripten") {
                 panic!("codegen (jit) is not supported on emscripten");
             }
-
-            let mut codegen = config.clone();
+            let mut b = config.clone();
             if target.contains("android") {
                 // rustudio: CodeBlockUnwind.cpp declares __register_frame /
                 // __deregister_frame weak, so that a platform without them
@@ -230,115 +294,111 @@ impl Build {
                 // an archive: strong references, so the link takes them (or
                 // says so: crates/rustudio-android/build.rs --no-undefined),
                 // instead of native code silently staying off.
-                codegen.define("LUAU_ENABLE_REGISTER_FRAME", None);
+                b.define("LUAU_ENABLE_REGISTER_FRAME", None);
             }
-            codegen
-                .include(&codegen_include_dir)
+            b.include(&codegen_include_dir)
                 .include(&vm_include_dir)
                 .include(&vm_source_dir)
                 .define("LUACODEGEN_API", "extern \"C\"")
-                .add_files_by_ext_sorted(&codegen_source_dir, "cpp")
-                .out_dir(&build_dir)
-                .compile(codegen_lib_name);
+                .add_files_by_ext_sorted(&codegen_source_dir, "cpp");
+            jobs.push((codegen_lib_name, b));
         }
 
-        // Build `Common` library
-        let common_lib_name = "luaucommon";
-        let common_source_dir = luau_source_dir.join("Common").join("src");
-        config
-            .clone()
-            .add_files_by_ext_sorted(&common_source_dir, "cpp")
-            .out_dir(&build_dir)
-            .compile(common_lib_name);
+        {
+            let mut b = config.clone();
+            b.include(&vm_include_dir)
+                .add_files_by_ext_sorted(&vm_source_dir, "cpp");
+            jobs.push((vm_lib_name, b));
+        }
+        {
+            let mut b = config.clone();
+            b.include(&compiler_include_dir)
+                .include(&bytecode_include_dir)
+                .include(&ast_include_dir)
+                .define("LUACODE_API", "extern \"C\"")
+                .add_files_by_ext_sorted(&compiler_source_dir, "cpp");
+            jobs.push((compiler_lib_name, b));
+        }
+        {
+            let mut b = config.clone();
+            b.include(&ast_include_dir)
+                .add_files_by_ext_sorted(&ast_source_dir, "cpp");
+            jobs.push((ast_lib_name, b));
+        }
+        {
+            let mut b = config.clone();
+            b.include(&inliner_include_dir)
+                .include(&bytecode_include_dir)
+                .include(&bytecode_source_dir)
+                .include(&vm_include_dir)
+                .include(&vm_source_dir)
+                .define("LUAJITINLINER_API", "extern \"C\"")
+                .add_files_by_ext_sorted(&inliner_source_dir, "cpp");
+            jobs.push((inliner_lib_name, b));
+        }
+        {
+            let mut b = config.clone();
+            b.include(&require_include_dir)
+                .include(&ast_include_dir)
+                .include(&config_include_dir)
+                .include(&vm_include_dir)
+                .add_files_by_ext_sorted(&require_source_dir, "cpp");
+            jobs.push((require_lib_name, b));
+        }
+        {
+            let mut b = config.clone();
+            b.add_files_by_ext_sorted(&common_source_dir, "cpp");
+            jobs.push((common_lib_name, b));
+        }
+        {
+            let mut b = config.clone();
+            b.include(&bytecode_include_dir)
+                .add_files_by_ext_sorted(&bytecode_source_dir, "cpp");
+            jobs.push((bytecode_lib_name, b));
+        }
+        {
+            let mut b = config.clone();
+            b.include(&config_include_dir)
+                .include(&ast_include_dir)
+                .include(&compiler_include_dir)
+                .include(&vm_include_dir)
+                .add_files_by_ext_sorted(&config_source_dir, "cpp");
+            jobs.push((config_lib_name, b));
+        }
+        {
+            let mut b = config.clone();
+            b.include(&vm_include_dir)
+                .include(&vm_source_dir)
+                .add_files_by_ext_sorted(&custom_source_dir, "cpp");
+            jobs.push((custom_lib_name, b));
+        }
 
-        // Build `Bytecode` library
-        let bytecode_lib_name = "luaubytecode";
-        let bytecode_source_dir = luau_source_dir.join("Bytecode").join("src");
-        let bytecode_include_dir = luau_source_dir.join("Bytecode").join("include");
-        config
-            .clone()
-            .include(&bytecode_include_dir)
-            .add_files_by_ext_sorted(&bytecode_source_dir, "cpp")
-            .out_dir(&build_dir)
-            .compile(bytecode_lib_name);
+        fs::create_dir_all(&build_dir).unwrap();
+        let compiled_names: Vec<&str> = jobs.iter().map(|(name, _)| *name).collect();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(jobs.len());
+            for (name, mut builder) in jobs {
+                let lib_dir = build_dir.join(name);
+                fs::create_dir_all(&lib_dir).unwrap();
+                builder.out_dir(&lib_dir);
+                handles.push(scope.spawn(move || {
+                    builder.compile(name);
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
 
-        // Build `Inliner` library
-        let inliner_lib_name = "luauinliner";
-        let inliner_source_dir = luau_source_dir.join("Inliner").join("src");
-        let inliner_include_dir = luau_source_dir.join("Inliner").join("include");
-        config
-            .clone()
-            .include(&inliner_include_dir)
-            .include(&bytecode_include_dir)
-            .include(&bytecode_source_dir)
-            .include(&vm_include_dir)
-            .include(&vm_source_dir)
-            .define("LUAJITINLINER_API", "extern \"C\"")
-            .add_files_by_ext_sorted(&inliner_source_dir, "cpp")
-            .out_dir(&build_dir)
-            .compile(inliner_lib_name);
-
-        // Build `Compiler` library
-        let compiler_lib_name = "luaucompiler";
-        let compiler_source_dir = luau_source_dir.join("Compiler").join("src");
-        let compiler_include_dir = luau_source_dir.join("Compiler").join("include");
-        config
-            .clone()
-            .include(&compiler_include_dir)
-            .include(&bytecode_include_dir)
-            .include(&ast_include_dir)
-            .define("LUACODE_API", "extern \"C\"")
-            .add_files_by_ext_sorted(&compiler_source_dir, "cpp")
-            .out_dir(&build_dir)
-            .compile(compiler_lib_name);
-
-        // Build `Config` library
-        let config_lib_name = "luauconfig";
-        let config_source_dir = luau_source_dir.join("Config").join("src");
-        let config_include_dir = luau_source_dir.join("Config").join("include");
-        config
-            .clone()
-            .include(&config_include_dir)
-            .include(&ast_include_dir)
-            .include(&compiler_include_dir)
-            .include(&vm_include_dir)
-            .add_files_by_ext_sorted(&config_source_dir, "cpp")
-            .out_dir(&build_dir)
-            .compile(config_lib_name);
-
-        // Build customization library
-        let custom_lib_name = "luaucustom";
-        let custom_source_dir = luau_source_dir.join("Custom").join("src");
-        config
-            .clone()
-            .include(&vm_include_dir)
-            .include(&vm_source_dir)
-            .add_files_by_ext_sorted(&custom_source_dir, "cpp")
-            .out_dir(&build_dir)
-            .compile(custom_lib_name);
-
-        // Build `Require` library
-        let require_lib_name = "luaurequire";
-        let require_source_dir = luau_source_dir.join("Require").join("src");
-        let require_include_dir = luau_source_dir.join("Require").join("include");
-        config
-            .clone()
-            .include(&require_include_dir)
-            .include(&ast_include_dir)
-            .include(&config_include_dir)
-            .include(&vm_include_dir)
-            .add_files_by_ext_sorted(&require_source_dir, "cpp")
-            .out_dir(&build_dir)
-            .compile(require_lib_name);
-
-        // Build VM
-        let vm_lib_name = "luauvm";
-        config
-            .clone()
-            .include(&vm_include_dir)
-            .add_files_by_ext_sorted(&vm_source_dir, "cpp")
-            .out_dir(&build_dir)
-            .compile(vm_lib_name);
+        for name in compiled_names {
+            let lib_dir = build_dir.join(name);
+            for archive in [format!("lib{name}.a"), format!("{name}.lib")] {
+                let src = lib_dir.join(&archive);
+                if src.exists() {
+                    fs::rename(&src, build_dir.join(&archive)).unwrap();
+                }
+            }
+        }
 
         let mut artifacts = Artifacts {
             lib_dir: build_dir,
@@ -354,6 +414,8 @@ impl Build {
                 require_lib_name.to_string(),
             ],
             cpp_stdlib: Self::get_cpp_link_stdlib(target, host),
+            max_cstack_size: self.max_cstack_size,
+            max_host_cstack_size,
         };
 
         if self.enable_codegen {
@@ -416,6 +478,17 @@ impl Artifacts {
         &self.libs
     }
 
+    /// The stack slots a C function can use, as the libraries were built (LUAI_MAXCSTACK).
+    pub fn max_cstack_size(&self) -> usize {
+        self.max_cstack_size
+    }
+
+    /// The stack slots the host can reserve, as the libraries were built (LUAI_MAXHOSTCSTACK); the pseudo-indices start
+    /// 2,000 past it.
+    pub fn max_host_cstack_size(&self) -> usize {
+        self.max_host_cstack_size
+    }
+
     pub fn print_cargo_metadata(&self) {
         println!("cargo:rustc-link-search=native={}", self.lib_dir.display());
         for lib in &self.libs {
@@ -460,8 +533,13 @@ impl AddFilesByExt for cc::Build {
             .map(|e| e.path())
             .collect();
 
-        // Sort for determinism
-        sources.sort();
+        // Sort largest files first (tie-broken by path for determinism) so heavy translation
+        // units like lvmexecute.cpp, Compiler.cpp, and Parser.cpp start immediately instead of
+        // forming a serial tail at the end of a parallel build.
+        sources.sort_by(|a, b| {
+            let len = |p: &PathBuf| fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            len(b).cmp(&len(a)).then_with(|| a.cmp(b))
+        });
 
         for source in sources {
             self.file(source);

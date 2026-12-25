@@ -1,38 +1,65 @@
-# luau0-src, rustudio patches
+# Provenance of `vendor/luau0-src` (version 0.22.0+luau751)
 
-`luau/` is Luau (MIT, `LICENSE`). rustudio's changes are marked
-`rustudio:` in the source.
+This is the repo's single Luau stack, shared by the production host
+(`rustudio-vm` via the root workspace's `[patch.crates-io]`) and the r-engine
+spike (`crates/rustudio-rstack-host`, whose `[patch.crates-io]` points here by
+relative path). It is Luau **0.751** with two layers of patches applied, in
+order:
 
-## lua_hostcall (2026-11-09)
+1. **r-engine's patches** — from `Anime-Vanguards/r-engine@daa1228`
+   (the rev `r-interface@b3142c09` pins). The patch files are vendored at
+   `patches/r-engine/luau/NN-*.patch` (repo root) with pins in
+   `patches/r-engine/luau/upstream.json`.
+2. **rustudio's patches** — the delta over the r-engine-only tree, recorded as
+   `patches/rustudio/luau0-src.patch` (repo root). Every rustudio change is
+   additionally marked `rustudio` in the source. What it carries (ported from
+   the old Luau 745 vendoring, see git history):
 
-`luau/VM/include/lua.h`, `luau/VM/src/ldo.cpp`: a new
-`lua_hostcall(L, delta)` adds `delta` (+1 to enter, −1 to leave) to the
-thread's C-call depth.
+   - `lua_hostcall` (lapi.cpp/laux.cpp declared via lua.h): the host-callback
+     entry the engine's direct `Instance` bridge calls Rust through.
+   - `luau_load` error reporting (lvmload.cpp): resolveImportSafe resolves a
+     script's global chains through the environment the chunk is loaded with,
+     as Roblox's do (r-engine patch 07 already does this for the loader; the
+     rustudio hunk is the error-reporting side).
+   - `lua_setcfunctionname` (lapi.cpp) and the getfenv engine-function guard
+     (lbaselib.cpp): engine/host functions are rejected by `setfenv` and
+     `getfenv` does not leak the real script environment for engine protos
+     (`luaG_isengineproto`/`luaG_isengine` in ldebug.cpp; `=rustudio.` script
+     names are treated as engine code).
+   - Script-profiler hooks: `lua_rs_setcallhook` / `lua_rs_callname`
+     (ldebug.cpp, lua.h) and `rustudio_callhook` single-step sites in
+     lvmexecute.cpp around the interpreter's C-call entries.
+   - CodeGen: `luau_codegen_compile_native` (luacodegen.h, lcodegen.cpp) —
+     compiles only --!native / @native functions, as Roblox does; Android
+     `__clear_cache` note in CodeAllocator.cpp.
+   - Build (`src/lib.rs`): `LUAI_MAXCCALLS=300` define; debug-assertions
+     detection via `CARGO_CFG_DEBUG_ASSERTIONS`; Android
+     `LUAU_ENABLE_REGISTER_FRAME` on the codegen build.
 
-Why: rustudio's fast paths for engine methods (`src/cmeta.rs`) run their
-own code directly inside a C function that has a continuation. Luau
-would count a Lua call made from there as yieldable, so a script `pcall`
-inside it could yield and schedule a re-entry the host isn't ready for.
-Marking that stretch as a host call makes Lua called from it never
-yieldable, as from an ordinary C function.
+## Reconstruction recipe (r-engine layer)
 
-## luau_load reports errors raised while loading (2026-12-02)
+Verified byte-identical to r-engine's committed `vendor/` trees at the pinned
+rev (except `.cargo_vcs_info.json`, crates.io publish metadata, omitted):
 
-`luau/VM/src/lvmload.cpp`: an error raised inside the loader other than
-out-of-memory (malformed bytecode, e.g. a constant table keyed by a nil
-constant: "table index is nil") makes `luau_load` fail with
-`"<chunk>: <message>"`, the stack as it was plus that message.
+1. Base: the `luau0-src` crate at `mlua-rs/luau-src-rs@70d93d0…` (its
+   `Cargo.toml` reads `0.22.0+luau740` there) — build logic, manifest,
+   `luau/Custom/`. Its published form is cargo's publish normalization of
+   that manifest (generated header, explicit `auto* = false`, `[workspace]`
+   and `testcrate/` dropped); `Cargo.toml.orig` is the git manifest verbatim.
+2. Replace every `luau/<dir>/` except `Custom/` with the same-named directory
+   from `luau-lang/luau@0.751`; copy that release's `LICENSE.txt` and
+   `lua_LICENSE.txt` into `luau/`.
+3. Rewrite `version = "…"` to `0.22.0+luau751` in both manifests
+   (`patches/r-engine/luau/upstream.json` is upstream's pin record).
+4. Apply `patches/r-engine/luau/NN-*.patch` in filename order (`patch -p1`).
+5. Apply `patches/rustudio/luau0-src.patch`.
 
-Why: upstream asserts only OOM can happen there and, in a release build,
-returns success with the error string where the closure should be.
-mlua's native-code compile then read the string as a closure and
-segfaulted in `Luau::CodeGen::compileInternal`; without native code the
-"function" was a string. Seen with a game's LocalScript whose
-bytecode had been through a lossy UTF-8 conversion.
+## Bumping
 
-## Earlier patches
-
-Also marked `rustudio:`: `lua_setcfunctionname` (a C closure's debug
-name), `lua_getinfoscript` (lua_getinfo as scripts see it: engine
-`=rustudio.*` closures read as C functions), and `getfenv` never handing a
-script the host's own globals table (`lbaselib.cpp`).
+Re-run the same reconstruction at the new r-engine rev: new patch files from
+that rev, new pins from its `patches/luau/upstream.json` + `tools/vendor.mjs`,
+pristine bases at the matching upstream tags/commits. Then move the
+`r-engine`/`r-interface` git revs in `crates/rustudio-rstack-host/Cargo.toml`
+to match, re-verify byte-identity of the r-engine layer against the new rev's
+`vendor/` trees, and re-port `patches/rustudio/luau0-src.patch` (regenerate it
+as the diff over the r-engine-only tree).

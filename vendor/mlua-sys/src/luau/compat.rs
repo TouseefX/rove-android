@@ -13,7 +13,6 @@ use super::luacode::*;
 pub const LUA_RESUMEERROR: c_int = -1;
 
 // Keep in sync with Bytecode.h
-// rustudio: Luau 745 writes bytecode v13 (max 14).
 const LBC_VERSION_MAX: u8 = 14;
 const LBC_TYPE_VERSION_MIN: u8 = 1;
 const LBC_TYPE_VERSION_MAX: u8 = 3;
@@ -418,32 +417,15 @@ pub unsafe fn luaL_loadbufferenv(
         let allow_binary = modeb.contains(&b'b');
         let allow_text = modeb.contains(&b't');
         if is_bytecode && !allow_binary {
-            let chunk = if name.is_null() { cstr!("?") } else { name };
-            lua_pushfstring(L, cstr!("%s: attempt to load a binary chunk (mode is '%s')"), chunk, mode);
+            lua_pushfstring(L, cstr!("attempt to load a binary chunk (mode is '%s')"), mode);
             return LUA_ERRSYNTAX;
-        } else if !is_bytecode && !allow_text && allow_binary {
-            // Explicit binary mode: hand the bytes to `luau_load` so an
-            // out-of-range version byte gets Luau's own `<chunk>: bytecode
-            // version mismatch ...` error (matching luaur-rt) instead of a
-            // nameless text-chunk heuristic failure. Printable text still
-            // reports the mode error below.
-            let first = *data as u8;
-            if size > 0 && (first.is_ascii_graphic() || matches!(first, b' ' | b'\t' | b'\r' | b'\n')) {
-                let chunk = if name.is_null() { cstr!("?") } else { name };
-                lua_pushfstring(L, cstr!("%s: attempt to load a text chunk (mode is '%s')"), chunk, mode);
-                return LUA_ERRSYNTAX;
-            }
         } else if !is_bytecode && !allow_text {
-            let chunk = if name.is_null() { cstr!("?") } else { name };
-            lua_pushfstring(L, cstr!("%s: attempt to load a text chunk (mode is '%s')"), chunk, mode);
+            lua_pushfstring(L, cstr!("attempt to load a text chunk (mode is '%s')"), mode);
             return LUA_ERRSYNTAX;
         }
     }
 
-    let force_binary = !mode.is_null()
-        && CStr::from_ptr(mode).to_bytes().contains(&b'b')
-        && !CStr::from_ptr(mode).to_bytes().contains(&b't');
-    let status = if !is_bytecode && !force_binary {
+    let status = if !is_bytecode {
         if env < 0 {
             env -= 1;
         }
