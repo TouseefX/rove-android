@@ -16,6 +16,9 @@
 //! * the physics return path and solver selection (D4, §4.1);
 //! * the `RunContext::Client` + `ClientProfile` bootstrap and the `Msg`
 //!   vocabulary of the rove→r-engine bridge (D1, D2, §4.2).
+//! * the rove→`Msg` bridge translator (§7 step 4, D2): rove journal
+//!   records decoded, id-mapped, and translated to `Msg` under a per-frame
+//!   budget (`bridge.rs`).
 //!
 //! It depends only on `std`, `serde` and `log`, so it adds nothing to the lock
 //! and compiles under `--locked` before the external engines arrive.
@@ -26,6 +29,7 @@
 #![warn(missing_docs)]
 
 pub mod bootstrap;
+pub mod bridge;
 pub mod ownership;
 pub mod physics;
 pub mod security;
@@ -34,6 +38,10 @@ use std::fmt;
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 
 pub use bootstrap::{ClientProfile, ClientProfilePreset, Msg, OwnedValue, RunContext};
+pub use bridge::{
+    decode, owned_value, translate, translate_batch, DecodedAction, Ids, TranslateError,
+    TranslateStats, ROOT_ID,
+};
 pub use ownership::{Behaviour, Owner, OwnerRegistry};
 pub use physics::{
     frame_order, DirtySet, FramePhase, PhysicsReturnPath, PhysicsWorld, Solver, SolverChoice,
@@ -53,7 +61,7 @@ pub struct EngineInstanceId(pub u64);
 /// Owned identifier for a replicated instance (part, folder, …) in a DataModel.
 ///
 /// Carried across the network/journal boundary as owned data only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct InstanceId(pub u64);
 
 /// A frame of owned, plain data crossing a thread boundary.

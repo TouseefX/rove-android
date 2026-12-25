@@ -101,6 +101,14 @@ pub enum OwnedValue {
     String(String),
     /// A CFrame as 12 `f32` (3×4 row-major), the wire quantization r-engine uses.
     CFrame([f32; 12]),
+    /// A 2D vector as `[x, y]`.
+    Vector2([f32; 2]),
+    /// A 3D vector as `[x, y, z]`.
+    Vector3([f32; 3]),
+    /// An RGB colour as `[r, g, b]` in 0–1.
+    Color3([f32; 3]),
+    /// A reference to another instance, already bound in the bridge id map.
+    Instance(InstanceId),
 }
 
 /// A replication message on the rove→r-engine bridge (D2, §4.2).

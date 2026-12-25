@@ -35,6 +35,7 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
 | §4.5 security boundary + negative isolation tests | `rstack/security.rs` | new — types + tests (a)(b)(c) | done (slice 1) |
 | §4.1 physics return path, D4 solver choice, §3 phase order | `rstack/physics.rs` | new contract types; real hook lands with r-engine | done (slice 1) |
 | D1/D2 bootstrap + `Msg` vocabulary | `rstack/bootstrap.rs` | new owned-data mirror of r-engine `Msg` | done (slice 1) |
+| rove→`Msg` bridge: journal decode, `Ids`, batch budget (§7 step 4) | `rstack/bridge.rs` | new — mirrors `Live::apply` semantics; untyped values only | done (slice 2) |
 | r-engine itself (upstream) | — not yet in tree — | vendor or git-dep, exact rev pin (see §4 below) | **blocked** |
 | r-interface engine layer (`GuiLayer`) | — not yet in tree — | embed as library (D6) | **blocked** |
 | Bridge crate (§4.3, §7 step 4) | interim: `rstack` module in rustudio-engine | extract to own crate when the lockfile can move | deferred |
@@ -74,6 +75,11 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
 - [x] M0 — design converged, seams verified against source at HEAD (design doc).
 - [x] Slice 1 — cross-cutting contracts as compilable, tested Rust (`rstack/*`),
       zero new deps, `--locked`-safe; this ledger.
+- [x] Slice 2 — rove→`Msg` bridge translator (`rstack/bridge.rs`): typed journal
+      decode (create/set/remove/attribute/event with the live consumer's
+      fallbacks), rove-id↔internal `Ids` map, subtree-deepest-first destroy,
+      per-frame batch budget; golden tests mirroring `Live::apply`. Untyped
+      value subset only — typed path + waiting-attach are §9 below.
 - [ ] Spike B — bare `RunContext::Client` + `ClientProfile(phone)` + `GuiLayer`
       boots (desktop first); `Engine::missing` census → hidden-service worklist.
 - [ ] VM foundation — luaur ↔ r-engine facade swap + work-clock/interrupt hooks
@@ -107,6 +113,12 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
   skill lint tables are guidance for new code (`rstack` opts into
   `missing_docs`/`missing_debug_implementations`/`unwrap_used` warns at module
   level), not a workspace-wide deny that would fail CI on legacy code.
+- 2026-12-25 — Slice 2 (bridge translator) lands in `rstack/bridge.rs`, the same
+  interim home as slice 1. The user confirmed CI rebuilds `Cargo.lock`, so the
+  lockfile no longer blocks extracting the bridge into its own crate (§4.0's
+  `BridgeCrate` owner) or adding the external engines — that extraction, with
+  the typed-value path unified (one reader of rove's `$` tags), is the next
+  slice rather than a blocker.
 - 2026-12-25 — `SignedInSession` gets a manual `Debug` impl redacting the
   secret; `OwnerRegistry` uses `BTreeMap` (deterministic iteration, rustport rule).
 
@@ -122,3 +134,12 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
    (design §9); StreamingEnabled adequacy open (D8).
 4. Doom-loop guard (rustport rule): if a slice fails CI three times on the same
    seam, stop and record the seam here instead of guessing.
+5. Bridge translator limitations (slice 2, by design): out-of-order creates
+   attach at the root instead of waiting for their parent (`Live::attach_waiting`
+   parity lands with the bridge crate); duplicate creates refresh properties
+   without the live consumer's same-class check; typed values are refused and
+   counted (object `$cframe` shapes, `$brickcolor`, UDim/sequences, the
+   api-dump reader) — the untyped subset covers scalars, `$vector2/3`,
+   `$color3`, 12-number `$cframe`, `$string`, `$number`; the instance class
+   rides as a `ClassName` property until the real r-engine `Msg` replaces the
+   slice-1 mirror.
