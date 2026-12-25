@@ -49,6 +49,8 @@ pub fn boot_client_engine() -> Result<Rc<Engine>, String> {
 /// until a script reaches for something the engine does not emulate.
 pub fn missing_census(engine: &Engine) -> Vec<(String, u64)> {
     engine
+        .state
+        .borrow()
         .output
         .unemulated()
         .iter()
