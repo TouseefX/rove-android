@@ -33,13 +33,21 @@ LUAU_FASTFLAG(LuauRuntimeFeedback)
 // 3 return) with the C function and a name (the __namecall method, or the
 // function's debug name; may be NULL). Only the single-step interpreter
 // calls it: exact mode runs the profiled threads with lua_singlestep on,
-// so the normal and native paths pay nothing.
-static lua_RsCallHook rustudio_callhook = NULL;
+// so the normal and native paths pay nothing. One storage for both
+// interpreter copies: lvmexecute_profiled.cpp includes this file, so the
+// plain unit defines the hook and its setter, the profiled unit only
+// declares it (a second definition is a multiple-definition link error,
+// and a static copy there would never see the hook set).
+#ifndef LUAU_EXECUTE_PROFILED_UNIT
+lua_RsCallHook rustudio_callhook = NULL;
 
 void lua_rs_setcallhook(lua_RsCallHook hook)
 {
     rustudio_callhook = hook;
 }
+#else
+extern lua_RsCallHook rustudio_callhook;
+#endif
 
 
 // A C function's name for the hook: the call site's method / global, else

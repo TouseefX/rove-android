@@ -217,8 +217,13 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
   Recipe, bump procedure and the ported-symbol inventory live in
   `vendor/luau0-src/PATCHES.md` and `vendor/mlua-sys/PATCHES.md`. The
   "two Luau stacks" debt in §9.1 is closed; the production VM stack moves
-  745 → 751 (the register-reuse fix that forced 745 is in 751). Uncompiled
-  from the sandbox — CI is the verifier.
+  745 → 751 (the register-reuse fix that forced 745 is in 751). First CI
+  caught a multiple definition of `lua_rs_setcallhook`: 751's
+  `lvmexecute_profiled.cpp` #includes `lvmexecute.cpp`, so the setter and
+  the hook storage now live behind `#ifndef LUAU_EXECUTE_PROFILED_UNIT`
+  (one shared storage; the profiled unit declares it extern). The vendored
+  C++ was then verified locally end-to-end (all 111 TUs compile; full
+  `--no-undefined` link clean, no duplicate symbols).
 - 2026-12-25 — `SignedInSession` gets a manual `Debug` impl redacting the
   secret; `OwnerRegistry` uses `BTreeMap` (deterministic iteration, rustport rule).
 
