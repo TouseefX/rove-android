@@ -196,7 +196,8 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
    `native` feature pulls wgpu 27 into the graph unused (D6's accepted
    cost). Two debts ride with it: (a) r-engine runs on this workspace's
    patched Luau 745 `mlua-sys`/`luau0-src` instead of its vendored 751
-   pair — safe for boot (it uses mlua's safe API only), must be unified
+   pair (its error hook and LUAI_MAXHOSTCSTACK are ported into our
+   vendored mlua-sys, marked rustudio) — safe for boot, must be unified
    before real bytecode runs on the instance; (b) feeding the engine
    UniversalApp content and reading the `Engine::missing` census is the
    remaining Spike B measurement. Until then `rstack` remains the

@@ -169,6 +169,11 @@ rustls = { path = "vendor/rustls" }
 # runtime::luau_flags. Also patched (lvmload.cpp resolveImportSafe, marked
 # rustudio): a script's global chains (CFrame.new, math.sin) resolve at load
 # through the environment the chunk is loaded with, as Roblox's do.
+# mlua-sys also carries r-engine's error hook (lua_seterrorhook + the
+# lua_error wrapper in src/luau/lua.rs, ported from r-engine's mlua-sys
+# patch, marked rustudio) and its LUAI_MAXHOSTCSTACK constant, so the
+# r-engine instance (crates/rustudio-rstack-host) can link this stack:
+# r-engine needs no other ffi additions (verified symbol by symbol).
 luau0-src = { path = "vendor/luau0-src" }
 mlua-sys = { path = "vendor/mlua-sys" }
 # parry3d 0.31.1 with one change (shape/convex_polyhedron.rs,
