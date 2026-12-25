@@ -4763,6 +4763,7 @@ name = "rustudio-bridge"
 version = "0.5.2"
 dependencies = [
  "rustudio-engine",
+ "serde",
  "serde_json",
 ]
 
