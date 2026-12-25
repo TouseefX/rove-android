@@ -332,10 +332,20 @@ static int luaB_setfenv(lua_State* L)
     lua_FenvGuard guard = fenvguard.load(std::memory_order_acquire);
     if (lua_isnumber(L, 1) && lua_tonumber(L, 1) == 0)
     {
-        // change environment of current thread: its script globals (the VM's globals the host's own code reads stay)
+        // change environment of current thread: its script globals (the VM's globals the host's own code reads stay);
+        // r-engine patch 30's split of script globals from the VM globals. rustudio: on the main thread our host
+        // reads the thread globals as the VM globals (mlua's globals(), a chunk's default environment), as it did
+        // before the split, when setfenv(0) replaced gt itself; there the table replaces both, so the host and
+        // script-thread views stay the ones the pre-751 stack had. Script threads keep the split.
         if (guard)
             guard(L, 2);
         lua_setthreadglobals(L, L);
+        if (L == L->global->mainthread)
+        {
+            lua_pushthread(L);
+            lua_pushvalue(L, 2);
+            lua_setfenv(L, -2);
+        }
         return 0;
     }
     else if (lua_iscfunction(L, -2) || isengineat(L, -2))

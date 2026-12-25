@@ -1,6 +1,6 @@
 diff -ruN '--exclude=.cargo_vcs_info.json' a/PATCHES.md b/PATCHES.md
 --- a/PATCHES.md	1970-01-01 00:00:00.000000000 +0000
-+++ b/PATCHES.md	2026-12-25 10:07:09.586541147 +0000
++++ b/PATCHES.md	2026-12-25 22:12:29.275964023 +0000
 @@ -0,0 +1,41 @@
 +# Provenance of `vendor/mlua-sys` (version 0.13.0)
 +
@@ -44,8 +44,8 @@ diff -ruN '--exclude=.cargo_vcs_info.json' a/PATCHES.md b/PATCHES.md
 +the compat.rs sync), then re-apply the rustudio delta above and regenerate
 +`patches/rustudio/mlua-sys.patch` as the diff over the r-engine-only tree.
 diff -ruN '--exclude=.cargo_vcs_info.json' a/build/find_vendored.rs b/build/find_vendored.rs
---- a/build/find_vendored.rs	2026-12-25 10:07:09.586541147 +0000
-+++ b/build/find_vendored.rs	2026-12-25 10:07:09.586541147 +0000
+--- a/build/find_vendored.rs	2026-12-25 22:12:29.271964003 +0000
++++ b/build/find_vendored.rs	2026-12-25 22:12:29.271964003 +0000
 @@ -25,6 +25,18 @@
      // keeps every value Rust holds on one thread's stack; src/luau/lua.rs takes the numbers the libraries were built with)
      #[cfg(feature = "luau")]
@@ -66,8 +66,8 @@ diff -ruN '--exclude=.cargo_vcs_info.json' a/build/find_vendored.rs b/build/find
          .keep_asserts(cfg!(feature = "luau-asserts"))
          .set_vector_size(if cfg!(feature = "luau-vector4") { 4 } else { 3 })
 diff -ruN '--exclude=.cargo_vcs_info.json' a/build/main_inner.rs b/build/main_inner.rs
---- a/build/main_inner.rs	2026-12-25 10:07:09.586541147 +0000
-+++ b/build/main_inner.rs	2026-12-25 10:07:09.586541147 +0000
+--- a/build/main_inner.rs	2026-12-25 22:12:29.271964003 +0000
++++ b/build/main_inner.rs	2026-12-25 22:12:29.271964003 +0000
 @@ -22,6 +22,9 @@
      compile_error!("`vendored`, `external` and `module` features are mutually exclusive");
  
@@ -78,9 +78,52 @@ diff -ruN '--exclude=.cargo_vcs_info.json' a/build/main_inner.rs b/build/main_in
  
      // Check if compilation and linking is handled by external crate
      if cfg!(not(feature = "external")) {
+diff -ruN '--exclude=.cargo_vcs_info.json' a/src/luau/compat.rs b/src/luau/compat.rs
+--- a/src/luau/compat.rs	2026-12-25 22:12:29.271964003 +0000
++++ b/src/luau/compat.rs	2026-12-25 22:12:29.275964023 +0000
+@@ -416,16 +416,36 @@
+         let modeb = CStr::from_ptr(mode).to_bytes();
+         let allow_binary = modeb.contains(&b'b');
+         let allow_text = modeb.contains(&b't');
++        // rustudio: mode errors carry the chunk name, as Luau's own load
++        // errors do (`<chunk>: ...`); upstream's are nameless.
+         if is_bytecode && !allow_binary {
+-            lua_pushfstring(L, cstr!("attempt to load a binary chunk (mode is '%s')"), mode);
++            let chunk = if name.is_null() { cstr!("?") } else { name };
++            lua_pushfstring(L, cstr!("%s: attempt to load a binary chunk (mode is '%s')"), chunk, mode);
+             return LUA_ERRSYNTAX;
++        } else if !is_bytecode && !allow_text && allow_binary {
++            // Explicit binary mode: hand the bytes to `luau_load` so an
++            // out-of-range version byte gets Luau's own `<chunk>: bytecode
++            // version mismatch ...` error (matching luaur-rt) instead of a
++            // nameless text-chunk heuristic failure. Printable text still
++            // reports the mode error below.
++            let first = *data as u8;
++            if size > 0 && (first.is_ascii_graphic() || matches!(first, b' ' | b'\t' | b'\r' | b'\n')) {
++                let chunk = if name.is_null() { cstr!("?") } else { name };
++                lua_pushfstring(L, cstr!("%s: attempt to load a text chunk (mode is '%s')"), chunk, mode);
++                return LUA_ERRSYNTAX;
++            }
+         } else if !is_bytecode && !allow_text {
+-            lua_pushfstring(L, cstr!("attempt to load a text chunk (mode is '%s')"), mode);
++            let chunk = if name.is_null() { cstr!("?") } else { name };
++            lua_pushfstring(L, cstr!("%s: attempt to load a text chunk (mode is '%s')"), chunk, mode);
+             return LUA_ERRSYNTAX;
+         }
+     }
+ 
+-    let status = if !is_bytecode {
++    // rustudio: explicit binary mode goes straight to `luau_load` (above).
++    let force_binary = !mode.is_null()
++        && CStr::from_ptr(mode).to_bytes().contains(&b'b')
++        && !CStr::from_ptr(mode).to_bytes().contains(&b't');
++    let status = if !is_bytecode && !force_binary {
+         if env < 0 {
+             env -= 1;
+         }
 diff -ruN '--exclude=.cargo_vcs_info.json' a/src/luau/lua.rs b/src/luau/lua.rs
---- a/src/luau/lua.rs	2026-12-25 10:07:09.586541147 +0000
-+++ b/src/luau/lua.rs	2026-12-25 10:07:09.586541147 +0000
+--- a/src/luau/lua.rs	2026-12-25 22:12:29.271964003 +0000
++++ b/src/luau/lua.rs	2026-12-25 22:12:29.275964023 +0000
 @@ -563,12 +563,20 @@
  pub type lua_CounterFunction =
      unsafe extern "C-unwind" fn(context: *mut c_void, function: *const c_char, linedefined: c_int);
@@ -103,8 +146,8 @@ diff -ruN '--exclude=.cargo_vcs_info.json' a/src/luau/lua.rs b/src/luau/lua.rs
      pub fn lua_getargument(L: *mut lua_State, level: c_int, n: c_int) -> c_int;
      pub fn lua_getlocal(L: *mut lua_State, level: c_int, n: c_int) -> *const c_char;
 diff -ruN '--exclude=.cargo_vcs_info.json' a/src/luau/luacodegen.rs b/src/luau/luacodegen.rs
---- a/src/luau/luacodegen.rs	2026-12-25 10:07:09.586541147 +0000
-+++ b/src/luau/luacodegen.rs	2026-12-25 10:07:09.586541147 +0000
+--- a/src/luau/luacodegen.rs	2026-12-25 22:12:29.271964003 +0000
++++ b/src/luau/luacodegen.rs	2026-12-25 22:12:29.275964023 +0000
 @@ -8,6 +8,9 @@
      pub fn luau_codegen_supported() -> c_int;
      pub fn luau_codegen_create(state: *mut lua_State);

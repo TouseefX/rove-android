@@ -1,6 +1,6 @@
 diff -ruN '--exclude=.cargo_vcs_info.json' a/PATCHES.md b/PATCHES.md
 --- a/PATCHES.md	1970-01-01 00:00:00.000000000 +0000
-+++ b/PATCHES.md	2026-12-25 21:53:18.667995253 +0000
++++ b/PATCHES.md	2026-12-25 22:12:29.267963982 +0000
 @@ -0,0 +1,65 @@
 +# Provenance of `vendor/luau0-src` (version 0.22.0+luau751)
 +
@@ -68,8 +68,8 @@ diff -ruN '--exclude=.cargo_vcs_info.json' a/PATCHES.md b/PATCHES.md
 +`vendor/` trees, and re-port `patches/rustudio/luau0-src.patch` (regenerate it
 +as the diff over the r-engine-only tree).
 diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/CodeGen/include/luacodegen.h b/luau/CodeGen/include/luacodegen.h
---- a/luau/CodeGen/include/luacodegen.h	2026-12-25 21:53:18.651995173 +0000
-+++ b/luau/CodeGen/include/luacodegen.h	2026-12-25 21:53:18.663995233 +0000
+--- a/luau/CodeGen/include/luacodegen.h	2026-12-25 22:12:29.255963922 +0000
++++ b/luau/CodeGen/include/luacodegen.h	2026-12-25 22:12:29.263963962 +0000
 @@ -17,6 +17,11 @@
  // build target function and all inner functions
  LUACODEGEN_API void luau_codegen_compile(lua_State* L, int idx);
@@ -83,8 +83,8 @@ diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/CodeGen/include/luacodegen.h b
  LUACODEGEN_API void luau_codegen_set_tiered(lua_State* L, unsigned int threshold);
  
 diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/CodeGen/src/CodeAllocator.cpp b/luau/CodeGen/src/CodeAllocator.cpp
---- a/luau/CodeGen/src/CodeAllocator.cpp	2026-12-25 21:53:18.651995173 +0000
-+++ b/luau/CodeGen/src/CodeAllocator.cpp	2026-12-25 21:53:18.663995233 +0000
+--- a/luau/CodeGen/src/CodeAllocator.cpp	2026-12-25 22:12:29.255963922 +0000
++++ b/luau/CodeGen/src/CodeAllocator.cpp	2026-12-25 22:12:29.263963962 +0000
 @@ -146,6 +146,55 @@
  #ifdef __EMSCRIPTEN__
  #elif defined(__APPLE__)
@@ -142,8 +142,8 @@ diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/CodeGen/src/CodeAllocator.cpp 
      __builtin___clear_cache((char*)mem, (char*)mem + size);
  #endif
 diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/CodeGen/src/lcodegen.cpp b/luau/CodeGen/src/lcodegen.cpp
---- a/luau/CodeGen/src/lcodegen.cpp	2026-12-25 21:53:18.655995193 +0000
-+++ b/luau/CodeGen/src/lcodegen.cpp	2026-12-25 21:53:18.663995233 +0000
+--- a/luau/CodeGen/src/lcodegen.cpp	2026-12-25 22:12:29.255963922 +0000
++++ b/luau/CodeGen/src/lcodegen.cpp	2026-12-25 22:12:29.267963982 +0000
 @@ -48,3 +48,11 @@
          return 0;
      return clvalue(func)->l.p->execdata != nullptr;
@@ -157,8 +157,8 @@ diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/CodeGen/src/lcodegen.cpp b/lua
 +    Luau::CodeGen::compile(L, idx, options);
 +}
 diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/include/lua.h b/luau/VM/include/lua.h
---- a/luau/VM/include/lua.h	2026-12-25 21:53:18.655995193 +0000
-+++ b/luau/VM/include/lua.h	2026-12-25 21:53:18.667995253 +0000
+--- a/luau/VM/include/lua.h	2026-12-25 22:12:29.259963942 +0000
++++ b/luau/VM/include/lua.h	2026-12-25 22:12:29.267963982 +0000
 @@ -282,6 +282,12 @@
  LUA_API int lua_resumeerror(lua_State* L, lua_State* from);
  LUA_API int lua_status(lua_State* L);
@@ -199,8 +199,8 @@ diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/include/lua.h b/luau/VM/inc
  LUA_API const char* lua_getlocal(lua_State* L, int level, int n);
  LUA_API const char* lua_setlocal(lua_State* L, int level, int n);
 diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/lapi.cpp b/luau/VM/src/lapi.cpp
---- a/luau/VM/src/lapi.cpp	2026-12-25 21:53:18.655995193 +0000
-+++ b/luau/VM/src/lapi.cpp	2026-12-25 21:53:18.667995253 +0000
+--- a/luau/VM/src/lapi.cpp	2026-12-25 22:12:29.259963942 +0000
++++ b/luau/VM/src/lapi.cpp	2026-12-25 22:12:29.267963982 +0000
 @@ -2165,6 +2165,18 @@
      }
  }
@@ -221,8 +221,8 @@ diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/lapi.cpp b/luau/VM/src/
  {
      global_State* g = L->global;
 diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/laux.cpp b/luau/VM/src/laux.cpp
---- a/luau/VM/src/laux.cpp	2026-12-25 21:53:18.655995193 +0000
-+++ b/luau/VM/src/laux.cpp	2026-12-25 21:53:18.667995253 +0000
+--- a/luau/VM/src/laux.cpp	2026-12-25 22:12:29.259963942 +0000
++++ b/luau/VM/src/laux.cpp	2026-12-25 22:12:29.267963982 +0000
 @@ -72,7 +72,7 @@
  void luaL_where(lua_State* L, int level)
  {
@@ -242,8 +242,8 @@ diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/laux.cpp b/luau/VM/src/
          if (strcmp(ar.what, "C") == 0)
              continue;
 diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/lbaselib.cpp b/luau/VM/src/lbaselib.cpp
---- a/luau/VM/src/lbaselib.cpp	2026-12-25 21:53:18.655995193 +0000
-+++ b/luau/VM/src/lbaselib.cpp	2026-12-25 21:53:18.667995253 +0000
+--- a/luau/VM/src/lbaselib.cpp	2026-12-25 22:12:29.259963942 +0000
++++ b/luau/VM/src/lbaselib.cpp	2026-12-25 22:12:29.267963982 +0000
 @@ -9,6 +9,7 @@
  #include "ltable.h"
  #include "ltm.h"
@@ -345,8 +345,25 @@ diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/lbaselib.cpp b/luau/VM/
      // (the host's check: it may answer another environment, or raise)
      if (lua_FenvGuard guard = fenvguard.load(std::memory_order_acquire))
          guard(L, 0);
-@@ -260,7 +338,7 @@
+@@ -254,13 +332,23 @@
+     lua_FenvGuard guard = fenvguard.load(std::memory_order_acquire);
+     if (lua_isnumber(L, 1) && lua_tonumber(L, 1) == 0)
+     {
+-        // change environment of current thread: its script globals (the VM's globals the host's own code reads stay)
++        // change environment of current thread: its script globals (the VM's globals the host's own code reads stay);
++        // r-engine patch 30's split of script globals from the VM globals. rustudio: on the main thread our host
++        // reads the thread globals as the VM globals (mlua's globals(), a chunk's default environment), as it did
++        // before the split, when setfenv(0) replaced gt itself; there the table replaces both, so the host and
++        // script-thread views stay the ones the pre-751 stack had. Script threads keep the split.
+         if (guard)
+             guard(L, 2);
          lua_setthreadglobals(L, L);
++        if (L == L->global->mainthread)
++        {
++            lua_pushthread(L);
++            lua_pushvalue(L, 2);
++            lua_setfenv(L, -2);
++        }
          return 0;
      }
 -    else if (lua_iscfunction(L, -2))
@@ -355,8 +372,8 @@ diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/lbaselib.cpp b/luau/VM/
      else
      {
 diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/ldblib.cpp b/luau/VM/src/ldblib.cpp
---- a/luau/VM/src/ldblib.cpp	2026-12-25 21:53:18.659995213 +0000
-+++ b/luau/VM/src/ldblib.cpp	2026-12-25 21:53:18.667995253 +0000
+--- a/luau/VM/src/ldblib.cpp	2026-12-25 22:12:29.259963942 +0000
++++ b/luau/VM/src/ldblib.cpp	2026-12-25 22:12:29.267963982 +0000
 @@ -54,7 +54,7 @@
      const char* options = luaL_checkstring(L, arg + 2);
  
@@ -367,8 +384,8 @@ diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/ldblib.cpp b/luau/VM/sr
  
      int results = 0;
 diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/ldebug.cpp b/luau/VM/src/ldebug.cpp
---- a/luau/VM/src/ldebug.cpp	2026-12-25 21:53:18.659995213 +0000
-+++ b/luau/VM/src/ldebug.cpp	2026-12-25 21:53:18.667995253 +0000
+--- a/luau/VM/src/ldebug.cpp	2026-12-25 22:12:29.259963942 +0000
++++ b/luau/VM/src/ldebug.cpp	2026-12-25 22:12:29.267963982 +0000
 @@ -124,9 +124,21 @@
          buildlazytree(L, p->p[i]);
  }
@@ -563,8 +580,8 @@ diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/ldebug.cpp b/luau/VM/sr
          TString* source = getluaproto(ci)->source;
          char chunkbuf[LUA_IDSIZE]; // add file:line information
 diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/ldebug.h b/luau/VM/src/ldebug.h
---- a/luau/VM/src/ldebug.h	2026-12-25 21:53:18.659995213 +0000
-+++ b/luau/VM/src/ldebug.h	2026-12-25 21:53:18.667995253 +0000
+--- a/luau/VM/src/ldebug.h	2026-12-25 22:12:29.259963942 +0000
++++ b/luau/VM/src/ldebug.h	2026-12-25 22:12:29.267963982 +0000
 @@ -32,4 +32,10 @@
  LUAI_FUNC int luaG_getline(Proto* p, int pc);
  
@@ -577,8 +594,8 @@ diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/ldebug.h b/luau/VM/src/
 +LUAI_FUNC bool luaG_isengine(const Closure* cl);
  LUAI_FUNC int luaG_hasnative(lua_State* L, int level);
 diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/ldo.cpp b/luau/VM/src/ldo.cpp
---- a/luau/VM/src/ldo.cpp	2026-12-25 21:53:18.659995213 +0000
-+++ b/luau/VM/src/ldo.cpp	2026-12-25 21:53:18.667995253 +0000
+--- a/luau/VM/src/ldo.cpp	2026-12-25 22:12:29.259963942 +0000
++++ b/luau/VM/src/ldo.cpp	2026-12-25 22:12:29.267963982 +0000
 @@ -1027,6 +1027,12 @@
      return -1;
  }
@@ -593,8 +610,8 @@ diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/ldo.cpp b/luau/VM/src/l
  {
      LUAU_ASSERT(L->nCcalls >= L->baseCcalls);
 diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/lvmexecute.cpp b/luau/VM/src/lvmexecute.cpp
---- a/luau/VM/src/lvmexecute.cpp	2026-12-25 21:53:18.659995213 +0000
-+++ b/luau/VM/src/lvmexecute.cpp	2026-12-25 21:53:18.667995253 +0000
+--- a/luau/VM/src/lvmexecute.cpp	2026-12-25 22:12:29.259963942 +0000
++++ b/luau/VM/src/lvmexecute.cpp	2026-12-25 22:12:29.267963982 +0000
 @@ -28,6 +28,41 @@
  #endif
  LUAU_FASTFLAG(LuauRuntimeFeedback)
@@ -710,8 +727,8 @@ diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/lvmexecute.cpp b/luau/V
          if (p->exectarget != 0 && p->execdata && (allowWorkClocked || (p->execflags & PEF_WORK_CLOCKED) == 0))
              ci->flags = LUA_CALLINFO_NATIVE;
 diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/lvmload.cpp b/luau/VM/src/lvmload.cpp
---- a/luau/VM/src/lvmload.cpp	2026-12-25 21:53:18.659995213 +0000
-+++ b/luau/VM/src/lvmload.cpp	2026-12-25 21:53:18.667995253 +0000
+--- a/luau/VM/src/lvmload.cpp	2026-12-25 22:12:29.259963942 +0000
++++ b/luau/VM/src/lvmload.cpp	2026-12-25 22:12:29.267963982 +0000
 @@ -1069,17 +1069,33 @@
          env,
      };
@@ -750,8 +767,8 @@ diff -ruN '--exclude=.cargo_vcs_info.json' a/luau/VM/src/lvmload.cpp b/luau/VM/s
  }
  
 diff -ruN '--exclude=.cargo_vcs_info.json' a/src/lib.rs b/src/lib.rs
---- a/src/lib.rs	2026-12-25 21:53:18.659995213 +0000
-+++ b/src/lib.rs	2026-12-25 21:53:18.667995253 +0000
+--- a/src/lib.rs	2026-12-25 22:12:29.259963942 +0000
++++ b/src/lib.rs	2026-12-25 22:12:29.267963982 +0000
 @@ -27,6 +27,10 @@
      release_asserts: bool,
      // Vector size, must be 3 (default) or 4

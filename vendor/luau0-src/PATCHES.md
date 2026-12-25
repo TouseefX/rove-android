@@ -25,7 +25,11 @@ order:
      (lbaselib.cpp): engine/host functions are rejected by `setfenv` and
      `getfenv` does not leak the real script environment for engine protos
      (`luaG_isengineproto`/`luaG_isengine` in ldebug.cpp; `=rustudio.` script
-     names are treated as engine code).
+     names are treated as engine code). On the main
+     thread `setfenv(0, t)` also replaces `gt` (r-engine patch 30 otherwise
+     splits script globals into `sgt` only): our host reads the thread
+     globals as the VM globals (mlua's `globals()`, a chunk's default
+     environment), its pre-751 behaviour; script threads keep the split.
    - Script-profiler hooks: `lua_rs_setcallhook` / `lua_rs_callname`
      (ldebug.cpp, lua.h) and `rustudio_callhook` single-step sites in
      lvmexecute.cpp around the interpreter's C-call entries.

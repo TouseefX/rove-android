@@ -27,6 +27,11 @@ layers of patches applied, in order:
      (script-profiler hooks in the vendored ldebug.cpp).
    - `src/luau/luacodegen.rs`: `luau_codegen_compile_native` binding
      (--!native / @native modules only).
+   - `src/luau/compat.rs` (`luaL_loadbufferenv`): mode-mismatch errors carry
+     the chunk name (`<chunk>: attempt to load a … chunk …`), and explicit
+     binary mode hands non-printable bytes straight to `luau_load` so a bad
+     version byte gets Luau's own `<chunk>: bytecode version mismatch …`
+     error instead of the nameless text-chunk heuristic.
 
 Bytecode range: `LBC_VERSION_MAX` / `LBC_TYPE_VERSION_MIN` /
 `LBC_TYPE_VERSION_MAX` in `src/luau/compat.rs` are kept in sync with the

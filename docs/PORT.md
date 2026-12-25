@@ -223,7 +223,12 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
   the hook storage now live behind `#ifndef LUAU_EXECUTE_PROFILED_UNIT`
   (one shared storage; the profiled unit declares it extern). The vendored
   C++ was then verified locally end-to-end (all 111 TUs compile; full
-  `--no-undefined` link clean, no duplicate symbols).
+  `--no-undefined` link clean, no duplicate symbols). Two parity
+  regressions the first green link exposed, both lost 745-era rustudio
+  patches: mlua-sys's `luaL_loadbufferenv` chunk-name/binary routing
+  (restored in compat.rs) and `setfenv(0)` main-thread globals (r-engine
+  patch 30 otherwise splits them; restored for the main thread in
+  lbaselib.cpp).
 - 2026-12-25 — `SignedInSession` gets a manual `Debug` impl redacting the
   secret; `OwnerRegistry` uses `BTreeMap` (deterministic iteration, rustport rule).
 
