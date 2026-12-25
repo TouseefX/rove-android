@@ -11,11 +11,6 @@ pub const LUA_MULTRET: c_int = -1;
 // Max number of Lua stack slots
 const LUAI_MAXCSTACK: c_int = 1000000;
 
-// The host's stack limit (rustudio: r-engine's lua/refs.rs reads
-// `ffi::LUAI_MAXHOSTCSTACK`; Luau 745's headers have no such macro — the
-// build's LUAI_MAXCSTACK above is the same 1,000,000).
-pub const LUAI_MAXHOSTCSTACK: c_int = 1000000;
-
 // Number of valid Lua userdata tags
 pub const LUA_UTAG_LIMIT: c_int = 128;
 
@@ -310,35 +305,6 @@ unsafe extern "C-unwind" {
 }
 
 //
-// The error hook (rustudio: ported from r-engine's mlua-sys patch, which
-// adds it over upstream mlua-sys; lune-roblox's script_error installs its
-// hook through `lua_seterrorhook`): a function the host sets, run before
-// `lua_error` raises the value at the top of the stack. mlua raises a Rust
-// callback's error through `lua_error`, as a userdata that holds the Rust
-// error; the host's hook may replace that value (r-engine's engine
-// datatypes raise a script's plain string error, as a client does, from
-// inside a callback). Our own VM never sets a hook, so its `lua_error`
-// path is the extern call plus one atomic load.
-//
-static ERROR_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Sets the function [`lua_error`] runs first (None: none). Process-wide: every state's errors pass through it.
-pub fn lua_seterrorhook(hook: Option<unsafe extern "C-unwind" fn(L: *mut lua_State)>) {
-    ERROR_HOOK.store(hook.map_or(0, |hook| hook as usize), std::sync::atomic::Ordering::Release);
-}
-
-/// Raises the value at the top of the stack as an error, after the hook [`lua_seterrorhook`] set (if any) had a look at it.
-#[inline]
-pub unsafe fn lua_error(L: *mut lua_State) -> ! {
-    let hook = ERROR_HOOK.load(std::sync::atomic::Ordering::Acquire);
-    if hook != 0 {
-        let hook: unsafe extern "C-unwind" fn(*mut lua_State) = mem::transmute(hook);
-        hook(L);
-    }
-    lua_error_(L)
-}
-
-//
 // Memory statistics
 //
 unsafe extern "C-unwind" {
@@ -351,7 +317,7 @@ unsafe extern "C-unwind" {
 // Miscellaneous functions
 //
 unsafe extern "C-unwind" {
-    pub fn lua_error_(L: *mut lua_State) -> !; // rustudio: extern renamed for the wrapper above
+    pub fn lua_error(L: *mut lua_State) -> !;
     pub fn lua_next(L: *mut lua_State, idx: c_int) -> c_int;
     pub fn lua_rawiter(L: *mut lua_State, idx: c_int, iter: c_int) -> c_int;
     pub fn lua_concat(L: *mut lua_State, n: c_int);

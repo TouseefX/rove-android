@@ -16,13 +16,10 @@
 //! enumerates the hidden services it touches, by member and count — the
 //! worklist the design's risk table promises. A bare boot touches none.
 //!
-//! Known debt, stated plainly: this workspace's `[patch.crates-io]` pins
-//! `luau0-src`/`mlua-sys`/`mlua` to our vendored Luau 745 stack, so the
-//! r-engine instance runs on it too instead of r-engine's own vendored
-//! Luau 751 pair. r-engine compiles against mlua's safe API alone (it
-//! never names `mlua_sys`), so the boot is unaffected; the stacks must be
-//! unified before r-engine executes game bytecode at version boundaries
-//! (docs/PORT.md).
+//! Known debt, stated plainly: this crate is its own nested workspace
+//! carrying r-engine's patched Luau stack (see its Cargo.toml for why it
+//! cannot ride the main workspace's), so two Luau stacks live in this
+//! repo until the D5 VM decision unifies them (docs/PORT.md §9.1).
 
 use std::rc::Rc;
 

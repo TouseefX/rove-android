@@ -185,23 +185,38 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
   stack is deliberately NOT replaced by r-engine's 751 pair: r-engine
   never names `mlua_sys`, so it compiles and boots on ours; unification
   is owed before game bytecode runs (§9.1).
+- 2026-12-25 — Spike B correction: the entry above is wrong in its last
+  paragraph. r-engine does not merely use mlua's safe API: across its src
+  it declares ~68 externs (`lua_workcounters`, `lua_profile*`,
+  `lua_coldtracking`, `lua_setthreadowner`, …) that exist only in its
+  *patched Luau C++*. Compiling against our 745 mlua-sys died layer by
+  layer (`lua_seterrorhook`, then `LUAI_MAXCSTACK`'s visibility), and
+  linking would fail next. So the spike crate became a nested workspace
+  carrying r-engine's own sanctioned `[patch.crates-io]` stack at the
+  pinned rev, excluded from the main workspace, with a dedicated
+  `rstack-host` CI job; the mlua-sys hook port was reverted (it lives in
+  git history if the D5 unification wants it). Our production VM stack
+  is untouched. Two Luau stacks in one repo is the honest interim shape
+  (§9.1).
 - 2026-12-25 — `SignedInSession` gets a manual `Debug` impl redacting the
   secret; `OwnerRegistry` uses `BTreeMap` (deterministic iteration, rustport rule).
 
 ## 9. Open blockers / next slice
 
-1. **External engines: in the graph, VM stacks not unified.** r-engine
-   (`daa1228`) and r-interface (`b3142c0`) entered as rev-pinned git deps in
-   Spike B (r-object rides along at r-engine's pinned rev); r-interface's
-   `native` feature pulls wgpu 27 into the graph unused (D6's accepted
-   cost). Two debts ride with it: (a) r-engine runs on this workspace's
-   patched Luau 745 `mlua-sys`/`luau0-src` instead of its vendored 751
-   pair (its error hook and LUAI_MAXHOSTCSTACK are ported into our
-   vendored mlua-sys, marked rustudio) — safe for boot, must be unified
-   before real bytecode runs on the instance; (b) feeding the engine
-   UniversalApp content and reading the `Engine::missing` census is the
-   remaining Spike B measurement. Until then `rstack` remains the
-   contract surface; `rustudio-rstack-host` is the boot proof.
+1. **External engines: carried in an isolated nested workspace.** r-engine
+   (`daa1228`) and r-interface (`b3142c0`) build in
+   `crates/rustudio-rstack-host`, its own workspace with its own
+   `[patch.crates-io]` (r-engine's vendored luau0-src/mlua-sys at the same
+   rev) and a dedicated CI job: r-engine links ~68 functions that exist
+   only in its patched Luau C++ (work counters, profiling, cold tracking,
+   thread owners…), which the main workspace's vendored Luau 745 does not
+   export, so it cannot share our stack (an earlier attempt to port just
+   its mlua-sys error hook died at the next layer — see the correction
+   entry below). Debts: (a) two Luau stacks in one repo until the D5 VM
+   decision unifies them — the spike's lockfile is uncommitted and floats
+   within r-engine's exact pins; (b) wgpu 27 in the spike graph unused
+   (D6); (c) feeding UniversalApp content for the `Engine::missing`
+   census remains the measurement. `rstack` stays the contract surface.
 2. **D5 VM decision freezes the graph** before bridge code is written against a
    VM that changes underneath it (design §7 step 3).
 3. Humanoid/constraint physics scenarios still unmeasured vs Studio takes
