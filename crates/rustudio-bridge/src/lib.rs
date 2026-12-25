@@ -3,7 +3,7 @@
 //!
 //! rove's decoder publishes journal records — JSON actions in rove's own
 //! vocabulary (`create`/`set`/`remove`/`attribute`/`event`, see
-//! `rustudio-live`'s module docs). This module is the hybrid's consumer of
+//! `rustudio-live`'s module docs). This crate is the hybrid's consumer of
 //! that journal: it parses each record into a typed [`DecodedAction`], binds
 //! rove's `scope:index` ids to engine [`InstanceId`]s in [`Ids`], and
 //! translates actions into owned-data [`Msg`]s for `replicate::apply` to
@@ -12,17 +12,18 @@
 //!
 //! The semantics mirrored here are `rustudio-live`'s current Document
 //! consumer (`Live::apply` and friends) — that consumer is the spec this
-//! translation must match while the two coexist, and it is retired when the
-//! bridge moves into its own crate (§4.0: thread journals are the bridge
-//! crate's; this interim home inside `rustudio-engine` exists so the slice
-//! compiles `--locked` with no lockfile change).
+//! translation must match while the two coexist, and it is retired as the
+//! hybrid takes over. Per §4.0 this crate is the bridge the design names:
+//! it owns the thread journals ([`journal`]) and this translation. It
+//! depends on `rustudio-engine` only for the `rstack` mirror types
+//! (`Msg`/`OwnedValue`/ids) until r-engine itself lands.
 //!
 //! Value conversion covers the *untyped* subset only: untagged JSON scalars
 //! and the scalar `$`-tags (`$vector2`/`$vector3`/`$color3`/`$cframe` as a
 //! 12-number array/`$string`/`$number`). The typed path — api-dump-driven,
 //! class-aware conversion of `$brickcolor`, UDim, sequences, the object
 //! `$cframe` shapes, and instance-state frames — stays single-owned by
-//! rustudio-live's `ValueConverter` and lands here with the bridge crate;
+//! rustudio-live's `ValueConverter` and unifies here as the typed path lands;
 //! values it would own are refused and counted, never guessed.
 
 use std::collections::BTreeMap;
@@ -30,8 +31,11 @@ use std::fmt;
 
 use serde_json::Value as J;
 
-use super::bootstrap::{Msg, OwnedValue};
-use super::InstanceId;
+use rustudio_engine::rstack::{InstanceId, Msg, OwnedValue};
+
+pub mod journal;
+
+pub use journal::{BoundaryFrame, BoundedJournal, JournalError, JournalReceiver, JournalSender};
 
 /// The reserved parent for top-level instances (services). Never allocated by
 /// [`Ids`]: internal ids start at 1.
@@ -634,7 +638,7 @@ fn translate_create(fields: CreateFields<'_>, ids: &mut Ids, stats: &mut Transla
             None => {
                 // Parent has not arrived: attach at the root for now. (The
                 // live consumer parks the child and attaches it on arrival;
-                // that waiting-attach lands with the bridge crate — PORT.md §9.)
+                // that waiting-attach is still to land — PORT.md §9.)
                 stats.dropped_unbound_ref += 1;
                 ROOT_ID
             }
@@ -799,7 +803,7 @@ fn translate_attribute(
 /// Emits one property write. A `{"$ref": …}` value resolves through the id
 /// map to [`OwnedValue::Instance`]; an unbound target is counted and skipped
 /// (the live consumer's pending-ref binding, simplified to bound-or-drop
-/// until the bridge crate — PORT.md §9).
+/// — PORT.md §9).
 fn emit_property(
     instance: InstanceId,
     property: &str,

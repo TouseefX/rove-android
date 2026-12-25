@@ -30,15 +30,15 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
 
 | Source / design seam | Rust home | Strategy | Status |
 |---|---|---|---|
-| §4.3 thread-boundary journal | `crates/rustudio-engine/src/rstack/mod.rs` (`BoundedJournal<T: Send>`) | new, interim home inside rustudio-engine | done (slice 1) |
+| §4.3 thread-boundary journal | `crates/rustudio-bridge/src/journal.rs` (`BoundedJournal<T: Send>`) | new slice 1; moved to the bridge crate slice 3 (generic — no cycle) | done (slices 1, 3) |
 | §4.0 single-owner registry | `rstack/ownership.rs` (`OwnerRegistry::design`) | new — checked data, fails CI if violated | done (slice 1) |
 | §4.5 security boundary + negative isolation tests | `rstack/security.rs` | new — types + tests (a)(b)(c) | done (slice 1) |
 | §4.1 physics return path, D4 solver choice, §3 phase order | `rstack/physics.rs` | new contract types; real hook lands with r-engine | done (slice 1) |
 | D1/D2 bootstrap + `Msg` vocabulary | `rstack/bootstrap.rs` | new owned-data mirror of r-engine `Msg` | done (slice 1) |
-| rove→`Msg` bridge: journal decode, `Ids`, batch budget (§7 step 4) | `rstack/bridge.rs` | new — mirrors `Live::apply` semantics; untyped values only | done (slice 2) |
+| rove→`Msg` bridge: journal decode, `Ids`, batch budget (§7 step 4) | `crates/rustudio-bridge/src/lib.rs` | new slice 2, moved slice 3 — mirrors `Live::apply` semantics; untyped values only | done (slices 2–3) |
 | r-engine itself (upstream) | — not yet in tree — | vendor or git-dep, exact rev pin (see §4 below) | **blocked** |
 | r-interface engine layer (`GuiLayer`) | — not yet in tree — | embed as library (D6) | **blocked** |
-| Bridge crate (§4.3, §7 step 4) | interim: `rstack` module in rustudio-engine | extract to own crate when the lockfile can move | deferred |
+| Bridge crate (§4.3, §7 step 4) | `crates/rustudio-bridge` | extracted slice 3; CI regenerates `Cargo.lock` for the new member | done (slice 3) |
 
 ## 4. Dependency map
 
@@ -80,6 +80,9 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
       fallbacks), rove-id↔internal `Ids` map, subtree-deepest-first destroy,
       per-frame batch budget; golden tests mirroring `Live::apply`. Untyped
       value subset only — typed path + waiting-attach are §9 below.
+- [x] Slice 3 — bridge extracted to its own crate (`crates/rustudio-bridge`):
+      translator + journals (§4.0 owner); `rstack` keeps the mirror types.
+      CI's lockfile job sleeps 5s after pushing its `Cargo.lock` refresh.
 - [ ] Spike B — bare `RunContext::Client` + `ClientProfile(phone)` + `GuiLayer`
       boots (desktop first); `Engine::missing` census → hidden-service worklist.
 - [ ] VM foundation — luaur ↔ r-engine facade swap + work-clock/interrupt hooks
@@ -119,6 +122,13 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
   `BridgeCrate` owner) or adding the external engines — that extraction, with
   the typed-value path unified (one reader of rove's `$` tags), is the next
   slice rather than a blocker.
+- 2026-12-25 — Slice 3: `rustudio-bridge` crate created as a workspace member
+  (CI regenerates `Cargo.lock` via its lockfile job; that job now sleeps 5s
+  after pushing the refresh so dependent `--locked` jobs don't race its
+  propagation — the refresh commit itself starts no run, per the job's own
+  GITHUB_TOKEN note). The translator and the generic journals moved out of
+  `rustudio-engine`; the bridge depends on the engine only for the `rstack`
+  mirror types until r-engine lands, when the dependency reverses.
 - 2026-12-25 — `SignedInSession` gets a manual `Debug` impl redacting the
   secret; `OwnerRegistry` uses `BTreeMap` (deterministic iteration, rustport rule).
 
@@ -134,9 +144,9 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
    (design §9); StreamingEnabled adequacy open (D8).
 4. Doom-loop guard (rustport rule): if a slice fails CI three times on the same
    seam, stop and record the seam here instead of guessing.
-5. Bridge translator limitations (slice 2, by design): out-of-order creates
+5. Bridge translator limitations (slices 2–3, by design): out-of-order creates
    attach at the root instead of waiting for their parent (`Live::attach_waiting`
-   parity lands with the bridge crate); duplicate creates refresh properties
+   parity is a later bridge slice); duplicate creates refresh properties
    without the live consumer's same-class check; typed values are refused and
    counted (object `$cframe` shapes, `$brickcolor`, UDim/sequences, the
    api-dump reader) — the untyped subset covers scalars, `$vector2/3`,

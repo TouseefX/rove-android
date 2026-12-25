@@ -1,0 +1,13 @@
+[package]
+name = "rustudio-bridge"
+description = "The rove-to-r-engine bridge: rove journal records translated to Msg, and the thread journals between engine, network and render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# The Msg/OwnedValue/id mirror vocabulary this crate produces and carries.
+# (Interim: the bridge depends on rustudio-engine only for rstack's types,
+# until r-engine itself is the dependency — design §4.0/§7.)
+rustudio-engine = { path = "../rustudio-engine" }
+serde_json = "1"
