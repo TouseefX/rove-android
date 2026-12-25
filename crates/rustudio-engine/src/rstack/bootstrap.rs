@@ -235,6 +235,9 @@ pub enum Msg {
         name: String,
         /// The call arguments.
         args: Vec<OwnedValue>,
+        /// The call id correlating this invocation with its `Return`
+        /// (the outbound encoder keys pending calls by it).
+        call_id: u64,
     },
     /// A remote return.
     Return {

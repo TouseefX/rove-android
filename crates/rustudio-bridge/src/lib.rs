@@ -36,6 +36,12 @@ pub mod journal;
 
 pub use journal::{BoundaryFrame, BoundedJournal, JournalError, JournalReceiver, JournalSender};
 
+pub mod outbound;
+
+pub use outbound::{
+    owned_to_wire_json, EncodeError, EncodeStats, OutboundEncoder, OutboundRecord,
+};
+
 /// The reserved parent for top-level instances (services). Never allocated by
 /// [`Ids`]: internal ids start at 1.
 pub const ROOT_ID: InstanceId = InstanceId(0);

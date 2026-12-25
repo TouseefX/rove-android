@@ -36,6 +36,7 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
 | §4.1 physics return path, D4 solver choice, §3 phase order | `rstack/physics.rs` | new contract types; real hook lands with r-engine | done (slice 1) |
 | D1/D2 bootstrap + `Msg` vocabulary | `rstack/bootstrap.rs` | new owned-data mirror of r-engine `Msg` | done (slice 1) |
 | rove→`Msg` bridge: journal decode, `Ids`, batch budget (§7 step 4) | `crates/rustudio-bridge/src/lib.rs` | new slice 2, moved slice 3 — mirrors `Live::apply` semantics; untyped values only | done (slices 2–3) |
+| outbound drain (§3 step 6): `Msg` → rove-bound records | `crates/rustudio-bridge/src/outbound.rs` | mirrors `live_remote` wire tags + `rove-client-core::rpc` record fields | done (slice 5) |
 | r-engine itself (upstream) | — not yet in tree — | vendor or git-dep, exact rev pin (see §4 below) | **blocked** |
 | r-interface engine layer (`GuiLayer`) | — not yet in tree — | embed as library (D6) | **blocked** |
 | Bridge crate (§4.3, §7 step 4) | `crates/rustudio-bridge` | extracted slice 3; CI regenerates `Cargo.lock` for the new member | done (slice 3) |
@@ -89,6 +90,11 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
       purge parked edges; `OwnedValue` gained BrickColor/Color3uint8/Bytes/
       Udim/Udim2/Rect/Ray/Axes/NumberRange (`$`-tag arms mirroring the live
       converter).
+- [x] Slice 5 — outbound encoder (`rustudio-bridge/src/outbound.rs`): `Msg` →
+      rove-bound records (RemoteEvent/ServerCall/ClientReply/PhysicsPose/
+      Tool) with `live_remote`'s wire tags, pending-call correlation for
+      Invoke/Return, whole-message refusal on unencodable values; batch
+      stats. The `Msg::Invoke` mirror gained `call_id`.
 - [ ] Spike B — bare `RunContext::Client` + `ClientProfile(phone)` + `GuiLayer`
       boots (desktop first); `Engine::missing` census → hidden-service worklist.
 - [ ] VM foundation — luaur ↔ r-engine facade swap + work-clock/interrupt hooks
@@ -143,6 +149,13 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
   counted: object `$cframe` shapes (`crate::cframe`'s four forms), sequences,
   and the class-typed api-dump reader. `serde` added to rustudio-bridge
   (the journal's frame derives).
+- 2026-12-25 — Slice 5: outbound encoding mirrors today's session boundary
+  spec (`src/live_remote.rs::outbound_value` tags; `ServerEvent`/`ServerCall`/
+  `ClientReply` fields from rove-client-core::rpc). A value with no wire
+  encoding fails the whole message (live flush's rule); unknown instance
+  references marshal as `{"$ref": null}` (Roblox client-only semantics).
+  Physics poses carry wire-ready plain data — the session worker reads the
+  Document today, so the handover publisher is future work (§9).
 - 2026-12-25 — `SignedInSession` gets a manual `Debug` impl redacting the
   secret; `OwnerRegistry` uses `BTreeMap` (deterministic iteration, rustport rule).
 
@@ -168,3 +181,9 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
    the instance class rides as a `ClassName` property until the real
    r-engine `Msg` replaces the slice-1 mirror. (Waiting-attach parity landed
    in slice 4.)
+6. Outbound encoder limitations (slice 5): `Msg::Return` always encodes
+   `ok: true` (error returns need an ok flag on the mirror);
+   `PhysicsPose` has no handover queue yet (see slice-5 decision);
+   `Rect`/`Axes`/`NumberRange` have no wire encoding in `live_remote`
+   today and are refused+counted outbound — they become encodable only
+   if/when the live flush grows those arms.
