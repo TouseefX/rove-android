@@ -11,18 +11,26 @@
 //! follow-up; a full rebuild per extraction is the correctness baseline
 //! this step proves.
 //!
-//! Property semantics: each node's `CFrame` property carries its extracted
-//! *world* frame. For BaseParts that is exactly the stored form a place
-//! file holds (r-engine's `world_cframe` reads the stored CFrame), and
+//! Property semantics: each node's `CFrame` property carries the frame as
+//! a place file stores it. For BaseParts that is the extracted *world*
+//! frame (r-engine's `world_cframe` reads the stored CFrame), and
 //! `xform_of` reads the stored property directly — no parent composition
-//! to double-apply. Attachment/Bone local frames are not representable
-//! this way yet: they ride `transformed_cframe` in the frame and enter
-//! the document when skinning/effects retarget reads them.
+//! to double-apply. Bones and Attachments store *local* frames instead:
+//! the converter rebases them onto their hung frame (nearest Bone /
+//! Attachment / BasePart / Model ancestor's world frame, r-engine's
+//! `hung_from` walk) and puts the animated delta (`transformed_cframe`)
+//! into the Bone's `Transform` property, which is what `skin.rs`
+//! composes down the chain.
+//!
+//! Documents built here are live replicas (`set_live_replica`): scene
+//! edits apply in place with no undo history and removals freed instead
+//! of limboed, because the engine DOM — not an editor — owns the truth.
 
 use std::collections::{HashMap, HashSet};
 
 use rbx_dom_weak::types::{CFrame as RbxCFrame, Color3, Matrix3, Ref, Variant, Vector3};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
+use glam::{Affine3A, Mat3, Vec3};
 use rustudio_core::doc::Document;
 use rustudio_scene_frame::{ExtractedNode, SceneDelta, SceneFrame};
 
@@ -38,7 +46,9 @@ pub fn document_from_frame(frame: &SceneFrame) -> Document {
         let mut visited: HashSet<u64> = HashSet::new();
         game = game.with_child(build_subtree(frame, root, &mut visited));
     }
-    Document::from_play_dom(WeakDom::new(game), "scene-frame".into())
+    let mut doc = Document::from_play_dom(WeakDom::new(game), "scene-frame".into());
+    doc.set_live_replica(true);
+    doc
 }
 
 fn build_subtree(
@@ -46,7 +56,7 @@ fn build_subtree(
     node: &ExtractedNode,
     visited: &mut HashSet<u64>,
 ) -> InstanceBuilder {
-    let mut builder = node_builder(node);
+    let mut builder = node_builder(frame, node);
     if visited.insert(node.id) {
         for child_id in frame.children_of(node.id) {
             if let Some(child) = frame.node(child_id) {
@@ -60,10 +70,14 @@ fn build_subtree(
 /// One node's builder without children: class, name and the properties the
 /// frame carries. `build_subtree` stacks these into a tree; `RetainedScene`
 /// inserts them one at a time so each insert captures its `Ref`.
-fn node_builder(node: &ExtractedNode) -> InstanceBuilder {
+fn node_builder(frame: &SceneFrame, node: &ExtractedNode) -> InstanceBuilder {
+    let (stored_cframe, stored_transform) = stored_frames(frame, node);
     let mut builder = InstanceBuilder::new(node.class.as_str())
         .with_name(node.name.as_str())
-        .with_property("CFrame", cframe_variant(node.world_cframe));
+        .with_property("CFrame", cframe_variant(stored_cframe));
+    if let Some(transform) = stored_transform {
+        builder = builder.with_property("Transform", cframe_variant(transform));
+    }
     if let Some(size) = node.size {
         builder = builder.with_property("Size", Vector3::new(size[0], size[1], size[2]));
     }
@@ -81,6 +95,76 @@ fn node_builder(node: &ExtractedNode) -> InstanceBuilder {
         builder = builder.with_property("Anchored", rbx_dom_weak::types::Variant::Bool(anchored));
     }
     builder
+}
+
+/// The `(CFrame, Transform)` property pair a node stores, rebased per the
+/// module docs: world frames for everything except Bone/Attachment, whose
+/// stored frames are local to their hung frame (and whose animated delta
+/// becomes `Transform`).
+fn stored_frames(frame: &SceneFrame, node: &ExtractedNode) -> ([f32; 12], Option<[f32; 12]>) {
+    if node.class != "Bone" && node.class != "Attachment" {
+        return (node.world_cframe, None);
+    }
+    let inv_hung = hung_frame(frame, node).inverse();
+    let own = inv_hung * affine_of(node.world_cframe);
+    let transform = node
+        .transformed_cframe
+        .map(|t| pack_affine(&(own.inverse() * (inv_hung * affine_of(t)))));
+    (pack_affine(&own), transform)
+}
+
+/// The frame `node` hangs from: the nearest ancestor that is a Bone,
+/// Attachment, BasePart or Model (r-engine's `hung_from` walk), at its
+/// world frame — for a Bone ancestor, its transformed (animated) one.
+/// No such ancestor (a Bone loose in a Folder) hangs from the identity.
+fn hung_frame(frame: &SceneFrame, node: &ExtractedNode) -> Affine3A {
+    let mut parent = node.parent;
+    while let Some(pid) = parent {
+        let Some(anc) = frame.node(pid) else { break };
+        if anc.class == "Bone" {
+            return affine_of(anc.transformed_cframe.unwrap_or(anc.world_cframe));
+        }
+        if anc.class == "Attachment"
+            || anc.class == "Model"
+            || rustudio_core::doc::is_a(&anc.class, "BasePart")
+        {
+            return affine_of(anc.world_cframe);
+        }
+        parent = anc.parent;
+    }
+    Affine3A::IDENTITY
+}
+
+/// Row-major 3×4 (`position, R00..R22`) as a glam affine.
+fn affine_of(cf: [f32; 12]) -> Affine3A {
+    Affine3A::from_mat3_translation(
+        Mat3::from_cols(
+            Vec3::new(cf[3], cf[6], cf[9]),
+            Vec3::new(cf[4], cf[7], cf[10]),
+            Vec3::new(cf[5], cf[8], cf[11]),
+        ),
+        Vec3::new(cf[0], cf[1], cf[2]),
+    )
+}
+
+/// A glam affine back to row-major 3×4.
+fn pack_affine(a: &Affine3A) -> [f32; 12] {
+    let m = a.matrix3;
+    let t = a.translation;
+    [
+        t.x,
+        t.y,
+        t.z,
+        m.x_axis.x,
+        m.y_axis.x,
+        m.z_axis.x,
+        m.x_axis.y,
+        m.y_axis.y,
+        m.z_axis.y,
+        m.x_axis.z,
+        m.y_axis.z,
+        m.z_axis.z,
+    ]
 }
 
 /// The frame's row-major 3×4 (`position, R00..R22`) as an rbx CFrame:
@@ -116,9 +200,9 @@ fn cframe_variant(cf: [f32; 12]) -> rbx_dom_weak::types::Variant {
 ///   defensive only) replaces the subtree.
 ///
 /// Structural edits go through `Document`'s marking APIs, which is what
-/// `Scene::sync`'s change journal reads. They also record undo entries;
-/// a live-replica document kind (no undo, freed removals) is the
-/// production follow-up once this path drives a real viewport.
+/// `Scene::sync`'s change journal reads. The document is a live replica
+/// (see the module docs), so edits record no undo and removals are freed
+/// rather than limboed.
 pub struct RetainedScene {
     doc: Document,
     refs: HashMap<u64, Ref>,
@@ -208,7 +292,7 @@ impl RetainedScene {
             };
             match self.refs.get(&node.id).copied() {
                 None => {
-                    let r = self.doc.insert(parent_ref, node_builder(node));
+                    let r = self.doc.insert(parent_ref, node_builder(frame, node));
                     self.refs.insert(node.id, r);
                 }
                 Some(r) => {
@@ -218,7 +302,7 @@ impl RetainedScene {
                         .is_some_and(|c| c.as_str() == node.class.as_str())
                     {
                         self.doc.remove(&[r]);
-                        let fresh = self.doc.insert(parent_ref, node_builder(node));
+                        let fresh = self.doc.insert(parent_ref, node_builder(frame, node));
                         self.refs.insert(node.id, fresh);
                     } else {
                         let renamed = self
@@ -235,7 +319,7 @@ impl RetainedScene {
                             self.doc.reparent(&[r], parent_ref);
                         }
                         if changed.contains(&node.id) {
-                            self.apply_props(r, node);
+                            self.apply_props(frame, r, node);
                         }
                     }
                 }
@@ -244,10 +328,15 @@ impl RetainedScene {
         }
     }
 
-    fn apply_props(&mut self, r: Ref, node: &ExtractedNode) {
+    fn apply_props(&mut self, frame: &SceneFrame, r: Ref, node: &ExtractedNode) {
         let ustr = rbx_dom_weak::ustr;
+        let (stored_cframe, stored_transform) = stored_frames(frame, node);
         self.doc
-            .set_prop_live(r, ustr("CFrame"), cframe_variant(node.world_cframe));
+            .set_prop_live(r, ustr("CFrame"), cframe_variant(stored_cframe));
+        if let Some(transform) = stored_transform {
+            self.doc
+                .set_prop_live(r, ustr("Transform"), cframe_variant(transform));
+        }
         if let Some(size) = node.size {
             self.doc.set_prop_live(
                 r,
@@ -469,5 +558,63 @@ mod tests {
         scene.sync(retained.document_mut());
         assert!(scene.get(base_ref).is_none(), "scene dropped the destroyed part");
         assert!(scene.get(top_ref).is_some());
+
+        // Live replica: none of the structural edits recorded history.
+        assert_eq!(retained.document().undo_len(), 0);
+    }
+
+    #[test]
+    fn bone_and_attachment_frames_store_local_to_the_hung_frame() {
+        use rbx_dom_weak::types::Variant;
+        let identity = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let at = |x: f32, y: f32, z: f32| {
+            let mut cf = identity;
+            cf[0] = x;
+            cf[1] = y;
+            cf[2] = z;
+            cf
+        };
+        let mut rig = fixture().nodes[1].clone();
+        rig.id = 2;
+        rig.parent = Some(1);
+        rig.class = "MeshPart".to_owned();
+        rig.name = "Rig".to_owned();
+        rig.world_cframe = at(10.0, 0.0, 0.0);
+        let mut bone = rig.clone();
+        bone.id = 3;
+        bone.parent = Some(2);
+        bone.class = "Bone".to_owned();
+        bone.name = "Spine".to_owned();
+        bone.world_cframe = at(11.0, 0.0, 0.0);
+        bone.transformed_cframe = Some(at(12.0, 0.0, 0.0));
+        let mut att = bone.clone();
+        att.id = 4;
+        att.class = "Attachment".to_owned();
+        att.name = "Joint".to_owned();
+        att.world_cframe = at(10.0, 2.0, 0.0);
+        att.transformed_cframe = None;
+        let frame = SceneFrame {
+            versions: SceneVersions::default(),
+            root: 1,
+            nodes: vec![fixture().nodes[0].clone(), rig, bone, att],
+        };
+        let doc = document_from_frame(&frame);
+        assert_eq!(doc.undo_len(), 0, "converted documents are live replicas");
+
+        let ws = doc.workspace().expect("workspace");
+        let rig_ref = doc.find_child_named(ws, "Rig").expect("rig converted");
+        let bone_ref = doc.find_child_named(rig_ref, "Spine").expect("bone converted");
+        let pos = |r: Ref, prop: &str| match doc.prop(r, prop) {
+            Some(Variant::CFrame(cf)) => (cf.position.x, cf.position.y, cf.position.z),
+            other => panic!("expected CFrame {prop}, got {other:?}"),
+        };
+        // Hung from the MeshPart at x=10: stored CFrame is the local +1,
+        // and Transform carries the animated extra +1 (world 12).
+        assert_eq!(pos(bone_ref, "CFrame"), (1.0, 0.0, 0.0));
+        assert_eq!(pos(bone_ref, "Transform"), (1.0, 0.0, 0.0));
+
+        let att_ref = doc.find_child_named(rig_ref, "Joint").expect("attachment converted");
+        assert_eq!(pos(att_ref, "CFrame"), (0.0, 2.0, 0.0));
+        assert!(doc.prop(att_ref, "Transform").is_none());
     }
 }
