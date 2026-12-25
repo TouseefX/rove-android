@@ -1,0 +1,58 @@
+# Topic: the VM's assertions only where they are asked for
+#
+# What it does: defines NDEBUG in a release build of the C++ (cc does not), so LUAU_ASSERT, CODEGEN_ASSERT, api_check and
+# check_exp compile to nothing and the interpreter loop keeps its operands in registers instead of the shared stack slots
+# lvmexecute.cpp gives them while assertions are on. Build::keep_asserts keeps them in a release build: mlua-sys's feature
+# luau-asserts (patches/mlua-sys.patch), which only the engine's dev-dependencies turn on, so its tests still stop at a
+# misuse of the stack API (src/vm_assert.rs). A debug build keeps them as before. No result depends on them.
+#
+# Why upstream lacks it: luau0-src defines LUAU_ENABLE_ASSERT in a debug build and nothing in a release one, where Luau's own
+# build files define NDEBUG, which Common.h tests.
+
+diff --git a/src/lib.rs b/src/lib.rs
+index 1f7ecef..ddadc30 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -23,6 +23,8 @@ pub struct Build {
+     use_longjmp: bool,
+     // Enable code generator (jit)
+     enable_codegen: bool,
++    // Keep the VM's assertions (LUAU_ASSERT, api_check) in a release build
++    release_asserts: bool,
+     // Vector size, must be 3 (default) or 4
+     vector_size: usize,
+ }
+@@ -46,6 +48,7 @@ impl Default for Build {
+             max_host_cstack_size: MAX_HOST_CSTACK_SIZE,
+             use_longjmp: false,
+             enable_codegen: false,
++            release_asserts: false,
+             vector_size: 3,
+         }
+     }
+@@ -114,6 +117,14 @@ impl Build {
+         self
+     }
+ 
++    /// Sets whether a release build keeps the VM's assertions (`LUAU_ASSERT`, `api_check`). A debug build always does.
++    ///
++    /// Default is false.
++    pub fn keep_asserts(&mut self, keep: bool) -> &mut Build {
++        self.release_asserts = keep;
++        self
++    }
++
+     /// Sets the vector size (3 or 4).
+     ///
+     /// Default is 3.
+@@ -191,6 +202,10 @@ impl Build {
+         if cfg!(debug_assertions) {
+             config.define("LUAU_ENABLE_ASSERT", None);
+         } else {
++            // (cc defines no NDEBUG itself, and without it Luau/Common.h compiles every LUAU_ASSERT in)
++            if !self.release_asserts {
++                config.define("NDEBUG", None);
++            }
+             // this flag allows compiler to lower sqrt() into a single CPU instruction
+             config.flag_if_supported("-fno-math-errno");
+             if target.contains("msvc") {

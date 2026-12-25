@@ -1,0 +1,79 @@
+# Topic: per-VM switch for counting code as native
+#
+# What it does: lua_setworknative(L, 0) keeps luau_load from marking the functions a code generator would compile
+# (LUAU_PROTO_WORK_NATIVE), so their instructions count as interpreted ones. Roblox compiles native code only for server
+# scripts and for client scripts on Android (https://create.roblox.com/docs/luau/native-code-gen), so a client VM for any
+# other device must price a --!native module as interpreted. Defaults to on; the flag sits in global_State padding, so the
+# state keeps its size.
+#
+# Why upstream lacks it: work counters are an emulator patch (02-work-counters.patch).
+diff --git a/luau/VM/include/lua.h b/luau/VM/include/lua.h
+index 5167ea9fc..d98e6949f 100644
+--- a/luau/VM/include/lua.h
++++ b/luau/VM/include/lua.h
+@@ -419,6 +419,9 @@ LUA_API void lua_workhostnanos(lua_State* L, int nanos);
+ LUA_API void lua_workmute(lua_State* L, int on);
+ // turns the VM's work counters on or off (default on); off, scripts run without per-instruction or per-allocation counting
+ LUA_API void lua_setworkcounting(lua_State* L, int on);
++// whether chunks loaded from here on count the functions a code generator would compile as native code (nativeops, the default);
++// off, they count as interpreted ones: a VM for a device that runs no native code (LUAU_PROTO_WORK_NATIVE)
++LUA_API void lua_setworknative(lua_State* L, int on);
+ // marks a Luau function and its nested protos as compiled for safe-sandbox setfenv preservation (mutable sandbox globals)
+ LUA_API void lua_setsafesandbox(lua_State* L, int idx);
+ // sets the immutable shared global base table for safe-sandbox setfenv preservation (nil disables)
+diff --git a/luau/VM/src/lapi.cpp b/luau/VM/src/lapi.cpp
+index fba251e88..3cd8b5113 100644
+--- a/luau/VM/src/lapi.cpp
++++ b/luau/VM/src/lapi.cpp
+@@ -1676,6 +1676,11 @@ void lua_workmute(lua_State* L, int on)
+     }
+ }
+ 
++void lua_setworknative(lua_State* L, int on)
++{
++    L->global->worknativeoff = on ? 0 : 1;
++}
++
+ void lua_setworkcounting(lua_State* L, int on)
+ {
+     L->global->workoff = on ? 0 : 1;
+diff --git a/luau/VM/src/lstate.cpp b/luau/VM/src/lstate.cpp
+index c617d3fb4..53808ee21 100644
+--- a/luau/VM/src/lstate.cpp
++++ b/luau/VM/src/lstate.cpp
+@@ -258,6 +258,7 @@ lua_State* lua_newstate(lua_Alloc allocator, void* ud)
+     g->coldon = 0;
+     g->profilecalls = 0;
+     g->workoff = 0;
++    g->worknativeoff = 0;
+     g->coldslot = 0;
+     g->tiered_threshold = 0;
+     g->tiered_on_load = false;
+diff --git a/luau/VM/src/lstate.h b/luau/VM/src/lstate.h
+index e3ffd5663..e254de193 100644
+--- a/luau/VM/src/lstate.h
++++ b/luau/VM/src/lstate.h
+@@ -221,6 +221,7 @@ typedef struct global_State
+     uint8_t coldon; // cold touches are tracked (lua_coldtracking; in the padding before gray: the state keeps its size)
+     uint8_t profilecalls; // a profile's call hook is set (lua_setprofilecalls; in the same padding)
+     uint8_t workoff; // work counters disabled (lua_setworkcounting; in the same padding)
++    uint8_t worknativeoff; // no function counts as native code (lua_setworknative; in the same padding)
+ 
+     GCObject* gray;      // list of gray objects
+     GCObject* grayagain; // list of objects to be traversed atomically
+diff --git a/luau/VM/src/lvmload.cpp b/luau/VM/src/lvmload.cpp
+index 6e8df1a7e..aea1a5a06 100644
+--- a/luau/VM/src/lvmload.cpp
++++ b/luau/VM/src/lvmload.cpp
+@@ -1011,8 +1011,9 @@ static int loadsafe(
+     Proto* main = protos[mainid];
+ 
+     // the functions a code generator compiles natively count apart (lua_WorkCounters nativeops), whether or not this VM compiles
+-    // them: a --!native module's but the cold ones (CodeGenLower.h gatherFunctions), else those with the native attribute
+-    for (unsigned int i = 0; i < protoCount; ++i)
++    // them: a --!native module's but the cold ones (CodeGenLower.h gatherFunctions), else those with the native attribute. None
++    // where the device runs no native code (lua_setworknative)
++    for (unsigned int i = 0; !L->global->worknativeoff && i < protoCount; ++i)
+     {
+         Proto* p = protos[i];
+         bool native = (main->flags & LPF_NATIVE_MODULE) ? (p->flags & LPF_NATIVE_COLD) == 0

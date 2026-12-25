@@ -21,13 +21,15 @@ license.workspace = true
 # declared as externs across its src), which this repo's vendored Luau
 # 745 stack does not export — so it cannot ride the main workspace's
 # `[patch.crates-io]`. Instead this workspace patches luau0-src/mlua-sys
-# to the vendored copies under `vendor/` below: r-engine's own patched
-# trees at the rev r-interface pins (its `vendor/` at that commit — the
-# output of its `patches/mlua-sys.patch` and `patches/luau/*.patch`,
-# applied upstream). Vendoring the patched output (this repo's usual
-# `vendor/` convention) instead of patching-to-git-subdirectories keeps
-# resolution to plain path patches. Bumping r-engine = re-copy both
-# trees at the new rev and move the git revs below with them. Two Luau
+# to the trees under `vendor/` below, reconstructed from pristine
+# sources (luau-src-rs's 0.22.0+luau740 crate logic + Luau 0.751release
+# sources; mlua-sys 0.13.0) by applying r-engine's patch files
+# (`patches/mlua-sys.patch` and `patches/luau/*.patch`, vendored in
+# `patches/` beside this manifest) — verified byte-identical to
+# r-engine's own `vendor/` output at the pinned rev; see
+# `vendor/PROVENANCE.md` for the recipe and the bump procedure. Plain
+# path patches (this repo's usual `vendor/` convention) instead of
+# patching-to-git-subdirectories. Two Luau
 # stacks in one repo until the D5 VM decision unifies them (PORT.md
 # §9.1); the main workspace's CI never compiles this crate (a dedicated
 # `rstack-host` job does), so the editor's VM is untouched either way.

@@ -1,0 +1,15 @@
+{
+	"luau": "0.751",
+	"source": {
+		"ref": "0.751",
+		"file": "luau-0.751.tar.gz",
+		"url": "https://github.com/luau-lang/luau/archive/refs/tags/0.751.tar.gz",
+		"sha256": "d3646b335c301c2a178ebf4569d4e850941a98ae0a48c53e23d60ce002302112"
+	},
+	"crate": {
+		"file": "luau0-src-0.22.0+luau740.crate",
+		"url": "https://static.crates.io/crates/luau0-src/luau0-src-0.22.0+luau740.crate",
+		"sha256": "4ea012e8a8aaff2f7b6c788fad41a60630003b6a0932bcf045f7d14952c9bd31"
+	},
+	"version": "0.22.0+luau751"
+}

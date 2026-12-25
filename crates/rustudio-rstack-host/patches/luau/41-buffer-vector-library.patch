@@ -1,0 +1,31 @@
+# Topic: the buffer library has its vector functions
+#
+# What it does: buffer.readvectorf32x2, readvectorf32x3, writevectorf32x2 and writevectorf32x3, which upstream has written and
+# holds back, are in the buffer table. Roblox's reference documents them, and a Studio 0.751 play test has them on both sides
+# (tools/parity/probes/docs_buffer_vector.luau). They are called as any library function; the compiler's fast calls for them
+# stay off.
+#
+# Why upstream lacks it: upstream's own programs leave the functions out until it releases them.
+
+diff --git a/luau/VM/src/lbuflib.cpp b/luau/VM/src/lbuflib.cpp
+index b9e8eda..b429269 100644
+--- a/luau/VM/src/lbuflib.cpp
++++ b/luau/VM/src/lbuflib.cpp
+@@ -9,7 +9,6 @@
+ #include <endian.h>
+ #endif
+ 
+-LUAU_FASTFLAGVARIABLE(LuauBufferVectorLibrary)
+ LUAU_FASTFLAG(LuauNoOverflows)
+ 
+ #include <string.h>
+@@ -451,8 +450,7 @@ int luaopen_buffer(lua_State* L)
+     luaL_register(L, LUA_BUFFERLIBNAME, bufferlib);
+ 
+     // register into the buffer table left on the stack by the call above
+-    if (FFlag::LuauBufferVectorLibrary)
+-        luaL_register(L, NULL, buffervectorlib);
++    luaL_register(L, NULL, buffervectorlib);
+ 
+     return 1;
+ }
