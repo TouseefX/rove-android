@@ -19,3 +19,12 @@
 CXXSTDLIB_aarch64_linux_android = "c++_static"
 CXXSTDLIB_armv7_linux_androideabi = "c++_static"
 CXXSTDLIB_x86_64_linux_android = "c++_static"
+# r-interface (a git dependency of crates/rustudio-rstack-host) compiles
+# FreeType 2.14.2 from source in its build script and looks for it at
+# $R_INTERFACE_FREETYPE_SRC, else in a `.cache/` folder inside its own
+# checkout — which a git dependency does not have. Ours is vendored (the
+# pinned VER-2-14-2 archive r-interface's tools/native-host/source.mjs
+# fetches, sha256-pinned there). `relative = true` resolves it against
+# the workspace root, so every cargo invocation from this checkout —
+# CI included — finds it without per-job env setup.
+R_INTERFACE_FREETYPE_SRC = { value = "vendor/freetype-2.14.2", relative = true }

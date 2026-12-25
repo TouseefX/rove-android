@@ -102,8 +102,11 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
       duplicate-create same-class gate (live parity); `Msg::Return` gained
       `ok`/`error`; `PhysicsPose` handover queue (`queue_physics_pose` +
       session drain arm, counted refusal until `PhysicsWriter` consumes it).
-- [ ] Spike B — bare `RunContext::Client` + `ClientProfile(phone)` + `GuiLayer`
-      boots (desktop first); `Engine::missing` census → hidden-service worklist.
+- [x] Spike B (boot) — bare `RunContext::Client` + `ClientProfile(phone)` +
+      `GuiLayer` boots via `crates/rustudio-rstack-host` (real r-engine +
+      r-interface as rev-pinned git deps; boot test is the proof).
+      Remaining: feed UniversalApp content and read the `Engine::missing`
+      census → hidden-service worklist; unify the Luau VM stacks (below).
 - [ ] VM foundation — luaur ↔ r-engine facade swap + work-clock/interrupt hooks
       (D5; **must precede all integration code** and freezes the dep graph).
 - [ ] rove→`Msg` bridge (inbound translation, `Ids` mapping, join-burst budgets;
@@ -171,15 +174,33 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
   `PhysicsPose` handover queue exists end to end (bridge record →
   `queue_physics_pose` → session drain arm as a counted refusal); the
   ISR send still belongs to `PhysicsWriter` off the Document (§9).
+- 2026-12-25 — Spike B boot: r-engine + r-interface enter as rev-pinned git
+  dependencies at the exact revisions r-interface itself pins (its
+  sanctioned embedding pattern), not vendored trees (r-engine's checkout
+  is ~220 MB). FreeType 2.14.2 — which r-interface's build script compiles
+  from source and otherwise demands from its own checkout's `.cache/` —
+  is vendored at `vendor/freetype-2.14.2` (the pinned VER-2-14-2 archive)
+  and pointed at via `.cargo/config.toml` `[env]` (relative), so CI finds
+  it with no per-job setup. The workspace `[patch.crates-io]` Luau 745
+  stack is deliberately NOT replaced by r-engine's 751 pair: r-engine
+  never names `mlua_sys`, so it compiles and boots on ours; unification
+  is owed before game bytecode runs (§9.1).
 - 2026-12-25 — `SignedInSession` gets a manual `Debug` impl redacting the
   secret; `OwnerRegistry` uses `BTreeMap` (deterministic iteration, rustport rule).
 
 ## 9. Open blockers / next slice
 
-1. **External engines not in tree.** `Anime-Vanguards/r-engine`, `r-interface`,
-   `r-object` must enter via git deps (exact revs) or vendoring, in a slice that
-   also refreshes `Cargo.lock`. Until then `rstack` is the contract surface the
-   integration compiles against.
+1. **External engines: in the graph, VM stacks not unified.** r-engine
+   (`daa1228`) and r-interface (`b3142c0`) entered as rev-pinned git deps in
+   Spike B (r-object rides along at r-engine's pinned rev); r-interface's
+   `native` feature pulls wgpu 27 into the graph unused (D6's accepted
+   cost). Two debts ride with it: (a) r-engine runs on this workspace's
+   patched Luau 745 `mlua-sys`/`luau0-src` instead of its vendored 751
+   pair — safe for boot (it uses mlua's safe API only), must be unified
+   before real bytecode runs on the instance; (b) feeding the engine
+   UniversalApp content and reading the `Engine::missing` census is the
+   remaining Spike B measurement. Until then `rstack` remains the
+   contract surface; `rustudio-rstack-host` is the boot proof.
 2. **D5 VM decision freezes the graph** before bridge code is written against a
    VM that changes underneath it (design §7 step 3).
 3. Humanoid/constraint physics scenarios still unmeasured vs Studio takes
