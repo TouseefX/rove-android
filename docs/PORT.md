@@ -83,6 +83,12 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
 - [x] Slice 3 — bridge extracted to its own crate (`crates/rustudio-bridge`):
       translator + journals (§4.0 owner); `rstack` keeps the mirror types.
       CI's lockfile job sleeps 5s after pushing its `Cargo.lock` refresh.
+- [x] Slice 4 — waiting-attach parity + expanded typed-value subset in the
+      bridge: parked parent edges (create/`Set` Parent naming an unarrived
+      parent) attach on arrival, cycle reparenting refused+counted, destroys
+      purge parked edges; `OwnedValue` gained BrickColor/Color3uint8/Bytes/
+      Udim/Udim2/Rect/Ray/Axes/NumberRange (`$`-tag arms mirroring the live
+      converter).
 - [ ] Spike B — bare `RunContext::Client` + `ClientProfile(phone)` + `GuiLayer`
       boots (desktop first); `Engine::missing` census → hidden-service worklist.
 - [ ] VM foundation — luaur ↔ r-engine facade swap + work-clock/interrupt hooks
@@ -129,6 +135,14 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
   GITHUB_TOKEN note). The translator and the generic journals moved out of
   `rustudio-engine`; the bridge depends on the engine only for the `rstack`
   mirror types until r-engine lands, when the dependency reverses.
+- 2026-12-25 — Slice 4: bridge waiting-attach parity (park on unbound parent
+  from create or `Set` Parent, attach on the parent's create, cycle refusal,
+  detach/destroy clearing) and the untyped typed-tag subset (`$brickcolor`,
+  `$bytes_hex`, `$udim`/`$udim2`, `$rect`, `$ray`, `$axes`, `$number_range`,
+  `$color3uint8`) mirroring rustudio-live's converter arms. Still refused and
+  counted: object `$cframe` shapes (`crate::cframe`'s four forms), sequences,
+  and the class-typed api-dump reader. `serde` added to rustudio-bridge
+  (the journal's frame derives).
 - 2026-12-25 — `SignedInSession` gets a manual `Debug` impl redacting the
   secret; `OwnerRegistry` uses `BTreeMap` (deterministic iteration, rustport rule).
 
@@ -144,12 +158,13 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
    (design §9); StreamingEnabled adequacy open (D8).
 4. Doom-loop guard (rustport rule): if a slice fails CI three times on the same
    seam, stop and record the seam here instead of guessing.
-5. Bridge translator limitations (slices 2–3, by design): out-of-order creates
-   attach at the root instead of waiting for their parent (`Live::attach_waiting`
-   parity is a later bridge slice); duplicate creates refresh properties
-   without the live consumer's same-class check; typed values are refused and
-   counted (object `$cframe` shapes, `$brickcolor`, UDim/sequences, the
-   api-dump reader) — the untyped subset covers scalars, `$vector2/3`,
-   `$color3`, 12-number `$cframe`, `$string`, `$number`; the instance class
-   rides as a `ClassName` property until the real r-engine `Msg` replaces the
-   slice-1 mirror.
+5. Bridge translator limitations (slices 2–4, by design): duplicate creates
+   refresh properties without the live consumer's same-class check; typed
+   values beyond the untyped subset are refused and counted (object `$cframe`
+   shapes — `crate::cframe`'s four forms, sequences, the class-typed
+   api-dump reader) — the subset covers scalars, `$vector2/3`, `$color3`,
+   `$color3uint8`, 12-number `$cframe`, `$string`, `$number`, `$brickcolor`,
+   `$bytes_hex`, `$udim`/`$udim2`, `$rect`, `$ray`, `$axes`, `$number_range`;
+   the instance class rides as a `ClassName` property until the real
+   r-engine `Msg` replaces the slice-1 mirror. (Waiting-attach parity landed
+   in slice 4.)

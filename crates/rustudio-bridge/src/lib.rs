@@ -21,8 +21,7 @@
 //! Value conversion covers the *untyped* subset only: untagged JSON scalars
 //! and the scalar `$`-tags (`$vector2`/`$vector3`/`$color3`/`$cframe` as a
 //! 12-number array/`$string`/`$number`). The typed path — api-dump-driven,
-//! class-aware conversion of `$brickcolor`, UDim, sequences, the object
-//! `$cframe` shapes, and instance-state frames — stays single-owned by
+//! class-aware conversion and instance-state frames — stays single-owned by
 //! rustudio-live's `ValueConverter` and unifies here as the typed path lands;
 //! values it would own are refused and counted, never guessed.
 
@@ -59,6 +58,12 @@ pub struct Ids {
     by_rove: BTreeMap<String, InstanceId>,
     by_internal: BTreeMap<InstanceId, String>,
     parent: BTreeMap<InstanceId, InstanceId>,
+    /// Parked parent edges: child rove id -> wanted parent rove id (the
+    /// wanted parent has not arrived yet).
+    waiting_for_parent: BTreeMap<String, String>,
+    /// Reverse index: wanted parent rove id -> parked child rove ids,
+    /// in parking order.
+    waiting_by_parent: BTreeMap<String, Vec<String>>,
     next: u64,
 }
 
@@ -111,6 +116,57 @@ impl Ids {
         }
     }
 
+    /// Parks `child` (rove id) under wanted `parent` (rove id) until the
+    /// parent arrives — mirrors the live consumer's `set_waiting_parent`,
+    /// including replacing a previously parked edge.
+    pub fn set_waiting_parent(&mut self, child: &str, parent: &str) {
+        if let Some(old_parent) =
+            self.waiting_for_parent.insert(child.to_owned(), parent.to_owned())
+        {
+            if old_parent != parent {
+                if let Some(list) = self.waiting_by_parent.get_mut(&old_parent) {
+                    list.retain(|c| c.as_str() != child);
+                    if list.is_empty() {
+                        self.waiting_by_parent.remove(&old_parent);
+                    }
+                }
+            }
+        }
+        let list = self.waiting_by_parent.entry(parent.to_owned()).or_default();
+        if !list.iter().any(|c| c.as_str() == child) {
+            list.push(child.to_owned());
+        }
+    }
+
+    /// Drops any parked parent edge for `child` (reparented, detached,
+    /// cycle-refused, or destroyed): it will not attach later.
+    pub fn clear_waiting_parent(&mut self, child: &str) {
+        if let Some(old_parent) = self.waiting_for_parent.remove(child) {
+            if let Some(list) = self.waiting_by_parent.get_mut(&old_parent) {
+                list.retain(|c| c.as_str() != child);
+                if list.is_empty() {
+                    self.waiting_by_parent.remove(&old_parent);
+                }
+            }
+        }
+    }
+
+    /// The wanted parent `child` (rove id) is parked under, if any.
+    pub fn waiting_parent_of(&self, child: &str) -> Option<&str> {
+        self.waiting_for_parent.get(child).map(String::as_str)
+    }
+
+    /// How many parent edges are parked right now.
+    pub fn waiting_count(&self) -> usize {
+        self.waiting_for_parent.len()
+    }
+
+    /// Takes (removing) the parked children waiting for `parent` (rove id),
+    /// in parking order.
+    pub fn take_waiters(&mut self, parent: &str) -> Vec<String> {
+        self.waiting_by_parent.remove(parent).unwrap_or_default()
+    }
+
     /// Unbinds `root` and its whole subtree, returning the doomed internal
     /// ids deepest-first (children before parents, ties by id ascending) —
     /// the order `Msg::Destroy` must arrive in so no destroy names a parent
@@ -137,6 +193,9 @@ impl Ids {
         let doomed: Vec<InstanceId> = ordered.into_iter().map(|(_, id)| id).collect();
         for &id in &doomed {
             if let Some(rove) = self.by_internal.remove(&id) {
+                // A destroyed child must not resurrect when its wanted
+                // parent arrives later (the live consumer clears likewise).
+                self.clear_waiting_parent(&rove);
                 self.by_rove.remove(&rove);
             }
             self.parent.remove(&id);
@@ -283,6 +342,12 @@ pub struct TranslateStats {
     pub dropped_gated: usize,
     /// Parent or `$ref` targets that are not bound yet.
     pub dropped_unbound_ref: usize,
+    /// Parent edges parked because the wanted parent has not arrived.
+    pub parent_waits: usize,
+    /// Parked edges attached when their parent arrived.
+    pub parent_attached: usize,
+    /// Reparents refused because they would create a cycle.
+    pub dropped_cycle: usize,
     /// Values the untyped subset cannot convert (counted per value).
     pub dropped_unsupported_value: usize,
 }
@@ -461,10 +526,12 @@ fn ref_target(v: &J) -> Option<&str> {
 /// Converts one untagged or `$`-tagged JSON value to owned data.
 ///
 /// Supported: untagged bool/number/string/null, `$vector2`, `$vector3`,
-/// `$color3`, `$cframe` as a 12-number array, `$string`/`$shared_string`,
-/// `$number`. Everything else — arrays, multi-key objects, `$ref` (resolved
-/// by the translator, which owns the id map), and the typed tags — is
-/// [`TranslateError::UnsupportedValue`].
+/// `$color3`, `$color3uint8`, `$cframe` as a 12-number array, `$string`/
+/// `$shared_string`, `$number`, `$brickcolor`, `$bytes_hex`, `$udim`,
+/// `$udim2`, `$rect`, `$ray`, `$axes`, `$number_range`. Everything else —
+/// arrays, multi-key objects, `$ref` (resolved by the translator, which owns
+/// the id map), the object `$cframe` shapes, sequences, and the class-typed
+/// reader — is [`TranslateError::UnsupportedValue`].
 pub fn owned_value(v: &J) -> Result<OwnedValue, TranslateError> {
     match v {
         J::Null => Ok(OwnedValue::Nil),
@@ -510,6 +577,38 @@ fn owned_tagged_value(v: &J) -> Result<OwnedValue, TranslateError> {
             .ok_or_else(|| unsupported("wrong component count"))?;
         array.iter().map(finite_f32).collect()
     };
+    let vector3_of = |v: &J| -> Result<[f32; 3], TranslateError> {
+        let array = v
+            .get("$vector3")
+            .unwrap_or(v)
+            .as_array()
+            .filter(|a| a.len() == 3)
+            .ok_or_else(|| unsupported("bad vector3"))?;
+        Ok([
+            finite_f32(&array[0])?,
+            finite_f32(&array[1])?,
+            finite_f32(&array[2])?,
+        ])
+    };
+    let udim_part = |part: &J| -> Result<(f32, i32), TranslateError> {
+        let part = part.get("$udim").unwrap_or(part);
+        let (scale, offset) = if let Some(a) = part.as_array().filter(|a| a.len() == 2) {
+            (a[0].as_f64(), a[1].as_i64())
+        } else {
+            (
+                part.get("scale").and_then(J::as_f64),
+                part.get("offset").and_then(J::as_i64),
+            )
+        };
+        let scale = scale
+            .filter(|n| n.is_finite() && (*n as f32).is_finite())
+            .map(|n| n as f32)
+            .ok_or_else(|| unsupported("bad UDim scale"))?;
+        let offset = offset
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| unsupported("bad UDim offset"))?;
+        Ok((scale, offset))
+    };
     match tag.as_str() {
         "$vector2" => {
             let a = numbers(2)?;
@@ -538,6 +637,103 @@ fn owned_tagged_value(v: &J) -> Result<OwnedValue, TranslateError> {
             .filter(|x| x.is_finite())
             .map(OwnedValue::Float)
             .ok_or_else(|| unsupported("number tag without a finite number")),
+        "$brickcolor" => inner
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .map(OwnedValue::BrickColor)
+            .ok_or_else(|| unsupported("bad BrickColor number")),
+        "$color3uint8" => {
+            let a = numbers(3)?;
+            let byte = |x: f32| {
+                if (0.0..=1.0).contains(&x) {
+                    (x * 255.0).round() as u8
+                } else {
+                    x.round().clamp(0.0, 255.0) as u8
+                }
+            };
+            Ok(OwnedValue::Color3uint8([
+                byte(a[0]),
+                byte(a[1]),
+                byte(a[2]),
+            ]))
+        }
+        "$bytes_hex" => {
+            let hex = inner
+                .as_str()
+                .ok_or_else(|| unsupported("bytes tag without a string"))?;
+            hex_bytes(hex)
+                .map(OwnedValue::Bytes)
+                .ok_or_else(|| unsupported("bad hex bytes"))
+        }
+        "$udim" => {
+            let (scale, offset) = udim_part(inner)?;
+            Ok(OwnedValue::Udim { scale, offset })
+        }
+        "$udim2" => {
+            let (x, y) = if let Some(a) = inner.as_array().filter(|a| a.len() == 2) {
+                (&a[0], &a[1])
+            } else {
+                (
+                    inner.get("x").ok_or_else(|| unsupported("bad UDim2"))?,
+                    inner.get("y").ok_or_else(|| unsupported("bad UDim2"))?,
+                )
+            };
+            let (x_scale, x_offset) = udim_part(x)?;
+            let (y_scale, y_offset) = udim_part(y)?;
+            Ok(OwnedValue::Udim2 {
+                x_scale,
+                x_offset,
+                y_scale,
+                y_offset,
+            })
+        }
+        "$rect" => {
+            let flat: Vec<f32> = if let Some(rows) = inner.as_array().filter(|a| a.len() == 2) {
+                let mut out = Vec::with_capacity(4);
+                for row in rows {
+                    let row = row.get("$vector2").unwrap_or(row);
+                    let pair = row
+                        .as_array()
+                        .filter(|a| a.len() == 2)
+                        .ok_or_else(|| unsupported("bad Rect"))?;
+                    for component in pair {
+                        out.push(finite_f32(component)?);
+                    }
+                }
+                out
+            } else {
+                numbers(4)?
+            };
+            Ok(OwnedValue::Rect {
+                min_x: flat[0],
+                min_y: flat[1],
+                max_x: flat[2],
+                max_y: flat[3],
+            })
+        }
+        "$ray" => {
+            let parts = inner
+                .as_array()
+                .filter(|a| a.len() == 2)
+                .ok_or_else(|| unsupported("bad Ray"))?;
+            Ok(OwnedValue::Ray {
+                origin: vector3_of(&parts[0])?,
+                direction: vector3_of(&parts[1])?,
+            })
+        }
+        "$axes" => inner
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .filter(|bits| *bits & !0b111 == 0)
+            .map(OwnedValue::Axes)
+            .ok_or_else(|| unsupported("bad Axes bits")),
+        "$number_range" => {
+            let a = numbers(2)?;
+            Ok(OwnedValue::NumberRange {
+                min: a[0],
+                max: a[1],
+            })
+        }
         other => Err(unsupported(other)),
     }
 }
@@ -636,19 +832,25 @@ fn translate_create(fields: CreateFields<'_>, ids: &mut Ids, stats: &mut Transla
         Some(parent_id) => match ids.lookup(parent_id) {
             Some(parent) => parent,
             None => {
-                // Parent has not arrived: attach at the root for now. (The
-                // live consumer parks the child and attaches it on arrival;
-                // that waiting-attach is still to land — PORT.md §9.)
-                stats.dropped_unbound_ref += 1;
+                // Parent has not arrived: binds at the root now, edge parks
+                // below; when the parent's create arrives, attach_waiters
+                // reparents it (Live::attach_waiting parity).
                 ROOT_ID
             }
         },
         None => ROOT_ID,
     };
+    let parent_unbound = matches!(fields.parent, Some(p) if ids.lookup(p).is_none());
     let (child, is_new) = ids.bind(fields.id, parent_instance);
     let mut msgs = Vec::new();
     if is_new {
         stats.creates += 1;
+        if parent_unbound {
+            if let Some(wanted) = fields.parent {
+                ids.set_waiting_parent(fields.id, wanted);
+                stats.parent_waits += 1;
+            }
+        }
         msgs.push(Msg::Tree {
             parent: parent_instance,
             child,
@@ -671,15 +873,12 @@ fn translate_create(fields: CreateFields<'_>, ids: &mut Ids, stats: &mut Transla
         if let Some(parent_id) = fields.parent {
             match ids.lookup(parent_id) {
                 Some(new_parent) => {
-                    if ids.set_parent(child, new_parent) {
-                        msgs.push(Msg::Parent {
-                            instance: child,
-                            new_parent,
-                        });
-                        stats.reparents += 1;
-                    }
+                    reparent_bound(child, new_parent, Some(fields.id), ids, stats, &mut msgs);
                 }
-                None => stats.dropped_unbound_ref += 1,
+                None => {
+                    ids.set_waiting_parent(fields.id, parent_id);
+                    stats.parent_waits += 1;
+                }
             }
         }
     }
@@ -689,6 +888,11 @@ fn translate_create(fields: CreateFields<'_>, ids: &mut Ids, stats: &mut Transla
             continue;
         }
         emit_property(child, property, value, ids, stats, &mut msgs);
+    }
+    if is_new {
+        // Children parked on this id attach now that it exists (their
+        // parent edges were recorded when they were created/detached).
+        attach_waiters(fields.id, ids, stats, &mut msgs);
     }
     msgs
 }
@@ -725,12 +929,16 @@ fn emit_parent(
     stats: &mut TranslateStats,
     msgs: &mut Vec<Msg>,
 ) {
+    let child_rove = ids.id_of(child).map(str::to_owned);
     let detached = value.is_null()
         || value
             .as_object()
             .and_then(|o| o.get("$ref"))
             .is_some_and(J::is_null);
     if detached {
+        if let Some(rove) = &child_rove {
+            ids.clear_waiting_parent(rove);
+        }
         if ids.set_parent(child, ROOT_ID) {
             msgs.push(Msg::Parent {
                 instance: child,
@@ -740,17 +948,109 @@ fn emit_parent(
         }
         return;
     }
-    match parent_id(value).and_then(|p| ids.lookup(&p)) {
-        Some(new_parent) => {
-            if ids.set_parent(child, new_parent) {
-                msgs.push(Msg::Parent {
-                    instance: child,
-                    new_parent,
-                });
-                stats.reparents += 1;
+    match parent_id(value) {
+        Some(wanted) => match ids.lookup(&wanted) {
+            Some(new_parent) => {
+                reparent_bound(child, new_parent, child_rove.as_deref(), ids, stats, msgs);
             }
-        }
+            None => {
+                // Wanted parent has not arrived: park the edge; the child
+                // stays under its current parent until then.
+                if let Some(rove) = &child_rove {
+                    ids.set_waiting_parent(rove, &wanted);
+                    stats.parent_waits += 1;
+                } else {
+                    stats.dropped_unbound_ref += 1;
+                }
+            }
+        },
         None => stats.dropped_unbound_ref += 1,
+    }
+}
+
+/// Reparents a bound `child` under a bound `new_parent`, mirroring the live
+/// consumer's `reparent`: already-there clears any parked edge silently, a
+/// cycle (the child is among the new parent's ancestors) clears the edge and
+/// is refused and counted, otherwise the move is recorded and emitted.
+fn reparent_bound(
+    child: InstanceId,
+    new_parent: InstanceId,
+    child_rove: Option<&str>,
+    ids: &mut Ids,
+    stats: &mut TranslateStats,
+    msgs: &mut Vec<Msg>,
+) {
+    if ids.parent_of(child) == Some(new_parent) {
+        if let Some(rove) = child_rove {
+            ids.clear_waiting_parent(rove);
+        }
+        return;
+    }
+    if would_cycle(ids, child, new_parent) {
+        if let Some(rove) = child_rove {
+            ids.clear_waiting_parent(rove);
+        }
+        stats.dropped_cycle += 1;
+        return;
+    }
+    if ids.set_parent(child, new_parent) {
+        msgs.push(Msg::Parent {
+            instance: child,
+            new_parent,
+        });
+        stats.reparents += 1;
+        if let Some(rove) = child_rove {
+            ids.clear_waiting_parent(rove);
+        }
+    }
+}
+
+/// Whether parenting `child` under `new_parent` would cycle (the child is
+/// the new parent or one of its ancestors). The walk is bounded by the map
+/// size so a corrupt parent chain cannot loop.
+fn would_cycle(ids: &Ids, child: InstanceId, new_parent: InstanceId) -> bool {
+    let bound = ids.len() + 2;
+    let mut cursor = new_parent;
+    let mut steps = 0;
+    loop {
+        if cursor == child {
+            return true;
+        }
+        if steps >= bound {
+            return false;
+        }
+        steps += 1;
+        match ids.parent_of(cursor) {
+            Some(parent) if parent != ROOT_ID => cursor = parent,
+            _ => return false,
+        }
+    }
+}
+
+/// Attaches children parked on `parent_rove` now that its create has bound
+/// it (the live consumer's `attach_waiting`, run per arriving parent).
+fn attach_waiters(
+    parent_rove: &str,
+    ids: &mut Ids,
+    stats: &mut TranslateStats,
+    msgs: &mut Vec<Msg>,
+) {
+    let Some(new_parent) = ids.lookup(parent_rove) else {
+        return;
+    };
+    for child_rove in ids.take_waiters(parent_rove) {
+        if ids.waiting_parent_of(&child_rove) != Some(parent_rove) {
+            continue;
+        }
+        let Some(child) = ids.lookup(&child_rove) else {
+            ids.clear_waiting_parent(&child_rove);
+            continue;
+        };
+        let before = stats.reparents;
+        reparent_bound(child, new_parent, Some(&child_rove), ids, stats, msgs);
+        if stats.reparents > before {
+            stats.parent_attached += 1;
+        }
     }
 }
 
@@ -1227,5 +1527,288 @@ mod tests {
         }
         assert_eq!(stats.dropped_malformed, 3);
         assert!(ids.is_empty());
+    }
+
+    fn tree_child(msgs: &[Msg]) -> InstanceId {
+        msgs.iter()
+            .find_map(|m| match m {
+                Msg::Tree { child, .. } => Some(*child),
+                _ => None,
+            })
+            .expect("create emits a tree")
+    }
+
+    fn parent_msgs(msgs: &[Msg]) -> Vec<Msg> {
+        msgs.iter()
+            .filter(|m| matches!(m, Msg::Parent { .. }))
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn child_before_parent_attaches_when_parent_arrives() {
+        let mut ids = Ids::new();
+        let mut stats = TranslateStats::default();
+        let child_create = json!({
+            "kind": "create", "id": "3:2",
+            "node": {"class_name": "Part", "parent": "3:1"}
+        });
+        let msgs = translate(&decode(&child_create), &mut ids, &mut stats);
+        let child = tree_child(&msgs);
+        // Parked at the root, edge recorded, not dropped.
+        assert_eq!(ids.parent_of(child), Some(ROOT_ID));
+        assert_eq!(ids.waiting_parent_of("3:2"), Some("3:1"));
+        assert_eq!(ids.waiting_count(), 1);
+        assert_eq!(stats.parent_waits, 1);
+        assert_eq!(stats.parent_attached, 0);
+        let parent_create = json!({
+            "kind": "create", "id": "3:1",
+            "node": {"class_name": "Folder"}
+        });
+        let msgs = translate(&decode(&parent_create), &mut ids, &mut stats);
+        let parent = ids.lookup("3:1").expect("parent bound");
+        assert_eq!(
+            parent_msgs(&msgs),
+            vec![Msg::Parent {
+                instance: child,
+                new_parent: parent
+            }]
+        );
+        assert_eq!(ids.parent_of(child), Some(parent));
+        assert_eq!(ids.waiting_count(), 0);
+        assert_eq!(stats.parent_attached, 1);
+    }
+
+    #[test]
+    fn grandchild_chain_attaches_as_each_parent_arrives() {
+        let mut ids = Ids::new();
+        let mut stats = TranslateStats::default();
+        for action in [
+            json!({
+                "kind": "create", "id": "1:3",
+                "node": {"class_name": "Part", "parent": "1:2"}
+            }),
+            json!({
+                "kind": "create", "id": "1:2",
+                "node": {"class_name": "Folder", "parent": "1:1"}
+            }),
+            json!({
+                "kind": "create", "id": "1:1",
+                "node": {"class_name": "Folder"}
+            }),
+        ] {
+            translate(&decode(&action), &mut ids, &mut stats);
+        }
+        let grandparent = ids.lookup("1:1").expect("grandparent bound");
+        let parent = ids.lookup("1:2").expect("parent bound");
+        let child = ids.lookup("1:3").expect("child bound");
+        assert_eq!(ids.parent_of(child), Some(parent));
+        assert_eq!(ids.parent_of(parent), Some(grandparent));
+        assert_eq!(ids.waiting_count(), 0);
+        assert_eq!(stats.parent_waits, 2);
+        assert_eq!(stats.parent_attached, 2);
+    }
+
+    #[test]
+    fn set_parent_to_an_unbound_id_parks_then_attaches() {
+        let mut ids = Ids::new();
+        let mut stats = TranslateStats::default();
+        let a = ids.bind("3:1", ROOT_ID).0;
+        let create = json!({
+            "kind": "create", "id": "3:2",
+            "node": {"class_name": "Part", "parent": "3:1"}
+        });
+        let b = tree_child(&translate(&decode(&create), &mut ids, &mut stats));
+        let set = json!({"kind": "set", "id": "3:2", "fields": {"Parent": "3:9"}});
+        let msgs = translate(&decode(&set), &mut ids, &mut stats);
+        assert!(msgs.is_empty(), "a parked reparent emits nothing yet");
+        assert_eq!(ids.parent_of(b), Some(a));
+        assert_eq!(ids.waiting_parent_of("3:2"), Some("3:9"));
+        assert_eq!(stats.parent_waits, 1);
+        let create9 = json!({
+            "kind": "create", "id": "3:9",
+            "node": {"class_name": "Folder"}
+        });
+        let msgs = translate(&decode(&create9), &mut ids, &mut stats);
+        let nine = ids.lookup("3:9").expect("bound");
+        assert_eq!(
+            parent_msgs(&msgs),
+            vec![Msg::Parent {
+                instance: b,
+                new_parent: nine
+            }]
+        );
+        assert_eq!(ids.parent_of(b), Some(nine));
+        assert_eq!(stats.parent_attached, 1);
+    }
+
+    #[test]
+    fn detach_clears_the_parked_edge() {
+        let mut ids = Ids::new();
+        let mut stats = TranslateStats::default();
+        let create = json!({
+            "kind": "create", "id": "3:2",
+            "node": {"class_name": "Part", "parent": "3:1"}
+        });
+        let child = tree_child(&translate(&decode(&create), &mut ids, &mut stats));
+        assert_eq!(ids.waiting_count(), 1);
+        let detach = json!({"kind": "set", "id": "3:2", "fields": {"Parent": null}});
+        let msgs = translate(&decode(&detach), &mut ids, &mut stats);
+        assert_eq!(
+            msgs,
+            vec![Msg::Parent {
+                instance: child,
+                new_parent: ROOT_ID
+            }]
+        );
+        assert_eq!(ids.waiting_count(), 0);
+        let parent_create = json!({
+            "kind": "create", "id": "3:1",
+            "node": {"class_name": "Folder"}
+        });
+        let msgs = translate(&decode(&parent_create), &mut ids, &mut stats);
+        assert!(parent_msgs(&msgs).is_empty(), "a detached child stays detached");
+        assert_eq!(ids.parent_of(child), Some(ROOT_ID));
+    }
+
+    #[test]
+    fn cycle_through_a_parked_edge_is_refused_on_attach() {
+        let mut ids = Ids::new();
+        let mut stats = TranslateStats::default();
+        let create_x = json!({
+            "kind": "create", "id": "3:1",
+            "node": {"class_name": "Folder", "parent": "3:2"}
+        });
+        let x = tree_child(&translate(&decode(&create_x), &mut ids, &mut stats));
+        let create_y = json!({
+            "kind": "create", "id": "3:2",
+            "node": {"class_name": "Folder", "parent": "3:1"}
+        });
+        let msgs = translate(&decode(&create_y), &mut ids, &mut stats);
+        let y = ids.lookup("3:2").expect("y bound");
+        assert!(parent_msgs(&msgs).is_empty(), "the cycle attach emits nothing");
+        assert_eq!(stats.dropped_cycle, 1);
+        assert_eq!(ids.parent_of(y), Some(x));
+        assert_eq!(ids.parent_of(x), Some(ROOT_ID));
+        assert_eq!(ids.waiting_count(), 0);
+    }
+
+    #[test]
+    fn cycle_on_set_is_refused_and_counted() {
+        let mut ids = Ids::new();
+        let mut stats = TranslateStats::default();
+        let a = ids.bind("3:1", ROOT_ID).0;
+        let create = json!({
+            "kind": "create", "id": "3:2",
+            "node": {"class_name": "Part", "parent": "3:1"}
+        });
+        translate(&decode(&create), &mut ids, &mut stats);
+        let set = json!({"kind": "set", "id": "3:1", "fields": {"Parent": "3:2"}});
+        let msgs = translate(&decode(&set), &mut ids, &mut stats);
+        assert!(msgs.is_empty());
+        assert_eq!(stats.dropped_cycle, 1);
+        assert_eq!(ids.parent_of(a), Some(ROOT_ID));
+    }
+
+    #[test]
+    fn removing_a_parked_child_prevents_resurrection() {
+        let mut ids = Ids::new();
+        let mut stats = TranslateStats::default();
+        let create = json!({
+            "kind": "create", "id": "3:2",
+            "node": {"class_name": "Part", "parent": "3:1"}
+        });
+        let child = tree_child(&translate(&decode(&create), &mut ids, &mut stats));
+        assert_eq!(ids.waiting_count(), 1);
+        let remove = json!({"kind": "remove", "id": "3:2"});
+        assert_eq!(
+            translate(&decode(&remove), &mut ids, &mut stats),
+            vec![Msg::Destroy { instance: child }]
+        );
+        assert_eq!(ids.waiting_count(), 0);
+        let parent_create = json!({
+            "kind": "create", "id": "3:1",
+            "node": {"class_name": "Folder"}
+        });
+        let msgs = translate(&decode(&parent_create), &mut ids, &mut stats);
+        assert!(parent_msgs(&msgs).is_empty());
+    }
+
+    #[test]
+    fn typed_tags_convert_to_owned_values() {
+        assert_eq!(
+            owned_value(&json!({"$brickcolor": 21})),
+            Ok(OwnedValue::BrickColor(21))
+        );
+        assert!(owned_value(&json!({"$brickcolor": 70000})).is_err());
+        assert_eq!(
+            owned_value(&json!({"$color3uint8": [1.0, 0.5, 0]})),
+            Ok(OwnedValue::Color3uint8([255, 128, 0]))
+        );
+        assert_eq!(
+            owned_value(&json!({"$bytes_hex": "deadbeef"})),
+            Ok(OwnedValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]))
+        );
+        assert!(owned_value(&json!({"$bytes_hex": "xyz"})).is_err());
+        assert_eq!(
+            owned_value(&json!({"$udim": [0.5, 10]})),
+            Ok(OwnedValue::Udim {
+                scale: 0.5,
+                offset: 10
+            })
+        );
+        assert_eq!(
+            owned_value(&json!({"$udim": {"scale": 0.5, "offset": 10}})),
+            Ok(OwnedValue::Udim {
+                scale: 0.5,
+                offset: 10
+            })
+        );
+        assert_eq!(
+            owned_value(&json!({"$udim2": [{"$udim": [1, 2]}, {"scale": 0, "offset": 3}]})),
+            Ok(OwnedValue::Udim2 {
+                x_scale: 1.0,
+                x_offset: 2,
+                y_scale: 0.0,
+                y_offset: 3,
+            })
+        );
+        assert_eq!(
+            owned_value(&json!({"$rect": [[0, 0], [10, 20]]})),
+            Ok(OwnedValue::Rect {
+                min_x: 0.0,
+                min_y: 0.0,
+                max_x: 10.0,
+                max_y: 20.0,
+            })
+        );
+        assert_eq!(
+            owned_value(&json!({"$rect": [1, 2, 3, 4]})),
+            Ok(OwnedValue::Rect {
+                min_x: 1.0,
+                min_y: 2.0,
+                max_x: 3.0,
+                max_y: 4.0,
+            })
+        );
+        assert_eq!(
+            owned_value(&json!({"$ray": [{"$vector3": [1, 2, 3]}, {"$vector3": [0, 1, 0]}]})),
+            Ok(OwnedValue::Ray {
+                origin: [1.0, 2.0, 3.0],
+                direction: [0.0, 1.0, 0.0],
+            })
+        );
+        assert_eq!(
+            owned_value(&json!({"$axes": 5})),
+            Ok(OwnedValue::Axes(5))
+        );
+        assert!(owned_value(&json!({"$axes": 8})).is_err());
+        assert_eq!(
+            owned_value(&json!({"$number_range": [1, 9]})),
+            Ok(OwnedValue::NumberRange {
+                min: 1.0,
+                max: 9.0
+            })
+        );
     }
 }

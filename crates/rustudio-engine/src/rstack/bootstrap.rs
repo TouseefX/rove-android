@@ -109,6 +109,57 @@ pub enum OwnedValue {
     Color3([f32; 3]),
     /// A reference to another instance, already bound in the bridge id map.
     Instance(InstanceId),
+    /// A BrickColor by its palette number.
+    BrickColor(u16),
+    /// A colour as 0-255 channels.
+    Color3uint8([u8; 3]),
+    /// Raw bytes (a BinaryString on the wire).
+    Bytes(Vec<u8>),
+    /// A UDim (scale + pixel offset).
+    Udim {
+        /// The scale component.
+        scale: f32,
+        /// The offset component, in pixels.
+        offset: i32,
+    },
+    /// A UDim2 (one UDim per axis).
+    Udim2 {
+        /// X scale.
+        x_scale: f32,
+        /// X offset, in pixels.
+        x_offset: i32,
+        /// Y scale.
+        y_scale: f32,
+        /// Y offset, in pixels.
+        y_offset: i32,
+    },
+    /// An axis-aligned rectangle.
+    Rect {
+        /// Minimum X.
+        min_x: f32,
+        /// Minimum Y.
+        min_y: f32,
+        /// Maximum X.
+        max_x: f32,
+        /// Maximum Y.
+        max_y: f32,
+    },
+    /// A ray (origin + direction).
+    Ray {
+        /// The origin.
+        origin: [f32; 3],
+        /// The direction.
+        direction: [f32; 3],
+    },
+    /// Roblox Axes flags (X=1, Y=2, Z=4).
+    Axes(u8),
+    /// A numeric range.
+    NumberRange {
+        /// The lower bound.
+        min: f32,
+        /// The upper bound.
+        max: f32,
+    },
 }
 
 /// A replication message on the rove→r-engine bridge (D2, §4.2).
