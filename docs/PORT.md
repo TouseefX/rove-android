@@ -95,6 +95,13 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
       Tool) with `live_remote`'s wire tags, pending-call correlation for
       Invoke/Return, whole-message refusal on unencodable values; batch
       stats. The `Msg::Invoke` mirror gained `call_id`.
+- [x] Slice 6 — typed-path completion: object `$cframe` spellings (basis
+      selectors, packed quaternions, ReplicationPV PAIRS space, untagged
+      frame objects) via a transcribed `crates/rustudio-bridge/src/cframe.rs`;
+      `$number_sequence`/`$color_sequence`/`$faces`/`$enum` values both ways;
+      duplicate-create same-class gate (live parity); `Msg::Return` gained
+      `ok`/`error`; `PhysicsPose` handover queue (`queue_physics_pose` +
+      session drain arm, counted refusal until `PhysicsWriter` consumes it).
 - [ ] Spike B — bare `RunContext::Client` + `ClientProfile(phone)` + `GuiLayer`
       boots (desktop first); `Engine::missing` census → hidden-service worklist.
 - [ ] VM foundation — luaur ↔ r-engine facade swap + work-clock/interrupt hooks
@@ -156,6 +163,14 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
   references marshal as `{"$ref": null}` (Roblox client-only semantics).
   Physics poses carry wire-ready plain data — the session worker reads the
   Document today, so the handover publisher is future work (§9).
+- 2026-12-25 — Slice 6: the bridge reads every `$cframe` spelling rove
+  emits (transcribed from rustudio-live's reader, targeting `[f32;12]`
+  directly — no rbx_types dep); `owned_value_for` threads the property
+  name for the ReplicationPV selector space. `Msg::Return` carries
+  `ok`/`error` (a failed call encodes no values, just the text). The
+  `PhysicsPose` handover queue exists end to end (bridge record →
+  `queue_physics_pose` → session drain arm as a counted refusal); the
+  ISR send still belongs to `PhysicsWriter` off the Document (§9).
 - 2026-12-25 — `SignedInSession` gets a manual `Debug` impl redacting the
   secret; `OwnerRegistry` uses `BTreeMap` (deterministic iteration, rustport rule).
 
@@ -181,9 +196,14 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
    the instance class rides as a `ClassName` property until the real
    r-engine `Msg` replaces the slice-1 mirror. (Waiting-attach parity landed
    in slice 4.)
-6. Outbound encoder limitations (slice 5): `Msg::Return` always encodes
-   `ok: true` (error returns need an ok flag on the mirror);
-   `PhysicsPose` has no handover queue yet (see slice-5 decision);
-   `Rect`/`Axes`/`NumberRange` have no wire encoding in `live_remote`
-   today and are refused+counted outbound — they become encodable only
-   if/when the live flush grows those arms.
+6. Outbound encoder limitations: `Rect`/`Axes`/`NumberRange` have no wire
+   encoding in `live_remote` today and are refused+counted outbound —
+   they become encodable only if/when the live flush grows those arms.
+   Bridge-published `PhysicsPose` records queue end to end but the
+   session drain counts them refused (rate-limited log): the ISR pose
+   send still runs through `PhysicsWriter` off the Document, and wiring
+   the writer to the handover queue is future work. Remaining refused
+   inbound spellings: the class-typed api-dump reader (`$font`,
+   place-file `$number_range`/`$physical_properties` forms, named
+   `$faces`/`$enum` forms) — those belong to the live converter's typed
+   path, not the untyped bridge subset.

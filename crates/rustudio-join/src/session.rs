@@ -4150,6 +4150,22 @@ async fn flush_remote_events(
                     }
                 }
             }
+            crate::live_world::ClientRemote::PhysicsPose { .. } => {
+                // The bridge's ownership-pose handover exists end to end
+                // (encoder -> queue -> this drain), but the ISR pose send
+                // still runs through `PhysicsWriter` off the Document, so
+                // a bridge-published pose is acknowledged and counted
+                // refused here rather than sent twice. Wiring the writer
+                // to this queue is PORT.md §9 follow-up work; the bounded
+                // counter below makes the refusal visible, and the
+                // rate-limited note keeps it quiet per pose.
+                static POSE_REFUSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                let n = POSE_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 16 {
+                    log::info!("session: bridge physics pose not yet ISR-sent (PhysicsWriter owns pose sends); counted refused");
+                }
+                refused += 1;
+            }
         }
     }
     // Bounded, content-free counters: never log remote names or arguments.

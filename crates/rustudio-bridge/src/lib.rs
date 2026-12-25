@@ -36,6 +36,7 @@ pub mod journal;
 
 pub use journal::{BoundaryFrame, BoundedJournal, JournalError, JournalReceiver, JournalSender};
 
+pub mod cframe;
 pub mod outbound;
 
 pub use outbound::{
@@ -70,6 +71,9 @@ pub struct Ids {
     /// Reverse index: wanted parent rove id -> parked child rove ids,
     /// in parking order.
     waiting_by_parent: BTreeMap<String, Vec<String>>,
+    /// The class each bound instance's create named (the duplicate-
+    /// create same-class gate reads it).
+    class: BTreeMap<InstanceId, String>,
     next: u64,
 }
 
@@ -104,6 +108,18 @@ impl Ids {
     /// The rove id an internal id answers to, if bound.
     pub fn id_of(&self, id: InstanceId) -> Option<&str> {
         self.by_internal.get(&id).map(String::as_str)
+    }
+
+    /// Records the class a create named for a bound instance.
+    pub fn record_class(&mut self, id: InstanceId, class: &str) {
+        if self.by_internal.contains_key(&id) {
+            self.class.insert(id, class.to_owned());
+        }
+    }
+
+    /// The recorded class of a bound instance, if a create named one.
+    pub fn class_of(&self, id: InstanceId) -> Option<&str> {
+        self.class.get(&id).map(String::as_str)
     }
 
     /// The recorded parent of a bound instance.
@@ -205,6 +221,7 @@ impl Ids {
                 self.by_rove.remove(&rove);
             }
             self.parent.remove(&id);
+            self.class.remove(&id);
         }
         doomed
     }
@@ -507,7 +524,7 @@ fn name_of(v: &J) -> Option<String> {
     }
 }
 
-fn hex_bytes(hex: &str) -> Option<Vec<u8>> {
+pub(crate) fn hex_bytes(hex: &str) -> Option<Vec<u8>> {
     if hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
@@ -539,6 +556,14 @@ fn ref_target(v: &J) -> Option<&str> {
 /// the id map), the object `$cframe` shapes, sequences, and the class-typed
 /// reader — is [`TranslateError::UnsupportedValue`].
 pub fn owned_value(v: &J) -> Result<OwnedValue, TranslateError> {
+    owned_value_for(v, None)
+}
+
+/// [`owned_value`] with the property the value arrived on. The context
+/// matters exactly where rove's reader is property-sensitive: a numeric
+/// `$cframe` rotation selector indexes the PAIRS table for
+/// `ReplicationPV` and the rotation_id table everywhere else.
+pub fn owned_value_for(v: &J, property: Option<&str>) -> Result<OwnedValue, TranslateError> {
     match v {
         J::Null => Ok(OwnedValue::Nil),
         J::Bool(b) => Ok(OwnedValue::Bool(*b)),
@@ -551,11 +576,26 @@ pub fn owned_value(v: &J) -> Result<OwnedValue, TranslateError> {
         J::Array(_) => Err(TranslateError::UnsupportedValue(
             "untagged array (typed path owns it)".into(),
         )),
-        J::Object(_) => owned_tagged_value(v),
+        J::Object(object) => {
+            // An untagged frame object ({"position": …, …}): rove writes
+            // this shape in create node properties and ISR records, and
+            // the converter reads it through the same frame reader a
+            // `$cframe` tag uses.
+            if object.contains_key("position") {
+                return crate::cframe::frame12(v, property)
+                    .map(OwnedValue::CFrame)
+                    .ok_or_else(|| {
+                        TranslateError::UnsupportedValue(
+                            "$cframe: no position, or an unusable rotation".into(),
+                        )
+                    });
+            }
+            owned_tagged_value(v, property)
+        }
     }
 }
 
-fn owned_tagged_value(v: &J) -> Result<OwnedValue, TranslateError> {
+fn owned_tagged_value(v: &J, property: Option<&str>) -> Result<OwnedValue, TranslateError> {
     let unsupported = |detail: &str| TranslateError::UnsupportedValue(detail.to_owned());
     let object = v
         .as_object()
@@ -629,10 +669,15 @@ fn owned_tagged_value(v: &J) -> Result<OwnedValue, TranslateError> {
             Ok(OwnedValue::Color3([a[0], a[1], a[2]]))
         }
         "$cframe" => {
-            let a = numbers(12)?;
-            let mut frame = [0.0f32; 12];
-            frame.copy_from_slice(&a);
-            Ok(OwnedValue::CFrame(frame))
+            if inner.is_array() {
+                let a = numbers(12)?;
+                let mut frame = [0.0f32; 12];
+                frame.copy_from_slice(&a);
+                return Ok(OwnedValue::CFrame(frame));
+            }
+            crate::cframe::frame12(inner, property)
+                .map(OwnedValue::CFrame)
+                .ok_or_else(|| unsupported("$cframe: no position, or an unusable rotation"))
         }
         "$string" | "$shared_string" => inner
             .as_str()
@@ -740,6 +785,60 @@ fn owned_tagged_value(v: &J) -> Result<OwnedValue, TranslateError> {
                 max: a[1],
             })
         }
+        "$number_sequence" => {
+            // The whole sequence is rejected when malformed — silently
+            // dropping a keypoint changes gradients (the converter's rule).
+            let points = inner
+                .as_array()
+                .filter(|a| a.len() <= 20)
+                .ok_or_else(|| unsupported("invalid number sequence"))?;
+            let mut keypoints = Vec::with_capacity(points.len());
+            for point in points {
+                let p = point
+                    .get("$number_keypoint")
+                    .and_then(J::as_array)
+                    .filter(|a| a.len() == 3)
+                    .ok_or_else(|| unsupported("invalid number keypoint"))?;
+                keypoints.push((finite_f32(&p[0])?, finite_f32(&p[1])?, finite_f32(&p[2])?));
+            }
+            Ok(OwnedValue::NumberSequence(keypoints))
+        }
+        "$color_sequence" => {
+            let points = inner
+                .as_array()
+                .filter(|a| a.len() <= 20)
+                .ok_or_else(|| unsupported("invalid color sequence"))?;
+            let mut keypoints = Vec::with_capacity(points.len());
+            for point in points {
+                let p = point
+                    .get("$color_keypoint")
+                    .and_then(J::as_array)
+                    .filter(|a| a.len() == 2)
+                    .ok_or_else(|| unsupported("invalid color keypoint"))?;
+                let rgb = p[1]
+                    .get("$color3")
+                    .and_then(J::as_array)
+                    .filter(|a| a.len() == 3)
+                    .ok_or_else(|| unsupported("invalid keypoint color"))?;
+                keypoints.push((
+                    finite_f32(&p[0])?,
+                    [finite_f32(&rgb[0])?, finite_f32(&rgb[1])?, finite_f32(&rgb[2])?],
+                ));
+            }
+            Ok(OwnedValue::ColorSequence(keypoints))
+        }
+        // The wire's numeric byte form only; the named object/list forms
+        // need the face-bit assignments, which are the typed path's.
+        "$faces" => inner
+            .as_u64()
+            .filter(|b| *b & !0b111_111 == 0)
+            .map(|b| OwnedValue::Faces(b as u8))
+            .ok_or_else(|| unsupported("bad Faces byte")),
+        "$enum" => inner
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .map(|n| OwnedValue::Enum(n as u32))
+            .ok_or_else(|| unsupported("bad enum number")),
         other => Err(unsupported(other)),
     }
 }
@@ -848,9 +947,15 @@ fn translate_create(fields: CreateFields<'_>, ids: &mut Ids, stats: &mut Transla
     };
     let parent_unbound = matches!(fields.parent, Some(p) if ids.lookup(p).is_none());
     let (child, is_new) = ids.bind(fields.id, parent_instance);
+    // The live consumer refreshes a duplicate create only when the class
+    // it names matches the existing instance's; a different class under
+    // the same id applies nothing (counted as a duplicate only).
+    let class_matches =
+        is_new || ids.class_of(child).is_none_or(|known| known == fields.class);
     let mut msgs = Vec::new();
     if is_new {
         stats.creates += 1;
+        ids.record_class(child, fields.class);
         if parent_unbound {
             if let Some(wanted) = fields.parent {
                 ids.set_waiting_parent(fields.id, wanted);
@@ -875,8 +980,22 @@ fn translate_create(fields: CreateFields<'_>, ids: &mut Ids, stats: &mut Transla
     } else {
         // A re-sent create carries authoritative properties (the live
         // consumer's same-class refresh); a node parent reparents.
+        // A *different* class under the same id refreshes nothing.
         stats.duplicate_creates += 1;
-        if let Some(parent_id) = fields.parent {
+        if class_matches {
+            ids.record_class(child, fields.class);
+            if let Some(name) = fields.name {
+                msgs.push(Msg::Prop {
+                    instance: child,
+                    name: "Name".to_owned(),
+                    value: OwnedValue::String(name.clone()),
+                    quiet: false,
+                });
+                stats.properties += 1;
+            }
+        }
+        if class_matches {
+            if let Some(parent_id) = fields.parent {
             match ids.lookup(parent_id) {
                 Some(new_parent) => {
                     reparent_bound(child, new_parent, Some(fields.id), ids, stats, &mut msgs);
@@ -887,13 +1006,16 @@ fn translate_create(fields: CreateFields<'_>, ids: &mut Ids, stats: &mut Transla
                 }
             }
         }
+        }
     }
-    for (property, value) in fields.properties {
+    if class_matches {
+        for (property, value) in fields.properties {
         // The name rides on the tree insert; it is not also a property write.
         if property.as_str() == "Name" {
             continue;
         }
-        emit_property(child, property, value, ids, stats, &mut msgs);
+            emit_property(child, property, value, ids, stats, &mut msgs);
+        }
     }
     if is_new {
         // Children parked on this id attach now that it exists (their
@@ -1133,7 +1255,7 @@ fn emit_property(
         }
         return;
     }
-    match owned_value(value) {
+    match owned_value_for(value, Some(property)) {
         Ok(converted) => {
             msgs.push(Msg::Prop {
                 instance,
@@ -1549,6 +1671,129 @@ mod tests {
             .filter(|m| matches!(m, Msg::Parent { .. }))
             .cloned()
             .collect()
+    }
+
+    #[test]
+    fn object_cframe_spellings_and_sequences_convert() {
+        use rustudio_engine::rstack::OwnedValue as OV;
+        // Basis selector (rotation_id 3): rove's matrix, row-major.
+        let v = owned_value(&json!({
+            "$cframe": {"position": [4, 5, 6], "rotation_id": 3}
+        }))
+        .expect("selector decodes");
+        assert_eq!(
+            v,
+            OV::CFrame([1.0, 0.0, 0.0, 4.0, 0.0, 0.0, -1.0, 5.0, 0.0, 1.0, 0.0, 6.0])
+        );
+        // Packed identity quaternion, inline.
+        let v = owned_value(&json!({
+            "$cframe": {"position": [1, 2, 3], "rotation": "0000000000c0"}
+        }))
+        .expect("packed decodes");
+        assert_eq!(
+            v,
+            OV::CFrame([1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 2.0, 0.0, 0.0, 1.0, 3.0])
+        );
+        // Untagged frame object (create node props / ISR spelling).
+        let v = owned_value(&json!({"position": [7, 8, 9], "rotation_id": 2}))
+            .expect("untagged frame decodes");
+        assert_eq!(
+            v,
+            OV::CFrame([1.0, 0.0, 0.0, 7.0, 0.0, 1.0, 0.0, 8.0, 0.0, 0.0, 1.0, 9.0])
+        );
+        // ReplicationPV small-number selectors use the PAIRS table: 1 is
+        // identity there (invalid in rotation_id space where 1 is a
+        // parallel pair).
+        let pv = owned_value_for(
+            &json!({"position": [0, 0, 0], "rotation": 1}),
+            Some("ReplicationPV"),
+        )
+        .expect("pv selector 1 is identity");
+        assert_eq!(
+            pv,
+            OV::CFrame([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+        );
+        assert!(owned_value(&json!({"position": [0, 0, 0], "rotation": 1})).is_err());
+        // Sequences.
+        let seq = owned_value(&json!({
+            "$number_sequence": [
+                {"$number_keypoint": [0, 1, 0]},
+                {"$number_keypoint": [1, 2, 0]}
+            ]
+        }))
+        .expect("number sequence converts");
+        assert_eq!(
+            seq,
+            OV::NumberSequence(vec![(0.0, 1.0, 0.0), (1.0, 2.0, 0.0)])
+        );
+        let cseq = owned_value(&json!({
+            "$color_sequence": [
+                {"$color_keypoint": [0, {"$color3": [1, 0, 0]}]}
+            ]
+        }))
+        .expect("color sequence converts");
+        assert_eq!(cseq, OV::ColorSequence(vec![(0.0, [1.0, 0.0, 0.0])]));
+        // Malformed sequence refused whole.
+        assert!(owned_value(&json!({
+            "$number_sequence": [{"$number_keypoint": [0, 1]}]
+        }))
+        .is_err());
+        // Faces byte and enum number.
+        assert_eq!(owned_value(&json!({"$faces": 63})).expect("faces"), OV::Faces(63));
+        assert!(owned_value(&json!({"$faces": 255})).is_err(), "bit outside the six faces");
+        assert_eq!(
+            owned_value(&json!({"$enum": 5})).expect("enum"),
+            OV::Enum(5)
+        );
+    }
+
+    #[test]
+    fn duplicate_create_with_a_different_class_applies_nothing() {
+        let mut ids = Ids::new();
+        let mut stats = TranslateStats::default();
+        let first = json!({
+            "kind": "create", "id": "3:2",
+            "node": {"class_name": "Part", "properties": {"Anchored": true}}
+        });
+        let msgs = translate(&decode(&first), &mut ids, &mut stats);
+        let child = ids.lookup("3:2").expect("create binds the id");
+        assert_eq!(ids.class_of(child), Some("Part"));
+        assert!(msgs.iter().any(|m| matches!(m,
+            Msg::Prop { name, value: OwnedValue::Bool(true), .. } if name == "Anchored")));
+        // Duplicate create, SAME class: refreshes — Name rides as a Prop,
+        // properties apply.
+        let again = json!({
+            "kind": "create", "id": "3:2",
+            "node": {
+                "class_name": "Part", "name": "Renamed",
+                "properties": {"Anchored": false}
+            }
+        });
+        let msgs = translate(&decode(&again), &mut ids, &mut stats);
+        assert_eq!(stats.duplicate_creates, 1);
+        assert!(
+            msgs.iter().any(|m| matches!(m,
+                Msg::Prop { instance, name, value: OwnedValue::String(s), .. }
+                if *instance == child && name == "Name" && s == "Renamed")),
+            "same-class duplicate refreshes Name: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| matches!(m,
+                Msg::Prop { name, value: OwnedValue::Bool(false), .. } if name == "Anchored")),
+            "same-class duplicate refreshes props: {msgs:?}"
+        );
+        // Duplicate create, DIFFERENT class: counted, nothing applied.
+        let other = json!({
+            "kind": "create", "id": "3:2",
+            "node": {
+                "class_name": "MeshPart", "name": "Nope",
+                "properties": {"Anchored": true}
+            }
+        });
+        let msgs = translate(&decode(&other), &mut ids, &mut stats);
+        assert_eq!(stats.duplicate_creates, 2);
+        assert!(msgs.is_empty(), "class-changed duplicate applies nothing: {msgs:?}");
+        assert_eq!(ids.class_of(child), Some("Part"), "recorded class unchanged");
     }
 
     #[test]

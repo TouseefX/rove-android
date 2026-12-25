@@ -60,15 +60,14 @@ pub enum OutboundRecord {
         /// The encoded arguments.
         arguments: Vec<J>,
     },
-    /// A RemoteFunction client reply ([`Msg::Return`]). `ok` is always
-    /// true in this slice: carrying an error return needs the `Msg`
-    /// mirror to grow an ok flag (PORT.md §9).
+    /// A RemoteFunction client reply ([`Msg::Return`]). A failed call
+    /// (`ok: false`) carries no values and the error text instead.
     ClientReply {
         /// The invoked node's rove id (remembered from its `Invoke`).
         node: String,
         /// The correlation id, narrowed to the boundary's `i32`.
         request_id: i32,
-        /// Whether the call succeeded (`true` here; see variant docs).
+        /// Whether the call succeeded.
         ok: bool,
         /// The encoded return values (one for a `Return`).
         values: Vec<J>,
@@ -225,22 +224,44 @@ impl OutboundEncoder {
                     arguments,
                 })
             }
-            Msg::Return { call_id, value } => {
+            Msg::Return {
+                call_id,
+                ok,
+                value,
+                error,
+            } => {
                 let node = match self.calls.get(call_id) {
                     Some(node) => node.clone(),
                     None => return Err(EncodeError::UnknownCall(*call_id)),
                 };
                 let request_id = i32::try_from(*call_id)
                     .map_err(|_| EncodeError::CallIdOverflow(*call_id))?;
-                let values = vec![owned_to_wire_json(value, ids)?];
                 self.calls.remove(call_id);
-                Ok(OutboundRecord::ClientReply {
-                    node,
-                    request_id,
-                    ok: true,
-                    values,
-                    error: None,
-                })
+                if *ok {
+                    Ok(OutboundRecord::ClientReply {
+                        node,
+                        request_id,
+                        ok: true,
+                        values: vec![owned_to_wire_json(value, ids)?],
+                        error: None,
+                    })
+                } else {
+                    // A failed call carries the error text, no values;
+                    // the payload value is not wire-encoded (it may not
+                    // even be encodable, and the text is what the server
+                    // surfaces).
+                    Ok(OutboundRecord::ClientReply {
+                        node,
+                        request_id,
+                        ok: false,
+                        values: Vec::new(),
+                        error: Some(
+                            error
+                                .clone()
+                                .unwrap_or_else(|| "remote function errored".to_owned()),
+                        ),
+                    })
+                }
             }
             Msg::Physics {
                 instance,
@@ -408,6 +429,30 @@ pub fn owned_to_wire_json(value: &OwnedValue, ids: &Ids) -> Result<J, EncodeErro
                 { "$vector3": finite3(direction, "non-finite Ray direction")? },
             ]
         }),
+        OwnedValue::NumberSequence(points) => {
+            let mut encoded = Vec::with_capacity(points.len());
+            for (time, value, easing) in points {
+                if !time.is_finite() || !value.is_finite() || !easing.is_finite() {
+                    return Err(unsupported("non-finite number keypoint"));
+                }
+                encoded.push(json!({ "$number_keypoint": [*time, *value, *easing] }));
+            }
+            json!({ "$number_sequence": encoded })
+        }
+        OwnedValue::ColorSequence(points) => {
+            let mut encoded = Vec::with_capacity(points.len());
+            for (time, rgb) in points {
+                if !time.is_finite() || !rgb.iter().all(|n| n.is_finite()) {
+                    return Err(unsupported("non-finite color keypoint"));
+                }
+                encoded.push(json!({
+                    "$color_keypoint": [*time, { "$color3": [rgb[0], rgb[1], rgb[2]] }]
+                }));
+            }
+            json!({ "$color_sequence": encoded })
+        }
+        OwnedValue::Faces(bits) => json!({ "$faces": *bits }),
+        OwnedValue::Enum(n) => json!({ "$enum": *n }),
         OwnedValue::Rect { .. } => return Err(unsupported("Rect has no wire encoding yet")),
         OwnedValue::Axes(_) => return Err(unsupported("Axes has no wire encoding yet")),
         OwnedValue::NumberRange { .. } => {
@@ -538,7 +583,9 @@ mod tests {
         assert_eq!(enc.pending_calls(), 1);
         let ret = Msg::Return {
             call_id: 42,
+            ok: true,
             value: OwnedValue::String("done".to_owned()),
+            error: None,
         };
         assert_eq!(
             enc.encode(&ret, &ids),
@@ -639,7 +686,9 @@ mod tests {
             },
             Msg::Return {
                 call_id: 9,
+                ok: true,
                 value: OwnedValue::Nil,
+                error: None,
             },
             Msg::Event {
                 instance: part,
@@ -665,6 +714,61 @@ mod tests {
         assert_eq!(stats.dropped_unsupported_msg, 1);
         assert_eq!(stats.dropped_unknown_call, 1);
         assert_eq!(stats.dropped_unsupported_value, 1);
+    }
+
+    #[test]
+    fn failed_return_carries_error_text_and_no_values() {
+        let mut ids = Ids::new();
+        let part = ids.bind("3:12", ROOT_ID).0;
+        let mut enc = OutboundEncoder::new();
+        let invoke = Msg::Invoke {
+            instance: part,
+            name: "OnClientInvoke".to_owned(),
+            args: vec![],
+            call_id: 7,
+        };
+        enc.encode(&invoke, &ids).expect("invoke encodes");
+        let failed = Msg::Return {
+            call_id: 7,
+            ok: false,
+            value: OwnedValue::String("boom".to_owned()),
+            error: Some("handler blew up".to_owned()),
+        };
+        assert_eq!(
+            enc.encode(&failed, &ids),
+            Ok(OutboundRecord::ClientReply {
+                node: "3:12".to_owned(),
+                request_id: 7,
+                ok: false,
+                values: vec![],
+                error: Some("handler blew up".to_owned()),
+            })
+        );
+        assert_eq!(enc.pending_calls(), 0, "failed return still answers the call");
+        // No VM-supplied text: a generic message, still no values.
+        let invoke = Msg::Invoke {
+            instance: part,
+            name: "OnClientInvoke".to_owned(),
+            args: vec![],
+            call_id: 8,
+        };
+        enc.encode(&invoke, &ids).expect("invoke encodes");
+        let failed = Msg::Return {
+            call_id: 8,
+            ok: false,
+            value: OwnedValue::Nil,
+            error: None,
+        };
+        assert_eq!(
+            enc.encode(&failed, &ids),
+            Ok(OutboundRecord::ClientReply {
+                node: "3:12".to_owned(),
+                request_id: 8,
+                ok: false,
+                values: vec![],
+                error: Some("remote function errored".to_owned()),
+            })
+        );
     }
 
     #[test]

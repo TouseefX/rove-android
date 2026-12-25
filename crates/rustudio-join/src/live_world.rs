@@ -78,6 +78,12 @@ pub(crate) enum ClientRemote {
     WorkspaceToolEquip { humanoid: String, tool: String },
     HumanoidState { humanoid: String, root: String, state: u32 },
     HumanoidSit { humanoid: String, root: String, sit: bool },
+    /// An ownership physics pose from the bridge's outbound drain
+    /// (`Msg::Physics`): wire-ready `$cframe` JSON plus velocity. The
+    /// session acknowledges these at the handover boundary; the ISR pose
+    /// send still runs through `PhysicsWriter` off the Document
+    /// (PORT.md §9), so they are counted refusals there for now.
+    PhysicsPose { node: String, cframe: J, velocity: [f32; 6] },
 }
 
 /// One locally played character Animator update. The session rechecks the
@@ -1113,6 +1119,15 @@ impl LiveWorld {
                 }) { return Err("invalid contact batch"); }
                 contacts.iter().map(|c| c.part.len() + c.other.len() + c.listener.len() + 1).sum()
             }
+            ClientRemote::PhysicsPose { node, cframe, velocity } => {
+                if node.is_empty() || node.len() > 32
+                    || !velocity.iter().all(|v| v.is_finite())
+                {
+                    return Err("invalid physics pose");
+                }
+                let cframe_len = serde_json::to_vec(cframe).map_err(|_| "invalid physics pose cframe")?.len();
+                node.len() + cframe_len + 24
+            }
             ClientRemote::CharacterAnimation(updates) => {
                 if updates.is_empty() || updates.len() > 64 || updates.iter().any(|u| {
                     u.animator.len() > 32 || u.id.is_empty() || u.id.len() > 1024
@@ -1191,6 +1206,12 @@ impl LiveWorld {
 
     pub fn queue_client_reply(&self, reply: ClientReply) -> Result<(), &'static str> {
         self.queue_remote(ClientRemote::Reply(reply))
+    }
+
+    /// Queue an ownership physics pose (the bridge encoder's
+    /// `PhysicsPose` record) for the session handover drain.
+    pub fn queue_physics_pose(&self, node: String, cframe: J, velocity: [f32; 6]) -> Result<(), &'static str> {
+        self.queue_remote(ClientRemote::PhysicsPose { node, cframe, velocity })
     }
 
     /// Queue only on an explicit menu confirmation, not on ordinary deaths or

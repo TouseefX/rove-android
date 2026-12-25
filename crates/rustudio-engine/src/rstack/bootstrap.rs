@@ -160,6 +160,18 @@ pub enum OwnedValue {
         /// The upper bound.
         max: f32,
     },
+    /// A number sequence: (time, value, easing-raw) keypoints, as the
+    /// wire reads them (the easing component is carried raw; the typed
+    /// path owns its enum meaning).
+    NumberSequence(Vec<(f32, f32, f32)>),
+    /// A colour sequence: (time, [r, g, b]) keypoints.
+    ColorSequence(Vec<(f32, [f32; 3])>),
+    /// Selected faces as a bitfield byte (Right/Top/Back/Left/Bottom/
+    /// Front bits, as the wire's numeric `$faces` form carries them).
+    Faces(u8),
+    /// An enum item by numeric value (its type/name are the typed
+    /// path's; the untyped subset carries the number only).
+    Enum(u32),
 }
 
 /// A replication message on the rove→r-engine bridge (D2, §4.2).
@@ -243,8 +255,14 @@ pub enum Msg {
     Return {
         /// The call id this return answers.
         call_id: u64,
-        /// The returned value.
+        /// Whether the answered call succeeded. A failed call's
+        /// `value` is its error payload (if any); the outbound
+        /// encoder sends it as the reply's error text, not a value.
+        ok: bool,
+        /// The returned value (the error payload when `ok` is false).
         value: OwnedValue,
+        /// The failure message for a failed call, when the VM gave one.
+        error: Option<String>,
     },
     /// Terrain voxel block.
     Terrain {
