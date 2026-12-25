@@ -174,6 +174,98 @@ probe(function()
 end)
 probe(function() return typeof(game), typeof(CFrame.new()), tostring(game) end)
 probe(function() local m = Instance.new("ModuleScript") return m.Source ~= nil end)
+
+-- tier 2: the surfaces a live client touches that a bare boot never
+-- reaches — data/messaging/teleport/http backends, purchase prompts,
+-- humanoid/animation/sound playback, network ownership, editable
+-- meshes, terrain voxels. Each runs on its own spawned thread so a
+-- yielding or failing backend cannot stall the probe chunk; the
+-- steps after the run flush them.
+local function probe_async(fn)
+    task.spawn(function()
+        pcall(fn)
+    end)
+end
+
+probe_async(function()
+    local ds = game:GetService("DataStoreService"):GetDataStore("SpikeCensusProbe")
+    return ds:GetAsync("probe-key")
+end)
+probe_async(function()
+    local ds = game:GetService("DataStoreService"):GetDataStore("SpikeCensusProbe")
+    ds:SetAsync("probe-key", 42)
+end)
+probe_async(function()
+    return game:GetService("MessagingService"):PublishAsync("spike-census", "probe")
+end)
+probe_async(function()
+    local conn = game:GetService("MessagingService"):SubscribeAsync("spike-census", function() end)
+    conn:Disconnect()
+end)
+probe_async(function()
+    return game:GetService("TeleportService"):GetLocalPlayerTeleportDestination()
+end)
+probe_async(function()
+    return game:GetService("HttpService"):GetAsync("https://example.com/")
+end)
+probe_async(function()
+    local player = game:GetService("Players").LocalPlayer
+    return game:GetService("MarketplaceService"):PromptPurchase(player, 12345)
+end)
+probe_async(function()
+    return game:GetService("Players"):GetHumanoidDescriptionFromUserId(1)
+end)
+probe_async(function()
+    return game:GetService("TextService"):FilterStringAsync("probe", 1)
+end)
+probe(function()
+    local sound = Instance.new("Sound")
+    sound.SoundId = "rbxassetid://0"
+    sound:Play()
+    return sound.IsPlaying, sound.TimePosition, sound.Volume
+end)
+probe(function()
+    local humanoid = Instance.new("Humanoid")
+    humanoid.WalkSpeed = 16
+    humanoid.Jump = true
+    humanoid:MoveTo(Vector3.zero)
+    return humanoid.WalkSpeed, humanoid.Health, humanoid:GetState()
+end)
+probe(function()
+    local anim = Instance.new("Animation")
+    anim.AnimationId = "rbxassetid://0"
+    local track = Instance.new("Animator"):LoadAnimation(anim)
+    track:Play()
+    track.AdjustSpeed = 1.5
+    return track.IsPlaying, track.Length
+end)
+probe(function()
+    local part = Instance.new("Part")
+    part:SetNetworkOwner(nil)
+    return part:GetNetworkOwner()
+end)
+probe(function()
+    return workspace:QueryDescendants("Part")
+end)
+probe(function()
+    local stats = game:GetService("Stats")
+    return stats:GetTotalMemoryUsageMb()
+end)
+probe(function()
+    return workspace.Terrain:ReadVoxels(Region3.new(Vector3.zero, Vector3.new(4, 4, 4)), 4)
+end)
+probe(function()
+    return game:GetService("Lighting"):GetSunDirection(), game:GetService("Lighting").Technology
+end)
+probe_async(function()
+    local mesh = game:GetService("MeshContentProvider"):CreateEditableMesh()
+    local vertex = mesh:AddVertex(Vector3.zero)
+    mesh:AddTriangle(vertex, vertex, vertex)
+    return mesh:GetVertexCount()
+end)
+probe_async(function()
+    return game:GetService("AssetService"):CreateEditableMesh()
+end)
 "#;
 
 #[cfg(test)]
@@ -235,7 +327,9 @@ mod tests {
         assert!(call.is_finished().expect("probe outcome readable"));
         emulator.step(0.05).expect("frame steps");
         emulator.step(0.05).expect("frame steps");
-        emulator.run_until(0.2).expect("virtual time advances");
+        // Tier-2 probes run on spawned threads (data/http backends);
+        // advance virtual time so they run to completion.
+        emulator.run_until(2.0).expect("virtual time advances");
 
         let after = missing_census(&engine);
         eprintln!("missing census after feed ({} entries):", after.len());
