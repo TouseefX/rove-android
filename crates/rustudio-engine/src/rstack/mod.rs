@@ -61,7 +61,7 @@ pub struct InstanceId(pub u64);
 /// `T` must be `Send`: the design's boundary rule (§4.3) forbids `Rc` and
 /// `Str(Rc<[u8]>)` — `Msg`/`Value` are `!Send` and are constructed only on the
 /// engine thread, never on a network or render thread.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BoundaryFrame<T> {
     /// Monotonic sequence number, so a consumer can detect drops/reordering.
     pub seq: u64,
@@ -202,7 +202,7 @@ impl<T> fmt::Debug for JournalReceiver<T> {
 // Compile-time enforcement of the §4.3 boundary rule: the boundary only ever
 // carries `Send` (owned, plain) data, never `Rc` / `Str(Rc<[u8]>)`.
 const _: () = {
-    fn assert_send<T: Send>() {}
+    const fn assert_send<T: Send>() {}
     assert_send::<BoundaryFrame<u64>>();
     assert_send::<EngineInstanceId>();
     assert_send::<InstanceId>();
