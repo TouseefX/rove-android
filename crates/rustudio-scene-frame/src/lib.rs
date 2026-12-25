@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 /// One instance's change versions: bumped on its own property / attribute /
 /// tag changes (`version`) and on child-list changes (`child_version`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeVersions {
     /// Bumped on every own property / attribute / tag change.
     pub version: u32,
@@ -42,7 +42,7 @@ pub struct NodeVersions {
 /// property write moves `write`, any parent change moves `structure`, any
 /// direct mutation bypassing the normal store moves `direct`, and any
 /// rename moves `name`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SceneVersions {
     /// Bumped on every parent change anywhere.
     pub structure: u64,
@@ -475,7 +475,7 @@ mod tests {
 
     #[test]
     fn unchanged_versions_reuse_frame_with_empty_delta() {
-        let mut dom = golden_dom();
+        let dom = golden_dom();
         let mut extractor = SceneExtractor::new();
         let (frame, delta) = extractor.refresh(&dom);
         assert_eq!(delta.changed, vec![1, 2, 3], "first walk reports all new");
