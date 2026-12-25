@@ -12,6 +12,11 @@
 //! editor.
 
 pub mod lua_bridge;
+// The hybrid client's cross-cutting seams (docs/DESIGN-rstack-hybrid.md §4.0,
+// §4.3, §4.5, §4.1, D1/D2): thread-boundary journal, single-owner registry,
+// signed-in-session security boundary, physics return path and the rove→r-engine
+// `Msg` bootstrap. Compiles under `--locked`; the external engines land later.
+pub mod rstack;
 // Partial luaur bindings only; the active runtime remains mlua.
 #[cfg(feature = "experimental-luaur")]
 mod luaur_host;

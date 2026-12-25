@@ -56,6 +56,21 @@ The rest of `docs/`:
   `src/live_remote.rs`, `crates/rustudio-join`, `crates/rustudio-live`)
   and the replication bridge design.
 - `checks/parity/`: per-area notes and results comparing rustudio with Studio.
+- [docs/DESIGN-rstack-hybrid.md](docs/DESIGN-rstack-hybrid.md): the converged
+  hybrid design (r-engine backend + r-interface GUI layer, fork physics/3D/audio/
+  Android kept) — §4.0 one-owner rule, §4.1 physics return path (D4: rapier),
+  §4.3 thread-boundary rule, §4.5 session security boundary, decisions D1–D8.
+- [docs/PORT.md](docs/PORT.md): the living port ledger for that design (module
+  map, golden tests, milestones, blockers). The compiled contract surface today
+  is `crates/rustudio-engine/src/rstack/` (`BoundedJournal`, `OwnerRegistry`,
+  `rstack::security` negative-isolation tests, physics return path, D1/D2 `Msg`
+  bootstrap). Update PORT.md in the same commit as any slice that moves a seam.
+- `skills/`: vendored agent skills — `skills/rustport` (porting discipline:
+  original is spec, golden tests first, vertical slices always green),
+  `skills/rust-skills` (Rust idiom/style guidance), `skills/beautifulrust`
+  (lint config in `skills/beautifulrust/lints/`; root `.clippy.toml`). Guidance
+  for new code, not a CI gate: the workspace stays edition 2021 and `--locked`
+  (see PORT.md §8 for the recorded deviations).
 
 ## How changes should look
 

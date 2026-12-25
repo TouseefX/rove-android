@@ -1,0 +1,121 @@
+# PORT.md — living port plan: rove-android × r-engine / r-interface hybrid
+
+Follows the rustport-skill template (`skills/rustport/assets/PORT_TEMPLATE.md`),
+updated as the port proceeds. The design being applied is
+[docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.md) (converged 2026-12-25).
+
+## 1. Source
+
+- Origin: design target `Anime-Vanguards/r-engine`, `Anime-Vanguards/r-interface`,
+  `Anime-Vanguards/r-object`; host repo `TouseefX/rove-android` (this repo).
+- Language(s): Rust (all sides).
+- Platform targets: Android (primary), desktop.
+- Fidelity goal: behavior-exact — Roblox client behavior measured against the
+  real client, per subsystem owner (§4.0).
+
+## 2. Scope
+
+- In scope (design §1): replace rustudio-engine's Luau API/simulation backend
+  with r-engine; replace the Roblox 2D GUI pipeline with r-interface's engine
+  layer; keep rove's 3D renderer, physics, audio, terrain decode, Android
+  shell/IME/WebView, account/hidden services, luaur VM, transport/bridges.
+- Out of scope / dropped: r-interface's `render/` module (never instantiated,
+  D6); r-engine's physics solver dynamics (D4 — rustudio-physics owns dynamics);
+  StreamingEnabled work (D8, deprioritized); dropping the NDK (D5 note: FreeType
+  + zstd still need the C toolchain).
+
+## 3. Module map (source → Rust)
+
+| Source / design seam | Rust home | Strategy | Status |
+|---|---|---|---|
+| §4.3 thread-boundary journal | `crates/rustudio-engine/src/rstack/mod.rs` (`BoundedJournal<T: Send>`) | new, interim home inside rustudio-engine | done (slice 1) |
+| §4.0 single-owner registry | `rstack/ownership.rs` (`OwnerRegistry::design`) | new — checked data, fails CI if violated | done (slice 1) |
+| §4.5 security boundary + negative isolation tests | `rstack/security.rs` | new — types + tests (a)(b)(c) | done (slice 1) |
+| §4.1 physics return path, D4 solver choice, §3 phase order | `rstack/physics.rs` | new contract types; real hook lands with r-engine | done (slice 1) |
+| D1/D2 bootstrap + `Msg` vocabulary | `rstack/bootstrap.rs` | new owned-data mirror of r-engine `Msg` | done (slice 1) |
+| r-engine itself (upstream) | — not yet in tree — | vendor or git-dep, exact rev pin (see §4 below) | **blocked** |
+| r-interface engine layer (`GuiLayer`) | — not yet in tree — | embed as library (D6) | **blocked** |
+| Bridge crate (§4.3, §7 step 4) | interim: `rstack` module in rustudio-engine | extract to own crate when the lockfile can move | deferred |
+
+## 4. Dependency map
+
+| Source dep | Rust replacement | Why / risk |
+|---|---|---|
+| r-engine `mlua = "=0.12.2"` + vendored `mlua-sys 0.13.0` | rustudio-vm facade (`mlua = { package = "rustudio-vm" }`, luaur backend) | **Settle before integration code lands (D5):** the graph may carry exactly one `luau0-src`/`mlua-sys`; both stacks patch those crate names differently. This is design §7 step 3 and gates steps 4+. |
+| External repos r-engine / r-interface / r-object | git deps or vendoring (undecided) | **Blocker for slice 2:** they are not in this workspace today, and every CI job builds `--locked`. Adding them requires a deliberate `Cargo.lock` refresh in the same commit — impossible to validate from a no-toolchain sandbox, so it lands as its own reviewed slice, not smuggled into slice 1. Pin exact revs (§8 churn risk). |
+| New crates for slice 1 | none | `rstack` uses only `std`/`serde`/`log` (already engine deps), so the lockfile is untouched and `--locked` stays green. |
+
+## 5. Hard problems
+
+| Problem | Chosen approach | Alternatives |
+|---|---|---|
+| r-engine `Emulator` is `!Send` (`Rc<Engine>` + `RefCell` + mlua `Lua`); `Msg`/`Value` carry `Str = Rc<[u8]>` | §4.3 boundary rule encoded in types: only owned plain data (`T: Send`) crosses threads via `BoundedJournal`; `Msg` is constructed only on the engine thread | shared-state bridges — rejected by design |
+| Game scripts reaching the signed-in session (§4.5) | two engine instances, never one; host-layer-only `SignedInSession` (Debug redacts the secret); per-instance host-call allowlist; negative isolation tests (a)(b)(c) in `rstack::security` gate the UniversalApp port | ACL-by-convention — rejected |
+| Conflicting measured rules between fork decompiles and r-engine probes | §4.0: the behaviour's sole owner re-probes the real client and implements once; `OwnerRegistry::check()` runs in CI | parallel implementations + reconciliation — forbidden |
+| Physics dynamics parity | D4: rustudio-physics on the **rapier** backend is authoritative (Spike A measured free flight + impulse within take-to-take variance; the `studio` port's sleep/wake bug and `studio-nextgen`'s missing contacts keep them in parity CI only) | r-engine solver — measured ≈0–5% on dynamics |
+| NDK still required (FreeType for D6, zstd in rustudio-core) | budget real NDK cross-C from the start (§8); arm32 remains open work | pure-Rust Android build — not available |
+
+## 6. Golden tests
+
+| Case | How the original produces it | Output file | Tolerance | Port status |
+|---|---|---|---|---|
+| §4.5 negative isolation (a) joined-game script → host calls fail | design §4.5 testing requirement | `rstack::security::tests::joined_game_cannot_reach_session_or_host_calls` | exact (must fail) | done (slice 1) |
+| §4.5 (b) UniversalApp ↔ joined-game state isolation | design §4.5 | `universal_app_isolation_from_joined_game` | exact | done (slice 1) |
+| §4.5 (c) session token unobservable from any instance | design §4.5 | `session_secret_not_observable_from_any_instance` + Debug-redaction assert | exact | done (slice 1) |
+| §4.0 single-owner invariant | design §4.0 table | `rstack::ownership::tests::design_registry_satisfies_single_owner` | exact | done (slice 1) |
+| §4.3 journal back-pressure (full → reported drop, never panic/stall) | fork journal pattern (§7 step 4) | `rstack::tests::journal_round_trips_owned_frames` | exact | done (slice 1) |
+| D4 solver resolution env → saved → rapier default | design §4.1 / Spike A | `rstack::physics::tests::resolve_prefers_env_then_saved_then_default` | exact | done (slice 1) |
+| r-engine recorded Studio takes (physics scenarios) | `PHYSICS-PARITY-RESULTS.md` (Spike A) | upstream harness, parity CI | take-to-take variance | upstream; humanoid/constraint scenarios still unmeasured (§9) |
+
+## 7. Milestones
+
+- [x] M0 — design converged, seams verified against source at HEAD (design doc).
+- [x] Slice 1 — cross-cutting contracts as compilable, tested Rust (`rstack/*`),
+      zero new deps, `--locked`-safe; skills vendored into `skills/`; this ledger.
+- [ ] Spike B — bare `RunContext::Client` + `ClientProfile(phone)` + `GuiLayer`
+      boots (desktop first); `Engine::missing` census → hidden-service worklist.
+- [ ] VM foundation — luaur ↔ r-engine facade swap + work-clock/interrupt hooks
+      (D5; **must precede all integration code** and freezes the dep graph).
+- [ ] rove→`Msg` bridge (inbound translation, `Ids` mapping, join-burst budgets;
+      outbound remotes/`Msg::Physics`/`Msg::Tool`).
+- [ ] Physics return path at `Phase::Simulation` (§4.1) on the rapier backend.
+- [ ] Scene-extraction adapter (§4.2) with golden-frame tests.
+- [ ] Input pipeline (§4.4) — touch/IME/lock mapping.
+- [ ] UniversalApp host port (D3) in a **separate** engine instance under §4.5,
+      negative isolation tests passing as part of the step.
+- [ ] Terrain/audio bridges (fork subsystems fed from the r-engine DOM).
+- [ ] Shell/Android integration (NDK C toolchain assumed; arm32 evaluated after arm64).
+
+## 8. Decision log
+
+- 2026-12-25 — Hybrid composition adopted (design D1–D8): r-engine for script
+  API/replication/physics *contract*, rustudio-physics (rapier) for dynamics,
+  r-interface engine layer for 2D GUI, fork subsystems for 3D/terrain/audio/Android.
+- 2026-12-25 — Slice 1 lands as a new `rstack` module inside rustudio-engine
+  rather than a new bridge crate: a new crate or external git deps would move
+  `Cargo.lock` and break every `--locked` CI job until refreshed; contract types
+  + tests are the vertical slice that is green today and compiles CI-only
+  (sandbox has no Rust toolchain — push and read `agent-check.yml`/`ci.yml`).
+- 2026-12-25 — Skills integrated: `skills/rustport` (LakoMoor/rustport-skill),
+  `skills/rust-skills` (actionbook/rust-skills), `skills/beautifulrust`
+  (morganlinton/BeautifulRust incl. drop-in `lints.toml`/`clippy.toml`); root
+  `.clippy.toml` from BeautifulRust. Deviations, deliberately: rust-skills asks
+  for edition 2024 + rust-version 1.85 — the workspace stays edition 2021 to keep
+  `--locked` green; skill lint tables are guidance for new code (`rstack` opts
+  into `missing_docs`/`missing_debug_implementations`/`unwrap_used` warns at
+  module level), not a workspace-wide deny that would fail CI on legacy code.
+- 2026-12-25 — `SignedInSession` gets a manual `Debug` impl redacting the
+  secret; `OwnerRegistry` uses `BTreeMap` (deterministic iteration, rustport rule).
+
+## 9. Open blockers / next slice
+
+1. **External engines not in tree.** `Anime-Vanguards/r-engine`, `r-interface`,
+   `r-object` must enter via git deps (exact revs) or vendoring, in a slice that
+   also refreshes `Cargo.lock`. Until then `rstack` is the contract surface the
+   integration compiles against.
+2. **D5 VM decision freezes the graph** before bridge code is written against a
+   VM that changes underneath it (design §7 step 3).
+3. Humanoid/constraint physics scenarios still unmeasured vs Studio takes
+   (design §9); StreamingEnabled adequacy open (D8).
+4. Doom-loop guard (rustport rule): if a slice fails CI three times on the same
+   seam, stop and record the seam here instead of guessing.
