@@ -158,10 +158,16 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
       rebuilds as the play `Document` the incumbent traversal consumes
       (world CFrames as stored `CFrame` props; a unit test draws the
       converted Part through `part_draw` with size/pose/alpha intact).
-      Remaining: per-frame incremental application (delta nodes into a
-      retained document for `Scene::sync`, instead of a full rebuild),
-      and skinning/effects reading `transformed_cframe` for
-      Bone/Attachment nodes.
+      Step three: `RetainedScene` applies each frame+delta into a retained
+      play document in place — removals first, inserts/updates in frame
+      walk order, properties for delta-changed nodes via `set_prop_live`,
+      and rename/reparent from a parent/name scan (a reparent need not
+      bump the moved node's own versions) — so `Scene::sync`'s marks see
+      real edits (unit-tested end to end through `Scene::sync`). Remaining
+      on this leg: a live-replica document kind (no undo entries per
+      frame), skinning/effects reading `transformed_cframe` for
+      Bone/Attachment nodes, and the production loop that drives
+      extractor -> retained scene -> sync from the engine host.
 - [ ] Input pipeline (§4.4) — touch/IME/lock mapping.
 - [ ] UniversalApp host port (D3) in a **separate** engine instance under §4.5,
       negative isolation tests passing as part of the step.
