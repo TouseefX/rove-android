@@ -136,15 +136,25 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
       `Phase::Simulation` hook itself (sync-out dirty set → rapier step
       → two-audience write-back) inside the engine host, which needs
       the D5-shaped VM decision for where it lives.
-- [ ] Scene-extraction adapter (§4.2) with golden-frame tests. Scoped
-      2026-12-25: premise verified against the pinned r-engine — DOM
-      change versions are pub (`dom.rs`: per-instance `version` /
-      `child_version`; globals `structure_version`, `write_version`,
-      `direct_version`, `name_version`), and `world_cframe()` /
-      `transformed_world_cframe()` are the read paths. First step when
-      taken: a spike golden-frame probe (script-built tree → version-
-      keyed extraction → golden snapshot), then rustudio-render's
-      traversal retarget. Not yet built.
+- [x] Scene-extraction adapter (§4.2): first step landed 2026-12-25.
+      The contract is a new tiny crate, `rustudio-scene-frame` (serde-only,
+      so the nested Spike B workspace can depend on it without dragging the
+      fork's Luau stack into its graph): owned `SceneFrame` snapshots pulled
+      through a `DomView` seam by `SceneExtractor`, keyed on the DOM's pub
+      change versions (per-instance `version`/`child_version`; globals
+      `structure_version`/`write_version`/`direct_version`/`name_version`
+      — all four must stand still for the cached frame to be reused).
+      Root-side unit tests drive it over a fake DOM (DFS order, golden
+      text, unchanged/write/add/remove deltas); `rstack::scene` re-exports
+      it. Spike side: `EngineDomView` over the real r-engine `State`
+      (transforms via pub `world_cframe`, look properties via cached
+      reflection name ids), proven by a golden-frame test — Luau builds
+      Folder+Part under Workspace, the frame carries the scripted
+      CFrame/Size/Color/Transparency/Anchored, and write/destroy refreshes
+      report exactly the touched node's delta. Remaining: rustudio-render's
+      traversal retarget onto `SceneFrame` (its `Document` walk is still
+      the incumbent), and `transformed_world_cframe` for Bone/Attachment
+      nodes when skinning lands.
 - [ ] Input pipeline (§4.4) — touch/IME/lock mapping.
 - [ ] UniversalApp host port (D3) in a **separate** engine instance under §4.5,
       negative isolation tests passing as part of the step.
