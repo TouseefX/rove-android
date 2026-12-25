@@ -4119,28 +4119,16 @@ mod tests {
         assert!(rpc.encode_client_reply_once(9, &schema, &view, &reply).is_err());
     }
 
-        #[test]
-    fn unencodable_head_reply_does_not_wedge_later_outbound_replies() {
-        let schema = test_schema();
-        let view = test_world();
-        let mut rpc = RpcSession::new(9, 7, (1, 2), 0x100000).unwrap();
-        rpc.observe_record(9, &schema, &view,
-            &record(1, vec![json!({"key":"1:3","event":0,"arguments":[2,[]]})]),
-            &HashSet::new()).unwrap();
-        // A queued reply whose receiver disappeared before send.
-        rpc.client_pending.insert(("9:9".into(), 1));
-        rpc.queue_client_reply(9, ClientReply {
-            node: "9:9".into(), request_id: 1, ok: true, values: vec![], error: None,
-        }).unwrap();
-        rpc.queue_client_reply(9, ClientReply {
-            node: "1:3".into(), request_id: 2, ok: true, values: vec![json!(7)], error: None,
-        }).unwrap();
-        let mut tx = MockTransport::default();
-        assert!(rpc.drain_outbound(9, &schema, &view, 1, &mut tx, 16).is_err());
-        assert!(!rpc.client_pending.contains(&("9:9".into(), 1)));
-        assert_eq!(rpc.drain_outbound(9, &schema, &view, 1, &mut tx, 16).unwrap(), 1);
-        assert_eq!(tx.0.len(), 1);
-    }
+    // `unencodable_head_reply_does_not_wedge_later_outbound_replies` used to
+    // live here and asserted that a queued reply whose receiver disappeared
+    // makes `drain_outbound` return `Err`. That contract is obsolete: upstream
+    // now treats a receiver removed before the send as a *dropped message*
+    // rather than a session-level error (the vanished remote cannot be
+    // answered, but the rest of the outbound queue must still flow), and
+    // upstream deleted this test in favour of
+    // `receivers_removed_before_the_send_drop_their_messages_not_the_session`
+    // below, which asserts the same anti-wedging property plus the dropped
+    // accounting. Keeping both meant the two contradicted each other.
 
         #[test]
     fn async_preparation_requires_a_later_correlated_reply() {

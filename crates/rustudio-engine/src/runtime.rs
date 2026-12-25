@@ -15399,6 +15399,31 @@ pub fn notify_prop_in(lua: &Lua, r: Ref, name: &str) {
     if !w.listening.contains(&r) && !w.listening.contains(&root) {
         return;
     }
+    // **Connected to *something* is not connected to `Changed`.** The test
+    // above only rules out an instance nobody listens to at all. A place that
+    // listens to `Changed` on one part, or to `ChildAdded` anywhere in the
+    // world, leaves `listening` populated, so every one of a live join's
+    // replicated property writes went on to allocate a Lua string for the
+    // property name, build an argument vector, and call `fire` — which then
+    // dropped it again at `hears`. The comment on `fire` (see its
+    // "Connected to *something* is not connected to *this*") already described
+    // this waste; here it is on the hot path of the join. One device log shows
+    // 1,065,714 property writes in a single join with the editor's replay
+    // alone taking 459 ms in one frame. Ask whether anyone hears the signal
+    // *before* building its arguments.
+    //
+    // `w.item_changed` has to be in this guard even though it is not a
+    // `Changed` listener: `fire` calls `domains::services::on_fire` *before*
+    // its own listener test (see the comment there — "skipping it for an
+    // instance nobody connected to would silently change what every script
+    // sees"), and `on_fire` turns a `Changed` into the `ItemChanged` queue when
+    // `item_changed` is set. Bailing out here without it would lose
+    // `ItemChanged` for every instance that no script connected `Changed` to.
+    let wants_changed = w.hears(r, "Changed") || w.item_changed;
+    let wants_named = rustudio_core::telemetry::on() || w.hears_suffixed(r, "Changed:", name);
+    if !wants_changed && !wants_named {
+        return;
+    }
     let class = w.d().class_of(r);
     let value_changed = name == "Value" && class.is_some_and(|c| doc::is_a(&c, "ValueBase"));
     let v = if value_changed {
@@ -15413,8 +15438,10 @@ pub fn notify_prop_in(lua: &Lua, r: Ref, name: &str) {
         }
     };
     if let Ok(mut w) = world(lua) {
-        w.fire(r, "Changed", vec![v]);
-        if rustudio_core::telemetry::on() || w.hears_suffixed(r, "Changed:", name) {
+        if wants_changed {
+            w.fire(r, "Changed", vec![v]);
+        }
+        if wants_named {
             w.fire(r, &format!("Changed:{name}"), vec![]);
         }
     }

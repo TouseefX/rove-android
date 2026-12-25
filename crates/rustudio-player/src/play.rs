@@ -843,6 +843,12 @@ impl PlaySession {
 struct PlayFrameInput {
     mode: RunMode,
     dt: f32,
+    /// The real time this frame spanned, uncapped. `dt` above is the
+    /// simulation step, which Play caps at `mech::MAX_FRAME_DT` (1/15 s).
+    /// `RunService.Heartbeat` / `RenderStepped` / `Stepped` are handed
+    /// `real_dt`, because in the real client their `deltaTime` argument is
+    /// the actual time since the previous frame, not the capped step.
+    real_dt: f32,
     realtime: bool,
     humanoid: Option<hum_glue::HumFrameOut>,
     local_input_edge: bool,
@@ -903,6 +909,10 @@ struct PendingPlayFrame {
     job: Option<PhysicsJob>,
     ready: Option<PhysicsFrame>,
     deferred_dt: f32,
+    /// The same carry as `deferred_dt`, but **not** capped at
+    /// `mech::MAX_FRAME_DT`: the true wall-clock time those frames spanned.
+    /// `RunService`'s frame events are given this, not the capped step.
+    deferred_real: f32,
     skip: rustc_hash::FxHashSet<Ref>,
     owned_root: Option<OwnedRoot>,
 }
@@ -912,6 +922,9 @@ struct PendingPlayFrame {
 pub(crate) struct ServerPhase {
     mode: RunMode,
     dt: f32,
+    /// Uncapped frame time, for `RunService`'s frame events (see
+    /// `PlayFrameInput::real_dt`).
+    real_dt: f32,
     realtime: bool,
     part_touches: Vec<(Ref, Ref, bool)>,
     character_touch_start: usize,
@@ -1162,7 +1175,7 @@ pub struct PlaySession {
     /// A tick whose server half the gameplay worker already ran while it
     /// waited for the display boundary (`play_worker_idle`), with the
     /// elapsed time its step deferred.
-    server_phase: Option<(ServerPhase, f32)>,
+    server_phase: Option<(ServerPhase, f32, f32)>,
     /// (server, client) `World::touch_rev` the physics' touch interest was built from.
     touch_seen: Option<(u64, u64)>,
     pub character: Option<Character>,
@@ -6697,17 +6710,22 @@ impl Game {
         );
         let phase = self.finish_server_phase(pending.input, result);
         if let Some(s) = self.play.as_mut() {
-            s.server_phase = Some((phase, pending.deferred_dt));
+            s.server_phase = Some((phase, pending.deferred_dt, pending.deferred_real));
         }
         self.shown_front();
     }
 
     pub(crate) fn step_play(&mut self, dt: f32, host: &mut dyn GameHost, keyboard: &PlayKeyboard, render_in_parallel: bool) -> bool {
+        // The frame's true wall-clock length, before any carry-in and before
+        // the `mech::MAX_FRAME_DT` cap below. This is what `RunService`'s
+        // frame events are told; the capped `dt` stays the simulation step.
+        let mut real_dt = dt;
         let mut dt = dt;
         let mut display_keys = None;
-        if let Some((phase, deferred)) = self.play.as_mut().and_then(|s| s.server_phase.take()) {
+        if let Some((phase, deferred, deferred_real)) = self.play.as_mut().and_then(|s| s.server_phase.take()) {
             // (Its server half ran early: play_worker_idle.)
             dt += deferred;
+            real_dt += deferred_real;
             self.server_front();
             let keys = display_keys.insert(self.capture_play_keys(keyboard));
             self.finish_client_phase(host, phase, keys);
@@ -6753,6 +6771,10 @@ impl Game {
                         // inherits to the same simulation hitch budget.
                         let elapsed = pending.deferred_dt + dt;
                         pending.deferred_dt = elapsed.min(rustudio_core::mech::MAX_FRAME_DT);
+                        // The uncapped carry, for `RunService`'s frame events:
+                        // a skipped frame really did elapse, and timers built on
+                        // `Heartbeat`/`RenderStepped` must be told so.
+                        pending.deferred_real += dt;
                         if elapsed > pending.deferred_dt {
                             rustudio_core::bench::add("physics_elapsed_clipped", f64::from(elapsed - pending.deferred_dt) * 1000.0, 1);
                         }
@@ -6767,6 +6789,7 @@ impl Game {
         }
         if let Some(pending) = self.play.as_mut().and_then(|s| s.pending_frame.take()) {
             dt += pending.deferred_dt;
+            real_dt += pending.deferred_real;
             self.server_front();
             // (Before the batch's poses land: a script's move of the player's
             // character while it ran, `hum_script_moves`.)
@@ -6795,6 +6818,14 @@ impl Game {
         // time(), physics and animations, while waits keep wall time (World::realtime).
         let realtime = self.fixed_dt.is_none();
         let elapsed = dt.clamp(0.0, rustudio_core::mech::MAX_FRAME_DT);
+        // The same frame, uncapped: this is the `deltaTime` `RunService`'s
+        // Heartbeat / RenderStepped / Stepped are given. Only the simulation
+        // is held to 1/15 s; in the real client these events report the time
+        // that actually passed, and a game's own timers (which accumulate that
+        // number) run at real speed when they do. Capping them here made every
+        // such timer slow down with the frame rate — at 8 fps a 10 s cooldown
+        // took about 20 s.
+        let real_elapsed = real_dt.max(0.0);
         if realtime && dt > elapsed {
             rustudio_core::bench::add("physics_elapsed_clipped", f64::from(dt - elapsed) * 1000.0, 1);
             // How many frames are losing game time *in a row*. One number says
@@ -6818,6 +6849,7 @@ impl Game {
             s.game.clip_streak = 0;
         }
         let dt = elapsed;
+        let real_dt = real_elapsed;
         // The in-game menu's Leave stops the session; Reset Character kills
         // the character on the server (Humanoid.Health = 0, as Roblox does).
         if self.play.as_ref().is_some_and(|s| {
@@ -7018,7 +7050,7 @@ impl Game {
             if matches!(mode, RunMode::Play | RunMode::Client) && !studio_path() {
                 self.hum_face_camera();
             }
-            self.lua_pre_physics(mode, dt, 0);
+            self.lua_pre_physics(mode, dt, real_dt, 0);
         }
         // 2. Character (owned by the client: written to both DataModels).
         let sc = rustudio_core::bench::scope("p2_character");
@@ -7067,7 +7099,7 @@ impl Game {
         }
         {
             let _s = rustudio_core::bench::scope("p2b_lua_pre");
-            self.lua_pre_physics(mode, dt, 1);
+            self.lua_pre_physics(mode, dt, real_dt, 1);
         }
         // The client's writes to its character in Stepped / PreSimulation (a mover's
         // value, AssemblyLinearVelocity) are this frame's (probe T26_presim_*).
@@ -7139,7 +7171,7 @@ impl Game {
             self.sync_touch_interest();
         }
         let input = PlayFrameInput {
-            mode, dt, realtime, humanoid: hum_out, local_input_edge: self.play_input_pose_due,
+            mode, dt, real_dt, realtime, humanoid: hum_out, local_input_edge: self.play_input_pose_due,
         };
         let s = self.play.as_mut().expect("playing");
         let owned_root = s.owned_root_pose();
@@ -7154,7 +7186,7 @@ impl Game {
         match queued {
             Ok((job, skip)) => {
                 s.pending_frame = Some(PendingPlayFrame {
-                    input, job: Some(job), ready: None, deferred_dt: 0.0, skip, owned_root,
+                    input, job: Some(job), ready: None, deferred_dt: 0.0, deferred_real: 0.0, skip, owned_root,
                 });
                 self.shown_front();
             }
@@ -7279,7 +7311,7 @@ impl Game {
     /// a gameplay worker whose physics finished early runs this half in
     /// the idle time before the boundary (`play_worker_idle`).
     fn finish_server_phase(&mut self, input: PlayFrameInput, result: StepResult) -> ServerPhase {
-        let PlayFrameInput { mode, dt, realtime, humanoid: hum_out, .. } = input;
+        let PlayFrameInput { mode, dt, real_dt, realtime, humanoid: hum_out, .. } = input;
         let sc = rustudio_core::bench::scope("p3_physics_publish");
         let mut char_touches = None;
         let mut state_change: Option<(State, State)> = None;
@@ -7493,7 +7525,7 @@ impl Game {
         let run_service = self.doc.find_child(root, "RunService");
         let humanoid_server = humanoid_ref.is_some().then_some(humanoid_ref);
         let mut phase = ServerPhase {
-            mode, dt, realtime, part_touches, character_touch_start, client_only, velocities,
+            mode, dt, real_dt, realtime, part_touches, character_touch_start, client_only, velocities,
             state_names, npc_events, state_change, seat_change, move_event, running_speed, humanoid_server,
             seat_server, server_out: Default::default(),
         };
@@ -7513,7 +7545,7 @@ impl Game {
                     // (With the dynamic Humanoid the first three fired before
                     // the world steps: lua_pre_physics.)
                     rt.fire(rs, "PostSimulation", vec![Value::Number(dt as f64)]);
-                    rt.fire(rs, "Heartbeat", vec![Value::Number(dt as f64)]);
+                    rt.fire(rs, "Heartbeat", vec![Value::Number(real_dt as f64)]);
                 }
                 if let Some(mut w) = rt.world_mut() {
                     w.realtime = realtime;
@@ -7553,7 +7585,7 @@ impl Game {
         let focused_now = *focused_now;
         let began = std::mem::take(began);
         let ended = std::mem::take(ended);
-        let (mode, dt, realtime) = (phase.mode, phase.dt, phase.realtime);
+        let (mode, dt, real_dt, realtime) = (phase.mode, phase.dt, phase.real_dt, phase.realtime);
         // While the session closes the client has left (Studio closes the
         // PlayClient first): its scripts no longer run.
         let mode = if self.play.as_ref().is_some_and(|s| s.closing.is_some()) { RunMode::Run } else { mode };
@@ -8180,7 +8212,19 @@ impl Game {
                     // it followed are drawn together (fired before the world
                     // steps, the drawn character was a frame of motion ahead
                     // of its camera: checks/humanoid-physics/feel).
+                    // `d` is the capped simulation step, which is what
+                    // PreAnimation / PreSimulation / PostSimulation and
+                    // DistributedGameTime are held to (Studio 0.746: those stop
+                    // at 1/15 s however long the frame). `rd` is the time that
+                    // actually passed since the previous frame, which is what
+                    // the real client passes to Heartbeat / RenderStepped /
+                    // PreRender — and therefore what a game's own timers add
+                    // up. Handing them the capped number made every such timer
+                    // run slow whenever the frame rate fell under 15 fps: at
+                    // the 8-9 fps this device logs, a 10 s cooldown took
+                    // roughly 20 s.
                     let d = || Value::Number(dt as f64);
+                    let rd = || Value::Number(real_dt as f64);
                     {
                         // PostSimulation and Heartbeat with everything they
                         // resume (waits end at Heartbeat) run before
@@ -8194,7 +8238,7 @@ impl Game {
                         {
                             let _s = rustudio_core::bench::scope("p6b_heartbeat_fire");
                             rt.fire(rs, "PostSimulation", vec![d()]);
-                            rt.fire(rs, "Heartbeat", vec![d()]);
+                            rt.fire(rs, "Heartbeat", vec![rd()]);
                         }
                         if let Some(mut w) = rt.world_mut() {
                             w.realtime = realtime;
@@ -8212,9 +8256,9 @@ impl Game {
                         }
                         {
                             let _s = rustudio_core::bench::scope("p6b_render_fire");
-                            rt.spawn_global("__rs_fire_render_steps", vec![d()]);
-                            rt.fire(rs, "RenderStepped", vec![d()]);
-                            rt.fire(rs, "PreRender", vec![d()]);
+                            rt.spawn_global("__rs_fire_render_steps", vec![rd()]);
+                            rt.fire(rs, "RenderStepped", vec![rd()]);
+                            rt.fire(rs, "PreRender", vec![rd()]);
                         }
                         {
                             let _s = rustudio_core::bench::scope("p6b_render_dispatch");
@@ -10338,7 +10382,7 @@ mod character_set_tests {
             .filter_map(|r| super::client_phase_ref(true, &empty, r).map(|mapped| (r, mapped)))
             .collect();
         let phase = super::ServerPhase {
-            mode: RunMode::Client, dt: 0.0, realtime: false,
+            mode: RunMode::Client, dt: 0.0, real_dt: 0.0, realtime: false,
             part_touches: vec![(a, b, true), (a, b, false)], character_touch_start: 0,
             client_only: Default::default(), velocities: Default::default(), state_names: Default::default(),
             npc_events: Vec::new(), state_change: None, seat_change: None, move_event: None,

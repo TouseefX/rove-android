@@ -241,6 +241,31 @@ fn live_drain_budget_for_age(
     base.max(LIVE_DRAIN_BUDGET * age_multiplier)
 }
 
+/// Changes handed to the client runtime in one `replay_queued` call.
+const REPLAY_CHUNK: usize = 256;
+/// Hard ceiling on how many queued changes one frame may replay. This is the
+/// number that stops the spiral described on `live_replay_pending`: without it
+/// a single frame replayed a whole join backlog (459 ms measured), the frame ran
+/// long, and the queue aged further.
+const REPLAY_CHANGES_PER_FRAME: usize = 2048;
+
+/// The wall time one frame may spend replaying document changes through the
+/// client runtime. It shares the apply's `deadline` — the frame's budget is one
+/// budget — but is also capped in absolute terms, so a large backlog cannot turn
+/// a mobile frame into a stall. Escalates with the backlog, as the apply budget
+/// does, because the alternative is a queue that never drains.
+fn replay_budget_for_age(pending_changes: usize) -> Duration {
+    if pending_changes > 8192 {
+        Duration::from_millis(12)
+    } else if pending_changes > 1024 {
+        Duration::from_millis(8)
+    } else if pending_changes > 64 {
+        Duration::from_millis(5)
+    } else {
+        Duration::from_millis(3)
+    }
+}
+
 /// Give the default loading script time to animate away before the fallback.
 const LOADING_SCREEN_GRACE: Duration = Duration::from_secs(3);
 
@@ -508,6 +533,31 @@ pub struct JoinWindow {
     live_initial_tag: bool,
     /// Reliable remote events received before the client runtime exists.
     live_remote_pending: crate::live_remote::Pending,
+    /// Document changes already applied but not yet replayed through the client
+    /// runtime. **The replay is budgeted separately from the apply.** It used
+    /// to run inside the apply loop with no bound at all, so one frame could
+    /// spend 459 ms in `live_replay`; the frame then ran long, the queue drained
+    /// more slowly, the oldest batch aged, `live_drain_budget_for_age` raised
+    /// the budget, and the next frame replayed even more. One device log shows
+    /// that spiral directly: `live_replay=459.1` inside a 1153.9 ms frame and a
+    /// `worker-to-editor queue` of 656 batches with a **19.9 s** mean age and a
+    /// 29.5 s maximum. The changes wait here instead, in wire order, and are
+    /// replayed a bounded slice per frame (`live_bridge::replay_queued`), with
+    /// the animator sync and Luau dispatch run once at the frame boundary.
+    live_replay_pending: std::collections::VecDeque<rustudio_live::live::LiveChange>,
+    /// Roblox's `DefaultReplicationPrioritizer` / `RbxInstanceReplicationPrioritizer`
+    /// (`0.751` string table): applies what a script is waiting for before scenery.
+    /// This client drained its queue FIFO and dropped batches under pressure;
+    /// Roblox prioritises instead of losing state.
+    live_prioritizer: rustudio_live::replication_priority::DefaultReplicationPrioritizer,
+    /// Roblox's `PreserializedReplicationCache` / `ReplicationDataPreBlob`, for the
+    /// editor's own attribute decode.
+    live_preblob: rustudio_live::replication_priority::PreserializedReplicationCache,
+    /// Replay changes the prioritizer moved ahead of their wire position.
+    live_reprioritized: usize,
+    /// Animator slots owed to the runtime by the replayed changes above, handed
+    /// to `live_bridge::flush_live` once the frame's slice is done.
+    live_replay_slots: Vec<(rbx_dom_weak::types::Ref, usize)>,
     /// Local character Animator state last enqueued in this live session.
     live_animation_sent: rustudio_engine::anim_replicate::OwnerSent,
     /// The editor's own "Show Core UI" setting when a join turned it on, so it
@@ -577,6 +627,13 @@ impl JoinWindow {
             live_applied: 0,
             live_initial_tag: false,
             live_remote_pending: Default::default(),
+            live_replay_pending: Default::default(),
+            live_prioritizer:
+                rustudio_live::replication_priority::DefaultReplicationPrioritizer::new(),
+            live_preblob:
+                rustudio_live::replication_priority::PreserializedReplicationCache::new(),
+            live_reprioritized: 0,
+            live_replay_slots: Vec::new(),
             live_animation_sent: Default::default(),
             core_gui_was: None,
             play_next_tick: false,
@@ -1180,8 +1237,40 @@ impl Editor {
             // action, while `apply_ordered` flushes at every event/attribute/
             // sound/value/character barrier and all actions in a chunk share
             // the same `published_at` batch timestamp.
-            let Some(chunk) = live.take_replication_chunk(deadline, chunk_limit) else { break };
+            let Some(mut chunk) = live.take_replication_chunk(deadline, chunk_limit) else { break };
             drained_actions += chunk.actions.len();
+            // Roblox's `DefaultReplicationPrioritizer` / `RbxInstanceReplicationPrioritizer`.
+            // The chunk arrived in whatever order the wire delivered it; this moves
+            // the local player, its character, its Humanoid, the camera and any
+            // pending remote call ahead of scenery, so a frame's budget is spent on
+            // what a script is waiting for. Wire order inside one instance is
+            // preserved, so a `set` still cannot overtake its own `create`, and
+            // `apply_ordered`'s event/attribute barriers are unaffected because
+            // they are found by kind, not by position.
+            // Tell the prioritizer which instances are *ours*, the way Roblox's
+            // `NetworkOwnerJob` learns the local player's own assemblies: our
+            // replicated Player and its Character outrank scenery in every chunk.
+            {
+                let mut hot: Vec<String> = Vec::new();
+                if let Some(player) =
+                    replicated_local_player(&self.game.doc, self.game.account.user_id())
+                {
+                    if let Some(id) = live_local.id_of(player) {
+                        hot.push(id.to_owned());
+                    }
+                    if let Some(rbx_types::Variant::Ref(character)) =
+                        self.game.doc.prop(player, "Character")
+                    {
+                        if let Some(id) = live_local.id_of(character) {
+                            hot.push(id.to_owned());
+                        }
+                    }
+                }
+                if !hot.is_empty() {
+                    self.join_win.live_prioritizer.set_hot_ids(hot);
+                }
+            }
+            self.join_win.live_prioritizer.prioritize(&mut chunk.actions);
             let before = if self.game.play.is_some() {
                 physics_parts.clear();
                 physics_parts_seen.clear();
@@ -1210,10 +1299,17 @@ impl Editor {
                 &mut self.game, &mut live_local, &mut converter,
                 &mut self.join_win.live_remote_pending, &mut changes, &chunk.actions,
             );
-            if !changes.is_empty() && self.game.play.is_some() {
-                crate::live_bridge::replay(&mut self.game, &changes);
+            // Queue the changes for the runtime rather than replaying them
+            // here: the replay has its own bounded pass below (see
+            // `live_replay_pending`), so a big chunk cannot swallow the frame
+            // and starve the drain that follows.
+            if !changes.is_empty() {
+                if self.game.play.is_some() {
+                    self.join_win.live_replay_pending.extend(changes.drain(..));
+                } else {
+                    changes.clear();
+                }
             }
-            changes.clear();
             if let Some(before) = before {
                 self.game.live_physics_after(&before, chunk.published_at);
             }
@@ -1229,6 +1325,89 @@ impl Editor {
                 }
                 self.join_win.live = Some(counters);
             }
+        }
+        // Replay a bounded slice of the queued changes, in wire order, within
+        // whatever is left of this frame's budget. `replay_queued` only queues
+        // signals; the animator sync and the Luau dispatch run once below.
+        if !self.join_win.live_replay_pending.is_empty() && self.game.play.is_some() {
+            let replay_started = Instant::now();
+            // The replay gets a share of the same wall budget the apply had,
+            // and never more than a fixed ceiling, so a join backlog cannot
+            // own the frame. What does not fit stays queued for the next one.
+            let replay_budget = replay_budget_for_age(self.join_win.live_replay_pending.len());
+            let replay_deadline = apply_started + replay_budget;
+            let mut replayed = 0usize;
+            let mut batch: Vec<rustudio_live::live::LiveChange> = Vec::new();
+            // Roblox's `DefaultReplicationPrioritizer`, applied to the signal
+            // backlog rather than the wire actions. This pass has a fixed budget,
+            // so *which* changes fit decides what a script notices this frame:
+            // script code, health and team membership go before a part's colour.
+            // Order inside a band is wire order, so nothing is reordered within
+            // one instance.
+            if self.join_win.live_replay_pending.len() > REPLAY_CHUNK {
+                let queued: Vec<rustudio_live::live::LiveChange> =
+                    self.join_win.live_replay_pending.drain(..).collect();
+                let bands = rustudio_live::replication_priority::replay_bands(&queued);
+                let mut reordered = 0usize;
+                self.join_win.live_replay_pending.reserve(queued.len());
+                for band in bands.iter() {
+                    for &i in band.iter() {
+                        if let Some(change) = queued.get(i) {
+                            self.join_win
+                                .live_replay_pending
+                                .push_back(change.clone());
+                        }
+                    }
+                    reordered += band.len();
+                }
+                self.join_win.live_reprioritized += reordered;
+            }
+            while replay_started.elapsed() < replay_budget && replayed < REPLAY_CHANGES_PER_FRAME {
+                let take = REPLAY_CHUNK.min(self.join_win.live_replay_pending.len());
+                if take == 0 {
+                    break;
+                }
+                batch.clear();
+                for _ in 0..take {
+                    if let Some(change) = self.join_win.live_replay_pending.pop_front() {
+                        batch.push(change);
+                    }
+                }
+                replayed += batch.len();
+                if let Some(slots) = crate::live_bridge::replay_queued(&mut self.game, &batch) {
+                    self.join_win.live_replay_slots.extend(slots);
+                }
+                if Instant::now() >= replay_deadline {
+                    break;
+                }
+            }
+            if !self.join_win.live_replay_slots.is_empty() || replayed > 0 {
+                let slots = std::mem::take(&mut self.join_win.live_replay_slots);
+                crate::live_bridge::flush_live(&mut self.game, slots);
+            }
+            rustudio_core::bench::add("live_replay_changes", replayed as f64, 1);
+            rustudio_core::bench::add("live_replay_pending_after", self.join_win.live_replay_pending.len() as f64, 1);
+            // Roblox-shaped replication work, so the next log says whether the
+            // prioritizer and the pre-blob cache are earning their keep rather
+            // than leaving it to faith.
+            let (cache_hits, cache_misses) = self.join_win.live_preblob.stats();
+            rustudio_core::bench::add("live_preblob_hits", cache_hits as f64, 1);
+            rustudio_core::bench::add("live_preblob_misses", cache_misses as f64, 1);
+            rustudio_core::bench::add(
+                "live_reprioritized",
+                self.join_win.live_prioritizer.reordered() as f64,
+                1,
+            );
+            rustudio_core::bench::add(
+                "live_replay_reprioritized",
+                self.join_win.live_reprioritized as f64,
+                1,
+            );
+        } else if !self.join_win.live_replay_pending.is_empty() && self.game.play.is_none() {
+            // No client runtime to tell any more: drop the backlog rather than
+            // carrying it for a session that is not playing.
+            self.join_win.live_replay_pending.clear();
+            self.join_win.live_replay_slots.clear();
         }
         let drain_wall = apply_started.elapsed();
         if !self.join_win.loaded {
@@ -2172,6 +2351,8 @@ impl Editor {
         self.join_win.live = None;
         self.join_win.live_initial_tag = false;
         self.join_win.live_remote_pending = Default::default();
+        self.join_win.live_replay_pending = Default::default();
+        self.join_win.live_replay_slots.clear();
         self.join_win.live_animation_sent = Default::default();
         self.join_win.cover_until_played = false;
         self.join_win.installed = false;
@@ -2802,6 +2983,8 @@ impl Editor {
         self.join_win.live_applied = 0;
         self.join_win.live_initial_tag = false;
         self.join_win.live_remote_pending = Default::default();
+        self.join_win.live_replay_pending = Default::default();
+        self.join_win.live_replay_slots.clear();
         self.join_win.live_animation_sent = Default::default();
         // The world the deltas are applied to has to be the one they were built
         // against: a session starts from an empty DataModel, so the editor's

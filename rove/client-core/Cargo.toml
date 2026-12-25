@@ -15,6 +15,13 @@ paged-properties = []
 ordered-json-test = ["serde_json/preserve_order"]
 transport = ["dep:tokio", "dep:quinn", "dep:quinn-proto", "dep:rustls", "dep:sha2", "dep:bytes", "dep:wtransport"]
 transport-test = ["transport", "wtransport/self-signed"]
+# Declared so the `#[cfg(feature = "rbx-rtcio")]` gates in transport.rs are legal
+# rather than "unexpected cfg condition value" warnings. Deliberately EMPTY and
+# never enabled in this workspace: upstream's `rbx-rtcio` feature also pulls in
+# its `rbx-transport` crate and the raw `quic_mux` binding (the real 0.751
+# client's default), which this selective mirror does not vendor. Declaring an
+# empty feature adds no dependency, so it does not change Cargo.lock.
+rbx-rtcio = []
 
 [dependencies]
 hashbrown = { version = "=0.16.1", default-features = false }

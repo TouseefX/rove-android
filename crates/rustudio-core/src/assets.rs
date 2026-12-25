@@ -686,9 +686,37 @@ pub fn denied(id: u64) -> Option<String> {
     DENIED.lock().ok()?.get(&id).cloned()
 }
 
+/// **The same, for a versioned ask.**
+///
+/// [`denied`] deliberately answers only unversioned asks: "a version private
+/// to its place is worth the one attempt" (see `fetch_inner`). That reasoning
+/// holds for a *single* ask, and it does not hold for an ask that is repeated
+/// every frame. A `Beam`/`ParticleEmitter`/`Trail` whose `Texture` names a
+/// versioned `rbxassetid://ID?version=N` re-asks on every property write, and
+/// modern UGC content is versioned, so a texture Roblox refuses — "User is not
+/// authorized to access Asset. (403)" — was re-downloaded on every frame: one
+/// device log carried 1,408 such lines for ~700 ids in two minutes, alongside
+/// 196 cache misses and 190 download attempts, and each attempt cost part of a
+/// frame. The place's big beam effect was reported as "constant spamming
+/// textures updates which cause the spike", which is exactly this.
+///
+/// So a *refusal* of a versioned ask is remembered too, keyed by id **and**
+/// version: one attempt still happens for each distinct version, and a version
+/// the server has already refused is not asked for again this session.
+static DENIED_VERSIONED: std::sync::LazyLock<Mutex<HashMap<(u64, u64), String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+const DENIED_VERSIONED_MAX: usize = 8192;
+
+/// A refusal already known for this exact versioned ask this session, if any.
+pub fn denied_versioned(id: u64, version: u64) -> Option<String> {
+    DENIED_VERSIONED.lock().ok()?.get(&(id, version)).cloned()
+}
+
 /// Records a failed delivery: a refusal is remembered for the session, a
-/// transient failure is left to its own backoff.
-fn note_failure(id: u64, error: &AssetDownloadError) {
+/// transient failure is left to its own backoff. The refusal is remembered
+/// against the exact version asked for when there was one (see
+/// [`denied_versioned`]).
+fn note_failure_for(id: u64, version: Option<u64>, error: &AssetDownloadError) {
     if let AssetDownloadError::Refused(_) = error {
         note_refused(id, &error.to_string());
         if let Ok(mut m) = DENIED.lock() {
@@ -696,6 +724,15 @@ fn note_failure(id: u64, error: &AssetDownloadError) {
                 m.clear();
             }
             m.insert(id, error.to_string());
+        }
+        if let Some(v) = version {
+            if let Ok(mut m) = DENIED_VERSIONED.lock() {
+                let key = (id, v);
+                if m.len() >= DENIED_VERSIONED_MAX && !m.contains_key(&key) {
+                    m.clear();
+                }
+                m.insert(key, error.to_string());
+            }
         }
     }
 }
@@ -708,12 +745,30 @@ pub fn forget_refusals() {
     if let Ok(mut m) = DENIED.lock() {
         m.clear();
     }
+    if let Ok(mut m) = DENIED_VERSIONED.lock() {
+        m.clear();
+    }
 }
 
 /// Notes a refusal and gives the error back as text.
 fn download_error(id: u64, error: AssetDownloadError) -> String {
+    download_error_for(id, None, error)
+}
+
+/// [`download_error`], remembering the refusal against the exact version asked
+/// for when there was one (see [`denied_versioned`]).
+fn download_error_for(id: u64, version: Option<u64>, error: AssetDownloadError) -> String {
     if let AssetDownloadError::Refused(_) = &error {
         note_refused(id, &error.to_string());
+        if let Some(v) = version {
+            if let Ok(mut m) = DENIED_VERSIONED.lock() {
+                let key = (id, v);
+                if m.len() >= DENIED_VERSIONED_MAX && !m.contains_key(&key) {
+                    m.clear();
+                }
+                m.insert(key, error.to_string());
+            }
+        }
     }
     error.to_string()
 }
@@ -1806,10 +1861,19 @@ impl AssetStore {
             }
         }
         // A refusal this session already got is the answer, without a download.
-        // Versioned asks are left alone: a version private to its place is worth
-        // the one attempt.
+        // Unversioned asks are remembered by id alone. A versioned ask still
+        // gets its one attempt per distinct version, but a version the server
+        // has already refused is not asked for again this session — a Beam or
+        // ParticleEmitter re-asks for its Texture on every write, and without
+        // this a refused one is re-downloaded on every frame (see
+        // `denied_versioned`).
         if a.version.is_none() {
             if let Some(why) = denied(a.id) {
+                self.failed.insert(a, why.clone());
+                return Fetch::Unavailable(why);
+            }
+        } else if let Some(v) = a.version {
+            if let Some(why) = denied_versioned(a.id, v) {
                 self.failed.insert(a, why.clone());
                 return Fetch::Unavailable(why);
             }
@@ -1848,8 +1912,8 @@ impl AssetStore {
                         || public_asset_typed(a.id),
                     )
                     .map_err(|error| {
-                        note_failure(a.id, &error);
-                        download_error(a.id, error)
+                        note_failure_for(a.id, a.version, &error);
+                        download_error_for(a.id, a.version, error)
                     })?;
                 crate::asset_cache::write_asset(a, &bytes).map_err(|e| e.to_string())?;
                 Ok(bytes)

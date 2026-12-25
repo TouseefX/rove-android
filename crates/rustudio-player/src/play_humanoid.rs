@@ -147,18 +147,24 @@ impl Game {
     /// Stepped and PreSimulation. `phase` 0 = PreAnimation (the client's
     /// RenderStepped / PreRender first), 1 = the Animator + Stepped +
     /// PreSimulation.
-    pub(super) fn lua_pre_physics(&mut self, mode: RunMode, dt: f32, phase: u8) {
+    pub(super) fn lua_pre_physics(&mut self, mode: RunMode, dt: f32, real_dt: f32, phase: u8) {
         let time = self.play.as_ref().map(|s| s.time).unwrap_or(0.0);
         let root = self.doc.dom.root_ref();
         let srs = self.doc.find_child(root, "RunService");
+        // `d` is the capped simulation step, which PreAnimation and
+        // PreSimulation are held to (Studio 0.746: they stop at 1/15 s
+        // however long the frame). `rd` is the time that actually passed
+        // since the previous frame, which is what the real client passes as
+        // `RunService.Stepped`'s `deltaTime`.
         let d = Value::Number(dt as f64);
+        let rd = Value::Number(real_dt as f64);
         self.with_side(Side::Server, |rt, _, _| {
             let Some(rs) = srs else { return };
             if phase == 0 {
                 rt.fire_bare(rs, "PreAnimation", vec![d.clone()]);
             } else {
                 rt.queue_frame_hook(rs, "PreAnimation", dt as f64);
-                rt.fire(rs, "Stepped", vec![Value::Number(time), d.clone()]);
+                rt.fire(rs, "Stepped", vec![Value::Number(time), rd.clone()]);
                 rt.fire(rs, "PreSimulation", vec![d.clone()]);
             }
             rt.dispatch();
@@ -199,7 +205,7 @@ impl Game {
                 rt.fire_bare(rs, "PreAnimation", vec![d.clone()]);
             } else {
                 rt.queue_frame_hook(rs, "PreAnimation", dt as f64);
-                rt.fire(rs, "Stepped", vec![Value::Number(time), d.clone()]);
+                rt.fire(rs, "Stepped", vec![Value::Number(time), rd.clone()]);
                 rt.fire(rs, "PreSimulation", vec![d.clone()]);
             }
             rt.dispatch();
