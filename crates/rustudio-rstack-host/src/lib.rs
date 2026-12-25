@@ -184,10 +184,10 @@ mod tests {
     use r_engine::Emulator;
 
     /// Spike B's boot proof: the real engine constructs with a client
-    /// run context and a live session, takes the phone profile, has a
-    /// laid-out GUI tree (the core installs layout before layers, and
-    /// r-interface's GuiLayer completes it), and has touched no
-    /// unemulated member yet.
+    /// run context and a live session, takes the phone profile, and has
+    /// touched no unemulated member yet. (Layers install at Engine.Start,
+    /// not at construction: the laid-out GUI tree is asserted in the
+    /// census test after the emulator starts the engine.)
     #[test]
     fn bare_client_engine_boots_with_phone_profile_and_gui_layer() {
         let engine = boot_client_engine().expect("bare client engine boots");
@@ -197,10 +197,6 @@ mod tests {
             engine.profile().device.kind,
             Some(DeviceKind::Phone),
             "the phone preset is applied"
-        );
-        assert!(
-            engine.layout().borrow().is_some(),
-            "GUI layout is installed with the GuiLayer"
         );
         assert!(
             missing_census(&engine).is_empty(),
@@ -223,6 +219,14 @@ mod tests {
 
         let emulator = Emulator::start(engine.clone(), &ProjectSpec::default())
             .expect("emulator starts on an empty project");
+        // Engine.Start installs the core layout before the layers, and
+        // r-interface's GuiLayer completes it: after start, the GUI tree
+        // is laid out (the bare-boot test cannot assert this: layers
+        // install at Start, not at construction).
+        assert!(
+            engine.layout().borrow().is_some(),
+            "GUI layout is installed after Engine.Start with the GuiLayer"
+        );
         let at_start = missing_census(&engine);
 
         let call = emulator

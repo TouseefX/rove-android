@@ -111,11 +111,18 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
       content is fetched from the Player deployment, which CI egress
       cannot reach) through `Emulator::run` and asserts the
       `Engine::missing` census grows; its printed output is the
-      hidden-service worklist. (The `rstack-host` job had in fact never
-      run: the spike manifest used `edition.workspace = true` etc. as its
-      own workspace root with no `[workspace.package]` to inherit from —
-      manifest parse error, 26s. Fields are now explicit; the job echoes
-      failure lines as annotations.)
+      hidden-service worklist. First real run (2026-12-25): the feed
+      passed with exactly one entry — `MarketplaceService.GetProductInfo
+      (mocked)` ×1; every other probed surface (46 services, datatypes,
+      60 instance classes, workspace/player/content/http touches) is
+      emulated. The pipeline is proven; the worklist stays thin until
+      real UniversalApp content (or an in-repo place fixture with
+      scripts) can be fed. (The `rstack-host` job had in fact never run
+      before: the spike manifest used `edition.workspace = true` etc. as
+      its own workspace root with no `[workspace.package]` — manifest
+      parse error, 26s; fields are now explicit, and the job echoes
+      failure lines as annotations. Layers install at Engine.Start, so
+      the boot test's layout assertion lives after `Emulator::start`.)
 - [ ] VM foundation — luaur ↔ r-engine facade swap + work-clock/interrupt hooks
       (D5; **must precede all integration code** and freezes the dep graph).
 - [ ] rove→`Msg` bridge (inbound translation, `Ids` mapping, join-burst budgets;
