@@ -1,4 +1,4 @@
-From 4e2a8c3712e316755ce6c15e182b60dce4dde38c Mon Sep 17 00:00:00 2001
+From 1a2cca3859b4b99e2ccc5b0202fbd6c11c6e1782 Mon Sep 17 00:00:00 2001
 From: TouseefX <131637263+TouseefX@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 14:54:19 +0000
 Subject: [PATCH] Port r-engine thread/state-field externs into luaur-vm (D5
@@ -168,7 +168,7 @@ index 00000000..703f02ee
 +}
 diff --git a/crates/luaur-vm/src/functions/lua_metamethodname.rs b/crates/luaur-vm/src/functions/lua_metamethodname.rs
 new file mode 100644
-index 00000000..022d3099
+index 00000000..a8079e1d
 --- /dev/null
 +++ b/crates/luaur-vm/src/functions/lua_metamethodname.rs
 @@ -0,0 +1,87 @@
@@ -200,8 +200,8 @@ index 00000000..022d3099
 +    let mut self_ = (*ci).func.add(1);
 +    if ttisfunction!(self_)
 +        && (*cl).nupvalues > 0
-+        && ttisfunction!(&(*cl).c.upvals[0])
-+        && clvalue!(self_) == clvalue!(&(*cl).c.upvals[0])
++        && ttisfunction!(&(*cl).inner.c.upvals[0])
++        && clvalue!(self_) == clvalue!(&(*cl).inner.c.upvals[0])
 +        && self_.add(1) < (*ci).top
 +    {
 +        self_ = self_.add(1);
@@ -225,7 +225,7 @@ index 00000000..022d3099
 +    if self_.is_null() {
 +        return core::ptr::null();
 +    }
-+    let debugname = (*cl).c.debugname;
++    let debugname = (*cl).inner.c.debugname;
 +    if !debugname.is_null() && *debugname != 0 {
 +        return if *debugname == b'_' as c_char && *debugname.add(1) == b'_' as c_char {
 +            debugname
@@ -566,7 +566,7 @@ index 00000000..5a1e3392
 +}
 diff --git a/crates/luaur-vm/src/functions/lua_setsafesandbox.rs b/crates/luaur-vm/src/functions/lua_setsafesandbox.rs
 new file mode 100644
-index 00000000..5247df42
+index 00000000..7e1480a7
 --- /dev/null
 +++ b/crates/luaur-vm/src/functions/lua_setsafesandbox.rs
 @@ -0,0 +1,30 @@
@@ -598,7 +598,7 @@ index 00000000..5247df42
 +pub unsafe fn lua_setsafesandbox(L: *mut lua_State, idx: c_int) {
 +    let o = index_2_addr(L, idx);
 +    api_check!(L, ttisfunction!(o) && (*clvalue!(o)).isC == 0);
-+    setsafesandbox((*clvalue!(o)).l.p);
++    setsafesandbox((*clvalue!(o)).inner.l.p);
 +}
 diff --git a/crates/luaur-vm/src/functions/lua_setthreadglobals.rs b/crates/luaur-vm/src/functions/lua_setthreadglobals.rs
 new file mode 100644
