@@ -26,13 +26,16 @@
 //!
 //! [`scene`] is Spike B's second half (§4.2): `EngineDomView`, a real-DOM
 //! implementation of the `rustudio-scene-frame` contract, with a golden-frame
-//! test over a script-built tree.
+//! test over a script-built tree. [`isolation`] is the §4.5 spike proof:
+//! game and shell instances booted side by side stay invisible to each
+//! other, and the game instance reaches no session surface.
 
 use std::rc::Rc;
 
 use r_engine::client_profile::{self, ClientProfile};
 use r_engine::{Engine, Options, RunContext};
 
+pub mod isolation;
 pub mod scene;
 
 /// Boot a bare client engine: `RunContext::Client`, live (non-Studio)
