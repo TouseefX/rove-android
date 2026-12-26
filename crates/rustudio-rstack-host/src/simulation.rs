@@ -370,14 +370,22 @@ print("teleported remap")
                 return out;
             }
             if std::time::Instant::now() > deadline {
-                panic!("no frame within 15s (engine thread wedged?); last lines: {lines:?}");
+                panic!("no frame within 15s (engine thread wedged or starved?); last lines: {lines:?}");
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
 
-    /// Drains up to `steps` frames into `lines`, stopping early when
-    /// `done` holds. Returns whether it held.
+    /// Drives up to `steps` frames into `lines`, stopping early when
+    /// `done` holds. Returns whether it held. Each iteration queues
+    /// a Step BEFORE receiving: the loop is command-driven (one
+    /// advance per command batch), so a receive-first drain waits
+    /// forever on an idle engine thread whenever the previous drain
+    /// returned on its done-frame without queueing the next Step —
+    /// the §4.1 test's post-teleport "wedge": engine idle on the
+    /// command channel, test idle on the frame channel, both silent.
+    /// A Step batched with an already-queued script costs nothing
+    /// (the batch still advances once).
     fn drain(
         host: &EngineHost,
         lines: &mut Vec<String>,
@@ -385,12 +393,12 @@ print("teleported remap")
         done: &dyn Fn(&[String]) -> bool,
     ) -> bool {
         for _ in 0..steps {
+            host.send(Command::Step).unwrap();
             let out = recv_bounded(host, lines);
             lines.extend(out.output.iter().cloned());
             if done(lines) {
                 return true;
             }
-            host.send(Command::Step).unwrap();
         }
         false
     }
