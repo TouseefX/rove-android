@@ -331,6 +331,45 @@ impl Lua {
         }
     }
 
+    /// Creates an async function: `func` returns a future that the
+    /// backend's async machinery drives (the call yields its thread
+    /// until the future completes), mirroring `mlua`'s
+    /// `create_async_function` (requires both backends' async support).
+    pub fn create_async_function<F, A, FR, R>(&self, func: F) -> Result<Function>
+    where
+        F: Fn(Lua, A) -> FR + crate::MaybeSend + 'static,
+        A: FromLuaMulti,
+        FR: std::future::Future<Output = Result<R>> + crate::MaybeSend + 'static,
+        R: IntoLuaMulti,
+    {
+        match self {
+            Lua::Mlua(m) => m
+                .create_async_function(move |m_lua, args: FromMluaMulti<A>| {
+                    let lua = Lua::Mlua(m_lua.clone());
+                    let _g = lua.enter();
+                    let fut = func(lua, args.0);
+                    async move {
+                        let r = fut.await.map_err(mlua_c::Error::from)?;
+                        Ok(IntoMluaMulti(r))
+                    }
+                })
+                .map(Function::Mlua)
+                .map_err(Error::from),
+            Lua::Luaur(l) => l
+                .create_async_function(move |l_lua, args: FromLuaurMulti<A>| {
+                    let lua = Lua::Luaur(l_lua.clone());
+                    let _g = lua.enter();
+                    let fut = func(lua, args.0);
+                    async move {
+                        let r = fut.await.map_err(luaur_rt::Error::from)?;
+                        Ok(IntoLuaurMulti(r))
+                    }
+                })
+                .map(Function::Luaur)
+                .map_err(Error::from),
+        }
+    }
+
     pub fn create_function_mut<F, A, R>(&self, func: F) -> Result<Function>
     where
         F: FnMut(&Lua, A) -> Result<R> + 'static,
