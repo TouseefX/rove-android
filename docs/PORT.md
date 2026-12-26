@@ -141,7 +141,10 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
       `raw_set_unsignalled` (pose + reported velocity; no CFrame
       Changed signal from write-back, Heartbeat observes post-step
       state, anchored parts adopt-only), proven end to end on the
-      loopback pair. The spike stepper is a seam (gravity + a
+      loopback pair — test-verified 2026-12-26; the earlier CI hang
+      was a test-side Step starvation in the drain helper (engine idle
+      on the command channel awaiting a Step nobody queued), not an
+      engine wedge (`a3f1066`). The spike stepper is a seam (gravity + a
       signature drift so writes attribute to the hook); production
       swaps in rapier, the world→local write-back conversion, and the
       `Msg::Physics` network audience with the D5 host port.
@@ -344,6 +347,22 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
   unified C++ stack above settles the one-`luau0-src` graph constraint
   D5 guarded; the swap itself remains future work, gated on nothing in
   the bridge slices (they target the `Msg` contract).
+- 2026-12-26 — D5 facade completeness measured against the pinned
+  sources (luaur-vm now scanned): of the 94 `mlua::ffi::` names
+  r-engine uses, the rustudio-vm facade now exports all but
+  `lua_callbacks` — a standard-C-API wrapper batch landed
+  (breakpoint/clonefunction/buffer/thread/tagged-userdata family,
+  tobuffer/tocfunction/typename/yield, resume + the trailing-
+  underscore binding aliases, `lua_newuserdata_t`, codegen
+  supported/compile; destructor/c-function types convert across
+  backends by pointer transmute). `lua_callbacks` stays facade-
+  internal: the backends' layouts diverge, so r-engine's direct
+  field writes (`userthread`, `useratom`, `onallocate`) need an
+  accessor shim at swap time (the facade already routes `interrupt`
+  through `interrupt_slot_of`). Remaining kernel unchanged: the 76
+  patched-VM externs need instrumentation inside luaur-vm (work
+  counters et al.); the spike still runs the C++ backend until the
+  swap itself lands.
 - 2026-12-25 — `SignedInSession` gets a manual `Debug` impl redacting the
   secret; `OwnerRegistry` uses `BTreeMap` (deterministic iteration, rustport rule).
 
@@ -390,9 +409,10 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
    `lua_clonetable`, `lua_pushrandomstream`, `lua_pcallyieldable`,
    `lua_mainthread`, `lua_stackdepth`, `lua_totalbytes`,
    `luau_codegen_is_native/set_tiered/set_tiered_load/set_work_clocked`,
-   `luau_loadlazy`). Of r-engine's 147 `mlua::ffi::` uses, 126 are absent
-   from the rustudio-vm facade + vendored luaur-rt surface measured
-   locally (luaur-vm itself not scanned). Until the swap lands,
+   `luau_loadlazy`). The `mlua::ffi::` surface is closed (94 names
+   measured against luaur-vm + the facade; all exported except
+   `lua_callbacks`, whose layout diverges — see the 2026-12-26
+   changelog entry). Until the swap lands,
    integration code must not assume luaur semantics from the spike:
    the spike runs the C++ backend, whose work-clock/interrupt hooks
    are the patched externs above. Bridge code against `Msg` (slices

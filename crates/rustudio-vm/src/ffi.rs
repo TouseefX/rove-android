@@ -22,7 +22,8 @@ use crate::state::{active_backend, Backend};
 use luaur_vm::type_aliases::lua_state::lua_State as LuaurState;
 
 pub use mlua_c::ffi::{
-    lua_Callbacks, lua_CFunction, lua_Continuation, lua_Debug, lua_Integer, lua_Number,
+    lua_Callbacks, lua_CFunction, lua_Continuation, lua_Debug, lua_Destructor, lua_Integer,
+    lua_Number,
     lua_RsCallHook, lua_State, lua_Unsigned, LUA_CONOR, LUA_CORUN, LUA_GCCOUNT, LUA_GCSTEP,
     LUA_GLOBALSINDEX, LUA_MINSTACK, LUA_MULTRET, LUA_OK, LUA_REGISTRYINDEX, LUA_TBOOLEAN,
     LUA_TBUFFER, LUA_TFUNCTION, LUA_TINTEGER, LUA_TLIGHTUSERDATA, LUA_TNIL, LUA_TNONE,
@@ -98,8 +99,10 @@ macro_rules! api {
 }
 
 use luaur_vm::functions::{
+    lua_breakpoint::lua_breakpoint as l_breakpoint,
     lua_call::lua_call as l_call,
     lua_checkstack::lua_checkstack as l_checkstack,
+    lua_clonefunction::lua_clonefunction as l_clonefunction,
     lua_concat::lua_concat as l_concat,
     lua_costatus::lua_costatus as l_costatus,
     lua_createtable::lua_createtable as l_createtable,
@@ -111,17 +114,23 @@ use luaur_vm::functions::{
     lua_getthreaddata::lua_getthreaddata as l_getthreaddata,
     lua_gettop::lua_gettop as l_gettop,
     lua_getupvalue::lua_getupvalue as l_getupvalue,
+    lua_getuserdatadtor::lua_getuserdatadtor as l_getuserdatadtor,
     lua_getuserdatametatable::lua_getuserdatametatable as l_getuserdatametatable,
     lua_insert::lua_insert as l_insert,
     lua_iscfunction::lua_iscfunction as l_iscfunction,
     lua_isnumber::lua_isnumber as l_isnumber,
+    lua_isyieldable::lua_isyieldable as l_isyieldable,
     lua_l_checklstring::lua_l_checklstring as l_checklstring,
     lua_l_typename::lua_l_typename as l_ltypename,
     lua_l_where::lua_l_where as l_lwhere,
     lua_mainthread::lua_mainthread as l_mainthread,
     lua_namecallatom::lua_namecallatom as l_namecallatom,
-    lua_next::lua_next as l_next,
+    lua_newbuffer::lua_newbuffer as l_newbuffer,
+    lua_newthread::lua_newthread as l_newthread,
+    lua_newuserdatadtor::lua_newuserdatadtor as l_newuserdatadtor,
+    lua_newuserdatatagged::lua_newuserdatatagged as l_newuserdatatagged,
     lua_newuserdatataggedwithmetatable::lua_newuserdatataggedwithmetatable as l_newud_mt,
+    lua_next::lua_next as l_next,
     lua_objlen::lua_objlen as l_objlen,
     lua_pcall::lua_pcall as l_pcall,
     lua_pushboolean::lua_pushboolean as l_pushboolean,
@@ -139,30 +148,41 @@ use luaur_vm::functions::{
     lua_rawget::lua_rawget as l_rawget,
     lua_rawgeti::lua_rawgeti as l_rawgeti,
     lua_rawset::lua_rawset as l_rawset,
+    lua_rawsetfield::lua_rawsetfield as l_rawsetfield,
     lua_rawseti::lua_rawseti as l_rawseti,
     lua_remove::lua_remove as l_remove,
     lua_replace::lua_replace as l_replace,
+    lua_resume::lua_resume as l_resume,
     lua_setfenv::lua_setfenv as l_setfenv,
     lua_setfield::lua_setfield as l_setfield,
-    lua_setsafeenv::lua_setsafeenv as l_setsafeenv,
     lua_setmemcat::lua_setmemcat as l_setmemcat,
+    lua_setmetatable::lua_setmetatable as l_setmetatable,
+    lua_setreadonly::lua_setreadonly as l_setreadonly,
+    lua_setsafeenv::lua_setsafeenv as l_setsafeenv,
     lua_setthreaddata::lua_setthreaddata as l_setthreaddata,
     lua_settop::lua_settop as l_settop,
     lua_setupvalue::lua_setupvalue as l_setupvalue,
+    lua_setuserdatadtor::lua_setuserdatadtor as l_setuserdatadtor,
     lua_setuserdatametatable::lua_setuserdatametatable as l_setudmt,
     lua_status::lua_status as l_status,
     lua_toboolean::lua_toboolean as l_toboolean,
+    lua_tobuffer::lua_tobuffer as l_tobuffer,
+    lua_tocfunction::lua_tocfunction as l_tocfunction,
+    lua_tolightuserdata::lua_tolightuserdata as l_tolightuserdata,
     lua_tolstring::lua_tolstring as l_tolstring,
     lua_tonumberx::lua_tonumberx as l_tonumberx,
+    lua_topointer::lua_topointer as l_topointer,
     lua_tostringatom::lua_tostringatom as l_tostringatom,
     lua_tothread::lua_tothread as l_tothread,
     lua_touserdata::lua_touserdata as l_touserdata,
     lua_touserdatatagged::lua_touserdatatagged as l_touserdatatagged,
     lua_tovector::lua_tovector as l_tovector,
     lua_type::lua_type as l_type,
+    lua_typename::lua_typename as l_typename,
     lua_userdatatag::lua_userdatatag as l_userdatatag,
     lua_xmove::lua_xmove as l_xmove,
     lua_xpush::lua_xpush as l_xpush,
+    lua_yield::lua_yield as l_yield,
 };
 
 api! {
@@ -172,6 +192,8 @@ api! {
     fn lua_costatus(co: *mut lua_State) -> c_int => |l: *mut LuaurState, co: *mut lua_State| l_costatus(l, co.cast());
     fn lua_createtable(narr: c_int, nrec: c_int) => l_createtable;
     fn lua_error() -> ! => l_error;
+    fn lua_breakpoint(funcindex: c_int, line: c_int, enabled: c_int) -> c_int => l_breakpoint;
+    fn lua_clonefunction(idx: c_int) => l_clonefunction;
     fn lua_gc(what: c_int, data: c_int) -> c_int => l_gc;
     fn lua_getfenv(idx: c_int) => l_getfenv;
     fn lua_getfield(idx: c_int, k: *const c_char) -> c_int => l_getfield;
@@ -181,10 +203,14 @@ api! {
     fn lua_getupvalue(funcindex: c_int, n: c_int) -> *const c_char => l_getupvalue;
     fn lua_getuserdatametatable(tag: c_int) => l_getuserdatametatable;
     fn lua_insert(idx: c_int) => l_insert;
+    fn lua_isyieldable() -> c_int => l_isyieldable;
     fn lua_iscfunction(idx: c_int) -> c_int => l_iscfunction;
     fn lua_isnumber(idx: c_int) -> c_int => l_isnumber;
     fn lua_mainthread() -> *mut lua_State => |l: *mut LuaurState| l_mainthread(l).cast();
     fn lua_namecallatom(atom: *mut c_int) -> *const c_char => l_namecallatom;
+    fn lua_newbuffer(sz: usize) -> *mut c_void => l_newbuffer;
+    fn lua_newthread() -> *mut lua_State => |l: *mut LuaurState| l_newthread(l).cast();
+    fn lua_newuserdatatagged(sz: usize, tag: c_int) -> *mut c_void => l_newuserdatatagged;
     fn lua_next(idx: c_int) -> c_int => l_next;
     fn lua_newuserdatataggedwithmetatable(sz: usize, tag: c_int) -> *mut c_void => l_newud_mt;
     fn lua_pcall(nargs: c_int, nresults: c_int, errfunc: c_int) -> c_int => l_pcall;
@@ -197,9 +223,12 @@ api! {
     fn lua_rawequal(idx1: c_int, idx2: c_int) -> c_int => |l: *mut LuaurState, a: c_int, b: c_int| l_rawequal(l, l_idx(a), l_idx(b));
     fn lua_rawget(idx: c_int) -> c_int => l_rawget;
     fn lua_rawset(idx: c_int) => l_rawset;
+    fn lua_rawsetfield(idx: c_int, k: *const c_char) => l_rawsetfield;
     fn lua_remove(idx: c_int) => l_remove;
     fn lua_replace(idx: c_int) => l_replace;
     fn lua_setfenv(idx: c_int) -> c_int => l_setfenv;
+    fn lua_setmetatable(objindex: c_int) -> c_int => l_setmetatable;
+    fn lua_setreadonly(idx: c_int, enabled: c_int) => l_setreadonly;
     fn lua_setfield(idx: c_int, k: *const c_char) => l_setfield;
     fn lua_setsafeenv(idx: c_int, enabled: c_int) => l_setsafeenv;
     fn lua_setmemcat(category: c_int) => l_setmemcat;
@@ -209,6 +238,9 @@ api! {
     fn lua_setuserdatametatable(tag: c_int) => l_setudmt;
     fn lua_status() -> c_int => l_status;
     fn lua_toboolean(idx: c_int) -> c_int => l_toboolean;
+    fn lua_tobuffer(idx: c_int, len: *mut usize) -> *mut c_void => l_tobuffer;
+    fn lua_tolightuserdata(idx: c_int) -> *mut c_void => l_tolightuserdata;
+    fn lua_topointer(idx: c_int) -> *const c_void => l_topointer;
     fn lua_tolstring(idx: c_int, len: *mut usize) -> *const c_char => l_tolstring;
     fn lua_tonumberx(idx: c_int, isnum: *mut c_int) -> lua_Number => l_tonumberx;
     fn lua_tostringatom(idx: c_int, atom: *mut c_int) -> *const c_char => l_tostringatom;
@@ -217,6 +249,8 @@ api! {
     fn lua_touserdatatagged(idx: c_int, tag: c_int) -> *mut c_void => l_touserdatatagged;
     fn lua_tovector(idx: c_int) -> *const f32 => l_tovector;
     fn lua_type(idx: c_int) -> c_int => l_type;
+    fn lua_typename(tp: c_int) -> *const c_char => l_typename;
+    fn lua_yield(nresults: c_int) -> c_int => l_yield;
     fn lua_userdatatag(idx: c_int) -> c_int => l_userdatatag;
     fn luaL_checklstring(narg: c_int, len: *mut usize) -> *const c_char => l_checklstring;
     fn luaL_typename(idx: c_int) -> *const c_char => l_ltypename;
@@ -991,6 +1025,158 @@ pub unsafe fn lua_hostcall(L: *mut lua_State, delta: c_int) {
         unsafe {
             let l = ls(L);
             (*l).nCcalls = (*l).nCcalls.wrapping_add(delta as u16);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// r-engine `mlua::ffi` surface (D5 facade completeness): every name
+// r-engine's pinned source reaches through `mlua::ffi::` is wrapped
+// here except `lua_callbacks` — the backends' `lua_Callbacks` layouts
+// diverge, so field access stays behind facade accessors (see
+// `interrupt_slot_of`) and r-engine's direct field writes need an
+// accessor shim at swap time. The 76 patched-VM externs r-engine
+// declares itself (work counters et al.) likewise remain: they need
+// instrumentation inside luaur-vm, not wrappers.
+// ---------------------------------------------------------------------------
+
+/// `lua_tostring` is a C macro over `lua_tolstring` upstream (no symbol
+/// in `mlua-sys`); r-engine calls it as a function, so provide it.
+#[inline(always)]
+pub unsafe fn lua_tostring(L: *mut lua_State, idx: c_int) -> *const c_char {
+    lua_tolstring(L, idx, std::ptr::null_mut())
+}
+
+/// The Luau binding name in `mlua-sys` (`lua_resume` is the C API name;
+/// both spellings are exported, the underscore is primary).
+#[inline(always)]
+pub unsafe fn lua_resume_(L: *mut lua_State, from: *mut lua_State, nargs: c_int) -> c_int {
+    if unsafe { backend_of(L) } == Backend::Mlua {
+        unsafe { mlua_c::ffi::lua_resume_(L, from, nargs) }
+    } else {
+        unsafe { l_resume(ls(L), from.cast(), nargs) }
+    }
+}
+
+#[inline(always)]
+pub unsafe fn lua_resume(L: *mut lua_State, from: *mut lua_State, nargs: c_int) -> c_int {
+    lua_resume_(L, from, nargs)
+}
+
+/// Trailing-underscore aliases: r-engine's patched `mlua-sys` binding
+/// names for the functions above. Forward to the primary wrappers so
+/// both backends agree.
+#[inline(always)]
+pub unsafe fn lua_pushinteger_(L: *mut lua_State, i: lua_Integer) {
+    lua_pushinteger(L, i)
+}
+
+#[inline(always)]
+pub unsafe fn lua_pushlstring_(
+    L: *mut lua_State,
+    s: *const c_char,
+    len: usize,
+) -> *const c_char {
+    lua_pushlstring(L, s, len)
+}
+
+#[inline(always)]
+pub unsafe fn lua_pushstring_(L: *mut lua_State, s: *const c_char) -> *const c_char {
+    lua_pushstring(L, s)
+}
+
+#[inline(always)]
+pub unsafe fn lua_rawgeti_(L: *mut lua_State, idx: c_int, n: lua_Integer) -> c_int {
+    lua_rawgeti(L, idx, n)
+}
+
+#[inline(always)]
+pub unsafe fn lua_rawseti_(L: *mut lua_State, idx: c_int, n: lua_Integer) {
+    lua_rawseti(L, idx, n)
+}
+
+/// `luaur` spells the destructor/c-function types as `Option<fn>` over
+/// its own state pointer; `mlua-sys` spells them as bare fn pointers
+/// over the C++ state. Same ABI — convert by transmuting the pointer.
+type LuaurDestructor = unsafe extern "C" fn(*mut LuaurState, *mut c_void);
+type LuaurCFunction = unsafe fn(*mut LuaurState) -> c_int;
+
+#[inline(always)]
+pub unsafe fn lua_getuserdatadtor(L: *mut lua_State, tag: c_int) -> Option<lua_Destructor> {
+    if unsafe { backend_of(L) } == Backend::Mlua {
+        unsafe { mlua_c::ffi::lua_getuserdatadtor(L, tag) }
+    } else {
+        unsafe {
+            l_getuserdatadtor(ls(L), tag)
+                .map(|f| std::mem::transmute::<LuaurDestructor, lua_Destructor>(f))
+        }
+    }
+}
+
+#[inline(always)]
+pub unsafe fn lua_setuserdatadtor(L: *mut lua_State, tag: c_int, dtor: Option<lua_Destructor>) {
+    if unsafe { backend_of(L) } == Backend::Mlua {
+        unsafe { mlua_c::ffi::lua_setuserdatadtor(L, tag, dtor) }
+    } else {
+        let d = dtor.map(|f| unsafe { std::mem::transmute::<lua_Destructor, LuaurDestructor>(f) });
+        unsafe { l_setuserdatadtor(ls(L), tag, d) }
+    }
+}
+
+#[inline(always)]
+pub unsafe fn lua_tocfunction(L: *mut lua_State, idx: c_int) -> Option<lua_CFunction> {
+    if unsafe { backend_of(L) } == Backend::Mlua {
+        unsafe { mlua_c::ffi::lua_tocfunction(L, idx) }
+    } else {
+        unsafe {
+            l_tocfunction(ls(L), l_idx(idx))
+                .map(|f| std::mem::transmute::<LuaurCFunction, lua_CFunction>(f))
+        }
+    }
+}
+
+/// Mirrors `mlua-sys`'s generic: allocate a tagged userdata holding
+/// `data`, with a destructor that drops it in place.
+#[inline(always)]
+pub unsafe fn lua_newuserdata_t<T>(L: *mut lua_State, data: T) -> *mut T {
+    if unsafe { backend_of(L) } == Backend::Mlua {
+        unsafe { mlua_c::ffi::lua_newuserdata_t(L, data) }
+    } else {
+        unsafe extern "C" fn destructor<T>(_: *mut LuaurState, ud: *mut c_void) {
+            unsafe { std::ptr::drop_in_place(ud as *mut T) }
+        }
+        let ud_ptr = unsafe {
+            l_newuserdatadtor(ls(L), std::mem::size_of::<T>(), Some(destructor::<T>))
+        } as *mut T;
+        unsafe { std::ptr::write(ud_ptr, data) };
+        ud_ptr
+    }
+}
+
+/// JIT control: `mlua` routes to the C++ codegen; `luaur` to
+/// `luaur-code-gen` (feature-unified on by `luaur-rt`'s default).
+/// `supported` takes no state, so it keys off the active-backend
+/// guard — callers inside VM execution (r-engine's engine thread,
+/// inside `exec_raw`) get the owning backend.
+#[inline(always)]
+pub unsafe fn luau_codegen_supported() -> c_int {
+    if active_backend() == Backend::Luaur {
+        luaur_code_gen::functions::luau_codegen_supported::luau_codegen_supported()
+    } else {
+        mlua_c::ffi::luau_codegen_supported()
+    }
+}
+
+#[inline(always)]
+pub unsafe fn luau_codegen_compile(L: *mut lua_State, idx: c_int) {
+    if unsafe { backend_of(L) } == Backend::Mlua {
+        unsafe { mlua_c::ffi::luau_codegen_compile(L, idx) }
+    } else {
+        unsafe {
+            luaur_code_gen::functions::luau_codegen_compile::luau_codegen_compile(
+                ls(L),
+                l_idx(idx),
+            )
         }
     }
 }
