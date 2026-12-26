@@ -617,4 +617,105 @@ mod tests {
         assert_eq!(pos(att_ref, "CFrame"), (0.0, 2.0, 0.0));
         assert!(doc.prop(att_ref, "Transform").is_none());
     }
+
+    /// End to end: a frame shaped like the spike extractor's (MeshPart
+    /// rig at x=10, Spine world 11 / transformed 12, Tip world 13 /
+    /// transformed 15 — its own extra +2 past the parent's +1) converts
+    /// to a document the incumbent skinning reads back: both mesh bones
+    /// resolve to their converted Bone instances, and deforming bind
+    /// corners lands them on the transformed frames (Spine +1, Tip +2
+    /// — Tip distinct from a rigid parent-follow, which would give +1).
+    #[test]
+    fn converted_rig_drives_skinning_to_the_transformed_frames() {
+        use rustudio_core::mesh::{Skin, SkinBone};
+        let identity = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let at = |x: f32, y: f32, z: f32| {
+            let mut cf = identity;
+            cf[0] = x;
+            cf[1] = y;
+            cf[2] = z;
+            cf
+        };
+        let mut rig = fixture().nodes[1].clone();
+        rig.id = 2;
+        rig.parent = Some(1);
+        rig.class = "MeshPart".to_owned();
+        rig.name = "Rig".to_owned();
+        rig.world_cframe = at(10.0, 0.0, 0.0);
+        let mut spine = rig.clone();
+        spine.id = 3;
+        spine.parent = Some(2);
+        spine.class = "Bone".to_owned();
+        spine.name = "Spine".to_owned();
+        spine.world_cframe = at(11.0, 0.0, 0.0);
+        spine.transformed_cframe = Some(at(12.0, 0.0, 0.0));
+        let mut tip = spine.clone();
+        tip.id = 4;
+        tip.parent = Some(3);
+        tip.name = "Tip".to_owned();
+        tip.world_cframe = at(13.0, 0.0, 0.0);
+        tip.transformed_cframe = Some(at(15.0, 0.0, 0.0));
+        let frame = SceneFrame {
+            versions: SceneVersions::default(),
+            root: 1,
+            nodes: vec![fixture().nodes[0].clone(), rig, spine, tip],
+        };
+        let doc = document_from_frame(&frame);
+        let ws = doc.workspace().expect("workspace");
+        let rig_ref = doc.find_child_named(ws, "Rig").expect("rig converted");
+
+        // The synthetic skinned mesh: bind poses are the bones' world
+        // frames in part space (Spine +1, Tip +3), one corner each.
+        let base = crate::skin::Base {
+            positions: vec![Vec3::new(1.0, 0.0, 0.0), Vec3::new(3.0, 0.0, 0.0)],
+            normals: vec![Vec3::Z; 2],
+            uvs: vec![glam::Vec2::ZERO; 2],
+            colors: Vec::new(),
+            extent: Vec3::ONE,
+            center: Vec3::ZERO,
+            facs: None,
+            whole: true,
+            firsts: vec![0, 1],
+            corner_unique: vec![0, 1],
+            skin: Skin {
+                bones: vec![
+                    SkinBone {
+                        name: "Spine".into(),
+                        parent: None,
+                        rot: glam::Mat3::IDENTITY,
+                        pos: Vec3::new(1.0, 0.0, 0.0),
+                    },
+                    SkinBone {
+                        name: "Tip".into(),
+                        parent: Some(0),
+                        rot: glam::Mat3::IDENTITY,
+                        pos: Vec3::new(3.0, 0.0, 0.0),
+                    },
+                ],
+                corner_bones: vec![[0, 0, 0, 0], [1, 0, 0, 0]],
+                corner_weights: vec![[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]],
+                corner_vertex: vec![0, 1],
+                vertex_bones: Vec::new(),
+                vertex_weights: Vec::new(),
+            },
+        };
+
+        assert!(crate::skin::has_bones(&doc, rig_ref), "converted bones are found");
+        let look = crate::skin::lookup(&doc, rig_ref, &base);
+        assert!(
+            matches!(look.bones[0], Some(crate::skin::Target::Bone(_))),
+            "Spine resolves to its converted Bone"
+        );
+        assert!(
+            matches!(look.bones[1], Some(crate::skin::Target::Bone(_))),
+            "Tip resolves to its converted Bone"
+        );
+        let mats = crate::skin::matrices(&doc, rig_ref, &base, Vec3::ONE)
+            .expect("animated bones deform the mesh");
+        let (p, _) = crate::skin::deform(&base, &mats, Vec3::ONE, Vec3::ZERO);
+        // Part-space bind corners land on the engine's transformed
+        // frames: Spine 11→12 (+1), Tip 13→15 (+2).
+        assert!(p[0].abs_diff_eq(Vec3::new(2.0, 0.0, 0.0), 1e-5), "{:?}", p[0]);
+        assert!(p[1].abs_diff_eq(Vec3::new(5.0, 0.0, 0.0), 1e-5), "{:?}", p[1]);
+    }
 }
