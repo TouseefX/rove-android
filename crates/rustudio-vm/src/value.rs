@@ -70,6 +70,12 @@ impl LightUserData {
     }
 }
 
+/// Opaque handle for values with no standard representation (mirrors
+/// mlua's hidden `ValueRef` payload of `Value::Other`); the facade
+/// never inspects it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ValueRef;
+
 /// A Lua value on either backend. Reference variants wrap the backend handle
 /// directly (no Lua allocation or registry churn on conversion).
 #[derive(Clone)]
@@ -88,7 +94,7 @@ pub enum Value {
     UserData(AnyUserData),
     Buffer(Buffer),
     Error(Box<Error>),
-    Other,
+    Other(ValueRef),
 }
 
 pub use Value::Nil;
@@ -115,7 +121,7 @@ impl fmt::Debug for Value {
             Value::UserData(_) => write!(f, "UserData({:p})", self.to_pointer()),
             Value::Buffer(_) => write!(f, "Buffer({:p})", self.to_pointer()),
             Value::Error(e) => f.debug_tuple("Error").field(e).finish(),
-            Value::Other => write!(f, "Other"),
+            Value::Other(_) => write!(f, "Other"),
         }
     }
 }
@@ -142,7 +148,7 @@ impl PartialEq for Value {
             (Value::UserData(a), Value::UserData(b)) => a == b,
             (Value::Buffer(a), Value::Buffer(b)) => a == b,
             // Matches mlua: Error/Other handles never compare equal here.
-            (Value::Error(_), Value::Error(_)) | (Value::Other, Value::Other) => false,
+            (Value::Error(_), Value::Error(_)) | (Value::Other(_), Value::Other(_)) => false,
             _ => false,
         }
     }
@@ -164,7 +170,7 @@ impl Value {
             Value::UserData(_) => "userdata",
             Value::Buffer(_) => "buffer",
             Value::Error(_) => "error",
-            Value::Other => "other",
+            Value::Other(_) => "other",
         }
     }
 
@@ -219,7 +225,7 @@ impl Value {
 
     pub fn to_pointer(&self) -> *const std::ffi::c_void {
         match self {
-            Value::Nil | Value::Boolean(_) | Value::Integer(_) | Value::Number(_) | Value::Vector(_) | Value::Other => std::ptr::null(),
+            Value::Nil | Value::Boolean(_) | Value::Integer(_) | Value::Number(_) | Value::Vector(_) | Value::Other(_) => std::ptr::null(),
             Value::LightUserData(p) => p.0 as *const _,
             Value::String(h) => h.to_pointer(),
             Value::Table(h) => h.to_pointer(),
@@ -272,7 +278,7 @@ impl Value {
             Value::Buffer(b) => Ok(format!("buffer: {:p}", b.to_pointer())),
             Value::LightUserData(p) => Ok(format!("userdata: {:p}", p.0)),
             Value::Error(e) => Ok(e.to_string()),
-            Value::Other => Ok("other".into()),
+            Value::Other(_) => Ok("other".into()),
         }
     }
 
@@ -292,7 +298,7 @@ impl Value {
             mlua_c::Value::UserData(u) => Value::UserData(AnyUserData::Mlua(u)),
             mlua_c::Value::Buffer(b) => Value::Buffer(Buffer::Mlua(b)),
             mlua_c::Value::Error(e) => Value::Error(Box::new(Error::from(*e))),
-            _ => Value::Other,
+            _ => Value::Other(ValueRef),
         }
     }
 
@@ -311,7 +317,7 @@ impl Value {
             Value::UserData(AnyUserData::Mlua(u)) => mlua_c::Value::UserData(u),
             Value::Buffer(Buffer::Mlua(b)) => mlua_c::Value::Buffer(b),
             Value::Error(e) => mlua_c::Value::Error(Box::new(mlua_c::Error::from(*e))),
-            Value::Other => mlua_c::Value::Nil,
+            Value::Other(_) => mlua_c::Value::Nil,
             _ => return Err(Error::runtime("value belongs to a different VM backend")),
         })
     }
@@ -350,7 +356,7 @@ impl Value {
             Value::UserData(AnyUserData::Luaur(u)) => luaur_rt::Value::UserData(u),
             Value::Buffer(Buffer::Luaur(b)) => luaur_rt::Value::Buffer(b),
             Value::Error(e) => luaur_rt::Value::Error(Box::new(luaur_rt::Error::from(*e))),
-            Value::Other => luaur_rt::Value::Nil,
+            Value::Other(_) => luaur_rt::Value::Nil,
             _ => return Err(Error::runtime("value belongs to a different VM backend")),
         })
     }

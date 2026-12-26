@@ -27,7 +27,8 @@ mod value;
 pub use crate::buffer::Buffer;
 pub use crate::chunk::{Chunk, ChunkMode, Compiler};
 pub use crate::error::{
-    Error, ErrorContext, ExternalError, ExternalResult, Result, ResultContext,
+    Error, ErrorContext, ExternalError, ExternalResult, NavigateError, Result,
+    ResultContext,
 };
 pub use crate::function::Function;
 pub use crate::state::{
@@ -52,7 +53,8 @@ pub use crate::userdata::{
     UserDataRefMut,
 };
 pub use crate::value::{
-    BorrowedBytes, BorrowedStr, Integer, LightUserData, Nil, Number, Value, Vector,
+    BorrowedBytes, BorrowedStr, Integer, LightUserData, Nil, Number, Value, ValueRef,
+    Vector,
 };
 
 pub mod prelude {
@@ -64,7 +66,7 @@ pub mod prelude {
         FromLuaMulti, Function as LuaFunction, FunctionInfo as LuaFunctionInfo,
         Integer as LuaInteger, IntoLua, IntoLuaMulti, LightUserData as LuaLightUserData, Lua,
         LuaString, MetaMethod as LuaMetaMethod, MultiValue as LuaMultiValue, Nil as LuaNil,
-        Number as LuaNumber, ObjectLike as LuaObjectLike, RegistryKey as LuaRegistryKey,
+        Number as LuaNumber, NavigateError as LuaNavigateError, ObjectLike as LuaObjectLike, RegistryKey as LuaRegistryKey,
         Result as LuaResult, Table as LuaTable, TablePairs as LuaTablePairs,
         TableSequence as LuaTableSequence, Thread as LuaThread, ThreadStatus as LuaThreadStatus,
         UserData as LuaUserData, UserDataFields as LuaUserDataFields,

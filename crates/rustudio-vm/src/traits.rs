@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::hash::{BuildHasher, Hash};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
@@ -364,6 +364,41 @@ impl FromLua for PathBuf {
     }
 }
 impl IntoLua for &Path {
+    fn into_lua(self, lua: &Lua) -> Result<Value> {
+        self.to_string_lossy().into_lua(lua)
+    }
+}
+impl IntoLua for OsString {
+    fn into_lua(self, lua: &Lua) -> Result<Value> {
+        self.as_os_str().into_lua(lua)
+    }
+}
+impl FromLua for OsString {
+    fn from_lua(value: Value, _: &Lua) -> Result<Self> {
+        match value {
+            Value::String(s) => {
+                let bytes = s.as_bytes().to_vec();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStringExt;
+                    Ok(OsString::from_vec(bytes))
+                }
+                #[cfg(not(unix))]
+                {
+                    Ok(String::from_utf8_lossy(&bytes).into_owned().into())
+                }
+            }
+            other => Err(conv_err(other.type_name(), "OsString", None)),
+        }
+    }
+}
+impl IntoLua for &OsStr {
+    #[cfg(unix)]
+    fn into_lua(self, lua: &Lua) -> Result<Value> {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(Value::String(lua.create_string(self.as_bytes())?))
+    }
+    #[cfg(not(unix))]
     fn into_lua(self, lua: &Lua) -> Result<Value> {
         self.to_string_lossy().into_lua(lua)
     }

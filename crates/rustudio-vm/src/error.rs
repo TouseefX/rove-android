@@ -6,6 +6,19 @@ use std::sync::Arc;
 pub type Result<T> = std::result::Result<T, Error>;
 pub type DynStdError = dyn std::error::Error + Send + Sync + 'static;
 
+/// An error that can occur during navigation in the Luau
+/// `require-by-string` system (mirrors mlua's `NavigateError`).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum NavigateError {
+    /// The path is ambiguous (more than one candidate matches).
+    Ambiguous,
+    /// The requested path could not be found.
+    NotFound,
+    /// Another error occurred during navigation.
+    Other(Error),
+}
+
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Error {
