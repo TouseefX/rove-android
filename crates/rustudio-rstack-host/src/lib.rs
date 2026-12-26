@@ -28,13 +28,16 @@
 //! implementation of the `rustudio-scene-frame` contract, with a golden-frame
 //! test over a script-built tree. [`isolation`] is the §4.5 spike proof:
 //! game and shell instances booted side by side stay invisible to each
-//! other, and the game instance reaches no session surface.
+//! other, and the game instance reaches no session surface. [`host_loop`]
+//! is the §4.3 shape built on both: a loopback pair on its own engine
+//! thread behind bounded journals, frames out as owned snapshots.
 
 use std::rc::Rc;
 
 use r_engine::client_profile::{self, ClientProfile};
 use r_engine::{Engine, Options, RunContext};
 
+pub mod host_loop;
 pub mod isolation;
 pub mod scene;
 
@@ -55,11 +58,18 @@ pub fn boot_client_engine() -> Result<Rc<Engine>, String> {
     // is what the spike tests drive.
     options.mode = "play".into();
     let engine = r_interface::engine::new_engine(options)?;
+    apply_phone_profile(&engine)?;
+    Ok(engine)
+}
+
+/// Applies the `phone` client profile preset — the profile every spike
+/// client boots with (a loopback pair's client included).
+pub fn apply_phone_profile(engine: &Engine) -> Result<(), String> {
     let preset = client_profile::preset("phone")
         .ok_or_else(|| "r-engine has no \"phone\" client profile preset".to_owned())?;
     let profile = ClientProfile::parse(&preset.to_string())?;
     engine.set_profile(profile);
-    Ok(engine)
+    Ok(())
 }
 
 /// The unemulated members scripts have touched so far, as `(member,

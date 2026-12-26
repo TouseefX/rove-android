@@ -215,12 +215,18 @@ impl FramePump {
     /// Starts the emulator over `engine` and resolves the view/extractor.
     pub fn new(engine: Rc<Engine>, project: &ProjectSpec) -> Result<Self, String> {
         let emulator = Emulator::start(engine.clone(), project)?;
-        Ok(Self {
+        Ok(Self::from_emulator(engine, emulator))
+    }
+
+    /// Wraps an already-started emulator (a loopback pair's client)
+    /// instead of starting one over `engine`/`project`.
+    pub fn from_emulator(engine: Rc<Engine>, emulator: Emulator) -> Self {
+        Self {
             view: EngineDomView::new(engine.clone()),
             extractor: SceneExtractor::new(),
             emulator,
             engine,
-        })
+        }
     }
 
     /// Runs a script on the engine (build/plant/mutate probes) and
