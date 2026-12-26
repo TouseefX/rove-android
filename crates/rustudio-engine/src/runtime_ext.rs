@@ -3336,7 +3336,7 @@ fn json_write(
                         Value::String(s) => String::from_utf8_lossy(&s.as_bytes()).into_owned(),
                         Value::Number(n) => format!("{}", n.trunc() as i64),
                         Value::Integer(i) => i.to_string(),
-                        Value::Boolean(_) | Value::Nil | Value::LightUserData(_) | Value::Error(_) | Value::Other => {
+                        Value::Boolean(_) | Value::Nil | Value::LightUserData(_) | Value::Error(_) | Value::Other(_) => {
                             return Err(rt_err("Invalid table key type used"))
                         }
                         // "<Table> (table: 0x…)", "<Vector3> (1, 2, 3)",
