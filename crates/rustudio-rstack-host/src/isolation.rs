@@ -5,13 +5,16 @@
 //! This is the spike-topology proof of the design's testing requirement:
 //! in production the shell instance alone carries the session (through its
 //! host-call allowlist) and the game instance's host-call surface is empty
-//! by construction. Here neither instance has a session or host calls
-//! registered yet, so the test pins the parts that must hold regardless —
-//! instance isolation (separate DOMs/VMs, §4.5 rule 1) and no session
-//! material reachable from a game script's Luau (rules 2–3, game side) —
-//! while the shell-side allowlist assertions land with the UniversalApp
-//! host port. The printed census along the way records how the game
-//! instance's `AccountService` touch surfaces, per the census pattern.
+//! by construction. The test pins instance isolation (separate DOMs/VMs,
+//! §4.5 rule 1), no session material reachable from a game script's Luau
+//! (rules 2–3, game side), and the allowlist's per-instance shape: the
+//! host registers `HostCall` on the shell's shared globals only, the shell
+//! probe sees exactly the allowlisted calls, and the game probe — rerun
+//! after registration — still sees nothing. The production host port
+//! registers through its facades instead of direct shared-table writes
+//! (D5); the boundary property is what is proven here. The printed census
+//! along the way records how the game instance's `AccountService` touch
+//! surfaces, per the census pattern.
 
 
 
@@ -72,15 +75,57 @@ assert(
 )
 "#;
 
-/// The shell instance's side: it must not see the game's world either.
-/// (Its session allowlist assertions arrive with the host port; the bare
-/// spike shell registers no session at all.)
+/// The shell instance's side: it must not see the game's world either,
+/// and it carries exactly its registered host-call allowlist — the
+/// allowlisted call present and answering stub state (no session
+/// material exists in the spike), non-allowlisted names absent.
 const SHELL_ISOLATION_PROBE: &str = r#"
 assert(
     workspace:FindFirstChild("GameOnlyMarker", true) == nil,
     "shell instance sees game instance state"
 )
+
+assert(type(HostCall) == "table", "shell instance carries its host-call allowlist")
+assert(type(HostCall.SessionState) == "function", "allowlisted call present")
+assert(HostCall.SessionState() == "signed-out", "stub session state, no material")
+assert(HostCall.MagicLogin == nil, "non-allowlisted name absent from the surface")
+assert(HostCall.GetToken == nil, "no token surface registered")
 "#;
+
+use r_engine::Emulator;
+
+/// Registers the shell instance's host-call allowlist: a `HostCall`
+/// table on the shell VM's shared globals carrying only the allowlisted
+/// calls (here a `SessionState` stub reporting signed-out). Host-side
+/// and per-instance by construction — the shared table is the engine's
+/// own, so the game instance's surface stays empty. The production
+/// host port registers through its facades instead (D5).
+pub fn register_shell_allowlist(shell: &Emulator) -> Result<(), String> {
+    let lua = &*shell.lua;
+    let shared = shell
+        .engine
+        .lua
+        .borrow()
+        .shared_globals()
+        .ok_or_else(|| "started engine has no shared globals".to_owned())?;
+    let host_call = lua
+        .create_table()
+        .map_err(|e| format!("allowlist table: {e}"))?;
+    let session_state = lua
+        .create_function(
+            |_: &r_engine::mlua::Lua, _: ()| -> Result<&'static str, r_engine::mlua::Error> {
+                Ok("signed-out")
+            },
+        )
+        .map_err(|e| format!("allowlist call: {e}"))?;
+    host_call
+        .set("SessionState", session_state)
+        .map_err(|e| format!("allowlist entry: {e}"))?;
+    shared
+        .set("HostCall", host_call)
+        .map_err(|e| format!("register allowlist: {e}"))?;
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
@@ -137,9 +182,15 @@ mod tests {
             &PLANT_MARKER.replace("MARKER_NAME", "\"ShellOnlyMarker\""),
         );
 
-        // Script-side boundary probes (errors fail is_finished).
+        // Script-side boundary probes (errors fail is_finished): the
+        // game side first, then the host registers the shell's allowlist
+        // and the shell probe runs against it, then the game probe runs
+        // AGAIN — registration is per-instance, so the game surface must
+        // still be empty afterwards.
         run_ok(&game, "GameIsolationProbe", GAME_ISOLATION_PROBE);
+        register_shell_allowlist(&shell).expect("shell allowlist registers");
         run_ok(&shell, "ShellIsolationProbe", SHELL_ISOLATION_PROBE);
+        run_ok(&game, "GameIsolationProbePostRegister", GAME_ISOLATION_PROBE);
 
         eprintln!(
             "game instance census after isolation probes: {:?}",
