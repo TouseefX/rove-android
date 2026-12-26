@@ -1,0 +1,857 @@
+From 4e2a8c3712e316755ce6c15e182b60dce4dde38c Mon Sep 17 00:00:00 2001
+From: TouseefX <131637263+TouseefX@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:54:19 +0000
+Subject: [PATCH] Port r-engine thread/state-field externs into luaur-vm (D5
+ stage-2 tranche 1)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Storage-faithful ports of the 17 patched-C++ thread/state accessors
+from vendor/luau0-src (patches 06/12/19/20/22/30/34/40/41):
+lua_set/getthreadglobals, lua_threadglobalspointer, lua_set/getthreadowner,
+lua_setfenvguard, lua_setfloatmode, lua_setsafesandbox,
+lua_setsafeglobalbase, lua_settypeofnames, lua_sethostcfunctions,
+lua_setenginecfunction, lua_setlightudfallbackhook, lua_lightudfallbacks,
+lua_closelightudkeys, lua_ownhashids, lua_metamethodname.
+
+New State fields: lua_State.sgt/owner; global_State.floatmode/
+typeofnames/vectortypename/safebase; preinit/newstate init; thread
+inheritance in luaE_newthread; GC marking in traversestack (sgt,
+typeofnames, vectortypename — safebase unmarked as in C++).
+Interpreter consumption sites (float mode application, safeenv,
+cfunction kinds, lightud interning) land in later tranches.
+---
+ .../src/functions/lua_closelightudkeys.rs     | 13 +++
+ .../luaur-vm/src/functions/lua_e_newthread.rs |  2 +
+ .../src/functions/lua_getthreadglobals.rs     | 27 ++++++
+ .../src/functions/lua_getthreadowner.rs       | 11 +++
+ .../src/functions/lua_lightudfallbacks.rs     | 13 +++
+ .../src/functions/lua_metamethodname.rs       | 87 +++++++++++++++++++
+ crates/luaur-vm/src/functions/lua_newstate.rs |  4 +
+ .../luaur-vm/src/functions/lua_ownhashids.rs  | 16 ++++
+ .../src/functions/lua_setenginecfunction.rs   | 36 ++++++++
+ .../src/functions/lua_setfenvguard.rs         | 41 +++++++++
+ .../src/functions/lua_setfloatmode.rs         | 32 +++++++
+ .../src/functions/lua_sethostcfunctions.rs    | 60 +++++++++++++
+ .../functions/lua_setlightudfallbackhook.rs   | 39 +++++++++
+ .../src/functions/lua_setsafeglobalbase.rs    | 24 +++++
+ .../src/functions/lua_setsafesandbox.rs       | 30 +++++++
+ .../src/functions/lua_setthreadglobals.rs     | 27 ++++++
+ .../src/functions/lua_setthreadowner.rs       | 11 +++
+ .../src/functions/lua_settypeofnames.rs       | 33 +++++++
+ .../src/functions/lua_threadglobalspointer.rs | 11 +++
+ crates/luaur-vm/src/functions/mod.rs          | 17 ++++
+ .../luaur-vm/src/functions/preinit_state.rs   |  2 +
+ .../luaur-vm/src/functions/traversestack.rs   | 10 +++
+ crates/luaur-vm/src/records/global_state.rs   |  4 +
+ crates/luaur-vm/src/records/lua_state.rs      |  2 +
+ 24 files changed, 552 insertions(+)
+ create mode 100644 crates/luaur-vm/src/functions/lua_closelightudkeys.rs
+ create mode 100644 crates/luaur-vm/src/functions/lua_getthreadglobals.rs
+ create mode 100644 crates/luaur-vm/src/functions/lua_getthreadowner.rs
+ create mode 100644 crates/luaur-vm/src/functions/lua_lightudfallbacks.rs
+ create mode 100644 crates/luaur-vm/src/functions/lua_metamethodname.rs
+ create mode 100644 crates/luaur-vm/src/functions/lua_ownhashids.rs
+ create mode 100644 crates/luaur-vm/src/functions/lua_setenginecfunction.rs
+ create mode 100644 crates/luaur-vm/src/functions/lua_setfenvguard.rs
+ create mode 100644 crates/luaur-vm/src/functions/lua_setfloatmode.rs
+ create mode 100644 crates/luaur-vm/src/functions/lua_sethostcfunctions.rs
+ create mode 100644 crates/luaur-vm/src/functions/lua_setlightudfallbackhook.rs
+ create mode 100644 crates/luaur-vm/src/functions/lua_setsafeglobalbase.rs
+ create mode 100644 crates/luaur-vm/src/functions/lua_setsafesandbox.rs
+ create mode 100644 crates/luaur-vm/src/functions/lua_setthreadglobals.rs
+ create mode 100644 crates/luaur-vm/src/functions/lua_setthreadowner.rs
+ create mode 100644 crates/luaur-vm/src/functions/lua_settypeofnames.rs
+ create mode 100644 crates/luaur-vm/src/functions/lua_threadglobalspointer.rs
+
+diff --git a/crates/luaur-vm/src/functions/lua_closelightudkeys.rs b/crates/luaur-vm/src/functions/lua_closelightudkeys.rs
+new file mode 100644
+index 00000000..be3a6a07
+--- /dev/null
++++ b/crates/luaur-vm/src/functions/lua_closelightudkeys.rs
+@@ -0,0 +1,13 @@
++//! Hand-ported from the r-engine-patched Luau C++ (`vendor/luau0-src`,
++//! patches/r-engine/luau/*) for the D5 stage-2 swap: storage semantics
++//! match the C++ accessor; interpreter consumption sites land separately.
++
++use core::sync::atomic::Ordering;
++
++use crate::functions::lua_setlightudfallbackhook::LIGHTUD_KEYS_CLOSED;
++
++// VM/src/ltable.cpp (patch 40-light-userdata-index)
++#[allow(non_snake_case)]
++pub unsafe fn lua_closelightudkeys() {
++    LIGHTUD_KEYS_CLOSED.store(true, Ordering::Release);
++}
+diff --git a/crates/luaur-vm/src/functions/lua_e_newthread.rs b/crates/luaur-vm/src/functions/lua_e_newthread.rs
+index 6f54258a..0dc948db 100644
+--- a/crates/luaur-vm/src/functions/lua_e_newthread.rs
++++ b/crates/luaur-vm/src/functions/lua_e_newthread.rs
+@@ -20,6 +20,8 @@ pub unsafe fn luaE_newthread(L: *mut lua_State) -> *mut lua_State {
+     (*L1).activememcat = (*L).activememcat; // inherit the active memory category
+     stack_init(L1, L); // init stack
+     (*L1).gt = (*L).gt; // share table of globals
++    (*L1).sgt = (*L).sgt; // and the script globals and owner of the thread that made it
++    (*L1).owner = (*L).owner;
+     (*L1).singlestep = (*L).singlestep;
+     LUAU_ASSERT!(iswhite!(L1 as *mut GcObject)); // iswhite(obj2gco(L1))
+     L1
+diff --git a/crates/luaur-vm/src/functions/lua_getthreadglobals.rs b/crates/luaur-vm/src/functions/lua_getthreadglobals.rs
+new file mode 100644
+index 00000000..9d33599b
+--- /dev/null
++++ b/crates/luaur-vm/src/functions/lua_getthreadglobals.rs
+@@ -0,0 +1,27 @@
++//! Hand-ported from the r-engine-patched Luau C++ (`vendor/luau0-src`,
++//! patches/r-engine/luau/*) for the D5 stage-2 swap: storage semantics
++//! match the C++ accessor; interpreter consumption sites land separately.
++
++use core::ffi::c_int;
++
++use crate::enums::lua_type::lua_Type;
++use crate::macros::api_incr_top::api_incr_top;
++use crate::macros::sethvalue::sethvalue;
++use crate::macros::setnilvalue::setnilvalue;
++use crate::type_aliases::lua_state::lua_State;
++
++// VM/src/lapi.cpp (patch 30-thread-script-globals)
++#[allow(non_snake_case)]
++pub unsafe fn lua_getthreadglobals(L: *mut lua_State, thread: *mut lua_State) -> c_int {
++    if !(*thread).sgt.is_null() {
++        sethvalue!(L, (*L).top, (*thread).sgt);
++    } else {
++        setnilvalue!((*L).top);
++    }
++    api_incr_top!(L);
++    if (*thread).sgt.is_null() {
++        lua_Type::LUA_TNIL as c_int
++    } else {
++        lua_Type::LUA_TTABLE as c_int
++    }
++}
+diff --git a/crates/luaur-vm/src/functions/lua_getthreadowner.rs b/crates/luaur-vm/src/functions/lua_getthreadowner.rs
+new file mode 100644
+index 00000000..9dafc4ac
+--- /dev/null
++++ b/crates/luaur-vm/src/functions/lua_getthreadowner.rs
+@@ -0,0 +1,11 @@
++//! Hand-ported from the r-engine-patched Luau C++ (`vendor/luau0-src`,
++//! patches/r-engine/luau/*) for the D5 stage-2 swap: storage semantics
++//! match the C++ accessor; interpreter consumption sites land separately.
++
++use crate::type_aliases::lua_state::lua_State;
++
++// VM/src/lapi.cpp (patch 30-thread-script-globals)
++#[allow(non_snake_case)]
++pub unsafe fn lua_getthreadowner(thread: *mut lua_State) -> u32 {
++    (*thread).owner
++}
+diff --git a/crates/luaur-vm/src/functions/lua_lightudfallbacks.rs b/crates/luaur-vm/src/functions/lua_lightudfallbacks.rs
+new file mode 100644
+index 00000000..703f02ee
+--- /dev/null
++++ b/crates/luaur-vm/src/functions/lua_lightudfallbacks.rs
+@@ -0,0 +1,13 @@
++//! Hand-ported from the r-engine-patched Luau C++ (`vendor/luau0-src`,
++//! patches/r-engine/luau/*) for the D5 stage-2 swap: storage semantics
++//! match the C++ accessor; interpreter consumption sites land separately.
++
++use core::sync::atomic::Ordering;
++
++use crate::functions::lua_setlightudfallbackhook::LIGHTUD_FALLBACKS;
++
++// VM/src/ltable.cpp (patch 40-light-userdata-index)
++#[allow(non_snake_case)]
++pub unsafe fn lua_lightudfallbacks() -> u32 {
++    LIGHTUD_FALLBACKS.load(Ordering::Relaxed)
++}
+diff --git a/crates/luaur-vm/src/functions/lua_metamethodname.rs b/crates/luaur-vm/src/functions/lua_metamethodname.rs
+new file mode 100644
+index 00000000..022d3099
+--- /dev/null
++++ b/crates/luaur-vm/src/functions/lua_metamethodname.rs
+@@ -0,0 +1,87 @@
++//! Hand-ported from the r-engine-patched Luau C++ (`vendor/luau0-src`,
++//! patches/r-engine/luau/*) for the D5 stage-2 swap: storage semantics
++//! match the C++ accessor; interpreter consumption sites land separately.
++
++use core::ffi::{c_char, c_int};
++
++use crate::functions::lua_h_getstr::luaH_getstr;
++use crate::macros::clvalue::clvalue;
++use crate::macros::getstr::getstr;
++use crate::macros::ttisfunction::ttisfunction;
++use crate::macros::ttisuserdata::ttisuserdata;
++use crate::macros::uvalue::uvalue;
++use crate::records::call_info::CallInfo;
++use crate::records::closure::Closure;
++use crate::records::global_state::global_State;
++use crate::records::lua_state::lua_State;
++use crate::type_aliases::t_value::TValue;
++use crate::type_aliases::tms::TMS;
++
++// VM/src/lprofile.cpp selfof (patch 12-profiling): the userdata a C function's
++// frame holds as its first argument, or its trampoline's second slot.
++unsafe fn selfof(cl: *mut Closure, ci: *mut CallInfo) -> *const TValue {
++    if (*cl).isC == 0 || (*ci).func.add(1) >= (*ci).top {
++        return core::ptr::null();
++    }
++    let mut self_ = (*ci).func.add(1);
++    if ttisfunction!(self_)
++        && (*cl).nupvalues > 0
++        && ttisfunction!(&(*cl).c.upvals[0])
++        && clvalue!(self_) == clvalue!(&(*cl).c.upvals[0])
++        && self_.add(1) < (*ci).top
++    {
++        self_ = self_.add(1);
++    }
++    if ttisuserdata!(self_) {
++        self_
++    } else {
++        core::ptr::null()
++    }
++}
++
++// VM/src/lprofile.cpp metamethodof. luaur-vm's CClosure.debugname is a
++// *const c_char where the C++ has a TString*, so this returns the name
++// pointer directly instead of a TString*.
++unsafe fn metamethodof(
++    g: *mut global_State,
++    cl: *mut Closure,
++    ci: *mut CallInfo,
++) -> *const c_char {
++    let self_ = selfof(cl, ci);
++    if self_.is_null() {
++        return core::ptr::null();
++    }
++    let debugname = (*cl).c.debugname;
++    if !debugname.is_null() && *debugname != 0 {
++        return if *debugname == b'_' as c_char && *debugname.add(1) == b'_' as c_char {
++            debugname
++        } else {
++            core::ptr::null()
++        };
++    }
++    let metatable = uvalue!(self_).metatable;
++    if metatable.is_null() {
++        return core::ptr::null();
++    }
++    for event in [TMS::TM_INDEX, TMS::TM_NEWINDEX, TMS::TM_NAMECALL] {
++        let held = luaH_getstr(metatable, (*g).tmname[event as usize]);
++        if ttisfunction!(held) && clvalue!(held) == cl {
++            return getstr((*g).tmname[event as usize]);
++        }
++    }
++    core::ptr::null()
++}
++
++// VM/src/lprofile.cpp (patch 12-profiling)
++#[allow(non_snake_case)]
++pub unsafe fn lua_metamethodname(L: *mut lua_State, level: c_int) -> *const c_char {
++    if level < 0 || level as isize >= (*L).ci.offset_from((*L).base_ci) {
++        return core::ptr::null();
++    }
++    let ci = (*L).ci.sub(level as usize);
++    if ttisfunction!((*ci).func) {
++        metamethodof((*L).global, clvalue!((*ci).func), ci)
++    } else {
++        core::ptr::null()
++    }
++}
+diff --git a/crates/luaur-vm/src/functions/lua_newstate.rs b/crates/luaur-vm/src/functions/lua_newstate.rs
+index 0cd45352..84303f12 100644
+--- a/crates/luaur-vm/src/functions/lua_newstate.rs
++++ b/crates/luaur-vm/src/functions/lua_newstate.rs
+@@ -121,6 +121,10 @@ pub unsafe fn lua_newstate(f: lua_Alloc, ud: *mut core::ffi::c_void) -> *mut lua
+     (*g).lastprotoid = 1;
+     (*g).builtinPcall = core::ptr::null_mut();
+     (*g).builtinXpcall = core::ptr::null_mut();
++    (*g).floatmode = 0;
++    (*g).typeofnames = core::ptr::null_mut();
++    (*g).vectortypename = core::ptr::null_mut();
++    (*g).safebase = core::ptr::null_mut();
+ 
+     if luaD_rawrunprotected(L, Some(f_luaopen), core::ptr::null_mut()) != 0 {
+         // memory allocation error: free partial state
+diff --git a/crates/luaur-vm/src/functions/lua_ownhashids.rs b/crates/luaur-vm/src/functions/lua_ownhashids.rs
+new file mode 100644
+index 00000000..5bedefe5
+--- /dev/null
++++ b/crates/luaur-vm/src/functions/lua_ownhashids.rs
+@@ -0,0 +1,16 @@
++//! Hand-ported from the r-engine-patched Luau C++ (`vendor/luau0-src`,
++//! patches/r-engine/luau/*) for the D5 stage-2 swap: storage semantics
++//! match the C++ accessor; interpreter consumption sites land separately.
++
++use core::ffi::c_int;
++use core::sync::atomic::{AtomicBool, Ordering};
++
++// VM/src/ltable.cpp: static bool ownids (patch 41-own-hash-ids). Atomic here;
++// the C++ plain bool is written before any VM steps.
++pub static OWN_HASH_IDS: AtomicBool = AtomicBool::new(false);
++
++// VM/src/ltable.cpp (patch 41-own-hash-ids)
++#[allow(non_snake_case)]
++pub unsafe fn lua_ownhashids(on: c_int) {
++    OWN_HASH_IDS.store(on != 0, Ordering::Relaxed);
++}
+diff --git a/crates/luaur-vm/src/functions/lua_setenginecfunction.rs b/crates/luaur-vm/src/functions/lua_setenginecfunction.rs
+new file mode 100644
+index 00000000..ffe56516
+--- /dev/null
++++ b/crates/luaur-vm/src/functions/lua_setenginecfunction.rs
+@@ -0,0 +1,36 @@
++//! Hand-ported from the r-engine-patched Luau C++ (`vendor/luau0-src`,
++//! patches/r-engine/luau/*) for the D5 stage-2 swap: storage semantics
++//! match the C++ accessor; interpreter consumption sites land separately.
++
++use core::ffi::c_int;
++
++use crate::functions::lua_sethostcfunctions::{
++    register_host_function, HOST_FUNCTION_REGISTRY, K_ENGINE_FUNCTIONS, LUAE_ENGINECFUNCTION,
++    LUAE_SERVEDCFUNCTION,
++};
++use crate::type_aliases::lua_c_function::lua_CFunction;
++
++// VM/src/lapi.cpp (patch 20-engine-functions). The C++ asserts
++// count < kEngineFunctions before the full-list return; the assert is a
++// debug-only check there, so only the return is ported.
++#[allow(non_snake_case)]
++pub unsafe fn lua_setenginecfunction(f: lua_CFunction, served: c_int) {
++    {
++        let mut registry = HOST_FUNCTION_REGISTRY.lock().unwrap();
++        if registry.enginefunctions.iter().any(|(ef, _)| *ef == f) {
++            return;
++        }
++        if registry.enginefunctions.len() >= K_ENGINE_FUNCTIONS {
++            return;
++        }
++        registry.enginefunctions.push((
++            f,
++            if served != 0 {
++                LUAE_SERVEDCFUNCTION
++            } else {
++                LUAE_ENGINECFUNCTION
++            },
++        ));
++    }
++    register_host_function(f);
++}
+diff --git a/crates/luaur-vm/src/functions/lua_setfenvguard.rs b/crates/luaur-vm/src/functions/lua_setfenvguard.rs
+new file mode 100644
+index 00000000..f13c5d6c
+--- /dev/null
++++ b/crates/luaur-vm/src/functions/lua_setfenvguard.rs
+@@ -0,0 +1,41 @@
++//! Hand-ported from the r-engine-patched Luau C++ (`vendor/luau0-src`,
++//! patches/r-engine/luau/*) for the D5 stage-2 swap: storage semantics
++//! match the C++ accessor; interpreter consumption sites land separately.
++
++use core::ffi::c_int;
++use core::sync::atomic::{AtomicUsize, Ordering};
++
++use crate::type_aliases::lua_state::lua_State;
++
++// lua.h: typedef void (*lua_FenvGuard)(lua_State* L, int change);
++#[allow(non_camel_case_types)]
++pub type lua_FenvGuard = Option<unsafe extern "C" fn(L: *mut lua_State, change: c_int)>;
++
++// VM/src/lbaselib.cpp: static std::atomic<lua_FenvGuard> fenvguard (patch 34-fenv-guard).
++// Stored as an address so the static stays a plain atomic.
++static FENVGUARD: AtomicUsize = AtomicUsize::new(0);
++
++// VM/src/lbaselib.cpp (patch 34-fenv-guard)
++#[allow(non_snake_case)]
++pub unsafe fn lua_setfenvguard(guard: lua_FenvGuard) {
++    FENVGUARD.store(
++        guard.map_or(0, |f| f as *const () as usize),
++        Ordering::Release,
++    );
++}
++
++/// The guard installed by `lua_setfenvguard` (read by the baselib setfenv port,
++/// which lands separately; the C++ reads it in luaB_setfenv).
++pub fn fenvguard() -> lua_FenvGuard {
++    let p = FENVGUARD.load(Ordering::Acquire);
++    if p == 0 {
++        None
++    } else {
++        Some(unsafe {
++            core::mem::transmute::<
++                usize,
++                unsafe extern "C" fn(*mut lua_State, c_int),
++            >(p)
++        })
++    }
++}
+diff --git a/crates/luaur-vm/src/functions/lua_setfloatmode.rs b/crates/luaur-vm/src/functions/lua_setfloatmode.rs
+new file mode 100644
+index 00000000..ecf831b1
+--- /dev/null
++++ b/crates/luaur-vm/src/functions/lua_setfloatmode.rs
+@@ -0,0 +1,32 @@
++//! Hand-ported from the r-engine-patched Luau C++ (`vendor/luau0-src`,
++//! patches/r-engine/luau/*) for the D5 stage-2 swap: storage semantics
++//! match the C++ accessor; interpreter consumption sites land separately.
++
++use core::ffi::c_int;
++
++use crate::macros::api_check::api_check;
++use crate::type_aliases::lua_state::lua_State;
++
++// lua.h LUA_FLOATMODE_* (patch 19-float-mode)
++pub const LUA_FLOATMODE_THREAD: c_int = 0;
++pub const LUA_FLOATMODE_FLUSH: c_int = 1;
++pub const LUA_FLOATMODE_KEEP: c_int = 2;
++
++// Luau/FloatMode.h: LUAU_FLOATMODE_SUPPORTED is 1 only where a
++// flush-to-zero mode register exists (x86-64 MXCSR). This accessor only
++// stores the mode; applying it at interpreter entry is a later tranche.
++#[cfg(target_arch = "x86_64")]
++pub const LUAU_FLOATMODE_SUPPORTED: c_int = 1;
++#[cfg(not(target_arch = "x86_64"))]
++pub const LUAU_FLOATMODE_SUPPORTED: c_int = 0;
++
++// VM/src/lapi.cpp (patch 19-float-mode)
++#[allow(non_snake_case)]
++pub unsafe fn lua_setfloatmode(L: *mut lua_State, mode: c_int) -> c_int {
++    api_check!(
++        L,
++        mode == LUA_FLOATMODE_THREAD || mode == LUA_FLOATMODE_FLUSH || mode == LUA_FLOATMODE_KEEP
++    );
++    (*(*L).global).floatmode = mode as u8;
++    LUAU_FLOATMODE_SUPPORTED
++}
+diff --git a/crates/luaur-vm/src/functions/lua_sethostcfunctions.rs b/crates/luaur-vm/src/functions/lua_sethostcfunctions.rs
+new file mode 100644
+index 00000000..83519635
+--- /dev/null
++++ b/crates/luaur-vm/src/functions/lua_sethostcfunctions.rs
+@@ -0,0 +1,60 @@
++//! Hand-ported from the r-engine-patched Luau C++ (`vendor/luau0-src`,
++//! patches/r-engine/luau/*) for the D5 stage-2 swap: storage semantics
++//! match the C++ accessor; interpreter consumption sites land separately.
++
++use core::ffi::c_int;
++use std::sync::Mutex;
++
++use crate::type_aliases::lua_c_function::lua_CFunction;
++
++// lstate.h LUAE_ENGINECFUNCTION / LUAE_SERVEDCFUNCTION; lapi.cpp kEngineFunctions
++// (patch 20-engine-functions). The C++ keeps lock-free-readable blocks plus an
++// atomic count; registration happens at startup before any script runs, so a
++// mutex-guarded Vec is equivalent for writers (readers land with the profiler
++// tranche that consumes luaE_cfunctionkind).
++pub const LUAE_ENGINECFUNCTION: u8 = 3;
++pub const LUAE_SERVEDCFUNCTION: u8 = 4;
++pub const K_ENGINE_FUNCTIONS: usize = 8;
++
++pub struct HostFunctionRegistry {
++    pub functions: Vec<lua_CFunction>,
++    pub enginefunctions: Vec<(lua_CFunction, u8)>,
++}
++
++pub static HOST_FUNCTION_REGISTRY: Mutex<HostFunctionRegistry> = Mutex::new(HostFunctionRegistry {
++    functions: Vec::new(),
++    enginefunctions: Vec::new(),
++});
++
++fn append_host_function(registry: &mut HostFunctionRegistry, function: lua_CFunction) {
++    // C++ appendhostfunction: appends unless already among the registered entries
++    if !registry.functions.contains(&function) {
++        registry.functions.push(function);
++    }
++}
++
++/// VM/src/lapi.cpp lua_sethostcfunction (patch 20-engine-functions)
++pub fn register_host_function(function: lua_CFunction) {
++    let mut registry = HOST_FUNCTION_REGISTRY.lock().unwrap();
++    append_host_function(&mut registry, function);
++}
++
++// VM/src/lapi.cpp lua_sethostcfunction
++#[allow(non_snake_case)]
++pub unsafe fn lua_sethostcfunction(f: lua_CFunction) {
++    register_host_function(f);
++}
++
++// VM/src/lapi.cpp lua_sethostcfunctions (patch 20-engine-functions)
++#[allow(non_snake_case)]
++pub unsafe fn lua_sethostcfunctions(
++    functions: *const lua_CFunction,
++    count: c_int,
++    trampoline: lua_CFunction,
++) {
++    let mut registry = HOST_FUNCTION_REGISTRY.lock().unwrap();
++    for i in 0..count.max(0) as usize {
++        append_host_function(&mut registry, *functions.add(i));
++    }
++    append_host_function(&mut registry, trampoline);
++}
+diff --git a/crates/luaur-vm/src/functions/lua_setlightudfallbackhook.rs b/crates/luaur-vm/src/functions/lua_setlightudfallbackhook.rs
+new file mode 100644
+index 00000000..0d95af9f
+--- /dev/null
++++ b/crates/luaur-vm/src/functions/lua_setlightudfallbackhook.rs
+@@ -0,0 +1,39 @@
++//! Hand-ported from the r-engine-patched Luau C++ (`vendor/luau0-src`,
++//! patches/r-engine/luau/*) for the D5 stage-2 swap: storage semantics
++//! match the C++ accessor; interpreter consumption sites land separately.
++
++use core::ffi::c_void;
++use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
++
++// lua.h: typedef void (*lua_LightudFallbackHook)(const void* key) (patch 40)
++#[allow(non_camel_case_types)]
++pub type lua_LightudFallbackHook = Option<unsafe extern "C" fn(key: *const c_void)>;
++
++// VM/src/ltable.cpp statics (patches 40-light-userdata-index / 41-own-hash-ids).
++// The keys table itself is VM-internal interning and lands with its consumer;
++// the hook and counters are the API-visible storage.
++pub static LIGHTUD_FALLBACK_HOOK: AtomicUsize = AtomicUsize::new(0);
++pub static LIGHTUD_FALLBACKS: AtomicU32 = AtomicU32::new(0);
++pub static LIGHTUD_KEYS_CLOSED: AtomicBool = AtomicBool::new(false);
++
++// VM/src/ltable.cpp (patch 40-light-userdata-index)
++#[allow(non_snake_case)]
++pub unsafe fn lua_setlightudfallbackhook(hook: lua_LightudFallbackHook) {
++    LIGHTUD_FALLBACK_HOOK.store(
++        hook.map_or(0, |f| f as *const () as usize),
++        Ordering::Release,
++    );
++}
++
++/// The hook installed by `lua_setlightudfallbackhook` (read by the ltable
++/// light-userdata interning port, which lands separately).
++pub fn lightudfallbackhook() -> lua_LightudFallbackHook {
++    let p = LIGHTUD_FALLBACK_HOOK.load(Ordering::Acquire);
++    if p == 0 {
++        None
++    } else {
++        Some(unsafe {
++            core::mem::transmute::<usize, unsafe extern "C" fn(*const c_void)>(p)
++        })
++    }
++}
+diff --git a/crates/luaur-vm/src/functions/lua_setsafeglobalbase.rs b/crates/luaur-vm/src/functions/lua_setsafeglobalbase.rs
+new file mode 100644
+index 00000000..5a1e3392
+--- /dev/null
++++ b/crates/luaur-vm/src/functions/lua_setsafeglobalbase.rs
+@@ -0,0 +1,24 @@
++//! Hand-ported from the r-engine-patched Luau C++ (`vendor/luau0-src`,
++//! patches/r-engine/luau/*) for the D5 stage-2 swap: storage semantics
++//! match the C++ accessor; interpreter consumption sites land separately.
++
++use core::ffi::c_int;
++
++use crate::functions::index_2_addr::index_2_addr;
++use crate::macros::api_check::api_check;
++use crate::macros::hvalue::hvalue;
++use crate::macros::ttisnil::ttisnil;
++use crate::macros::ttistable::ttistable;
++use crate::type_aliases::lua_state::lua_State;
++
++// VM/src/lapi.cpp (patch 22-native-sandbox-safeenv)
++#[allow(non_snake_case)]
++pub unsafe fn lua_setsafeglobalbase(L: *mut lua_State, idx: c_int) {
++    let o = index_2_addr(L, idx);
++    if ttisnil!(o) {
++        (*(*L).global).safebase = core::ptr::null_mut();
++        return;
++    }
++    api_check!(L, ttistable!(o));
++    (*(*L).global).safebase = hvalue!(o);
++}
+diff --git a/crates/luaur-vm/src/functions/lua_setsafesandbox.rs b/crates/luaur-vm/src/functions/lua_setsafesandbox.rs
+new file mode 100644
+index 00000000..5247df42
+--- /dev/null
++++ b/crates/luaur-vm/src/functions/lua_setsafesandbox.rs
+@@ -0,0 +1,30 @@
++//! Hand-ported from the r-engine-patched Luau C++ (`vendor/luau0-src`,
++//! patches/r-engine/luau/*) for the D5 stage-2 swap: storage semantics
++//! match the C++ accessor; interpreter consumption sites land separately.
++
++use core::ffi::c_int;
++
++use crate::functions::index_2_addr::index_2_addr;
++use crate::macros::api_check::api_check;
++use crate::macros::clvalue::clvalue;
++use crate::macros::ttisfunction::ttisfunction;
++use crate::records::proto::Proto;
++use crate::type_aliases::lua_state::lua_State;
++
++// lobject.h: LUAU_PROTO_SAFE_SANDBOX (patch 22-native-sandbox-safeenv)
++const LUAU_PROTO_SAFE_SANDBOX: u8 = 1 << 5;
++
++unsafe fn setsafesandbox(p: *mut Proto) {
++    (*p).flags |= LUAU_PROTO_SAFE_SANDBOX;
++    for i in 0..(*p).sizep.max(0) as usize {
++        setsafesandbox(*(*p).p.add(i));
++    }
++}
++
++// VM/src/lapi.cpp (patch 22-native-sandbox-safeenv)
++#[allow(non_snake_case)]
++pub unsafe fn lua_setsafesandbox(L: *mut lua_State, idx: c_int) {
++    let o = index_2_addr(L, idx);
++    api_check!(L, ttisfunction!(o) && (*clvalue!(o)).isC == 0);
++    setsafesandbox((*clvalue!(o)).l.p);
++}
+diff --git a/crates/luaur-vm/src/functions/lua_setthreadglobals.rs b/crates/luaur-vm/src/functions/lua_setthreadglobals.rs
+new file mode 100644
+index 00000000..9b4f68dd
+--- /dev/null
++++ b/crates/luaur-vm/src/functions/lua_setthreadglobals.rs
+@@ -0,0 +1,27 @@
++//! Hand-ported from the r-engine-patched Luau C++ (`vendor/luau0-src`,
++//! patches/r-engine/luau/*) for the D5 stage-2 swap: storage semantics
++//! match the C++ accessor; interpreter consumption sites land separately.
++
++use crate::macros::api_check::api_check;
++use crate::macros::api_checknelems::api_checknelems;
++use crate::macros::hvalue::hvalue;
++use crate::macros::lua_c_objbarrier::luaC_objbarrier;
++use crate::macros::ttisnil::ttisnil;
++use crate::macros::ttistable::ttistable;
++use crate::type_aliases::lua_state::lua_State;
++use crate::type_aliases::stk_id::StkId;
++
++// VM/src/lapi.cpp (patch 30-thread-script-globals)
++#[allow(non_snake_case)]
++pub unsafe fn lua_setthreadglobals(L: *mut lua_State, thread: *mut lua_State) {
++    api_checknelems!(L, 1);
++    let o: StkId = (*L).top.sub(1);
++    api_check!(L, ttistable!(o) || ttisnil!(o));
++    if ttistable!(o) {
++        (*thread).sgt = hvalue!(o);
++        luaC_objbarrier!(L, thread, hvalue!(o));
++    } else {
++        (*thread).sgt = core::ptr::null_mut();
++    }
++    (*L).top = (*L).top.sub(1);
++}
+diff --git a/crates/luaur-vm/src/functions/lua_setthreadowner.rs b/crates/luaur-vm/src/functions/lua_setthreadowner.rs
+new file mode 100644
+index 00000000..5d13f1eb
+--- /dev/null
++++ b/crates/luaur-vm/src/functions/lua_setthreadowner.rs
+@@ -0,0 +1,11 @@
++//! Hand-ported from the r-engine-patched Luau C++ (`vendor/luau0-src`,
++//! patches/r-engine/luau/*) for the D5 stage-2 swap: storage semantics
++//! match the C++ accessor; interpreter consumption sites land separately.
++
++use crate::type_aliases::lua_state::lua_State;
++
++// VM/src/lapi.cpp (patch 30-thread-script-globals)
++#[allow(non_snake_case)]
++pub unsafe fn lua_setthreadowner(thread: *mut lua_State, owner: u32) {
++    (*thread).owner = owner;
++}
+diff --git a/crates/luaur-vm/src/functions/lua_settypeofnames.rs b/crates/luaur-vm/src/functions/lua_settypeofnames.rs
+new file mode 100644
+index 00000000..1fec4bdf
+--- /dev/null
++++ b/crates/luaur-vm/src/functions/lua_settypeofnames.rs
+@@ -0,0 +1,33 @@
++//! Hand-ported from the r-engine-patched Luau C++ (`vendor/luau0-src`,
++//! patches/r-engine/luau/*) for the D5 stage-2 swap: storage semantics
++//! match the C++ accessor; interpreter consumption sites land separately.
++
++use core::ffi::{c_char, c_int};
++
++use crate::functions::index_2_addr::index_2_addr;
++use crate::functions::lua_s_newlstr::luaS_newlstr;
++use crate::macros::api_check::api_check;
++use crate::macros::hvalue::hvalue;
++use crate::macros::ttistable::ttistable;
++use crate::type_aliases::lua_state::lua_State;
++
++unsafe fn cstrlen(s: *const c_char) -> usize {
++    let mut n = 0;
++    while *s.add(n) != 0 {
++        n += 1;
++    }
++    n
++}
++
++// VM/src/lapi.cpp (patch 06-typeof-names)
++#[allow(non_snake_case)]
++pub unsafe fn lua_settypeofnames(L: *mut lua_State, idx: c_int, vectorname: *const c_char) {
++    let names = index_2_addr(L, idx);
++    api_check!(L, ttistable!(names));
++    (*(*L).global).typeofnames = hvalue!(names);
++    (*(*L).global).vectortypename = if vectorname.is_null() {
++        core::ptr::null_mut()
++    } else {
++        luaS_newlstr(L, vectorname, cstrlen(vectorname))
++    };
++}
+diff --git a/crates/luaur-vm/src/functions/lua_threadglobalspointer.rs b/crates/luaur-vm/src/functions/lua_threadglobalspointer.rs
+new file mode 100644
+index 00000000..5b827786
+--- /dev/null
++++ b/crates/luaur-vm/src/functions/lua_threadglobalspointer.rs
+@@ -0,0 +1,11 @@
++//! Hand-ported from the r-engine-patched Luau C++ (`vendor/luau0-src`,
++//! patches/r-engine/luau/*) for the D5 stage-2 swap: storage semantics
++//! match the C++ accessor; interpreter consumption sites land separately.
++
++use crate::type_aliases::lua_state::lua_State;
++
++// VM/src/lapi.cpp (patch 30-thread-script-globals)
++#[allow(non_snake_case)]
++pub unsafe fn lua_threadglobalspointer(thread: *mut lua_State) -> *const core::ffi::c_void {
++    (*thread).sgt as *const core::ffi::c_void
++}
+diff --git a/crates/luaur-vm/src/functions/mod.rs b/crates/luaur-vm/src/functions/mod.rs
+index ae3ef773..766378af 100644
+--- a/crates/luaur-vm/src/functions/mod.rs
++++ b/crates/luaur-vm/src/functions/mod.rs
+@@ -280,6 +280,7 @@ pub mod lua_clock;
+ pub mod lua_clonefunction;
+ pub mod lua_clonetable;
+ pub mod lua_close;
++pub mod lua_closelightudkeys;
+ pub mod lua_concat;
+ pub mod lua_costatus;
+ pub mod lua_cpcall;
+@@ -347,6 +348,8 @@ pub mod lua_getmetatable;
+ pub mod lua_getreadonly;
+ pub mod lua_gettable;
+ pub mod lua_getthreaddata;
++pub mod lua_getthreadglobals;
++pub mod lua_getthreadowner;
+ pub mod lua_gettop;
+ pub mod lua_getupvalue;
+ pub mod lua_getuserdatadtor;
+@@ -424,6 +427,7 @@ pub mod lua_l_typeerror_l;
+ pub mod lua_l_typename;
+ pub mod lua_l_where;
+ pub mod lua_lessthan;
++pub mod lua_lightudfallbacks;
+ pub mod lua_lightuserdatatag;
+ pub mod lua_m_free;
+ pub mod lua_m_freearray;
+@@ -438,6 +442,7 @@ pub mod lua_m_toobig;
+ pub mod lua_m_visitgco;
+ pub mod lua_m_visitpage;
+ pub mod lua_mainthread;
++pub mod lua_metamethodname;
+ pub mod lua_namecallatom;
+ pub mod lua_newbuffer;
+ pub mod lua_newstate;
+@@ -456,6 +461,7 @@ pub mod lua_o_str_2_d;
+ pub mod lua_o_str_2_l;
+ pub mod lua_o_utf_8_esc;
+ pub mod lua_objlen;
++pub mod lua_ownhashids;
+ pub mod lua_pcall;
+ pub mod lua_pcallyieldable;
+ pub mod lua_pushboolean;
+@@ -504,17 +510,27 @@ pub mod lua_s_free;
+ pub mod lua_s_hash;
+ pub mod lua_s_newlstr;
+ pub mod lua_s_resize;
++pub mod lua_setenginecfunction;
+ pub mod lua_setfenv;
++pub mod lua_setfenvguard;
+ pub mod lua_setfield;
++pub mod lua_setfloatmode;
++pub mod lua_sethostcfunctions;
++pub mod lua_setlightudfallbackhook;
+ pub mod lua_setlightuserdataname;
+ pub mod lua_setlocal;
+ pub mod lua_setmemcat;
+ pub mod lua_setmetatable;
+ pub mod lua_setreadonly;
+ pub mod lua_setsafeenv;
++pub mod lua_setsafeglobalbase;
++pub mod lua_setsafesandbox;
+ pub mod lua_settable;
+ pub mod lua_setthreaddata;
++pub mod lua_setthreadglobals;
++pub mod lua_setthreadowner;
+ pub mod lua_settop;
++pub mod lua_settypeofnames;
+ pub mod lua_setupvalue;
+ pub mod lua_setuserdatadtor;
+ pub mod lua_setuserdatametatable;
+@@ -527,6 +543,7 @@ pub mod lua_t_gettmbyobj;
+ pub mod lua_t_init;
+ pub mod lua_t_objtypename;
+ pub mod lua_t_objtypenamestr;
++pub mod lua_threadglobalspointer;
+ pub mod lua_toboolean;
+ pub mod lua_tobuffer;
+ pub mod lua_tocfunction;
+diff --git a/crates/luaur-vm/src/functions/preinit_state.rs b/crates/luaur-vm/src/functions/preinit_state.rs
+index 083b195d..c75fdc65 100644
+--- a/crates/luaur-vm/src/functions/preinit_state.rs
++++ b/crates/luaur-vm/src/functions/preinit_state.rs
+@@ -20,4 +20,6 @@ pub unsafe fn preinit_state(L: *mut lua_State, g: *mut global_State) {
+     (*L).isactive = false;
+     (*L).activememcat = 0;
+     (*L).userdata = core::ptr::null_mut();
++    (*L).sgt = core::ptr::null_mut();
++    (*L).owner = 0;
+ }
+diff --git a/crates/luaur-vm/src/functions/traversestack.rs b/crates/luaur-vm/src/functions/traversestack.rs
+index 867cafa0..6c9d25de 100644
+--- a/crates/luaur-vm/src/functions/traversestack.rs
++++ b/crates/luaur-vm/src/functions/traversestack.rs
+@@ -12,6 +12,9 @@ use luaur_common::macros::luau_assert::LUAU_ASSERT;
+ #[allow(non_snake_case)]
+ pub(crate) unsafe fn traversestack(g: *mut global_State, l: *mut lua_State) {
+     markobject!(g, (*l).gt);
++    if !(*l).sgt.is_null() {
++        markobject!(g, (*l).sgt);
++    }
+     if !(*l).namecall.is_null() {
+         stringmark!((*l).namecall);
+     }
+@@ -27,4 +30,11 @@ pub(crate) unsafe fn traversestack(g: *mut global_State, l: *mut lua_State) {
+         markobject!(g, uv);
+         uv = (*uv).u.open.threadnext;
+     }
++    // (a host's typeof names: lua_settypeofnames)
++    if !(*g).typeofnames.is_null() {
++        markobject!(g, (*g).typeofnames);
++    }
++    if !(*g).vectortypename.is_null() {
++        markobject!(g, (*g).vectortypename);
++    }
+ }
+diff --git a/crates/luaur-vm/src/records/global_state.rs b/crates/luaur-vm/src/records/global_state.rs
+index eccfd0d4..97725224 100644
+--- a/crates/luaur-vm/src/records/global_state.rs
++++ b/crates/luaur-vm/src/records/global_state.rs
+@@ -52,6 +52,10 @@ pub struct global_State {
+     pub lastprotoid: u32,
+     pub builtinPcall: *mut crate::records::closure::Closure,
+     pub builtinXpcall: *mut crate::records::closure::Closure,
++    pub floatmode: u8,
++    pub typeofnames: *mut crate::records::lua_table::LuaTable,
++    pub vectortypename: *mut crate::records::t_string::TString,
++    pub safebase: *mut crate::records::lua_table::LuaTable,
+     #[cfg(feature = "luai_gcmetrics")]
+     pub gcmetrics: crate::records::gc_metrics::GCMetrics,
+ }
+diff --git a/crates/luaur-vm/src/records/lua_state.rs b/crates/luaur-vm/src/records/lua_state.rs
+index d05af496..c45760d7 100644
+--- a/crates/luaur-vm/src/records/lua_state.rs
++++ b/crates/luaur-vm/src/records/lua_state.rs
+@@ -34,6 +34,8 @@ pub struct lua_State {
+     pub gclist: *mut GcObject,
+     pub namecall: *mut TString,
+     pub userdata: *mut core::ffi::c_void,
++    pub sgt: *mut LuaTable,
++    pub owner: u32,
+ }
+ 
+ #[allow(non_camel_case_types)]
+-- 
+2.39.5
+
