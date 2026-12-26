@@ -4991,6 +4991,7 @@ name = "rustudio-vm"
 version = "0.5.2"
 dependencies = [
  "either",
+ "luaur-code-gen",
  "luaur-common",
  "luaur-rt",
  "luaur-vm",
