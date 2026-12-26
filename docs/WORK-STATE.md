@@ -24,6 +24,17 @@ Mali-T760 GLES 3.2), material params moved to a storage buffer for the
 `7eef1eb` or later (check `files/crash/` newest report if it dies again).
 
 **Open retests/items:**
+- Ubuntu `check` job red on three `live_remote::tests` (pre-existing at the
+  PR #5 merge, masked until 2026-12-25 when the engine-test failures ahead
+  of them were fixed in `74012b7`): `ordered_batch_replays_creates_before_event_and_applies_later_set_after_it`
+  (handler observes the chunk-final Value instead of the pre-event one —
+  the deferred-dispatch tradeoff in `apply_ordered` vs the test's strict
+  wire-order expectation) and `received_value_changes_reach_listeners_in_batch_order` /
+  `queued_events_precede_immediate_events_when_runtime_becomes_available`
+  (listeners observe nothing; both log the missing
+  `DataModelPatch.rbxm` in the Ubuntu runner's absent Studio install, so
+  an environment factor is likely). Needs a dedicated live-replication
+  ordering fix; do not confuse with the hybrid scene-extraction slices.
 - Issue 2 (cutscene camera through floor, `566c186`) and first-boot
   startup resilience (`af5ba51`, `4e77b33`): device retest pending.
 - BuilderIcons icons render as literal text if the face file is missing
