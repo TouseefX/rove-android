@@ -169,7 +169,7 @@ fn run_loop(rx: Receiver<Command>, frame_tx: SyncSender<FrameOut>) -> Result<(),
     let mut seq = 0u64;
     let mut output_seen = 0usize;
     let mut failures: Vec<String> = Vec::new();
-    let commands = rx.iter();
+    let mut commands = rx.iter();
     'outer: loop {
         // Block for the first command of a batch, apply it, then drain
         // whatever else is already queued — one step per batch keeps the
@@ -189,6 +189,7 @@ fn run_loop(rx: Receiver<Command>, frame_tx: SyncSender<FrameOut>) -> Result<(),
             apply(&mut pump, &engine, cmd, &pending_input, &mut failures);
         }
         let (frame, _) = pump.advance(1.0 / 60.0)?;
+        let frame = frame.clone();
         seq += 1;
         let entries = pump.emulator().output();
         let mut lines: Vec<String> = failures.drain(..).collect();
@@ -201,7 +202,7 @@ fn run_loop(rx: Receiver<Command>, frame_tx: SyncSender<FrameOut>) -> Result<(),
         output_seen = entries.len();
         let out = FrameOut {
             seq,
-            frame: frame.clone(),
+            frame,
             output: lines,
             input_seen: seen_input.borrow().clone(),
         };
