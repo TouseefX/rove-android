@@ -824,6 +824,36 @@ impl Lua {
         }
     }
 
+    /// Installs Luau's `onallocate` callback (called on every VM allocation).
+    ///
+    /// The canonical signature is mlua's seven-argument form. luaur's
+    /// callback carries only `(state, osize, nsize)`, so on that backend
+    /// `block` is null and `memcat`/`tt`/`tag` are zero: allocation-size
+    /// accounting works, category attribution does not.
+    pub fn set_onallocate_hook(&self, hook: OnAllocateProc) -> Result<()> {
+        let _g = self.enter();
+        unsafe {
+            match self {
+                Lua::Mlua(m) => {
+                    mlua_onallocate_shim::install(hook);
+                    m.exec_raw::<()>((), |s| {
+                        (*mlua_c::ffi::lua_callbacks(s)).onallocate =
+                            Some(mlua_onallocate_shim::dispatch);
+                    })
+                    .map_err(Error::from)
+                }
+                Lua::Luaur(l) => {
+                    luaur_onallocate_shim::install(hook);
+                    l.exec_raw::<(), _>((), |s| {
+                        (*luaur_vm::functions::lua_callbacks::lua_callbacks(s)).onallocate =
+                            Some(luaur_onallocate_shim::dispatch);
+                    })
+                    .map_err(Error::from)
+                }
+            }
+        }
+    }
+
     pub fn inspect_stack<R>(&self, level: usize, f: impl FnOnce(&Debug) -> R) -> Option<R> {
         let _g = self.enter();
         match self {
@@ -1078,6 +1108,18 @@ impl Hash for RegistryKey {
 
 pub type InterruptProc = unsafe extern "C-unwind" fn(*mut ffi::lua_State, std::ffi::c_int);
 
+/// Type of `onallocate` callbacks (mlua's canonical seven-argument form;
+/// on luaur `block` is null and `memcat`/`tt`/`tag` are zero).
+pub type OnAllocateProc = unsafe extern "C-unwind" fn(
+    *mut ffi::lua_State,
+    *mut std::ffi::c_void,
+    usize,
+    usize,
+    u8,
+    std::ffi::c_int,
+    std::ffi::c_int,
+);
+
 // Raw C++ Luau hooks enter `Backend::Mlua` symmetrically with the luaur shims
 // below: otherwise an mlua VM dropped or stepped while a luaur guard is active
 // on the thread would run its hook under `ACTIVE_BACKEND == Luaur`.
@@ -1179,6 +1221,52 @@ mod luaur_useratom_shim {
             f(l.cast(), s, len)
         } else {
             -1
+        }
+    }
+}
+
+mod mlua_onallocate_shim {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static HOOK: AtomicUsize = AtomicUsize::new(0);
+    pub(super) fn install(f: crate::state::OnAllocateProc) {
+        HOOK.store(f as usize, Ordering::Release);
+    }
+    pub(super) unsafe extern "C-unwind" fn dispatch(
+        l: *mut crate::ffi::lua_State,
+        block: *mut std::ffi::c_void,
+        osize: usize,
+        nsize: usize,
+        memcat: u8,
+        tt: std::ffi::c_int,
+        tag: std::ffi::c_int,
+    ) {
+        let _g = crate::state::BackendGuard::enter(crate::Backend::Mlua);
+        let p = HOOK.load(Ordering::Acquire);
+        if p != 0 {
+            let f: crate::state::OnAllocateProc = unsafe { std::mem::transmute(p) };
+            unsafe { f(l, block, osize, nsize, memcat, tt, tag) };
+        }
+    }
+}
+
+mod luaur_onallocate_shim {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static HOOK: AtomicUsize = AtomicUsize::new(0);
+    pub(super) fn install(f: crate::state::OnAllocateProc) {
+        HOOK.store(f as usize, Ordering::Release);
+    }
+    pub(super) unsafe extern "C" fn dispatch(
+        l: *mut luaur_vm::type_aliases::lua_state::lua_State,
+        osize: usize,
+        nsize: usize,
+    ) {
+        let _g = crate::state::BackendGuard::enter(crate::Backend::Luaur);
+        let p = HOOK.load(Ordering::Acquire);
+        if p != 0 {
+            let f: crate::state::OnAllocateProc = std::mem::transmute(p);
+            // luaur's callback carries no block pointer or category:
+            // block is null, memcat/tt/tag are zeroed (see setter docs).
+            f(l.cast(), std::ptr::null_mut(), osize, nsize, 0, 0, 0);
         }
     }
 }

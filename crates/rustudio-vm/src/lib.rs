@@ -32,7 +32,7 @@ pub use crate::error::{
 pub use crate::function::Function;
 pub use crate::state::{
     default_backend, refresh_default_backend_from_env, set_default_backend, AppDataRef,
-    AppDataRefMut, Backend, BackendGuard, InterruptProc, Lua,
+    AppDataRefMut, Backend, BackendGuard, InterruptProc, Lua, OnAllocateProc,
     LuaType, RegistryKey, WeakLua, COMPILE_TIME_DEFAULT,
 };
 pub use crate::string::LuaString;

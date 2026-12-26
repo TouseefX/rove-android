@@ -363,6 +363,17 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
   patched-VM externs need instrumentation inside luaur-vm (work
   counters et al.); the spike still runs the C++ backend until the
   swap itself lands.
+- 2026-12-26 — D5 `lua_callbacks` kernel narrowed: r-engine writes
+  five callbacks fields (`userthread`, `useratom`, `onallocate`,
+  `interrupt`, plus the profiler's `preresume`/`postresume`); the
+  facade now has typed setters for the first four
+  (`set_onallocate_hook` landed today — luaur's onallocate carries
+  only sizes, so block/memcat/tt/tag are null/zero there).
+  `preresume`/`postresume` do not exist in luaur's callbacks at all
+  (profiler-fidelity loss at swap; play unaffected). What remains:
+  the r-engine call-site shim onto these setters, and the 76-extern
+  instrumentation kernel. Same day: the `live_remote` trio is fully
+  resolved (`df6e5ef` + `16bdfc9`).
 - 2026-12-25 — `SignedInSession` gets a manual `Debug` impl redacting the
   secret; `OwnerRegistry` uses `BTreeMap` (deterministic iteration, rustport rule).
 
@@ -411,8 +422,10 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
    `luau_codegen_is_native/set_tiered/set_tiered_load/set_work_clocked`,
    `luau_loadlazy`). The `mlua::ffi::` surface is closed (94 names
    measured against luaur-vm + the facade; all exported except
-   `lua_callbacks`, whose layout diverges — see the 2026-12-26
-   changelog entry). Until the swap lands,
+   `lua_callbacks`, whose layout diverges; typed facade setters now
+   cover every field r-engine writes except the profiler's
+   `preresume`/`postresume`, which luaur lacks — see the 2026-12-26
+   changelog entries). Until the swap lands,
    integration code must not assume luaur semantics from the spike:
    the spike runs the C++ backend, whose work-clock/interrupt hooks
    are the patched externs above. Bridge code against `Msg` (slices

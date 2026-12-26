@@ -24,8 +24,13 @@ Mali-T760 GLES 3.2), material params moved to a storage buffer for the
 `7eef1eb` or later (check `files/crash/` newest report if it dies again).
 
 **Open retests/items:**
-- Ubuntu `check` job red on three `live_remote::tests` (pre-existing at the
-  PR #5 merge, masked until 2026-12-25 when the engine-test failures ahead
+- Ubuntu `check` job red on three `live_remote::tests` — **resolved
+  2026-12-26**: `df6e5ef` (flush-before-write in `apply_ordered` +
+  dispatch-on-startup-drain in `Pending`) fixed the two ordered-batch
+  tests; `16bdfc9` fixed the typed-arguments test (a direct `deliver()`
+  caller must dispatch — `deliver` only queues). Historical record
+  follows (pre-existing at the PR #5 merge, masked until 2026-12-25
+  when the engine-test failures ahead
   of them were fixed in `74012b7`): `ordered_batch_replays_creates_before_event_and_applies_later_set_after_it`
   (handler observes the chunk-final Value instead of the pre-event one —
   the deferred-dispatch tradeoff in `apply_ordered` vs the test's strict
