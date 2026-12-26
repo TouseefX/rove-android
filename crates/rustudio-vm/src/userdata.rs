@@ -663,6 +663,85 @@ impl<T: fmt::Display> fmt::Display for UserDataRefMut<T> {
     }
 }
 
+/// Registry builder handed to `Lua::register_userdata_type` closures
+/// (mirrors `mlua::UserDataRegistry`).
+pub struct UserDataRegistry<T> {
+    lua: Lua,
+    inner: UserDataRegistryInner<T>,
+    error: std::rc::Rc<std::cell::RefCell<Option<Error>>>,
+}
+
+enum UserDataRegistryInner<T> {
+    // The mlua backend registry is owned by the `register_userdata_type`
+    // closure frame; this handle is only dereferenced inside it.
+    Mlua(std::ptr::NonNull<mlua_c::UserDataRegistry<T>>),
+    Luaur(std::marker::PhantomData<T>),
+}
+
+impl<T> UserDataRegistry<T> {
+    pub(crate) fn new_mlua(
+        lua: Lua,
+        reg: &mut mlua_c::UserDataRegistry<T>,
+        error: std::rc::Rc<std::cell::RefCell<Option<Error>>>,
+    ) -> Self {
+        UserDataRegistry {
+            lua,
+            inner: UserDataRegistryInner::Mlua(std::ptr::NonNull::from(reg)),
+            error,
+        }
+    }
+
+    pub(crate) fn new_luaur(
+        lua: Lua,
+        error: std::rc::Rc<std::cell::RefCell<Option<Error>>>,
+    ) -> Self {
+        UserDataRegistry {
+            lua,
+            inner: UserDataRegistryInner::Luaur(std::marker::PhantomData),
+            error,
+        }
+    }
+
+    fn record(&self, err: Error) {
+        let mut slot = self.error.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(err);
+        }
+    }
+
+    /// Adds a metamethod field to the type's metatable (mirrors
+    /// `mlua::UserDataRegistry::add_meta_field` via `UserDataFields`).
+    /// Conversion failures are deferred and surface from
+    /// `Lua::register_userdata_type`, like mlua's registry.
+    pub fn add_meta_field<V>(&mut self, name: impl Into<String>, value: V)
+    where
+        V: IntoLua + 'static,
+    {
+        let name = name.into();
+        match &mut self.inner {
+            UserDataRegistryInner::Mlua(ptr) => {
+                use mlua_c::UserDataFields as _;
+                match value.into_lua(&self.lua).and_then(|v| v.into_mlua()) {
+                    Ok(bv) => {
+                        // SAFETY: the registry outlives this handle (see the
+                        // field comment); we hold the only reference here.
+                        let reg = unsafe { &mut *ptr.as_ptr() };
+                        reg.add_meta_field(name, bv);
+                    }
+                    Err(e) => self.record(e),
+                }
+            }
+            UserDataRegistryInner::Luaur(_) => {
+                // The luaur backend has no userdata-type registry hooks;
+                // meta fields are validated then dropped (stage-2 kernel).
+                if let Err(e) = value.into_lua(&self.lua) {
+                    self.record(e);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum AnyUserData {
     Mlua(mlua_c::AnyUserData),
@@ -707,6 +786,52 @@ impl AnyUserData {
         match self {
             AnyUserData::Mlua(u) => u.type_name().map(LuaString::Mlua).map_err(Error::from),
             AnyUserData::Luaur(u) => Ok(LuaString::Luaur(u.lua().create_string(b"userdata"))),
+        }
+    }
+
+    /// Sets the associated user value (mirrors
+    /// `mlua::AnyUserData::set_user_value`).
+    #[inline]
+    pub fn set_user_value(&self, v: impl IntoLua) -> Result<()> {
+        self.set_nth_user_value(1, v)
+    }
+
+    /// Returns the associated user value (mirrors
+    /// `mlua::AnyUserData::user_value`).
+    #[inline]
+    pub fn user_value<V: FromLua>(&self) -> Result<V> {
+        self.nth_user_value(1)
+    }
+
+    /// Sets the associated `n`th user value (`1..=65535`). On the luaur
+    /// backend (which has no uservalue storage) values live in a hidden
+    /// metatable field keyed by index instead.
+    pub fn set_nth_user_value(&self, n: usize, v: impl IntoLua) -> Result<()> {
+        if n < 1 || n > u16::MAX as usize {
+            return Err(Error::runtime("user value index out of bounds"));
+        }
+        let v = v.into_lua(&self.lua())?;
+        match self {
+            AnyUserData::Mlua(u) => u.set_nth_user_value(n, v.into_mlua()?).map_err(Error::from),
+            AnyUserData::Luaur(u) => u
+                .set(format!("__rustudio_uservalue_{n}"), v.into_luaur()?)
+                .map_err(Error::from),
+        }
+    }
+
+    /// Returns the associated `n`th user value.
+    pub fn nth_user_value<V: FromLua>(&self, n: usize) -> Result<V> {
+        match self {
+            AnyUserData::Mlua(u) => {
+                let v: mlua_c::Value = u.nth_user_value(n).map_err(Error::from)?;
+                V::from_lua(Value::from_mlua(v), &self.lua())
+            }
+            AnyUserData::Luaur(u) => {
+                let v: luaur_rt::Value = u
+                    .get(format!("__rustudio_uservalue_{n}"))
+                    .map_err(Error::from)?;
+                V::from_lua(Value::from_luaur(v), &self.lua())
+            }
         }
     }
 

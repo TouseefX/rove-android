@@ -24,14 +24,21 @@ use luaur_vm::type_aliases::lua_state::lua_State as LuaurState;
 pub use mlua_c::ffi::{
     lua_Callbacks, lua_CFunction, lua_Continuation, lua_Debug, lua_Destructor, lua_Integer,
     lua_Number,
-    lua_RsCallHook, lua_State, lua_Unsigned, LUA_CONOR, LUA_CORUN, LUA_GCCOUNT, LUA_GCSTEP,
+    lua_RsCallHook, lua_State, lua_Unsigned, LUA_CONOR, LUA_CORUN, LUA_COSUS, LUA_ERRERR,
+    LUA_ERRMEM, LUA_ERRRUN, LUA_ERRSYNTAX, LUA_GCCOUNT, LUA_GCSETGOAL, LUA_GCSTEP,
     LUA_GLOBALSINDEX, LUA_MINSTACK, LUA_MULTRET, LUA_OK, LUA_REGISTRYINDEX, LUA_TBOOLEAN,
     LUA_TBUFFER, LUA_TFUNCTION, LUA_TINTEGER, LUA_TLIGHTUSERDATA, LUA_TNIL, LUA_TNONE,
-    LUA_TNUMBER, LUA_TSTRING, LUA_TTABLE, LUA_TTHREAD, LUA_TUSERDATA, LUA_TVECTOR,
+    LUA_TNUMBER, LUA_TSTRING, LUA_TTABLE, LUA_TTHREAD, LUA_TUSERDATA, LUA_TVECTOR, LUA_YIELD,
 };
 
 /// Number of registered userdata tags (identical on both backends).
 pub const LUA_UTAG_LIMIT: c_int = 128;
+
+/// Max Lua stack slots (mlua-sys vendored-build values; facade consts
+/// are mlua-numbered like `LUA_GLOBALSINDEX`, derived here so they
+/// always agree with the re-exported pseudo-indices).
+pub const LUAI_MAXCSTACK: c_int = 1_000_000;
+pub const LUAI_MAXHOSTCSTACK: c_int = -LUA_GLOBALSINDEX - 2002;
 
 /// Backend owning `L`, checked against live `luaur` states on this thread
 /// (exact even when both backends are live in one process).
@@ -711,6 +718,41 @@ unsafe fn intern_debug_name(name: *const c_char) -> *const c_char {
 
 /// Pushes a C function with no upvalues (mlua-sys `lua_pushcfunction`).
 #[inline]
+/// Underscore alias matching mlua-sys's `luaL_tolstring_`.
+#[inline(always)]
+pub unsafe fn luaL_tolstring_(L: *mut lua_State, idx: c_int, len: *mut usize) -> *const c_char {
+    unsafe { luaL_tolstring(L, idx, len) }
+}
+
+/// Returns the state's Luau callbacks block, whose fields r-engine
+/// writes its hooks into. The block layout is backend-specific: the
+/// pointer is exact for mlua-backend states; for luaur states it is
+/// cast across (the stage-2 call-site shim replaces direct writes).
+pub unsafe fn lua_callbacks(L: *mut lua_State) -> *mut lua_Callbacks {
+    if unsafe { backend_of(L) } == Backend::Mlua {
+        mlua_c::ffi::lua_callbacks(L)
+    } else {
+        luaur_vm::functions::lua_callbacks::lua_callbacks(ls(L)).cast()
+    }
+}
+
+/// Raises a formatted error (mlua-sys `luaL_error`); `fmt` follows C
+/// `printf` conventions for any extra arguments.
+///
+/// # Safety
+/// `fmt` must be a valid C string and any extra arguments must match
+/// its conversion specifiers.
+pub unsafe fn luaL_error(L: *mut lua_State, fmt: *const c_char, ...) -> ! {
+    if unsafe { backend_of(L) } == Backend::Mlua {
+        mlua_c::ffi::luaL_error(L, fmt)
+    } else {
+        // luaur-vm's error formatter takes `fmt::Arguments`; r-engine's
+        // call sites pass plain strings without conversions.
+        luaur_vm::functions::lua_l_error_l::lua_l_error_l(ls(L), fmt, core::fmt::Arguments::new(&[]));
+        unreachable!()
+    }
+}
+
 pub unsafe fn lua_pushcfunction(L: *mut lua_State, f: lua_CFunction) {
     unsafe { lua_pushcclosurek(L, f, c"".as_ptr(), 0, None) }
 }
@@ -1099,22 +1141,18 @@ pub unsafe fn lua_resume(L: *mut lua_State, from: *mut lua_State, nargs: c_int) 
 /// names for the functions above. Forward to the primary wrappers so
 /// both backends agree.
 #[inline(always)]
-pub unsafe fn lua_pushinteger_(L: *mut lua_State, i: lua_Integer) {
-    lua_pushinteger(L, i)
+pub unsafe fn lua_pushinteger_(L: *mut lua_State, i: c_int) {
+    lua_pushinteger(L, i as lua_Integer)
 }
 
 #[inline(always)]
-pub unsafe fn lua_pushlstring_(
-    L: *mut lua_State,
-    s: *const c_char,
-    len: usize,
-) -> *const c_char {
-    lua_pushlstring(L, s, len)
+pub unsafe fn lua_pushlstring_(L: *mut lua_State, s: *const c_char, len: usize) {
+    lua_pushlstring(L, s, len);
 }
 
 #[inline(always)]
-pub unsafe fn lua_pushstring_(L: *mut lua_State, s: *const c_char) -> *const c_char {
-    lua_pushstring(L, s)
+pub unsafe fn lua_pushstring_(L: *mut lua_State, s: *const c_char) {
+    lua_pushstring(L, s);
 }
 
 #[inline(always)]

@@ -11,7 +11,32 @@ pub enum ChunkMode {
 #[derive(Debug, Clone)]
 pub enum Compiler {
     Mlua(mlua_c::chunk::Compiler),
-    Luaur(luaur_rt::Compiler),
+    Luaur(LuaurCompiler),
+}
+
+/// `luaur` compiler plus facade-side accumulation for options
+/// luaur-rt's compiler cannot append to. Userdata types and disabled
+/// builtins have no luaur equivalent and are ignored on this backend.
+#[derive(Debug, Clone)]
+struct LuaurCompiler {
+    inner: luaur_rt::Compiler,
+    mutable_globals: Vec<String>,
+}
+
+impl LuaurCompiler {
+    fn new() -> Self {
+        LuaurCompiler {
+            inner: luaur_rt::Compiler::new(),
+            mutable_globals: Vec::new(),
+        }
+    }
+
+    /// The backend compiler with accumulated mutable globals applied.
+    pub(crate) fn applied(&self) -> luaur_rt::Compiler {
+        self.inner
+            .clone()
+            .set_mutable_globals(self.mutable_globals.iter().map(|s| s.as_str()))
+    }
 }
 
 impl Default for Compiler {
@@ -30,7 +55,7 @@ impl Compiler {
             crate::Backend::Mlua => Compiler::Mlua(mlua_c::chunk::Compiler::new()),
             crate::Backend::Luaur => {
                 luaur_common::set_all_flags(true);
-                Compiler::Luaur(luaur_rt::Compiler::new())
+                Compiler::Luaur(LuaurCompiler::new())
             }
         }
     }
@@ -38,46 +63,117 @@ impl Compiler {
     pub fn set_optimization_level(self, level: u8) -> Self {
         match self {
             Compiler::Mlua(c) => Compiler::Mlua(c.set_optimization_level(level)),
-            Compiler::Luaur(c) => Compiler::Luaur(c.set_optimization_level(level)),
+            Compiler::Luaur(c) => Compiler::Luaur(LuaurCompiler {
+                inner: c.inner.set_optimization_level(level),
+                mutable_globals: c.mutable_globals,
+            }),
         }
     }
     pub fn set_debug_level(self, level: u8) -> Self {
         match self {
             Compiler::Mlua(c) => Compiler::Mlua(c.set_debug_level(level)),
-            Compiler::Luaur(c) => Compiler::Luaur(c.set_debug_level(level)),
+            Compiler::Luaur(c) => Compiler::Luaur(LuaurCompiler {
+                inner: c.inner.set_debug_level(level),
+                mutable_globals: c.mutable_globals,
+            }),
         }
     }
     pub fn set_type_info_level(self, level: u8) -> Self {
         match self {
             Compiler::Mlua(c) => Compiler::Mlua(c.set_type_info_level(level)),
-            Compiler::Luaur(c) => Compiler::Luaur(c.set_type_info_level(level)),
+            Compiler::Luaur(c) => Compiler::Luaur(LuaurCompiler {
+                inner: c.inner.set_type_info_level(level),
+                mutable_globals: c.mutable_globals,
+            }),
         }
     }
     pub fn set_coverage_level(self, level: u8) -> Self {
         match self {
             Compiler::Mlua(c) => Compiler::Mlua(c.set_coverage_level(level)),
-            Compiler::Luaur(c) => Compiler::Luaur(c.set_coverage_level(level)),
+            Compiler::Luaur(c) => Compiler::Luaur(LuaurCompiler {
+                inner: c.inner.set_coverage_level(level),
+                mutable_globals: c.mutable_globals,
+            }),
         }
     }
     pub fn set_vector_ctor(self, ctor: impl Into<String>) -> Self {
         let ctor = ctor.into();
         match self {
             Compiler::Mlua(c) => Compiler::Mlua(c.set_vector_ctor(ctor)),
-            Compiler::Luaur(c) => Compiler::Luaur(c.set_vector_ctor(ctor)),
+            Compiler::Luaur(c) => Compiler::Luaur(LuaurCompiler {
+                inner: c.inner.set_vector_ctor(ctor),
+                mutable_globals: c.mutable_globals,
+            }),
         }
     }
     pub fn set_vector_type(self, ty: impl Into<String>) -> Self {
         let ty = ty.into();
         match self {
             Compiler::Mlua(c) => Compiler::Mlua(c.set_vector_type(ty)),
-            Compiler::Luaur(c) => Compiler::Luaur(c.set_vector_type(ty)),
+            Compiler::Luaur(c) => Compiler::Luaur(LuaurCompiler {
+                inner: c.inner.set_vector_type(ty),
+                mutable_globals: c.mutable_globals,
+            }),
         }
     }
     pub fn set_mutable_globals<S: Into<String>>(self, globals: impl IntoIterator<Item = S>) -> Self {
         match self {
             Compiler::Mlua(c) => Compiler::Mlua(c.set_mutable_globals(globals)),
+            Compiler::Luaur(c) => Compiler::Luaur(LuaurCompiler {
+                inner: c.inner,
+                mutable_globals: globals.into_iter().map(Into::into).collect(),
+            }),
+        }
+    }
+
+    pub fn add_mutable_global(self, global: impl Into<String>) -> Self {
+        let global = global.into();
+        match self {
+            Compiler::Mlua(c) => Compiler::Mlua(c.add_mutable_global(global)),
+            Compiler::Luaur(mut c) => {
+                c.mutable_globals.push(global);
+                Compiler::Luaur(c)
+            }
+        }
+    }
+
+    pub fn add_userdata_type(self, r#type: impl Into<String>) -> Self {
+        match self {
+            Compiler::Mlua(c) => Compiler::Mlua(c.add_userdata_type(r#type)),
             Compiler::Luaur(c) => {
-                Compiler::Luaur(c.set_mutable_globals(globals.into_iter().map(Into::into)))
+                // luaur's compiler has no userdata-type matching; ignored.
+                let _ = r#type.into();
+                Compiler::Luaur(c)
+            }
+        }
+    }
+
+    pub fn set_userdata_types<S: Into<String>>(self, types: impl IntoIterator<Item = S>) -> Self {
+        match self {
+            Compiler::Mlua(c) => Compiler::Mlua(c.set_userdata_types(types)),
+            Compiler::Luaur(c) => {
+                drop(types.into_iter());
+                Compiler::Luaur(c)
+            }
+        }
+    }
+
+    pub fn add_disabled_builtin(self, builtin: impl Into<String>) -> Self {
+        match self {
+            Compiler::Mlua(c) => Compiler::Mlua(c.add_disabled_builtin(builtin)),
+            Compiler::Luaur(c) => {
+                let _ = builtin.into();
+                Compiler::Luaur(c)
+            }
+        }
+    }
+
+    pub fn set_disabled_builtins<S: Into<String>>(self, builtins: impl IntoIterator<Item = S>) -> Self {
+        match self {
+            Compiler::Mlua(c) => Compiler::Mlua(c.set_disabled_builtins(builtins)),
+            Compiler::Luaur(c) => {
+                drop(builtins.into_iter());
+                Compiler::Luaur(c)
             }
         }
     }
@@ -85,7 +181,7 @@ impl Compiler {
     pub fn compile(&self, source: impl AsRef<[u8]>) -> Result<Vec<u8>> {
         match self {
             Compiler::Mlua(c) => c.compile(source).map_err(Error::from),
-            Compiler::Luaur(c) => c.compile(source).map_err(Error::from),
+            Compiler::Luaur(c) => c.applied().compile(source).map_err(Error::from),
         }
     }
 }

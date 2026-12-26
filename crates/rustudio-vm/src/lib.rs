@@ -55,7 +55,7 @@ pub use crate::types::{
 };
 pub use crate::userdata::{
     AnyUserData, Ud, UserData, UserDataFields, UserDataMethods, UserDataRef,
-    UserDataRefMut,
+    UserDataRefMut, UserDataRegistry,
 };
 pub use crate::value::{
     BorrowedBytes, BorrowedStr, Integer, LightUserData, Nil, Number, Value, ValueRef,
@@ -76,7 +76,7 @@ pub mod prelude {
         TableSequence as LuaTableSequence, Thread as LuaThread, ThreadStatus as LuaThreadStatus,
         UserData as LuaUserData, UserDataFields as LuaUserDataFields,
         UserDataMethods as LuaUserDataMethods, UserDataRef as LuaUserDataRef,
-        UserDataRefMut as LuaUserDataRefMut, Value as LuaValue, Variadic as LuaVariadic,
+        UserDataRefMut as LuaUserDataRefMut, UserDataRegistry as LuaUserDataRegistry, Value as LuaValue, Variadic as LuaVariadic,
         Vector as LuaVector, VmState as LuaVmState, WeakLua,
     };
     pub use crate::chunk::{Chunk as LuaChunk, ChunkMode as LuaChunkMode};

@@ -16,7 +16,7 @@ use crate::userdata::{
 use crate::{
     AnyUserData, Buffer, Compiler, Debug, Error, FromLua, FromLuaMulti, Function, IntoLua,
     IntoLuaMulti, LuaString, MaybeSend, MaybeSync, MultiValue, Number, Result, Table, Thread,
-    UserData, Value, Vector, VmState,
+    UserData, UserDataRegistry, Value, Vector, VmState,
 };
 
 /// Raw state handle passed to [`Lua::exec_raw_lua`] closures (mirrors
@@ -321,6 +321,41 @@ impl Lua {
                 .create_userdata(Ud(data))
                 .map(AnyUserData::Luaur)
                 .map_err(Error::from),
+        }
+    }
+
+    /// Registers the metatable for userdata type `T`, letting `f` add
+    /// meta fields to it (mirrors `mlua::Lua::register_userdata_type`).
+    /// Meta-field conversion failures are deferred and surface here,
+    /// like mlua's registry. On the luaur backend there is no registry
+    /// hook, so fields are validated then dropped (stage-2 kernel).
+    pub fn register_userdata_type<T: 'static>(
+        &self,
+        f: impl FnOnce(&mut UserDataRegistry<T>),
+    ) -> Result<()> {
+        match self {
+            Lua::Mlua(m) => {
+                let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+                let slot2 = slot.clone();
+                let lua = self.clone();
+                let res = m.register_userdata_type::<T>(|reg| {
+                    let mut facade_reg = UserDataRegistry::new_mlua(lua.clone(), reg, slot2);
+                    f(&mut facade_reg);
+                });
+                match slot.borrow_mut().take() {
+                    Some(err) => Err(err),
+                    None => res.map_err(Error::from),
+                }
+            }
+            Lua::Luaur(_) => {
+                let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+                let mut facade_reg = UserDataRegistry::new_luaur(self.clone(), slot.clone());
+                f(&mut facade_reg);
+                match slot.borrow_mut().take() {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                }
+            }
         }
     }
 
@@ -678,7 +713,7 @@ impl Lua {
     pub fn set_compiler(&self, compiler: Compiler) {
         match (self, compiler) {
             (Lua::Mlua(m), Compiler::Mlua(c)) => m.set_compiler(c),
-            (Lua::Luaur(l), Compiler::Luaur(c)) => l.set_compiler(c),
+            (Lua::Luaur(l), Compiler::Luaur(c)) => l.set_compiler(c.applied()),
             _ => {}
         }
     }
@@ -1172,6 +1207,23 @@ pub enum WeakLua {
     Mlua(mlua_c::WeakLua),
     Luaur(luaur_rt::WeakLua),
 }
+
+impl PartialEq for WeakLua {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (WeakLua::Mlua(a), WeakLua::Mlua(b)) => a == b,
+            (WeakLua::Luaur(a), WeakLua::Luaur(b)) => match (a.try_upgrade(), b.try_upgrade()) {
+                (Some(x), Some(y)) => {
+                    Lua::Luaur(x).exec_raw_lua(|raw| raw.state())
+                        == Lua::Luaur(y).exec_raw_lua(|raw| raw.state())
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+impl Eq for WeakLua {}
 
 impl WeakLua {
     #[track_caller]
