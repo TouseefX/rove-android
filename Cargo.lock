@@ -3016,6 +3016,7 @@ name = "luaur-ast"
 version = "0.1.8"
 dependencies = [
  "luaur-common",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -3023,6 +3024,7 @@ name = "luaur-bytecode"
 version = "0.1.8"
 dependencies = [
  "luaur-common",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -3031,6 +3033,7 @@ version = "0.1.8"
 dependencies = [
  "luaur-common",
  "luaur-vm",
+ "wasm-bindgen",
  "windows-sys 0.52.0",
 ]
 
@@ -3039,6 +3042,7 @@ name = "luaur-common"
 version = "0.1.8"
 dependencies = [
  "libc",
+ "wasm-bindgen",
  "windows-sys 0.52.0",
 ]
 
@@ -3049,6 +3053,7 @@ dependencies = [
  "luaur-ast",
  "luaur-bytecode",
  "luaur-common",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -3070,6 +3075,7 @@ name = "luaur-vm"
 version = "0.1.8"
 dependencies = [
  "luaur-common",
+ "wasm-bindgen",
 ]
 
 [[package]]
