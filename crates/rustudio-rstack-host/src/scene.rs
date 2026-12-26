@@ -14,9 +14,12 @@
 use std::rc::Rc;
 
 use r_engine::dom::InstanceId as EngineInstanceId;
+use r_engine::mount::ProjectSpec;
 use r_engine::reflection::NameId;
-use r_engine::{Engine, Value};
-use rustudio_scene_frame::{DomView, NodeVersions, SceneVersions};
+use r_engine::{Call, Emulator, Engine, Value};
+use rustudio_scene_frame::{
+    DomView, NodeVersions, SceneDelta, SceneExtractor, SceneFrame, SceneVersions,
+};
 
 /// Packs an r-engine instance id into the contract's opaque `u64`:
 /// generation above index, so a freed-and-remade slot never aliases the id
@@ -193,6 +196,70 @@ impl DomView for EngineDomView {
     }
 }
 
+/// The engine-host half of the §4.2 production loop: owns a booted
+/// emulator, its [`EngineDomView`], and the `SceneExtractor`, and turns
+/// one virtual frame at a time into the `(SceneFrame, SceneDelta)` pair
+/// the retained-scene consumer applies. The retained→sync half is
+/// root-side (`RetainedScene` + `Scene::sync` in rustudio-render, unit
+/// proven); joining the halves in one process is the production host
+/// port's work, so the pump's contract stops exactly at the pair.
+pub struct FramePump {
+    engine: Rc<Engine>,
+    emulator: Emulator,
+    view: EngineDomView,
+    extractor: SceneExtractor,
+}
+
+impl FramePump {
+    /// Starts the emulator over `engine` and resolves the view/extractor.
+    pub fn new(engine: Rc<Engine>, project: &ProjectSpec) -> Result<Self, String> {
+        let emulator = Emulator::start(engine.clone(), project)?;
+        Ok(Self {
+            view: EngineDomView::new(engine.clone()),
+            extractor: SceneExtractor::new(),
+            emulator,
+            engine,
+        })
+    }
+
+    /// Runs a script on the engine (build/plant/mutate probes) and
+    /// returns its [`Call`] so the caller can read the outcome.
+    pub fn run_script(&self, name: &str, source: &str) -> Result<Call, String> {
+        self.emulator.run(name, source)
+    }
+
+    /// The engine this pump hosts (census reads, teardown handles).
+    pub fn engine(&self) -> &Rc<Engine> {
+        &self.engine
+    }
+
+    /// The emulator itself (output lines, clock reads).
+    pub fn emulator(&self) -> &Emulator {
+        &self.emulator
+    }
+
+    /// Extracts the current frame without stepping (baseline reads and
+    /// post-script checks).
+    pub fn refresh(&mut self) -> (&SceneFrame, &SceneDelta) {
+        self.extractor.refresh(&self.view)
+    }
+
+    /// One host frame: step the engine by `dt`, then extract. The pair
+    /// borrows from the pump until the next advance/refresh.
+    pub fn advance(&mut self, dt: f64) -> Result<(&SceneFrame, &SceneDelta), String> {
+        self.emulator.step(dt)?;
+        Ok(self.extractor.refresh(&self.view))
+    }
+
+    /// Ends the pump: drops the emulator, then tears the engine down —
+    /// the order the spike tests spell out by hand, in one place.
+    pub fn finish(self) {
+        let Self { emulator, engine, .. } = self;
+        drop(emulator);
+        engine.teardown();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,7 +332,7 @@ mover.Parent = workspace
 local frames = 0
 game:GetService("RunService").Heartbeat:Connect(function()
     frames = frames + 1
-    if frames > 10 then return end
+    if frames > 1000 then return end
     mover.CFrame = CFrame.new(100 + frames, 0, 0)
     bone.Transform = CFrame.new(frames, 0, 0)
 end)
@@ -425,17 +492,15 @@ print(table.concat(lines, "\n"))
     #[test]
     fn animated_tree_streams_per_frame_deltas() {
         let engine = boot_client_engine().expect("bare client engine boots");
-        let emulator = Emulator::start(engine.clone(), &ProjectSpec::default())
-            .expect("emulator starts on an empty project");
-        let view = EngineDomView::new(engine.clone());
-        let mut extractor = SceneExtractor::new();
+        let mut pump = FramePump::new(engine.clone(), &ProjectSpec::default())
+            .expect("pump starts on an empty project");
 
         // Bind the Heartbeat handler, then take the baseline frame.
-        let call = emulator
-            .run("SceneAnimBuildProbe", ANIMATED_TREE)
+        let call = pump
+            .run_script("SceneAnimBuildProbe", ANIMATED_TREE)
             .expect("build script runs");
         assert!(call.is_finished().expect("build outcome readable"));
-        let (frame, _) = extractor.refresh(&view);
+        let (frame, _) = pump.refresh();
         let rig_id = frame.node_by_name("AnimRig").expect("rig extracted").id;
         let hinge_id = frame.node_by_name("Hinge").expect("bone extracted").id;
         let mover_id = frame.node_by_name("Mover").expect("mover extracted").id;
@@ -455,10 +520,9 @@ print(table.concat(lines, "\n"))
         // along and the pair in lockstep (mover x − bone x = 100).
         let mut prev_mover = mover_x(&frame);
         for expected in 1..=5u32 {
-            emulator
-                .step(1.0 / 60.0)
-                .expect("frame steps");
-            let (frame, delta) = extractor.refresh(&view);
+            let (frame, delta) = pump
+                .advance(1.0 / 60.0)
+                .expect("frame advances and extracts");
             let where_am_i = format!(
                 "frame {expected}: {}",
                 crate::missing_census(&engine)
@@ -499,13 +563,13 @@ print(table.concat(lines, "\n"))
 
         // Final-frame diagnostic: whatever the emulator holds, printed
         // so a future failure reads as engine state, not guesswork.
-        let call = emulator
-            .run("SceneAnimDumpProbe", DUMP_ANIMATED_SCRIPT)
+        let call = pump
+            .run_script("SceneAnimDumpProbe", DUMP_ANIMATED_SCRIPT)
             .expect("dump script runs");
         assert!(call.is_finished().expect("dump outcome readable"));
         eprintln!(
             "{}",
-            emulator
+            pump.emulator()
                 .output()
                 .iter()
                 .map(|e| format!("[{}] {}", e.kind, e.message))
@@ -513,7 +577,6 @@ print(table.concat(lines, "\n"))
                 .join("\n")
         );
 
-        drop(emulator);
-        engine.teardown();
+        pump.finish();
     }
 }
