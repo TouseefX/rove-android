@@ -18,7 +18,8 @@ pub enum Compiler {
 /// luaur-rt's compiler cannot append to. Userdata types and disabled
 /// builtins have no luaur equivalent and are ignored on this backend.
 #[derive(Debug, Clone)]
-struct LuaurCompiler {
+#[doc(hidden)]
+pub struct LuaurCompiler {
     inner: luaur_rt::Compiler,
     mutable_globals: Vec<String>,
 }
