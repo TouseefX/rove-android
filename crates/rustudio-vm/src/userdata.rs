@@ -9,8 +9,8 @@ use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 
 use crate::{
-    FromLua, FromLuaMulti, IntoLua, IntoLuaMulti, Lua, MaybeSend, MetaMethod, MultiValue, Result,
-    Table, Value, WeakLua,
+    Error, FromLua, FromLuaMulti, IntoLua, IntoLuaMulti, Lua, LuaString, MaybeSend, MetaMethod,
+    MultiValue, Result, Table, Value, WeakLua,
 };
 
 /// Transparent bridge registered with the backend VM. Because it is
@@ -578,51 +578,88 @@ impl<M: luaur_rt::UserDataMethods<Ud<T>>, T: 'static> UserDataMethods<T> for Lua
 
 // -------------------------------------------------------------- AnyUserData
 
-pub enum UserDataRef<'a, T: 'static> {
-    MluaBridged(mlua_c::UserDataRef<Ud<T>>, PhantomData<&'a T>),
-    MluaDirect(mlua_c::UserDataRef<T>, PhantomData<&'a T>),
-    LuaurBridged(luaur_rt::UserDataRef<'a, Ud<T>>),
-    LuaurDirect(luaur_rt::UserDataRef<'a, T>),
+/// Borrowed userdata handle (mirrors `mlua::UserDataRef`, which carries no
+/// lifetime: the mlua backend pins the value through its registry guard).
+/// The luaur guard's lifetime is erased to `'static` at construction; the
+/// cell it points into is owned by the Lua userdata payload, which stays
+/// alive for the duration of any callback that receives this handle.
+pub enum UserDataRef<T: 'static> {
+    MluaBridged(mlua_c::UserDataRef<Ud<T>>),
+    MluaDirect(mlua_c::UserDataRef<T>),
+    LuaurBridged(luaur_rt::UserDataRef<'static, Ud<T>>),
+    LuaurDirect(luaur_rt::UserDataRef<'static, T>),
 }
 
-impl<T> Deref for UserDataRef<'_, T> {
+impl<T> Deref for UserDataRef<T> {
     type Target = T;
     fn deref(&self) -> &T {
         match self {
-            UserDataRef::MluaBridged(r, _) => &r.0,
-            UserDataRef::MluaDirect(r, _) => r,
+            UserDataRef::MluaBridged(r) => &r.0,
+            UserDataRef::MluaDirect(r) => r,
             UserDataRef::LuaurBridged(r) => &r.0,
             UserDataRef::LuaurDirect(r) => r,
         }
     }
 }
 
-pub enum UserDataRefMut<'a, T: 'static> {
-    MluaBridged(mlua_c::UserDataRefMut<Ud<T>>, PhantomData<&'a mut T>),
-    MluaDirect(mlua_c::UserDataRefMut<T>, PhantomData<&'a mut T>),
-    LuaurBridged(luaur_rt::UserDataRefMut<'a, Ud<T>>),
-    LuaurDirect(luaur_rt::UserDataRefMut<'a, T>),
+/// Mutably borrowed userdata handle (mirrors `mlua::UserDataRefMut`; see
+/// [`UserDataRef`] for the lifetime-erasure note).
+pub enum UserDataRefMut<T: 'static> {
+    MluaBridged(mlua_c::UserDataRefMut<Ud<T>>),
+    MluaDirect(mlua_c::UserDataRefMut<T>),
+    LuaurBridged(luaur_rt::UserDataRefMut<'static, Ud<T>>),
+    LuaurDirect(luaur_rt::UserDataRefMut<'static, T>),
 }
 
-impl<T> Deref for UserDataRefMut<'_, T> {
+impl<T> Deref for UserDataRefMut<T> {
     type Target = T;
     fn deref(&self) -> &T {
         match self {
-            UserDataRefMut::MluaBridged(r, _) => &r.0,
-            UserDataRefMut::MluaDirect(r, _) => r,
+            UserDataRefMut::MluaBridged(r) => &r.0,
+            UserDataRefMut::MluaDirect(r) => r,
             UserDataRefMut::LuaurBridged(r) => &r.0,
             UserDataRefMut::LuaurDirect(r) => r,
         }
     }
 }
-impl<T> DerefMut for UserDataRefMut<'_, T> {
+impl<T> DerefMut for UserDataRefMut<T> {
     fn deref_mut(&mut self) -> &mut T {
         match self {
-            UserDataRefMut::MluaBridged(r, _) => &mut r.0,
-            UserDataRefMut::MluaDirect(r, _) => r,
+            UserDataRefMut::MluaBridged(r) => &mut r.0,
+            UserDataRefMut::MluaDirect(r) => r,
             UserDataRefMut::LuaurBridged(r) => &mut r.0,
             UserDataRefMut::LuaurDirect(r) => r,
         }
+    }
+}
+
+impl<T: 'static> FromLua for UserDataRef<T> {
+    fn from_lua(value: Value, _lua: &Lua) -> Result<Self> {
+        match value {
+            Value::UserData(u) => u.borrow(),
+            other => Err(crate::traits::conv_err(other.type_name(), "userdata", None)),
+        }
+    }
+}
+
+impl<T: 'static> FromLua for UserDataRefMut<T> {
+    fn from_lua(value: Value, _lua: &Lua) -> Result<Self> {
+        match value {
+            Value::UserData(u) => u.borrow_mut(),
+            other => Err(crate::traits::conv_err(other.type_name(), "userdata", None)),
+        }
+    }
+}
+
+impl<T: fmt::Display> fmt::Display for UserDataRef<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+impl<T: fmt::Display> fmt::Display for UserDataRefMut<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (**self).fmt(f)
     }
 }
 
@@ -663,54 +700,64 @@ impl AnyUserData {
         }
     }
 
-    pub fn borrow<T: 'static>(&self) -> Result<UserDataRef<'_, T>> {
+    /// The userdata's type name: its metatable's `__type` field when
+    /// present, else `"userdata"` (mirrors `mlua::AnyUserData::type_name`;
+    /// the luaur backend does not consult `__type` yet).
+    pub fn type_name(&self) -> Result<LuaString> {
+        match self {
+            AnyUserData::Mlua(u) => u.type_name().map(LuaString::Mlua).map_err(Error::from),
+            AnyUserData::Luaur(u) => Ok(LuaString::Luaur(u.lua().create_string(b"userdata"))),
+        }
+    }
+
+    pub fn borrow<T: 'static>(&self) -> Result<UserDataRef<T>> {
         match self {
             AnyUserData::Mlua(u) => {
                 if u.is::<Ud<T>>() {
                     u.borrow::<Ud<T>>()
-                        .map(|r| UserDataRef::MluaBridged(r, PhantomData))
+                        .map(UserDataRef::MluaBridged)
                         .map_err(Error::from)
                 } else {
                     u.borrow::<T>()
-                        .map(|r| UserDataRef::MluaDirect(r, PhantomData))
+                        .map(UserDataRef::MluaDirect)
                         .map_err(Error::from)
                 }
             }
             AnyUserData::Luaur(u) => {
                 if u.is::<Ud<T>>() {
                     u.borrow::<Ud<T>>()
-                        .map(UserDataRef::LuaurBridged)
+                        .map(|r| UserDataRef::LuaurBridged(unsafe { std::mem::transmute(r) }))
                         .map_err(Error::from)
                 } else {
                     u.borrow::<T>()
-                        .map(UserDataRef::LuaurDirect)
+                        .map(|r| UserDataRef::LuaurDirect(unsafe { std::mem::transmute(r) }))
                         .map_err(Error::from)
                 }
             }
         }
     }
 
-    pub fn borrow_mut<T: 'static>(&self) -> Result<UserDataRefMut<'_, T>> {
+    pub fn borrow_mut<T: 'static>(&self) -> Result<UserDataRefMut<T>> {
         match self {
             AnyUserData::Mlua(u) => {
                 if u.is::<Ud<T>>() {
                     u.borrow_mut::<Ud<T>>()
-                        .map(|r| UserDataRefMut::MluaBridged(r, PhantomData))
+                        .map(UserDataRefMut::MluaBridged)
                         .map_err(Error::from)
                 } else {
                     u.borrow_mut::<T>()
-                        .map(|r| UserDataRefMut::MluaDirect(r, PhantomData))
+                        .map(UserDataRefMut::MluaDirect)
                         .map_err(Error::from)
                 }
             }
             AnyUserData::Luaur(u) => {
                 if u.is::<Ud<T>>() {
                     u.borrow_mut::<Ud<T>>()
-                        .map(UserDataRefMut::LuaurBridged)
+                        .map(|r| UserDataRefMut::LuaurBridged(unsafe { std::mem::transmute(r) }))
                         .map_err(Error::from)
                 } else {
                     u.borrow_mut::<T>()
-                        .map(UserDataRefMut::LuaurDirect)
+                        .map(|r| UserDataRefMut::LuaurDirect(unsafe { std::mem::transmute(r) }))
                         .map_err(Error::from)
                 }
             }

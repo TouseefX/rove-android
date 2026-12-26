@@ -8,6 +8,8 @@ use std::hash::{BuildHasher, Hash};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 
+use bstr::BString;
+
 use crate::{
     AnyUserData, BorrowedBytes, BorrowedStr, Buffer, Error, Function, Integer, LightUserData, Lua,
     LuaString, Number, Result, Table, Thread, UserData, Value, Vector,
@@ -172,7 +174,7 @@ impl<'a, T> IntoIterator for &'a Variadic<T> {
 
 // ---------------------------------------------------------------- primitives
 
-fn conv_err(from: &'static str, to: &str, message: Option<String>) -> Error {
+pub(crate) fn conv_err(from: &'static str, to: &str, message: Option<String>) -> Error {
     Error::FromLuaConversionError {
         from,
         to: to.to_owned(),
@@ -389,6 +391,20 @@ impl FromLua for OsString {
                 }
             }
             other => Err(conv_err(other.type_name(), "OsString", None)),
+        }
+    }
+}
+impl IntoLua for BString {
+    fn into_lua(self, lua: &Lua) -> Result<Value> {
+        Ok(Value::String(lua.create_string(self)?))
+    }
+}
+impl FromLua for BString {
+    fn from_lua(value: Value, _: &Lua) -> Result<Self> {
+        match value {
+            Value::String(s) => Ok(s.as_bytes().to_vec().into()),
+            Value::Buffer(buf) => Ok(buf.to_vec().into()),
+            other => Err(conv_err(other.type_name(), "BString", None)),
         }
     }
 }
@@ -773,6 +789,10 @@ pub trait ObjectLike {
     fn call<R: FromLuaMulti>(&self, args: impl IntoLuaMulti) -> Result<R>;
     fn call_method<R: FromLuaMulti>(&self, name: &str, args: impl IntoLuaMulti) -> Result<R>;
     fn call_function<R: FromLuaMulti>(&self, name: &str, args: impl IntoLuaMulti) -> Result<R>;
+
+    /// Converts the object to a string, invoking `__tostring` if present
+    /// (mirrors `mlua::ObjectLike::to_string`).
+    fn to_string(&self) -> Result<String>;
 }
 
 impl ObjectLike for AnyUserData {
@@ -781,6 +801,7 @@ impl ObjectLike for AnyUserData {
     fn call<R: FromLuaMulti>(&self, args: impl IntoLuaMulti) -> Result<R> { AnyUserData::call(self, args) }
     fn call_method<R: FromLuaMulti>(&self, name: &str, args: impl IntoLuaMulti) -> Result<R> { AnyUserData::call_method(self, name, args) }
     fn call_function<R: FromLuaMulti>(&self, name: &str, args: impl IntoLuaMulti) -> Result<R> { AnyUserData::call_function(self, name, args) }
+    fn to_string(&self) -> Result<String> { Value::UserData(self.clone()).to_string() }
 }
 impl ObjectLike for Table {
     fn get<V: FromLua>(&self, key: impl IntoLua) -> Result<V> { Table::get(self, key) }
@@ -788,4 +809,5 @@ impl ObjectLike for Table {
     fn call<R: FromLuaMulti>(&self, args: impl IntoLuaMulti) -> Result<R> { Table::call(self, args) }
     fn call_method<R: FromLuaMulti>(&self, name: &str, args: impl IntoLuaMulti) -> Result<R> { Table::call_method(self, name, args) }
     fn call_function<R: FromLuaMulti>(&self, name: &str, args: impl IntoLuaMulti) -> Result<R> { Table::call_function(self, name, args) }
+    fn to_string(&self) -> Result<String> { Value::Table(self.clone()).to_string() }
 }

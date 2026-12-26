@@ -18,6 +18,17 @@ use crate::{
     IntoLuaMulti, LuaString, Number, Result, Table, Thread, UserData, Value, Vector, VmState,
 };
 
+/// Raw state handle passed to [`Lua::exec_raw_lua`] closures (mirrors
+/// `mlua::RawLua`): exposes the backend `lua_State` pointer.
+pub struct RawLua(*mut ffi::lua_State);
+
+impl RawLua {
+    #[inline]
+    pub fn state(&self) -> *mut ffi::lua_State {
+        self.0
+    }
+}
+
 /// Which Luau VM implementation backs a [`Lua`] instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Backend {
@@ -930,6 +941,20 @@ impl Lua {
                 Ok(out.0)
             }
         }
+    }
+
+    /// Runs `f` with a [`RawLua`] handle exposing the raw `lua_State`
+    /// (mirrors `mlua::Lua::exec_raw_lua`).
+    pub fn exec_raw_lua<R>(&self, f: impl FnOnce(&RawLua) -> R) -> R {
+        let mut slot: Option<R> = None;
+        // SAFETY: the closure only forwards the raw state pointer to `f`
+        // through `RawLua`; it touches no stack slots.
+        let _ = unsafe {
+            self.exec_raw::<()>((), |s| {
+                slot = Some(f(&RawLua(s)));
+            })
+        };
+        slot.expect("exec_raw_lua: backend did not run the closure")
     }
 
     // -------------------------------------------- mlua raw-state extensions

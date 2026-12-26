@@ -30,6 +30,9 @@ pub use mlua_c::ffi::{
     LUA_TNUMBER, LUA_TSTRING, LUA_TTABLE, LUA_TTHREAD, LUA_TUSERDATA, LUA_TVECTOR,
 };
 
+/// Number of registered userdata tags (identical on both backends).
+pub const LUA_UTAG_LIMIT: c_int = 128;
+
 /// Backend owning `L`, checked against live `luaur` states on this thread
 /// (exact even when both backends are live in one process).
 #[inline]
@@ -99,6 +102,7 @@ macro_rules! api {
 }
 
 use luaur_vm::functions::{
+    lua_absindex::lua_absindex as l_absindex,
     lua_breakpoint::lua_breakpoint as l_breakpoint,
     lua_call::lua_call as l_call,
     lua_checkstack::lua_checkstack as l_checkstack,
@@ -111,6 +115,7 @@ use luaur_vm::functions::{
     lua_getfenv::lua_getfenv as l_getfenv,
     lua_getfield::lua_getfield as l_getfield,
     lua_getmetatable::lua_getmetatable as l_getmetatable,
+    lua_gettable::lua_gettable as l_gettable,
     lua_getthreaddata::lua_getthreaddata as l_getthreaddata,
     lua_gettop::lua_gettop as l_gettop,
     lua_getupvalue::lua_getupvalue as l_getupvalue,
@@ -121,6 +126,8 @@ use luaur_vm::functions::{
     lua_isnumber::lua_isnumber as l_isnumber,
     lua_isyieldable::lua_isyieldable as l_isyieldable,
     lua_l_checklstring::lua_l_checklstring as l_checklstring,
+    lua_l_getmetafield::lua_l_getmetafield as l_l_getmetafield,
+    lua_l_tolstring::lua_l_tolstring as l_l_tolstring,
     lua_l_typename::lua_l_typename as l_ltypename,
     lua_l_where::lua_l_where as l_lwhere,
     lua_mainthread::lua_mainthread as l_mainthread,
@@ -197,6 +204,10 @@ api! {
     fn lua_gc(what: c_int, data: c_int) -> c_int => l_gc;
     fn lua_getfenv(idx: c_int) => l_getfenv;
     fn lua_getfield(idx: c_int, k: *const c_char) -> c_int => l_getfield;
+    fn lua_absindex(idx: c_int) -> c_int => l_absindex;
+    fn lua_gettable(idx: c_int) -> c_int => l_gettable;
+    fn luaL_getmetafield(idx: c_int, event: *const c_char) -> c_int => l_l_getmetafield;
+    fn luaL_tolstring(idx: c_int, len: *mut usize) -> *const c_char => l_l_tolstring;
     fn lua_getmetatable(objindex: c_int) -> c_int => l_getmetatable;
     fn lua_getthreaddata() -> *mut c_void => l_getthreaddata;
     fn lua_gettop() -> c_int => l_gettop;
@@ -696,6 +707,27 @@ unsafe fn intern_debug_name(name: *const c_char) -> *const c_char {
     let owned: &'static CStr = Box::leak(c.to_owned().into_boxed_c_str());
     set.insert(owned);
     owned.as_ptr()
+}
+
+/// Pushes a C function with no upvalues (mlua-sys `lua_pushcfunction`).
+#[inline]
+pub unsafe fn lua_pushcfunction(L: *mut lua_State, f: lua_CFunction) {
+    unsafe { lua_pushcclosurek(L, f, c"".as_ptr(), 0, None) }
+}
+
+/// Gets a global by name: `lua_getfield(L, LUA_GLOBALSINDEX, name)` on
+/// either backend, routed through the facade `lua_getfield` so the
+/// pseudo-index translation applies.
+#[inline]
+pub unsafe fn lua_getglobal(L: *mut lua_State, name: *const c_char) -> c_int {
+    unsafe { lua_getfield(L, LUA_GLOBALSINDEX, name) }
+}
+
+/// Sets the process-wide error hook `lua_error` runs before raising the
+/// value on top of the stack (r-engine's hook, mlua-sys). The luaur VM
+/// has no equivalent hook; this records into the mlua-side atomic only.
+pub fn lua_seterrorhook(hook: Option<unsafe extern "C-unwind" fn(L: *mut lua_State)>) {
+    mlua_c::ffi::lua_seterrorhook(hook);
 }
 
 pub unsafe fn lua_pushcclosurek(

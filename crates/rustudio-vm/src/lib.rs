@@ -25,6 +25,7 @@ mod userdata;
 mod value;
 
 pub use crate::buffer::Buffer;
+pub use bstr::BString;
 pub use crate::chunk::{Chunk, ChunkMode, Compiler};
 pub use crate::error::{
     Error, ErrorContext, ExternalError, ExternalResult, NavigateError, Result,
@@ -33,7 +34,7 @@ pub use crate::error::{
 pub use crate::function::Function;
 pub use crate::state::{
     default_backend, refresh_default_backend_from_env, set_default_backend, AppDataRef,
-    AppDataRefMut, Backend, BackendGuard, InterruptProc, Lua, OnAllocateProc,
+    AppDataRefMut, Backend, BackendGuard, InterruptProc, Lua, OnAllocateProc, RawLua,
     LuaType, RegistryKey, WeakLua, COMPILE_TIME_DEFAULT,
 };
 pub use crate::string::LuaString;
@@ -66,7 +67,7 @@ pub mod prelude {
         FromLuaMulti, Function as LuaFunction, FunctionInfo as LuaFunctionInfo,
         Integer as LuaInteger, IntoLua, IntoLuaMulti, LightUserData as LuaLightUserData, Lua,
         LuaString, MetaMethod as LuaMetaMethod, MultiValue as LuaMultiValue, Nil as LuaNil,
-        Number as LuaNumber, NavigateError as LuaNavigateError, ObjectLike as LuaObjectLike, RegistryKey as LuaRegistryKey,
+        Number as LuaNumber, NavigateError as LuaNavigateError, ObjectLike, ObjectLike as LuaObjectLike, RegistryKey as LuaRegistryKey,
         Result as LuaResult, Table as LuaTable, TablePairs as LuaTablePairs,
         TableSequence as LuaTableSequence, Thread as LuaThread, ThreadStatus as LuaThreadStatus,
         UserData as LuaUserData, UserDataFields as LuaUserDataFields,

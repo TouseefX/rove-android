@@ -383,6 +383,7 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
   76-extern kernel (a luaur state must never reach a C++ extern).
 - 2026-12-25 — `SignedInSession` gets a manual `Debug` impl redacting the
   secret; `OwnerRegistry` uses `BTreeMap` (deterministic iteration, rustport rule).
+- 2026-12-26 — D5 swap stage 1 batch 2 (`lune-roblox`, 42 errors) cleared facade-side: `mlua::BString` (+ `bstr` dep), facade `UserDataRef`/`UserDataRefMut` lifetime erased to match mlua's (luaur guard transmute, cell owned by the Lua payload) with `FromLua` impls and `Display`, `ObjectLike::to_string` + plain prelude `ObjectLike`, `AnyUserData::type_name`, ffi `lua_absindex`/`lua_gettable`/`luaL_tolstring`/`luaL_getmetafield`/`lua_getglobal`/`lua_pushcfunction`/`lua_seterrorhook` (luaur: no error hook) + `LUA_UTAG_LIMIT`, `Lua::exec_raw_lua`/`RawLua`, `Value::NULL`/`is_null`.
 
 ## 9. Open blockers / next slice
 

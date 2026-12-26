@@ -104,6 +104,18 @@ impl Default for Value {
     }
 }
 
+impl Value {
+    /// The null light-userdata sentinel (mirrors `mlua::Value::NULL`): a
+    /// light userdata with a null pointer, usable as a table key.
+    pub const NULL: Value = Value::LightUserData(LightUserData(std::ptr::null_mut()));
+
+    /// Returns `true` if this is the null sentinel ([`Value::NULL`]).
+    #[inline]
+    pub fn is_null(&self) -> bool {
+        self == &Self::NULL
+    }
+}
+
 impl fmt::Debug for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
