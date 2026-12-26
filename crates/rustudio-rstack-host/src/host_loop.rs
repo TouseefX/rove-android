@@ -23,7 +23,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::mpsc::{sync_channel, Receiver, Sender, TrySendError};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::thread::JoinHandle;
 
 use r_engine::lua::globals::Call;
@@ -70,7 +70,7 @@ pub struct FrameOut {
 /// command journal and joins the thread, which tears the pair down on
 /// its own thread.
 pub struct EngineHost {
-    commands: Option<Sender<Command>>,
+    commands: Option<SyncSender<Command>>,
     frames: Receiver<FrameOut>,
     handle: Option<JoinHandle<Result<(), String>>>,
 }
@@ -132,7 +132,7 @@ fn engine_factory(options: Options) -> Result<Rc<Engine>, String> {
     Ok(engine)
 }
 
-fn run_loop(rx: Receiver<Command>, frame_tx: Sender<FrameOut>) -> Result<(), String> {
+fn run_loop(rx: Receiver<Command>, frame_tx: SyncSender<FrameOut>) -> Result<(), String> {
     // Boot the pair as a joined game boots: play-mode client options
     // (side_options derives the server's), phone profile via the factory.
     let mut options = Options::default();
