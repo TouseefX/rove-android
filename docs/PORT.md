@@ -386,6 +386,7 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
 - 2026-12-26 — D5 swap stage 1 batch 2 (`lune-roblox`, 42 errors) cleared facade-side: `mlua::BString` (+ `bstr` dep), facade `UserDataRef`/`UserDataRefMut` lifetime erased to match mlua's (luaur guard transmute, cell owned by the Lua payload) with `FromLua` impls and `Display`, `ObjectLike::to_string` + plain prelude `ObjectLike`, `AnyUserData::type_name`, ffi `lua_absindex`/`lua_gettable`/`luaL_tolstring`/`luaL_getmetafield`/`lua_getglobal`/`lua_pushcfunction`/`lua_seterrorhook` (luaur: no error hook) + `LUA_UTAG_LIMIT`, `Lua::exec_raw_lua`/`RawLua`, `Value::NULL`/`is_null`.
 - 2026-12-26 — D5 swap stage 1 batch 3 (`r-engine` itself): facade `Lua::state()`/`pack`/`unpack`/`convert`/`pack_multi`/`unpack_multi`/`traceback`/`gc_stop`/`gc_restart`/`set_memory_limit` (all delegating), `create_any_userdata` (luaur: transparent-holder registration, borrow-by-type mismatch deferred to stage 2), `create_c_function` via `exec_raw`; `serde` feature wired end-to-end (facade options structs + `LuaSerdeExt` delegating to backend serde; luaur options lack `recursion_limit`, not forwarded); `FunctionInfo::line_defined` unified to `Option<usize>`; ffi `lua_rawgeti_`/`lua_rawseti_` now take `c_int` like mlua-sys.
 - 2026-12-26 — D5 swap stage 1 batch 4: ffi `lua_callbacks` (exact on mlua; cast on luaur — stage-2 shim), variadic `luaL_error`, `luaL_tolstring_` alias, status consts (`LUA_YIELD`/`LUA_ERR*`/`LUA_COSUS`/`LUA_GCSETGOAL`) + mlua-valued `LUAI_MAXCSTACK`/`LUAI_MAXHOSTCSTACK`, underscore push fns now `c_int`/unit like mlua-sys; `Lua::register_userdata_type` + facade `UserDataRegistry::add_meta_field` (mlua delegates; luaur validates-and-drops — stage-2 kernel); `AnyUserData` user values (luaur: hidden metatable fields); `Compiler` builders `add_mutable_global`/`add_userdata_type`/`set_userdata_types`/`add_disabled_builtin`/`set_disabled_builtins` (luaur accumulates mutable globals facade-side, ignores the rest); `WeakLua: PartialEq/Eq`.
+- 2026-12-26 — D5 stage 1 **fully green in the spike** (r-engine compiles and links its whole graph against the facade shim on the mlua backend; batch-4b fix `538bdd9` + `LuaurCompiler` visibility `072ec81`). Stage-2 extern census recorded in §9.2: of r-engine's 76 patched-VM externs only 6 exist in luaur-vm (`lua_clonetable` added to the facade `ffi` surface this commit); the other 70 are grouped there with the instrumentation sequence. Stage 2 itself has not started.
 
 ## 9. Open blockers / next slice
 
@@ -440,6 +441,34 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
    the spike runs the C++ backend, whose work-clock/interrupt hooks
    are the patched externs above. Bridge code against `Msg` (slices
    1–6) is unaffected — it targets the contract, not the VM.
+   **Census 2026-12-26** (r-engine `daa1228` extern declarations vs
+   luaur-vm at the facade's pin `b426352`): stage 1 is fully green in
+   the spike. Of the 76, only **6 exist in luaur-vm today** —
+   `lua_clonetable`, `lua_costatus`, `lua_mainthread`,
+   `lua_pcallyieldable`, `lua_stackdepth`, `lua_totalbytes` — and all
+   6 are now exposed on the facade's `ffi` surface (`lua_clonetable`
+   landed with this census). The other **70 exist only in the patched
+   C++**, grouped: profiler 32 (`lua_profile*` ×27 + `lua_setprofile*`
+   ×5), thread/state fields 17 (thread globals/owner, fenv guard,
+   float mode, safe sandbox/global base, typeof names, host/engine
+   C functions, light-userdata fallback hook/keys/ids, metamethod
+   name), work counters 7 (`lua_workcounters`/`lua_workmute`/
+   `lua_workhostnanos`/`lua_setworkcounting`/`lua_setworkexempt`/
+   `lua_setworknative`/`lua_isworkexempt`), GC/clock 4
+   (`lua_allocblock`/`lua_gcstate`/`lua_enumheap`/`lua_setgcclock`),
+   codegen 4 (`luau_codegen_is_native`/`set_tiered`/
+   `set_tiered_load`/`set_work_clocked`), cold tracking 2
+   (`lua_coldframe`/`lua_coldtracking`), finalizers 2
+   (`lua_hasfinalizers`/`lua_pushfinalizerfunction`), misc 2
+   (`lua_pushrandomstream`/`luau_loadlazy`). Four further names
+   r-engine declares (`lua_to_json`, `luau_continue`, `luau_library`,
+   `luau_method`) are its own Rust definitions, not VM externs.
+   Stage-2 sequencing: thread/state fields first (small `State`
+   additions, security-load-bearing), then work counters
+   (watchdog/cost accounting), then profiler + codegen (fidelity
+   only; zero-stubs defensible), then flip `default-luaur` in the
+   spike and census what remains. Instrumentation lands in
+   TouseefX/luaur; the facade pin bumps per tranche.
 3. Humanoid/constraint physics scenarios still unmeasured vs Studio takes
    (design §9); StreamingEnabled adequacy open (D8).
 4. Doom-loop guard (rustport rule): if a slice fails CI three times on the same

@@ -1012,6 +1012,15 @@ pub unsafe fn lua_stackdepth(L: *mut lua_State) -> c_int {
 }
 
 #[inline(always)]
+pub unsafe fn lua_clonetable(L: *mut lua_State, idx: c_int) {
+    if unsafe { backend_of(L) } == Backend::Mlua {
+        unsafe { mlua_c::ffi::lua_clonetable(L, idx) }
+    } else {
+        unsafe { luaur_vm::functions::lua_clonetable::lua_clonetable(ls(L), idx) }
+    }
+}
+
+#[inline(always)]
 pub unsafe fn lua_rs_callname(L: *mut lua_State, level: c_int) -> *const c_char {
     if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_rs_callname(L, level) }
