@@ -188,9 +188,13 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
       the game instance reaches no `AccountService` login surface, no
       session material sits in Luau globals, and no host-call surface
       exists — and host-side scene extraction confirms each DOM holds
-      only its own marker. Remaining: the port itself, with the shell's
-      session allowlist registered and the shell-side assertions that
-      come with it.
+      only its own marker. The shell-side allowlist landed spike-side
+      too: the host registers `HostCall` (a stub `SessionState` only)
+      on the shell VM's shared globals, the shell probe asserts exactly
+      that surface, and the game probe rerun after registration still
+      sees nothing. Remaining: the port itself — production shell
+      hosting registering through facades (D5) instead of direct
+      shared-table writes.
 - [ ] Terrain/audio bridges (fork subsystems fed from the r-engine DOM).
 - [ ] Shell/Android integration (NDK C toolchain assumed; arm32 evaluated after arm64).
 
