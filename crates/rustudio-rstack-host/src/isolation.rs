@@ -99,8 +99,12 @@ mod tests {
         // Probes may wait on virtual time (task.wait); advance boundedly
         // past it, then require a clean finish — a still-yielding call or
         // a script error both fail here with the probe's name attached.
+        // run_until takes an absolute virtual time, and boot may already
+        // have advanced the clock past any fixed bound — advance from
+        // wherever the clock stands instead.
+        let until = emulator.now() + 1.0;
         emulator
-            .run_until(1.0)
+            .run_until(until)
             .expect("virtual time advances past the probe");
         match call.is_finished() {
             Ok(true) => {}

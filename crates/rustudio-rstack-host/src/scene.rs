@@ -247,7 +247,7 @@ workspace.Golden.Base:Destroy()
     const ANIMATED_TREE: &str = r#"
 local rig = Instance.new("MeshPart")
 rig.Name = "AnimRig"
-rig.Parent = game
+rig.Parent = workspace
 
 local bone = Instance.new("Bone")
 bone.Name = "Hinge"
@@ -258,7 +258,7 @@ mover.Name = "Mover"
 mover.Size = Vector3.new(2, 2, 2)
 mover.CFrame = CFrame.new(100, 0, 0)
 mover.Anchored = true
-mover.Parent = game
+mover.Parent = workspace
 
 local frames = 0
 game:GetService("RunService").Heartbeat:Connect(function()
