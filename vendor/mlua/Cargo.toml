@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.88"
 name = "mlua"
-version = "0.12.2"
+version = "0.12.3" # vendored bump off 0.12.2: spike D5 shim owns mlua 0.12.2, lockfiles can't hold both
 authors = [
     "Aleksandr Orlenko <zxteam@pm.me>",
     "kyren <catherine@kyju.org>",
