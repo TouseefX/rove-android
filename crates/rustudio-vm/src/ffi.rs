@@ -1142,7 +1142,8 @@ pub unsafe fn lua_newuserdata_t<T>(L: *mut lua_State, data: T) -> *mut T {
     if unsafe { backend_of(L) } == Backend::Mlua {
         unsafe { mlua_c::ffi::lua_newuserdata_t(L, data) }
     } else {
-        unsafe extern "C" fn destructor<T>(_: *mut LuaurState, ud: *mut c_void) {
+        // luaur's userdata destructor takes the pointer only (no state).
+        unsafe extern "C" fn destructor<T>(ud: *mut c_void) {
             unsafe { std::ptr::drop_in_place(ud as *mut T) }
         }
         let ud_ptr = unsafe {
