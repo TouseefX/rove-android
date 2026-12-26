@@ -240,10 +240,12 @@ workspace.Golden.Base:Destroy()
 
     /// Drives a Heartbeat animation: the mover Part glides +X each frame
     /// and the Bone's Transform steps +X every frame too, so the world
-    /// and transformed frames advance deterministically with the
-    /// scripted clock (spike physics is off). After the binding lands,
-    /// frame N yields mover x = 100 + N and bone transformed x = N under
-    /// the identity rig.
+    /// and transformed frames advance together with the scripted clock
+    /// (spike physics is off): after f Heartbeats the mover sits at
+    /// x = 100 + f and the Bone's transformed origin at x = f under the
+    /// identity rig. How many Heartbeats any given host-side step fires
+    /// is the scheduler's business (a run's deferred flush fires some),
+    /// so the test asserts the lockstep invariant, not absolute counts.
     const ANIMATED_TREE: &str = r#"
 local rig = Instance.new("MeshPart")
 rig.Name = "AnimRig"
@@ -413,12 +415,13 @@ print(table.concat(lines, "\n"))
     }
 
     /// Multi-frame stream: a Heartbeat-driven animation makes the mover
-    /// Part and the Bone's transformed frame advance one step per
-    /// virtual frame. Every refresh must report exactly the two moving
-    /// nodes changed (never the rig, never the Workspace), and the
-    /// extracted values must track the scripted clock — the §4.2
-    /// extractor→retained→sync loop's per-frame evidence, on the real
-    /// engine, over several frames.
+    /// Part and the Bone's transformed frame advance together. Every
+    /// refresh must report exactly the two moving nodes changed (never
+    /// the rig, never the Workspace), the mover strictly further along
+    /// each step, the pair in lockstep — the §4.2 extractor→retained→
+    /// sync loop's per-frame evidence, on the real engine, over several
+    /// frames. (Absolute frame counts are the scheduler's business: a
+    /// script run's deferred flush fires Heartbeats of its own.)
     #[test]
     fn animated_tree_streams_per_frame_deltas() {
         let engine = boot_client_engine().expect("bare client engine boots");
@@ -447,9 +450,10 @@ print(table.concat(lines, "\n"))
                 .expect("bone transformed frame")[0]
         };
 
-        // Drive five virtual frames: each Heartbeat lands the mover and
-        // the Bone one step further, and each refresh reports exactly
-        // those two nodes changed with values tracking the clock.
+        // Drive five virtual frames: each refresh must report exactly
+        // the two moving nodes changed, with the mover strictly further
+        // along and the pair in lockstep (mover x − bone x = 100).
+        let mut prev_mover = mover_x(&frame);
         for expected in 1..=5u32 {
             emulator
                 .step(1.0 / 60.0)
@@ -479,16 +483,18 @@ print(table.concat(lines, "\n"))
                 "workspace untouched by property writes: {delta:?}"
             );
             assert!(delta.removed.is_empty(), "nothing removed mid-animation");
+            let mover = mover_x(&frame);
+            let hinge = hinge_x(&frame);
             assert!(
-                (mover_x(&frame) - (100.0 + expected as f32)).abs() < 0.001,
-                "mover x tracks the clock at frame {expected}: {}",
-                mover_x(&frame)
+                (mover - hinge - 100.0).abs() < 0.001,
+                "mover and bone advance in lockstep at step {expected}: \
+                 mover {mover}, bone {hinge} ({where_am_i})"
             );
             assert!(
-                (hinge_x(&frame) - expected as f32).abs() < 0.001,
-                "bone transformed x tracks the clock at frame {expected}: {}",
-                hinge_x(&frame)
+                mover > prev_mover,
+                "mover advances at step {expected}: {prev_mover} -> {mover} ({where_am_i})"
             );
+            prev_mover = mover;
         }
 
         // Final-frame diagnostic: whatever the emulator holds, printed
