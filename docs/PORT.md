@@ -173,7 +173,15 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
       -> sync from the engine host.
 - [ ] Input pipeline (§4.4) — touch/IME/lock mapping.
 - [ ] UniversalApp host port (D3) in a **separate** engine instance under §4.5,
-      negative isolation tests passing as part of the step.
+      negative isolation tests passing as part of the step. Spike-side
+      isolation proof landed 2026-12-25 (`rustudio-rstack-host::isolation`):
+      game + shell engines booted side by side, script-side probes assert
+      the game instance reaches no `AccountService` login surface, no
+      session material sits in Luau globals, and no host-call surface
+      exists — and host-side scene extraction confirms each DOM holds
+      only its own marker. Remaining: the port itself, with the shell's
+      session allowlist registered and the shell-side assertions that
+      come with it.
 - [ ] Terrain/audio bridges (fork subsystems fed from the r-engine DOM).
 - [ ] Shell/Android integration (NDK C toolchain assumed; arm32 evaluated after arm64).
 
