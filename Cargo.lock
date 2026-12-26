@@ -713,6 +713,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6bb31b46c14244e20ee9984b11bf5c992b91fb6939fea616e3512c8baecdbe5f"
 dependencies = [
  "memchr",
+ "regex-automata",
  "serde_core",
 ]
 
@@ -5406,6 +5407,7 @@ dependencies = [
 name = "rustudio-vm"
 version = "0.5.2"
 dependencies = [
+ "bstr",
  "either",
  "luaur-code-gen",
  "luaur-common",
