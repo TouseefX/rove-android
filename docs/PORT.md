@@ -167,10 +167,19 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
       converter also lands Bone/Attachment frames as skinning stores
       them — local to their hung frame, with the animated delta in
       `Transform` — and converted documents are live replicas
-      (`set_live_replica`: no undo entries, removals freed). Remaining
-      on this leg: skinning itself consuming converted rigs end to end,
-      and the production loop that drives extractor -> retained scene
-      -> sync from the engine host.
+      (`set_live_replica`: no undo entries, removals freed). Skinning
+      consumes converted rigs end to end: a two-bone chain in extractor
+      shape converts and drives `skin::matrices`/`deform` to the
+      engine's transformed frames (Tip's extra delta rules out a rigid
+      parent-follow read). The production loop's engine-host half is
+      `FramePump` (spike side): it owns the emulator/view/extractor and
+      turns one virtual frame into the `(frame, delta)` pair the
+      retained consumer applies, proven over a multi-frame Heartbeat
+      stream on the real engine — which also caught the spike boot
+      running edit context by default (display-paced beats made host
+      stepping nondeterministic; the boot is play mode now). Remaining
+      on this leg: joining the loop halves in one process, which is
+      the production host port's work (D5 facades).
 - [ ] Input pipeline (§4.4) — touch/IME/lock mapping.
 - [ ] UniversalApp host port (D3) in a **separate** engine instance under §4.5,
       negative isolation tests passing as part of the step. Spike-side
