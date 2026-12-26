@@ -1,4 +1,3 @@
-use crate::functions::lua_l_checklstring::lua_l_checklstring;
 
 #[allow(non_upper_case_globals)]
 pub const LUA_L_CHECKSTRING: () = ();

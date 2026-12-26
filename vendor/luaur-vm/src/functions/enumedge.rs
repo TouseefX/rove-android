@@ -1,7 +1,7 @@
 use crate::functions::enumtopointer::enumtopointer;
 use crate::records::enum_context::EnumContext;
 use crate::records::gc_object::GCObject;
-use core::ffi::{c_char, c_void};
+use core::ffi::{c_char};
 
 #[allow(non_snake_case)]
 pub(crate) unsafe fn enumedge(

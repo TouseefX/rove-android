@@ -1,13 +1,10 @@
 use crate::enums::bc_block_edge_kind::BcBlockEdgeKind;
-use crate::enums::bc_imm_kind::BcImmKind;
 use crate::enums::bc_op_kind::BcOpKind;
-use crate::records::bc_imm::BcImm;
 use crate::records::bc_inst::BcInst;
 use crate::records::bc_op::BcOp;
 use crate::records::bc_op_hash::BcOpHash;
 use crate::records::bytecode_graph_parser::BytecodeGraphParser;
 use crate::type_aliases::instruction::Instruction;
-use crate::type_aliases::reg::Reg;
 use alloc::vec::Vec;
 use luaur_common::enums::luau_opcode::LuauOpcode;
 use luaur_common::functions::get_jump_target::get_jump_target;

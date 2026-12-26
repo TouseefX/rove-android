@@ -4,7 +4,6 @@ use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_error::AstExprError;
 use crate::records::ast_expr_global::AstExprGlobal;
 use crate::records::ast_expr_local::AstExprLocal;
-use crate::records::ast_local::AstLocal;
 use crate::records::ast_node::AstNode;
 use crate::records::name::Name;
 use crate::records::parser::Parser;

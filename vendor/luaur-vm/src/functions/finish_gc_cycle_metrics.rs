@@ -1,5 +1,3 @@
-use crate::functions::lua_clock::lua_clock;
-use crate::records::gc_cycle_metrics::GCCycleMetrics;
 use crate::type_aliases::global_state::global_State;
 
 #[cfg(feature = "luai_gcmetrics")]

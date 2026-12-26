@@ -1,11 +1,9 @@
 use crate::enums::lua_status::lua_Status;
 use crate::functions::lua_d_growstack::lua_d_growstack;
 use crate::functions::lua_d_rawrunprotected_ldo::lua_d_rawrunprotected;
-use crate::functions::lua_d_reallocstack::lua_d_reallocstack;
 use crate::macros::api_check::api_check;
 use crate::macros::condhardstacktests::condhardstacktests;
 use crate::macros::expandstacklimit::expandstacklimit;
-use crate::macros::extra_stack::EXTRA_STACK;
 use crate::macros::luai_maxcstack::LUAI_MAXCSTACK;
 use crate::macros::stacklimitreached::stacklimitreached;
 use crate::records::call_context_lapi::CallContext;

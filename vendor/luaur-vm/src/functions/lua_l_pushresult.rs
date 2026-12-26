@@ -4,8 +4,6 @@ use crate::functions::lua_s_newlstr::luaS_newlstr;
 use crate::macros::lua_c_check_gc::luaC_checkGC;
 use crate::macros::setsvalue::setsvalue;
 use crate::records::lua_l_strbuf::LuaLStrbuf;
-use crate::records::t_string::TString;
-use crate::type_aliases::lua_state::lua_State;
 
 #[allow(non_snake_case)]
 pub unsafe fn lua_l_pushresult(B: *mut LuaLStrbuf) {

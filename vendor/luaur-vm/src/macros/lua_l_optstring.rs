@@ -1,4 +1,3 @@
-use crate::functions::lua_l_optlstring::lua_l_optlstring;
 
 #[allow(non_upper_case_globals)]
 pub const LUA_L_OPTSTRING: () = ();

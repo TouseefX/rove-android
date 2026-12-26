@@ -1,4 +1,3 @@
-use crate::macros::lua_tnone::LUA_TNONE;
 
 #[allow(non_snake_case)]
 #[macro_export]

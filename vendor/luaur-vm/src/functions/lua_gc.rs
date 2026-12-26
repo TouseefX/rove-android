@@ -1,13 +1,10 @@
 use crate::enums::lua_gc_op::lua_GCOp;
 use crate::functions::lua_c_fullgc::lua_c_fullgc;
 use crate::functions::lua_c_step::luaC_step;
-use crate::functions::lua_c_validate::lua_c_validate;
 use crate::macros::cast_int::cast_int;
 use crate::macros::condhardmemtests::condhardmemtests;
-use crate::records::gc_cycle_metrics::GCCycleMetrics;
 use crate::records::global_state::global_State;
 use crate::type_aliases::lua_state::lua_State;
-use luaur_common::macros::luau_assert::LUAU_ASSERT;
 
 pub const GCSpause: core::ffi::c_int = 0;
 pub const GCSpropagate: core::ffi::c_int = 1;

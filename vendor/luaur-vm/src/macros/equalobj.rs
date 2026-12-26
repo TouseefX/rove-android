@@ -1,5 +1,3 @@
-use crate::functions::lua_v_equalval::lua_v_equalval;
-use crate::macros::ttype::ttype;
 
 #[allow(non_snake_case)]
 #[macro_export]

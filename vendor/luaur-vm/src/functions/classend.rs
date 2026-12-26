@@ -1,7 +1,6 @@
 use crate::functions::lua_l_error_l::lua_l_error_l;
 use crate::macros::l_esc::L_ESC;
 use crate::records::match_state::MatchState;
-use crate::type_aliases::match_state::MatchState as MatchStateAlias;
 use core::ffi::c_char;
 
 pub fn classend(ms: *mut MatchState, p: *const c_char) -> *const c_char {

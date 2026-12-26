@@ -3,7 +3,6 @@ use crate::records::ast_type_or_pack::AstTypeOrPack;
 use crate::records::comma_separator_inserter::CommaSeparatorInserter;
 use crate::records::cst_type_instantiation::CstTypeInstantiation;
 use crate::records::printer::Printer;
-use crate::records::writer::Writer;
 use luaur_common::macros::luau_assert::LUAU_ASSERT;
 
 impl<'a> Printer<'a> {

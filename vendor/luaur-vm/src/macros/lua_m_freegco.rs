@@ -1,5 +1,3 @@
-use crate::functions::lua_m_freegco::luaM_freegco_;
-use crate::macros::obj_2_gco::obj2gco;
 
 #[allow(non_snake_case)]
 #[macro_export]

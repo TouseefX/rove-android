@@ -2,7 +2,6 @@ use crate::records::ast_node::AstNode;
 use crate::records::ast_type::AstType;
 use crate::records::ast_type_singleton_bool::AstTypeSingletonBool;
 use crate::records::location::Location;
-use crate::rtti::AstNodeClass;
 
 impl AstTypeSingletonBool {
     pub fn new(location: Location, value: bool) -> Self {

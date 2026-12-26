@@ -21,7 +21,6 @@
 //!   - calls -> macro ci_func (VM/src/lstate.h)
 //!   - translates_to -> rust_item currentpc
 
-use crate::enums::lua_type::lua_Type;
 use crate::macros::ci_func::ci_func;
 use crate::macros::pc_rel::pcRel;
 use crate::records::call_info::CallInfo;

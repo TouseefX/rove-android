@@ -2,15 +2,11 @@ use crate::enums::type_lexer::Type;
 use crate::functions::is_expr_l_value::is_expr_l_value;
 use crate::records::ast_array::AstArray;
 use crate::records::ast_attr::AstAttr;
-use crate::records::ast_expr::AstExpr;
-use crate::records::ast_expr_function::AstExprFunction;
 use crate::records::ast_name::AstName;
 use crate::records::ast_stat_function::AstStatFunction;
 use crate::records::cst_stat_function::CstStatFunction;
-use crate::records::lexeme::Lexeme;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
-use crate::records::position::Position;
 
 impl Parser {
     pub fn parse_function_stat(

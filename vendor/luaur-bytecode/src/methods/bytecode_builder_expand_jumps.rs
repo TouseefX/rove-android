@@ -1,7 +1,4 @@
 use crate::records::bytecode_builder::BytecodeBuilder;
-use crate::records::debug_local_bytecode_builder::DebugLocal;
-use crate::records::jump::Jump;
-use crate::records::typed_local_bytecode_builder::TypedLocal;
 use luaur_common::enums::luau_opcode::LuauOpcode;
 use luaur_common::functions::get_op_length::getOpLength;
 use luaur_common::macros::luau_assert::LUAU_ASSERT;

@@ -1,4 +1,3 @@
-use crate::macros::reset_2_bits::reset2bits;
 
 #[allow(non_snake_case)]
 #[macro_export]

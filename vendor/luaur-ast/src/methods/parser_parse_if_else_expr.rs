@@ -1,4 +1,3 @@
-use crate::records::allocator::Allocator;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_if_else::AstExprIfElse;
 use crate::records::cst_expr_if_else::CstExprIfElse;

@@ -1,5 +1,3 @@
-use crate::records::allocator::Allocator;
-use crate::records::ast_array::AstArray;
 use crate::records::ast_type::AstType;
 use crate::records::ast_type_intersection::AstTypeIntersection;
 use crate::records::ast_type_optional::AstTypeOptional;

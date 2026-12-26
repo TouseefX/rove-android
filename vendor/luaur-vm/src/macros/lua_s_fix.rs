@@ -1,5 +1,3 @@
-use crate::macros::fixedbit::FIXEDBIT;
-use crate::macros::l_setbit::l_setbit;
 
 #[allow(non_snake_case)]
 #[macro_export]

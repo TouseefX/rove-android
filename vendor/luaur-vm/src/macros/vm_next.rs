@@ -5,4 +5,3 @@ macro_rules! VM_NEXT {
     };
 }
 
-pub(crate) use VM_NEXT;

@@ -1,5 +1,4 @@
 use crate::enums::lua_status::lua_Status;
-use crate::macros::incr_top::incr_top;
 use crate::macros::lua_s_new::luaS_new;
 use crate::macros::setsvalue::setsvalue;
 use crate::type_aliases::lua_state::lua_State;

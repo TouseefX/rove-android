@@ -1,4 +1,3 @@
-use crate::macros::reset_2_bits::reset2bits;
 
 pub const WHITE0BIT: i32 = 0;
 pub const WHITE1BIT: i32 = 1;

@@ -20,7 +20,6 @@ use crate::records::lg::LG;
 use crate::type_aliases::lua_alloc::lua_Alloc;
 use crate::type_aliases::lua_state::lua_State;
 use crate::type_aliases::t_value::TValue;
-use luaur_common::macros::luau_assert::LUAU_ASSERT as _;
 
 #[allow(non_snake_case)]
 pub unsafe fn lua_newstate(f: lua_Alloc, ud: *mut core::ffi::c_void) -> *mut lua_State {

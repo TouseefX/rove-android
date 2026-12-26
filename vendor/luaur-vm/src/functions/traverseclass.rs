@@ -1,6 +1,5 @@
 use crate::macros::markobject::markobject;
 use crate::macros::markvalue::markvalue;
-use crate::records::gc_object::GCObject;
 use crate::records::global_state::global_State;
 use crate::records::luau_class::LuauClass;
 

@@ -4,7 +4,6 @@ use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_block::AstStatBlock;
 use crate::records::ast_stat_repeat::AstStatRepeat;
 use crate::records::location::Location;
-use crate::rtti::AstNodeClass;
 
 impl AstStatRepeat {
     pub fn new(

@@ -10,8 +10,6 @@ use crate::records::lua_node::LuaNode;
 use crate::records::lua_table::LuaTable;
 use crate::records::udata::Udata;
 use crate::type_aliases::lua_node::LuaNode as LuaNodeAlias;
-use crate::type_aliases::lua_table::LuaTable as LuaTableAlias;
-use crate::type_aliases::udata::Udata as UdataAlias;
 use core::ffi::c_char;
 
 #[allow(non_snake_case)]

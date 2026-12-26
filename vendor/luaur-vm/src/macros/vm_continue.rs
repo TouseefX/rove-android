@@ -5,4 +5,3 @@ macro_rules! VM_CONTINUE {
     };
 }
 
-pub(crate) use VM_CONTINUE;

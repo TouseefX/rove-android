@@ -1,4 +1,3 @@
-use crate::enums::lua_type::lua_Type;
 use crate::functions::getfunc::getfunc;
 use crate::functions::lua_getfenv::lua_getfenv;
 use crate::functions::lua_iscfunction::lua_iscfunction;

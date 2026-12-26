@@ -1,7 +1,6 @@
 use crate::enums::lua_type::lua_Type;
 use crate::functions::lua_toboolean::lua_toboolean;
 use crate::functions::tag_error::tag_error;
-use crate::macros::lua_isboolean::lua_isboolean;
 use crate::type_aliases::lua_state::lua_State;
 
 #[export_name = "luaur_lua_l_checkboolean"]

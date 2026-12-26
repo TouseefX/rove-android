@@ -1,7 +1,6 @@
 use crate::functions::getluaproto::get_lua_proto;
 use crate::records::call_info::CallInfo;
 use crate::records::lua_state::lua_State;
-use crate::type_aliases::lua_state::lua_State as LuaState;
 use crate::type_aliases::proto::Proto;
 
 #[export_name = "luaur_lua_g_hasnative"]

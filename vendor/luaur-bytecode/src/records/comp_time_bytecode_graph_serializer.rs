@@ -1,5 +1,4 @@
 use crate::records::bc_inst::BcInst;
-use crate::records::bc_vm_const::BcVmConst;
 use crate::records::bytecode_builder::BytecodeBuilder;
 use crate::records::bytecode_graph_serializer::BytecodeGraphSerializer;
 use crate::type_aliases::comp_time_bc_function::CompTimeBcFunction;

@@ -11,7 +11,6 @@ use crate::macros::lua_o_nilobject::luaO_nilobject;
 use crate::macros::lua_registryindex::LUA_REGISTRYINDEX;
 use crate::macros::registry::registry;
 use crate::macros::sethvalue::sethvalue;
-use crate::records::closure::Closure;
 use crate::records::lua_table::LuaTable;
 use crate::type_aliases::lua_state::lua_State;
 use crate::type_aliases::stk_id::StkId;

@@ -14,7 +14,6 @@ use crate::macros::lua_c_barrier::luaC_barrier;
 use crate::macros::lua_c_barriert::luaC_barriert;
 use crate::macros::lua_g_runerror::lua_g_runerror;
 use crate::macros::lua_h_setslot::luaH_setslot;
-use crate::macros::lua_r_lookupmemberatoffset::luaR_lookupmemberatoffset;
 use crate::macros::maxtagloop::MAXTAGLOOP;
 use crate::macros::nvalue::nvalue;
 use crate::macros::objectvalue::objectvalue;

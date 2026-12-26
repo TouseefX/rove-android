@@ -1,5 +1,3 @@
-use crate::macros::check_exp::check_exp;
-use crate::macros::ttisfunction::ttisfunction;
 
 #[allow(non_snake_case)]
 #[macro_export]

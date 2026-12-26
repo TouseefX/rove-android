@@ -5,7 +5,7 @@ use crate::functions::lua_pushlstring::lua_pushlstring;
 use crate::macros::isoutofbounds::isoutofbounds;
 use crate::macros::lua_l_argcheck::luaL_argcheck;
 use crate::type_aliases::lua_state::lua_State;
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::{c_char, c_int};
 
 pub fn buffer_readstring(L: *mut lua_State) -> c_int {
     let mut len: usize = 0;

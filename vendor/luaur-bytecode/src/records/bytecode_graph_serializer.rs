@@ -1,6 +1,5 @@
-use crate::records::bc_function::{BcFunction, VmConst};
+use crate::records::bc_function::{BcFunction};
 use crate::records::bytecode_builder::BytecodeBuilder;
-use crate::records::jump_info::JumpInfo;
 use crate::type_aliases::jumps::Jumps;
 use alloc::vec::Vec;
 

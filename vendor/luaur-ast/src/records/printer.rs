@@ -1,4 +1,3 @@
-use crate::records::position::Position;
 use crate::records::writer::Writer;
 use crate::type_aliases::cst_node_map::CstNodeMap;
 

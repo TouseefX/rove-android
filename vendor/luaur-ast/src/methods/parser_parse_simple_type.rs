@@ -18,18 +18,15 @@ use crate::records::ast_type_reference::AstTypeReference;
 use crate::records::ast_type_singleton_bool::AstTypeSingletonBool;
 use crate::records::ast_type_singleton_string::AstTypeSingletonString;
 use crate::records::ast_type_typeof::AstTypeTypeof;
-use crate::records::cst_expr_constant_string::CstExprConstantString;
 use crate::records::cst_node::CstNode;
 use crate::records::cst_type_reference::CstTypeReference;
 use crate::records::cst_type_singleton_string::CstTypeSingletonString;
 use crate::records::cst_type_typeof::CstTypeTypeof;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
-use crate::records::name::Name;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
 use crate::records::temp_vector::TempVector;
-use crate::rtti::AstNodeClass;
 
 impl Parser {
     pub fn parse_simple_type(

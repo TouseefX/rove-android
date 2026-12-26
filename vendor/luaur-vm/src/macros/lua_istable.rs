@@ -1,5 +1,3 @@
-use crate::enums::lua_type::lua_Type;
-use crate::functions::lua_type::lua_type;
 
 #[macro_export]
 macro_rules! lua_istable {

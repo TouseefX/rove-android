@@ -5,7 +5,6 @@ use crate::functions::lua_setreadonly::lua_setreadonly;
 use crate::functions::lua_setsafeenv::lua_setsafeenv;
 use crate::functions::lua_type::lua_type;
 use crate::macros::lua_globalsindex::LUA_GLOBALSINDEX;
-use crate::macros::lua_istable::lua_istable;
 use crate::macros::lua_pop::lua_pop;
 use crate::macros::lua_pushliteral::lua_pushliteral;
 use crate::type_aliases::lua_state::lua_State;

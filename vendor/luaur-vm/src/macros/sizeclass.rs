@@ -1,4 +1,3 @@
-use crate::records::size_class_config::SizeClassConfig;
 
 #[allow(non_upper_case_globals)]
 pub const SIZECLASS: () = ();

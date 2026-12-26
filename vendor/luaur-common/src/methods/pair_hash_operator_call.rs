@@ -1,4 +1,3 @@
-use crate::records::pair_hash::PairHash;
 
 // Method `call` already defined on PairHash in the record file.
 // This operator() method is fully provided by the record's inherent impl.

@@ -2,7 +2,6 @@ use crate::records::bc_call_fb::BcCallFB;
 use crate::records::bc_function::BcFunction;
 use crate::records::bc_op::BcOp;
 use crate::records::call_inliner::CallInliner;
-use crate::type_aliases::reg::Reg;
 use luaur_common::records::dense_hash_map::DenseHashMap;
 use luaur_common::records::dense_hash_set::DenseHashSet;
 

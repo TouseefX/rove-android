@@ -4,7 +4,6 @@ use core::ffi::c_int;
 use crate::functions::aux_upvalue::aux_upvalue;
 use crate::functions::index_2_addr::index_2_addr;
 use crate::macros::api_checknelems::api_checknelems;
-use crate::macros::clvalue::clvalue;
 use crate::macros::lua_c_barrier::luaC_barrier;
 use crate::macros::setobj::setobj;
 use crate::records::lua_state::lua_State;

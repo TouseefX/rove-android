@@ -2,7 +2,6 @@ use crate::macros::hvalue::hvalue;
 use crate::macros::lua_c_objbarrier::luaC_objbarrier;
 use crate::macros::sethvalue::sethvalue;
 use crate::macros::ttistable::ttistable;
-use crate::records::lua_table::LuaTable;
 use crate::type_aliases::lua_state::lua_State;
 use crate::type_aliases::stk_id::StkId;
 use crate::type_aliases::t_value::TValue;

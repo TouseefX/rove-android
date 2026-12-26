@@ -4,7 +4,6 @@ use crate::records::ast_generic_type_pack::AstGenericTypePack;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
 use crate::records::temp_vector::TempVector;
-use luaur_common::macros::luau_assert::LUAU_ASSERT;
 
 impl Parser {
     pub fn parse_generic_type_list(

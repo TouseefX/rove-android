@@ -5,4 +5,3 @@ macro_rules! LUAU_LONGJMP {
     };
 }
 
-pub(crate) use LUAU_LONGJMP;

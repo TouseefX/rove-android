@@ -1,7 +1,5 @@
 use crate::enums::bc_op_kind::BcOpKind;
-use crate::records::bc_function::BcFunction;
 use crate::records::bc_inst::BcInst;
-use crate::records::bc_op::BcOp;
 use luaur_common::macros::luau_assert::LUAU_ASSERT;
 
 impl<'a> crate::records::bytecode_graph_serializer::BytecodeGraphSerializer<'a> {

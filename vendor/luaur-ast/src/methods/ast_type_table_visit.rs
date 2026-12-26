@@ -1,4 +1,3 @@
-use crate::records::ast_table_prop::AstTableProp;
 use crate::records::ast_type_table::AstTypeTable;
 use crate::records::ast_visitor::AstVisitor;
 use crate::visit::AstVisitable;

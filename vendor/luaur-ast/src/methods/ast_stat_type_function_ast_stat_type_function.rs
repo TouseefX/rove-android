@@ -4,7 +4,6 @@ use crate::records::ast_node::AstNode;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_type_function::AstStatTypeFunction;
 use crate::records::location::Location;
-use crate::rtti::AstNodeClass;
 
 impl AstStatTypeFunction {
     pub fn new(

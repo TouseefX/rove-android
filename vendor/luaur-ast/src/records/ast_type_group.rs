@@ -1,4 +1,3 @@
-use crate::records::ast_node::AstNode;
 use crate::records::ast_type::AstType;
 
 #[repr(C)]

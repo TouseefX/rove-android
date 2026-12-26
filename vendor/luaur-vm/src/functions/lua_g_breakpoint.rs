@@ -1,6 +1,5 @@
 use crate::functions::lua_g_getline::luaG_getline;
 use crate::macros::lua_m_newarray::luaM_newarray;
-use crate::records::global_state::global_State;
 use crate::records::proto::Proto;
 use crate::type_aliases::lua_state::lua_State;
 use luaur_common::enums::luau_opcode::LuauOpcode;

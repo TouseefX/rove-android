@@ -2,8 +2,6 @@ use crate::functions::extendstrbuf::extendstrbuf;
 use crate::functions::lua_tolstring::lua_tolstring;
 use crate::macros::lua_pop::lua_pop;
 use crate::records::lua_l_strbuf::LuaLStrbuf;
-use crate::type_aliases::lua_state::lua_State;
-use core::ffi::c_char;
 use core::ptr::copy_nonoverlapping;
 
 pub fn lua_l_addvalue(B: *mut LuaLStrbuf) {

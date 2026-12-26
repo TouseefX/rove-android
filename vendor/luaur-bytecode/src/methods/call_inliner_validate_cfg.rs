@@ -1,7 +1,6 @@
 use crate::enums::bc_block_flag::BcBlockFlag;
 use crate::enums::bc_op_kind::BcOpKind;
 use crate::records::bc_block::BcBlock;
-use crate::records::bc_block_edge::BcBlockEdge;
 use crate::records::call_inliner::CallInliner;
 use crate::type_aliases::bc_edges::BcEdges;
 

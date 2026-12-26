@@ -1,7 +1,5 @@
 use crate::records::location::Location;
-use crate::records::position::Position;
 use crate::records::printer::Printer;
-use luaur_common::macros::luau_assert::LUAU_ASSERT;
 
 impl<'a> Printer<'a> {
     pub fn write_end(&mut self, loc: &Location) {

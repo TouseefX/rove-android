@@ -1,4 +1,3 @@
-use crate::enums::lua_type::lua_Type;
 use crate::macros::maxbits::MAXBITS;
 use crate::macros::ttisnil::ttisnil;
 use crate::records::lua_table::LuaTable;

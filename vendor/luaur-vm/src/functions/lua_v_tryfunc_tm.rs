@@ -5,8 +5,6 @@ use crate::macros::ttisfunction::ttisfunction;
 use crate::records::lua_state::lua_State;
 use crate::type_aliases::lua_state::LuaState;
 use crate::type_aliases::stk_id::StkId;
-use crate::type_aliases::t_value::TValue;
-use luaur_common::macros::luau_noinline::LUAU_NOINLINE;
 
 #[allow(non_snake_case)]
 #[export_name = "luaur_lua_v_tryfunc_tm"]

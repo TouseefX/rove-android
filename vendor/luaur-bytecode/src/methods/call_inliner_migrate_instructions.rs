@@ -3,7 +3,6 @@ use crate::records::bc_inst::BcInst;
 use crate::records::bc_op::BcOp;
 use crate::records::bc_ref::BcRef;
 use crate::records::call_inliner::CallInliner;
-use crate::type_aliases::bc_ops::BcOps;
 
 use alloc::vec::Vec;
 use luaur_common::enums::luau_opcode::LuauOpcode;

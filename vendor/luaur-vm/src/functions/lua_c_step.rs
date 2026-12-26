@@ -1,9 +1,6 @@
-use crate::functions::finish_gc_cycle_metrics::finish_gc_cycle_metrics;
 use crate::functions::gcstep::gcstep;
 use crate::functions::getheaptrigger::getheaptrigger;
 use crate::functions::lua_clock::lua_clock;
-use crate::functions::record_gc_state_step::record_gc_state_step;
-use crate::functions::start_gc_cycle_metrics::start_gc_cycle_metrics;
 use crate::type_aliases::lua_state::lua_State;
 use core::ffi::c_int;
 use luaur_common::macros::luau_assert::LUAU_ASSERT;

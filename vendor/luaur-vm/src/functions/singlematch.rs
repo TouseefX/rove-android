@@ -3,7 +3,7 @@ use crate::functions::matchbracketclass::matchbracketclass;
 use crate::macros::l_esc::L_ESC;
 use crate::macros::uchar::uchar;
 use crate::records::match_state::MatchState;
-use core::ffi::{c_char, c_int, c_uchar};
+use core::ffi::{c_char, c_int};
 
 pub(crate) unsafe fn singlematch(
     ms: *mut MatchState,

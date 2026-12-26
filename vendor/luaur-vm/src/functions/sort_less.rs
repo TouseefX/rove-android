@@ -2,7 +2,6 @@ use crate::functions::lua_l_error_l::lua_l_error_l;
 use crate::type_aliases::lua_state::lua_State;
 use crate::type_aliases::lua_table::LuaTable;
 use crate::type_aliases::sort_predicate::SortPredicate;
-use crate::type_aliases::t_value::TValue;
 
 use luaur_common::macros::luau_assert::LUAU_ASSERT;
 

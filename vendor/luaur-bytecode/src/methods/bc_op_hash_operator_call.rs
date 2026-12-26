@@ -1,6 +1,5 @@
 use crate::records::bc_op::BcOp;
 use crate::records::bc_op_hash::BcOpHash;
-use core::hash::{Hash, Hasher};
 use luaur_common::records::dense_hash_table::DenseHasher;
 
 impl BcOpHash {

@@ -4,7 +4,6 @@ use crate::macros::lua_callinfo_opyield::LUA_CALLINFO_OPYIELD;
 use crate::macros::luai_maxccalls::LUAI_MAXCCALLS;
 use crate::macros::restoreci::restoreci;
 use crate::macros::saveci::saveci;
-use crate::records::call_info::CallInfo;
 use crate::type_aliases::lua_state::lua_State;
 use crate::type_aliases::stk_id::StkId;
 
@@ -14,7 +13,6 @@ pub unsafe fn lua_d_performcally(
     func: StkId,
     nresults: core::ffi::c_int,
 ) -> bool {
-    use crate::macros::check_exp::check_exp;
 
     (*L).nCcalls = (*L).nCcalls.wrapping_add(1);
     if (*L).nCcalls >= LUAI_MAXCCALLS as u16 {

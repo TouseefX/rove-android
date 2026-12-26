@@ -5,7 +5,6 @@ use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
 use crate::records::temp_vector::TempVector;
-use luaur_common::macros::luau_noinline::LUAU_NOINLINE;
 
 impl Parser {
     pub fn parse_binding_list(

@@ -1,5 +1,4 @@
 use crate::functions::getheaptriggererroroffset::getheaptriggererroroffset;
-use crate::records::gc_stats::GCStats;
 use crate::type_aliases::global_state::global_State;
 
 pub(crate) fn getheaptrigger(g: *mut global_State, heapgoal: usize) -> usize {

@@ -3,7 +3,6 @@ use crate::functions::setarrayvector::setarrayvector;
 use crate::functions::setnodevector::setnodevector;
 use crate::macros::dummynode::dummynode;
 use crate::macros::lua_c_init::luaC_init;
-use crate::records::gc_object::GCObject;
 use crate::records::lua_node::LuaNode;
 use crate::records::lua_table::LuaTable;
 use crate::type_aliases::lua_state::lua_State;

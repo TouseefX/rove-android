@@ -1,4 +1,3 @@
-use crate::functions::lua_m_free::luaM_free_;
 use crate::macros::lua_m_freearray::luaM_freearray;
 use crate::type_aliases::call_info::CallInfo;
 use crate::type_aliases::lua_state::lua_State;

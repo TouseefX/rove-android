@@ -1,7 +1,6 @@
 use crate::enums::lua_type::lua_Type;
 use crate::functions::freeobj::freeobj;
 use crate::functions::lua_m_getpagewalkinfo::lua_m_getpagewalkinfo;
-use crate::macros::bitmask::bitmask;
 use crate::macros::fixedbit::FIXEDBIT;
 use crate::macros::lua_c_white::luaC_white;
 use crate::macros::maskmarks::maskmarks;

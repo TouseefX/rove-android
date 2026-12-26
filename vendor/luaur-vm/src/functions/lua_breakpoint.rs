@@ -6,7 +6,6 @@ use crate::macros::clvalue::clvalue;
 use crate::macros::ttisfunction::ttisfunction;
 use crate::records::proto::Proto;
 use crate::type_aliases::lua_state::lua_State;
-use crate::type_aliases::proto::Proto as ProtoType;
 use crate::type_aliases::t_value::TValue;
 
 #[allow(non_snake_case)]

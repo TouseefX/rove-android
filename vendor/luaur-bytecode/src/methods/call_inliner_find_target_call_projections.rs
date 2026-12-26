@@ -1,7 +1,4 @@
-use crate::records::bc_function::BcFunction;
 use crate::records::bc_op::BcOp;
-use crate::records::bc_phi::BcPhi;
-use crate::records::bc_proj::BcProj;
 use crate::records::call_inliner::CallInliner;
 
 impl<'a> CallInliner<'a> {

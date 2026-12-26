@@ -1,4 +1,3 @@
-use crate::functions::is_expr_l_value::is_expr_l_value;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_return::AstStatReturn;
@@ -6,7 +5,6 @@ use crate::records::cst_stat_return::CstStatReturn;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
-use crate::records::position::Position;
 use crate::records::temp_vector::TempVector;
 
 impl Parser {

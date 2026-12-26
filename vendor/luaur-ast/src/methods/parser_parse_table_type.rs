@@ -1,7 +1,6 @@
 use crate::enums::ast_table_access::AstTableAccess;
 use crate::records::ast_array::AstArray;
 use crate::records::ast_name::AstName;
-use crate::records::ast_node::AstNode;
 use crate::records::ast_table_indexer::AstTableIndexer;
 use crate::records::ast_table_prop::AstTableProp;
 use crate::records::ast_type::AstType;

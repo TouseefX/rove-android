@@ -1,8 +1,6 @@
 use crate::records::ast_array::AstArray;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_break::AstStatBreak;
-use crate::records::function::Function;
-use crate::records::location::Location;
 use crate::records::parser::Parser;
 
 impl Parser {

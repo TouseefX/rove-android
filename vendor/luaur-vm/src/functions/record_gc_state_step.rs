@@ -1,5 +1,4 @@
 use crate::records::global_state::global_State;
-use luaur_common::macros::luau_assert::LUAU_ASSERT;
 
 pub const GCSpause: core::ffi::c_int = 0;
 pub const GCSpropagate: core::ffi::c_int = 1;

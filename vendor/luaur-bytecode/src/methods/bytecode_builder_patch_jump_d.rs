@@ -1,6 +1,5 @@
 use crate::records::bytecode_builder::BytecodeBuilder;
 use crate::records::jump::Jump;
-use luaur_common::enums::luau_opcode::LuauOpcode;
 use luaur_common::functions::is_jump_d::isJumpD;
 use luaur_common::macros::luau_assert::LUAU_ASSERT;
 use luaur_common::macros::luau_insn_d::LUAU_INSN_D;

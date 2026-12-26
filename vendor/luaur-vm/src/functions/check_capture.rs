@@ -1,5 +1,4 @@
 use crate::macros::cap_unfinished::CAP_UNFINISHED;
-use crate::macros::lua_l_error::luaL_error;
 use crate::records::match_state::MatchState;
 use core::ffi::c_int;
 

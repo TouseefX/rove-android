@@ -4,7 +4,6 @@ use crate::records::bc_op::BcOp;
 use crate::records::bc_op_hash::BcOpHash;
 use crate::records::bytecode_graph_parser::BytecodeGraphParser;
 use crate::type_aliases::reg::Reg;
-use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use luaur_common::macros::luau_assert::LUAU_ASSERT;
 use std::collections::HashSet;

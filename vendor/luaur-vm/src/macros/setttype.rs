@@ -1,4 +1,3 @@
-use crate::macros::ttype::ttype;
 
 #[allow(non_snake_case)]
 #[macro_export]

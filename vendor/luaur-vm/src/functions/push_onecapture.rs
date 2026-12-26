@@ -2,7 +2,6 @@ use crate::functions::lua_pushinteger::lua_pushinteger;
 use crate::functions::lua_pushlstring::lua_pushlstring;
 use crate::macros::cap_position::CAP_POSITION;
 use crate::macros::cap_unfinished::CAP_UNFINISHED;
-use crate::macros::lua_l_error::luaL_error;
 use crate::records::match_state::MatchState;
 use core::ffi::{c_char, c_int};
 

@@ -1,4 +1,3 @@
-use crate::records::bc_function::BcFunction;
 use crate::records::bc_op::BcOp;
 use crate::records::bytecode_graph_parser::BytecodeGraphParser;
 

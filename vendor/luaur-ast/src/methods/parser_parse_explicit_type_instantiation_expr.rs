@@ -1,4 +1,3 @@
-use crate::records::allocator::Allocator;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_instantiate::AstExprInstantiate;
 use crate::records::cst_expr_explicit_type_instantiation::CstExprExplicitTypeInstantiation;
@@ -6,7 +5,6 @@ use crate::records::cst_type_instantiation::CstTypeInstantiation;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
-use luaur_common::FFlag;
 
 impl Parser {
     pub fn parse_explicit_type_instantiation_expr(

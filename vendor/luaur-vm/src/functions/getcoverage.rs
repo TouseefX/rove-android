@@ -1,7 +1,6 @@
 use crate::functions::lua_g_getline::luaG_getline;
 use crate::macros::getstr::getstr;
 use crate::records::proto::Proto;
-use crate::type_aliases::instruction::Instruction;
 use crate::type_aliases::lua_coverage::lua_Coverage;
 use luaur_common::enums::luau_opcode::LuauOpcode;
 use luaur_common::macros::luau_assert::LUAU_ASSERT;

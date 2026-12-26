@@ -1,7 +1,5 @@
 use crate::macros::luau_assert::LUAU_ASSERT;
-use crate::records::dense_hash_table::{
-    DenseDefault, DenseEq, DenseEqDefault, DenseHashTable, DenseHasher, ItemInterface,
-};
+use crate::records::dense_hash_table::{DenseEq, DenseHashTable, DenseHasher, ItemInterface};
 
 pub fn dense_hash_table_insert_unsafe<K, I, Iface, H, E>(
     table: &mut DenseHashTable<K, I, Iface, H, E>,

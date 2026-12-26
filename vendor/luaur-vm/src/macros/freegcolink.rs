@@ -8,4 +8,3 @@ macro_rules! freegcolink {
     };
 }
 
-pub(crate) use freegcolink;

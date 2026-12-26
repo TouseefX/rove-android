@@ -1,7 +1,6 @@
 use crate::functions::validateobjref::validateobjref;
 use crate::functions::validateref::validateref;
 use crate::macros::obj_2_gco::obj2gco;
-use crate::records::gc_object::GCObject;
 use crate::records::global_state::global_State;
 use crate::records::luau_class::LuauClass;
 

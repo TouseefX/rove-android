@@ -1,4 +1,3 @@
-use crate::functions::lua_h_getstr::lua_h_getstr;
 use crate::macros::cast_byte::cast_byte;
 use crate::macros::ttisnil::ttisnil;
 use crate::type_aliases::lua_table::LuaTable;

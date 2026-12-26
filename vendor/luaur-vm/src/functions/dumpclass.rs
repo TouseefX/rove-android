@@ -1,7 +1,6 @@
 use crate::functions::dumpref::dumpref;
 use crate::functions::dumprefs::dumprefs;
 use crate::functions::dumpstringdata::dumpstringdata;
-use crate::macros::obj_2_gco::obj2gco;
 use crate::records::gc_object::GCObject;
 use crate::records::luau_class::LuauClass;
 

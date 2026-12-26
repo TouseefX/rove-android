@@ -1,4 +1,3 @@
-use crate::functions::lua_g_runerror_l::lua_g_runerror_l;
 
 // C++ `luaG_runerror(L, fmt, ...)` — per the project varargs convention the
 // format string is a Rust format literal and the C fmt parameter is unused

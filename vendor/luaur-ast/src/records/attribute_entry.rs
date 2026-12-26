@@ -1,4 +1,3 @@
-use crate::records::ast_attr::AstAttr;
 use crate::type_aliases::attribute_arguments_validator::AttributeArgumentsValidator;
 
 pub struct AttributeEntry {

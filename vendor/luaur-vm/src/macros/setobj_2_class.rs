@@ -1,4 +1,3 @@
-use crate::macros::setobj::setobj;
 
 #[allow(non_snake_case)]
 #[macro_export]

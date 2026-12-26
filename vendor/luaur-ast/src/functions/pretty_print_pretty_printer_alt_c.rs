@@ -1,7 +1,5 @@
 use crate::functions::pretty_print_pretty_printer::pretty_print_ast_stat_block_cst_node_map;
-use crate::functions::pretty_print_pretty_printer_alt_b::pretty_print_ast_stat_block;
 use crate::functions::pretty_print_with_types_pretty_printer::pretty_print_with_types_ast_stat_block_cst_node_map;
-use crate::functions::pretty_print_with_types_pretty_printer_alt_b::pretty_print_with_types_ast_stat_block;
 use crate::records::allocator::Allocator;
 use crate::records::ast_name_table::AstNameTable;
 use crate::records::parse_options::ParseOptions;

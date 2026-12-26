@@ -1,7 +1,5 @@
 use crate::functions::lua_m_freegco::luaM_freegco_;
-use crate::macros::lua_m_freegco::luaM_freegco;
 use crate::macros::lua_utag_limit::LUA_UTAG_LIMIT;
-use crate::macros::obj_2_gco::obj2gco;
 use crate::macros::sizeudata::sizeudata;
 use crate::macros::utag_idtor::UTAG_IDTOR;
 use crate::records::gc_object::GCObject;

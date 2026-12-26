@@ -1,4 +1,3 @@
-use crate::macros::ci_func::ci_func;
 
 #[allow(non_snake_case)]
 #[macro_export]

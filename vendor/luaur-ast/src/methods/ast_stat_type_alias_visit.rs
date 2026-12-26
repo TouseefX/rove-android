@@ -1,5 +1,3 @@
-use crate::records::ast_generic_type::AstGenericType;
-use crate::records::ast_generic_type_pack::AstGenericTypePack;
 use crate::records::ast_stat_type_alias::AstStatTypeAlias;
 use crate::records::ast_visitor::AstVisitor;
 use crate::visit::AstVisitable;

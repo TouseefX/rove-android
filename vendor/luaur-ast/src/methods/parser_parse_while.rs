@@ -4,7 +4,6 @@
 //! loop depth on the current function frame around the body parse and records
 //! the `do` keyword location for CST-free reconstruction.
 
-use crate::records::allocator::Allocator;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_while::AstStatWhile;
 use crate::records::lexeme::Type;

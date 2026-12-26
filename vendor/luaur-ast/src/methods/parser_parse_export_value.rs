@@ -1,13 +1,11 @@
 use crate::records::ast_array::AstArray;
 use crate::records::ast_attr::AstAttr;
-use crate::records::ast_local::AstLocal;
 use crate::records::ast_name::AstName;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_local::AstStatLocal;
 use crate::records::cst_stat_local::CstStatLocal;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
-use crate::records::name::Name;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
 use luaur_common::macros::luau_assert::LUAU_ASSERT;

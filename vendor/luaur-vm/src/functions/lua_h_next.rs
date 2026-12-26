@@ -1,7 +1,6 @@
 use crate::functions::findindex::findindex;
 use crate::macros::cast_num::cast_num;
 use crate::macros::getnodekey::getnodekey;
-use crate::macros::gnext::gnext;
 use crate::macros::gnode::gnode;
 use crate::macros::setnvalue::setnvalue;
 use crate::macros::setobj_2_s::setobj_2_s;
@@ -12,10 +11,6 @@ use crate::type_aliases::lua_table::LuaTable;
 use crate::type_aliases::stk_id::StkId;
 
 // Required by getnodekey macro expansion
-use crate::macros::checkliveness::checkliveness;
-use crate::records::lua_node::LuaNode;
-use crate::records::lua_t_value::lua_TValue;
-use crate::type_aliases::t_value::TValue;
 
 #[allow(non_snake_case)]
 pub unsafe fn lua_h_next(L: *mut lua_State, t: *mut LuaTable, key: StkId) -> i32 {

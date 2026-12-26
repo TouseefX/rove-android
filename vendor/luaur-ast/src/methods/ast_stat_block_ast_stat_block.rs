@@ -3,7 +3,6 @@ use crate::records::ast_node::AstNode;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_block::AstStatBlock;
 use crate::records::location::Location;
-use crate::rtti::AstNodeClass;
 
 impl AstStatBlock {
     pub fn new(location: Location, body: AstArray<*mut AstStat>, has_end: bool) -> Self {

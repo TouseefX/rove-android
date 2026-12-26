@@ -2,9 +2,8 @@ use crate::functions::getthread::getthread;
 use crate::functions::lua_l_optinteger::lua_l_optinteger;
 use crate::functions::lua_l_traceback::lua_l_traceback;
 use crate::macros::lua_l_argcheck::luaL_argcheck;
-use crate::macros::lua_l_optstring::LUA_L_OPTSTRING;
 use crate::type_aliases::lua_state::lua_State;
-use core::ffi::{c_char, c_int};
+use core::ffi::{c_int};
 
 pub fn db_traceback(l: *mut lua_State) -> c_int {
     unsafe {

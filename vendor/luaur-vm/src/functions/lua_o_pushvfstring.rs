@@ -1,4 +1,3 @@
-use crate::macros::incr_top::incr_top;
 use crate::macros::lua_buffersize::LUA_BUFFERSIZE;
 use crate::macros::lua_s_new::luaS_new;
 use crate::macros::setsvalue::setsvalue;

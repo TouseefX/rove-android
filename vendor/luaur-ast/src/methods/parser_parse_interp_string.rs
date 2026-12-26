@@ -5,7 +5,6 @@ use crate::records::cst_expr_interp_string::CstExprInterpString;
 use crate::records::lexer::Lexer;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
-use crate::records::position::Position;
 use core::ffi::c_char;
 use luaur_common::macros::luau_assert::LUAU_ASSERT;
 

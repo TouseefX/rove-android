@@ -2,9 +2,7 @@ use crate::macros::api_check::api_check;
 use crate::macros::fixedbit::FIXEDBIT;
 use crate::macros::l_setbit::l_setbit;
 use crate::macros::lua_lutag_limit::LUA_LUTAG_LIMIT;
-use crate::macros::lua_s_fix::luaS_fix;
 use crate::macros::lua_s_new::luaS_new;
-use crate::records::t_string::TString;
 use crate::type_aliases::lua_state::lua_State;
 
 #[export_name = "luaur_lua_setlightuserdataname"]

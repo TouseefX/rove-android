@@ -7,7 +7,6 @@
 //! arena `AstArray`s for `AstStatForIn`. CST positions (commas / `=` / colon
 //! annotations) are recorded only under `store_cst_data`.
 
-use crate::records::allocator::Allocator;
 use crate::records::ast_array::AstArray;
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_node::AstNode;

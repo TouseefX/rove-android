@@ -6,7 +6,6 @@
 //! the `else` keyword. `hasEnd` is propagated onto whichever block terminates
 //! the chain so the pretty-printer / CST consumers see the real end span.
 
-use crate::records::allocator::Allocator;
 use crate::records::ast_node::AstNode;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_block::AstStatBlock;

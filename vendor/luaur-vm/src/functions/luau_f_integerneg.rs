@@ -1,4 +1,3 @@
-use crate::enums::lua_type::lua_Type;
 use crate::macros::lvalue::lvalue;
 use crate::macros::setlvalue::setlvalue;
 use crate::macros::ttisinteger::ttisinteger;

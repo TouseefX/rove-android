@@ -1,6 +1,5 @@
 use crate::enums::bc_block_flag::BcBlockFlag;
 use crate::enums::bc_op_kind::BcOpKind;
-use crate::records::bc_block::BcBlock;
 use crate::records::bc_op::BcOp;
 use crate::records::bytecode_graph_serializer::BytecodeGraphSerializer;
 use luaur_common::LUAU_ASSERT;

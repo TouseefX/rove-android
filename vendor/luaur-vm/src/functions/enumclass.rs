@@ -4,7 +4,6 @@ use crate::macros::gcvalue::gcvalue;
 use crate::macros::getstr::getstr;
 use crate::macros::iscollectable::iscollectable;
 use crate::macros::lua_idsize::LUA_IDSIZE;
-use crate::macros::obj_2_gco::obj2gco;
 use crate::records::enum_context::EnumContext;
 use crate::records::gc_object::GCObject;
 use crate::records::luau_class::LuauClass;

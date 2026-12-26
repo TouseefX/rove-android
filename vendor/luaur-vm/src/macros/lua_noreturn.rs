@@ -6,4 +6,3 @@ macro_rules! LUA_NORETURN {
     };
 }
 
-pub(crate) use LUA_NORETURN;

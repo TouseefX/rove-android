@@ -1,5 +1,3 @@
-use crate::macros::bitmask::bitmask;
-use crate::macros::resetbits::resetbits;
 
 #[allow(non_snake_case)]
 #[macro_export]

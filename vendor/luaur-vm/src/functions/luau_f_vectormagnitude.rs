@@ -1,4 +1,3 @@
-use crate::enums::lua_type::lua_Type;
 use crate::macros::lua_vector_size::LUA_VECTOR_SIZE;
 use crate::macros::setnvalue::setnvalue;
 use crate::macros::ttisvector::ttisvector;

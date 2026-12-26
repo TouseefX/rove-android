@@ -1,10 +1,8 @@
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_index_name::AstExprIndexName;
-use crate::records::lexeme::Lexeme;
 use crate::records::lexeme::Type;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
-use crate::records::position::Position;
 
 impl Parser {
     pub fn parse_primary_expr(&mut self, as_statement: bool) -> *mut AstExpr {

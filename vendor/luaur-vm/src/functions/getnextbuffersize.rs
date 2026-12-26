@@ -1,4 +1,3 @@
-use crate::macros::lua_l_error::luaL_error;
 use crate::type_aliases::lua_state::lua_State;
 
 pub fn getnextbuffersize(L: *mut lua_State, currentsize: usize, desiredsize: usize) -> usize {

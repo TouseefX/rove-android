@@ -1,6 +1,5 @@
 use core::ffi::c_int;
 
-use crate::enums::lua_type::lua_Type;
 use crate::functions::index_2_addr::index2addr;
 use crate::macros::ttislightuserdata::ttislightuserdata;
 use crate::macros::ttisuserdata::ttisuserdata;

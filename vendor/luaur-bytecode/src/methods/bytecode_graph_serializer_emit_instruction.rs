@@ -1,7 +1,6 @@
 use crate::enums::bc_op_kind::BcOpKind;
 use crate::records::bc_inst::BcInst;
 use crate::records::bc_op::BcOp;
-use crate::records::bytecode_builder::BytecodeBuilder;
 use crate::records::bytecode_graph_serializer::BytecodeGraphSerializer;
 use luaur_common::enums::luau_capture_type::LuauCaptureType;
 use luaur_common::enums::luau_opcode::LuauOpcode;

@@ -1,5 +1,3 @@
-use crate::records::ast_expr::AstExpr;
-use crate::records::ast_local::AstLocal;
 use crate::records::ast_stat_local::AstStatLocal;
 use crate::records::ast_visitor::AstVisitor;
 use crate::visit::{ast_expr_visit, ast_type_visit, AstVisitable};

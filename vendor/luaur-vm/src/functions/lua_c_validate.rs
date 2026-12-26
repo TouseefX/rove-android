@@ -5,7 +5,6 @@ use crate::functions::validategraylist::validategraylist;
 use crate::macros::checkliveness::checkliveness;
 use crate::macros::isblack::isblack;
 use crate::macros::isdead::isdead;
-use crate::macros::obj_2_gco::obj2gco;
 use crate::macros::upisopen::upisopen;
 use crate::records::gc_object::GCObject;
 use crate::records::global_state::global_State;

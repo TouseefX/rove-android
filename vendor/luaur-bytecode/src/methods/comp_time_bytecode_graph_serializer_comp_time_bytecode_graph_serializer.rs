@@ -1,8 +1,3 @@
-use crate::records::bytecode_builder::BytecodeBuilder;
-use crate::records::bytecode_graph_serializer::BytecodeGraphSerializer;
-use crate::records::comp_time_bytecode_graph_serializer::CompTimeBytecodeGraphSerializer;
-use crate::type_aliases::comp_time_bc_function::CompTimeBcFunction;
-use alloc::vec::Vec;
 
 // This implementation is disabled via #[cfg(any())] to avoid E0592 (duplicate definitions)
 // because the record file `comp_time_bytecode_graph_serializer.rs` already contains

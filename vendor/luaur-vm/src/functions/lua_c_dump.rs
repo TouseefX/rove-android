@@ -3,7 +3,6 @@ use crate::functions::dumpref::dumpref;
 use crate::functions::lua_m_visitgco::lua_m_visitgco;
 use crate::macros::gcvalue::gcvalue;
 use crate::macros::lua_memory_categories::LUA_MEMORY_CATEGORIES;
-use crate::macros::obj_2_gco::obj2gco;
 use crate::type_aliases::lua_state::lua_State;
 use core::ffi::{c_char, c_int, c_void};
 

@@ -1,5 +1,4 @@
 use crate::functions::dumpref::dumpref;
-use crate::macros::obj_2_gco::obj2gco;
 use crate::macros::sizeudata::sizeudata;
 use crate::records::udata::Udata;
 use core::ffi::{c_char, c_int, c_void};

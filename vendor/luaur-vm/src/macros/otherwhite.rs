@@ -1,4 +1,3 @@
-use crate::macros::whitebits::WHITEBITS;
 
 #[allow(non_snake_case)]
 #[macro_export]

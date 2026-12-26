@@ -1,7 +1,5 @@
 use crate::macros::lua_callinfo_native::LUA_CALLINFO_NATIVE;
-use crate::records::call_info::CallInfo;
 use crate::records::lua_state::lua_State;
-use crate::type_aliases::lua_state::lua_State as LuaState;
 
 #[export_name = "luaur_luaG_isnative"]
 pub unsafe fn luaG_isnative(L: *mut lua_State, level: core::ffi::c_int) -> core::ffi::c_int {

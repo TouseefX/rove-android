@@ -1,4 +1,3 @@
-use crate::enums::lua_type::lua_Type;
 use crate::enums::lua_type::LUA_T_COUNT;
 use crate::macros::markobject::markobject;
 use crate::type_aliases::global_state::global_State;

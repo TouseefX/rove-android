@@ -7,7 +7,6 @@
 //! (generic method declarations are not yet supported, matching the C++ TODO).
 
 use crate::enums::ast_table_access::AstTableAccess;
-use crate::records::allocator::Allocator;
 use crate::records::ast_array::AstArray;
 use crate::records::ast_attr::AstAttr;
 use crate::records::ast_declared_extern_type_property::AstDeclaredExternTypeProperty;

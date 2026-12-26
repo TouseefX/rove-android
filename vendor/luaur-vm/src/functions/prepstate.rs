@@ -1,7 +1,7 @@
 use crate::macros::luai_maxccalls::LUAI_MAXCCALLS;
 use crate::records::match_state::MatchState;
 use crate::type_aliases::lua_state::lua_State;
-use core::ffi::{c_char, c_void};
+use core::ffi::{c_char};
 
 #[allow(non_snake_case)]
 pub(crate) unsafe fn prepstate(

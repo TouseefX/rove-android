@@ -1,6 +1,5 @@
 use crate::records::bc_call::BcCall;
 use crate::records::bc_call_fb::BcCallFB;
-use crate::records::bc_function::BcFunction;
 use crate::records::bc_inst::BcInst;
 use crate::records::bc_ref::BcRef;
 use crate::records::bc_return::BcReturn;

@@ -5,7 +5,6 @@ use crate::functions::foreach::foreach;
 use crate::functions::foreachi::foreachi;
 use crate::functions::getn::getn;
 use crate::functions::lua_l_register::lua_l_register;
-use crate::functions::lua_setfield::lua_setfield;
 use crate::functions::maxn::maxn;
 use crate::functions::tclear::tclear;
 use crate::functions::tclone::tclone;

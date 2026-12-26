@@ -1,6 +1,5 @@
 use crate::functions::lua_l_checklstring::lua_l_checklstring;
 use crate::functions::lua_l_checkstack::lua_l_checkstack;
-use crate::functions::lua_l_error_l::lua_l_error_l;
 use crate::functions::lua_l_optinteger::lua_l_optinteger;
 use crate::functions::lua_pushinteger::lua_pushinteger;
 use crate::functions::posrelat::posrelat;

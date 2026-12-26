@@ -1,6 +1,5 @@
 use crate::functions::lua_l_addlstring::lua_l_addlstring;
 use crate::functions::lua_l_addvalue::lua_l_addvalue;
-use crate::functions::lua_l_error_l::lua_l_error_l;
 use crate::functions::lua_tolstring::lua_tolstring;
 use crate::functions::push_onecapture::push_onecapture;
 use crate::macros::l_esc::L_ESC;
@@ -8,7 +7,7 @@ use crate::macros::lua_l_error::luaL_error;
 use crate::macros::uchar::uchar;
 use crate::records::lua_l_strbuf::LuaLStrbuf;
 use crate::records::match_state::MatchState;
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::{c_char, c_int};
 
 pub unsafe fn add_s(ms: *mut MatchState, b: *mut LuaLStrbuf, s: *const c_char, e: *const c_char) {
     let mut l: usize = 0;

@@ -12,7 +12,6 @@ use crate::records::match_lexeme::MatchLexeme;
 use crate::records::parser::Parser;
 use crate::records::position::Position;
 use crate::records::temp_vector::TempVector;
-use luaur_common::macros::luau_assert::LUAU_ASSERT;
 use luaur_common::FFlag;
 
 impl Parser {

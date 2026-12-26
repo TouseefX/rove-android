@@ -1,15 +1,10 @@
 use crate::functions::get_identifier::get_identifier;
 use crate::records::ast_array::AstArray;
-use crate::records::ast_attr::AstAttr;
-use crate::records::ast_expr::AstExpr;
-use crate::records::ast_expr_binary::AstExprBinaryOp;
 use crate::records::ast_expr_call::AstExprCall;
 use crate::records::ast_name::AstName;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_expr::AstStatExpr;
-use crate::records::lexeme::Lexeme;
 use crate::records::lexeme::Type;
-use crate::records::location::Location;
 use crate::records::parser::Parser;
 
 impl Parser {

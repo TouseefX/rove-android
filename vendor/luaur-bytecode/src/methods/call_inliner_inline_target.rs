@@ -1,16 +1,6 @@
 use crate::enums::bc_block_edge_kind::BcBlockEdgeKind;
-use crate::enums::bc_block_edge_kind::BcBlockEdgeKind::Fallthrough;
-use crate::enums::bc_block_edge_kind::BcBlockEdgeKind::Fallthrough as FallthroughKind;
-use crate::enums::bc_block_edge_kind::BcBlockEdgeKind::{Branch, Loop};
-use crate::enums::bc_block_flag::BcBlockFlag;
-use crate::enums::bc_op_kind::BcOpKind;
-use crate::enums::bc_op_kind::BcOpKind::Block;
-use crate::records::bc_block::BcBlock;
 use crate::records::bc_block_edge::BcBlockEdge;
-use crate::records::bc_function::BcFunction;
-use crate::records::bc_inst::BcInst;
 use crate::records::bc_op::BcOp;
-use crate::records::bc_ref::BcRef;
 use crate::records::call_inliner::CallInliner;
 use luaur_common::enums::luau_opcode::LuauOpcode;
 use luaur_common::macros::luau_assert::LUAU_ASSERT;

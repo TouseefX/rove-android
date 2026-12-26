@@ -1,6 +1,5 @@
 use crate::functions::lua_d_reallocstack::lua_d_reallocstack;
 use crate::macros::condhardstacktests::condhardstacktests;
-use crate::macros::extra_stack::EXTRA_STACK;
 use crate::macros::getgrownstacksize::getgrownstacksize;
 use crate::macros::stacklimitreached::stacklimitreached;
 

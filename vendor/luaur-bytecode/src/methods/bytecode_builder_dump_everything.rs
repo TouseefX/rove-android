@@ -1,5 +1,4 @@
 use crate::records::bytecode_builder::BytecodeBuilder;
-use crate::records::function::Function;
 use luaur_common::functions::format_append::formatAppend;
 
 impl BytecodeBuilder {

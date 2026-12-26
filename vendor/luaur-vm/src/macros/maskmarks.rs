@@ -1,5 +1,4 @@
 use crate::macros::bitmask::bitmask;
-use crate::macros::cast_byte::cast_byte;
 
 pub const WHITE0BIT: i32 = 0;
 pub const WHITE1BIT: i32 = 1;

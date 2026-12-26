@@ -1,7 +1,5 @@
 use crate::records::allocator::Allocator;
 use crate::records::ast_name_table::AstNameTable;
-use crate::records::ast_stat_block::AstStatBlock;
-use crate::records::lexeme::Type;
 use crate::records::parse_error::ParseError;
 use crate::records::parse_options::ParseOptions;
 use crate::records::parse_result::ParseResult;

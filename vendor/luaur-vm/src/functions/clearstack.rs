@@ -1,4 +1,3 @@
-use crate::enums::lua_type::lua_Type;
 use crate::macros::setnilvalue::setnilvalue;
 use crate::type_aliases::lua_state::lua_State;
 use crate::type_aliases::stk_id::StkId;

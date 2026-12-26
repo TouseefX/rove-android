@@ -1,7 +1,6 @@
 use crate::enums::lua_type::lua_Type;
 use crate::functions::lua_tointeger_64::lua_tointeger_64;
 use crate::functions::tag_error::tag_error;
-use crate::macros::lua_isinteger_64::lua_isinteger_64;
 use crate::type_aliases::lua_state::lua_State;
 
 #[export_name = "luaur_luaL_checkinteger64"]

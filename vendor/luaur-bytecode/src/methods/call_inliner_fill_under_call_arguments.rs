@@ -1,7 +1,6 @@
 use crate::records::bc_function::VmConst;
 use crate::records::bc_load_nil::BcLoadNil;
 use crate::records::call_inliner::CallInliner;
-use crate::type_aliases::reg::Reg;
 
 impl<'a> CallInliner<'a> {
     pub fn fill_under_call_arguments(&mut self) {

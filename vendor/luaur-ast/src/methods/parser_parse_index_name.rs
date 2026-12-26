@@ -1,6 +1,5 @@
 use crate::records::ast_name::AstName;
 use crate::records::lexeme::Type;
-use crate::records::location::Location;
 use crate::records::name::Name;
 use crate::records::parser::Parser;
 use crate::records::position::Position;

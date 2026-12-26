@@ -1,4 +1,3 @@
-use crate::macros::setobj::setobj;
 
 #[allow(non_upper_case_globals)]
 #[macro_export]

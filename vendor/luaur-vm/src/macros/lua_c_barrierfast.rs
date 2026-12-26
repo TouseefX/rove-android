@@ -1,6 +1,3 @@
-use crate::functions::lua_c_barrierback::lua_c_barrierback;
-use crate::macros::isblack::isblack;
-use crate::macros::obj_2_gco::obj2gco;
 
 #[allow(non_snake_case)]
 #[macro_export]

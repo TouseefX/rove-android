@@ -6,7 +6,6 @@
 
 use crate::functions::is_constant_literal::is_constant_literal;
 use crate::functions::is_literal_table::is_literal_table;
-use crate::records::allocator::Allocator;
 use crate::records::ast_array::AstArray;
 use crate::records::ast_attr::{AstAttr, AstAttrType};
 use crate::records::ast_expr::AstExpr;

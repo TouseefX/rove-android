@@ -9,7 +9,6 @@ use crate::macros::lua_minstack::LUA_MINSTACK;
 use crate::macros::pc_rel::pcRel;
 use crate::macros::restorestack::restorestack;
 use crate::macros::savestack::savestack;
-use crate::records::closure::Closure;
 use crate::records::lua_debug::lua_Debug;
 use crate::type_aliases::lua_hook::LuaHook;
 use crate::type_aliases::lua_state::lua_State;

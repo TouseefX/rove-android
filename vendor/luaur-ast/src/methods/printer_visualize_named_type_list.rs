@@ -1,9 +1,7 @@
 use crate::records::arg_name_inserter::ArgNameInserter;
 use crate::records::ast_array::AstArray;
-use crate::records::ast_type::AstType;
 use crate::records::ast_type_group::AstTypeGroup;
 use crate::records::ast_type_list::AstTypeList;
-use crate::records::ast_type_pack::AstTypePack;
 use crate::records::comma_separator_inserter::CommaSeparatorInserter;
 use crate::records::position::Position;
 use crate::records::printer::Printer;

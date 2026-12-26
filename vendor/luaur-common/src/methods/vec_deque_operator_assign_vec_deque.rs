@@ -1,5 +1,4 @@
 use crate::records::vec_deque::VecDeque;
-use core::ptr::NonNull;
 
 impl<T> VecDeque<T> {
     #[allow(non_snake_case)]

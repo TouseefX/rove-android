@@ -1,4 +1,3 @@
-use crate::enums::lua_type::lua_Type;
 use crate::functions::lua_h_getnum::lua_h_getnum;
 use crate::functions::lua_h_getstr::lua_h_getstr;
 use crate::functions::lua_o_rawequal_key::luaO_rawequalKey;
@@ -13,7 +12,6 @@ use crate::macros::tsvalue::tsvalue;
 use crate::macros::ttype::ttype;
 use crate::records::lua_table::LuaTable;
 use crate::type_aliases::t_value::TValue;
-use luaur_common::macros::luau_fallthrough::LUAU_FALLTHROUGH;
 
 #[allow(non_snake_case)]
 pub unsafe fn lua_h_get(t: *mut LuaTable, key: *const TValue) -> *const TValue {

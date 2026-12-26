@@ -14,7 +14,6 @@ use crate::records::ast_type_table::AstTypeTable;
 use crate::records::ast_type_typeof::AstTypeTypeof;
 use crate::records::ast_type_union::AstTypeUnion;
 use crate::records::comma_separator_inserter::CommaSeparatorInserter;
-use crate::records::cst_expr_table::CstExprTable;
 use crate::records::cst_generic_type_pack::CstGenericTypePack;
 use crate::records::cst_type_function::CstTypeFunction;
 use crate::records::cst_type_group::CstTypeGroup;
@@ -26,7 +25,7 @@ use crate::records::cst_type_typeof::CstTypeTypeof;
 use crate::records::cst_type_union::CstTypeUnion;
 use crate::records::position::Position;
 use crate::records::printer::Printer;
-use crate::rtti::{ast_node_as, ast_node_is, CstNodeClass};
+use crate::rtti::{ast_node_as, ast_node_is};
 use luaur_common::macros::luau_assert::LUAU_ASSERT;
 
 pub trait IntoAstTypeMut {

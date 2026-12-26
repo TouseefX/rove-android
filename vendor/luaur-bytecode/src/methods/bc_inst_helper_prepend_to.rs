@@ -1,8 +1,5 @@
-use crate::records::bc_function::BcFunction;
-use crate::records::bc_inst::BcInst;
 use crate::records::bc_inst_helper::BcInstHelper;
 use crate::records::bc_op::BcOp;
-use crate::records::bc_ref::BcRef;
 
 impl BcInstHelper<'_> {
     pub fn prepend_to(&mut self, block: BcOp) {

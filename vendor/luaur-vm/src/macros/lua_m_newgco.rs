@@ -1,7 +1,3 @@
-use crate::functions::lua_m_newgco::luaM_newgco_;
-use crate::macros::cast_to::cast_to;
-use crate::records::gc_object::GCObject;
-use crate::records::lua_state::lua_State;
 
 #[allow(non_snake_case)]
 #[macro_export]

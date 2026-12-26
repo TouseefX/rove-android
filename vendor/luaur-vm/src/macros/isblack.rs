@@ -1,4 +1,3 @@
-use crate::macros::testbit::testbit;
 
 #[allow(non_snake_case)]
 #[macro_export]

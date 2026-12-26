@@ -6,7 +6,6 @@
 //! error name. Generic comma positions are gathered in a scratch arena and
 //! copied into the CST node only under `store_cst_data`.
 
-use crate::records::allocator::Allocator;
 use crate::records::ast_node::AstNode;
 use crate::records::ast_stat::AstStat;
 use crate::records::ast_stat_type_alias::AstStatTypeAlias;

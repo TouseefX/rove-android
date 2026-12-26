@@ -1,4 +1,3 @@
-use crate::records::ast_type::AstType;
 use crate::records::ast_type_error::AstTypeError;
 use crate::records::ast_visitor::AstVisitor;
 use crate::visit::AstVisitable;

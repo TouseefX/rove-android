@@ -1,7 +1,6 @@
 use crate::functions::lua_g_runerror_l::lua_g_runerror_l;
 use crate::functions::luai_vecisnan::luai_vecisnan;
 use crate::functions::newkey::newkey;
-use crate::macros::lua_g_runerror::lua_g_runerror;
 use crate::macros::luai_numisnan::luai_numisnan;
 use crate::macros::nvalue::nvalue;
 use crate::macros::ttisnil::ttisnil;

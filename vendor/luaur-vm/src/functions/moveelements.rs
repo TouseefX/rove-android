@@ -4,7 +4,6 @@ use crate::functions::lua_rawseti::lua_rawseti;
 use crate::macros::hvalue::hvalue;
 use crate::macros::lua_c_barrierfast::lua_c_barrierfast;
 use crate::macros::setobj_2_t::setobj2t;
-use crate::records::lua_table::LuaTable;
 use crate::type_aliases::lua_state::lua_State;
 use crate::type_aliases::t_value::TValue;
 

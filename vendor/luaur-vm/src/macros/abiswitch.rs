@@ -9,4 +9,3 @@ macro_rules! ABISWITCH {
     };
 }
 
-pub(crate) use ABISWITCH;

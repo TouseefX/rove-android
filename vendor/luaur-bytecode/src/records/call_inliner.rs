@@ -1,6 +1,5 @@
 use crate::records::bc_call_fb::BcCallFB;
 use crate::records::bc_function::BcFunction;
-use crate::records::bc_move::BcMove;
 use crate::records::bc_op::BcOp;
 use crate::records::bc_op_hash::BcOpHash;
 use crate::type_aliases::reg::Reg;

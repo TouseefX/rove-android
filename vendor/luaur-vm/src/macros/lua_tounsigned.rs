@@ -1,4 +1,3 @@
-use crate::functions::lua_tounsignedx::lua_tounsignedx;
 
 #[allow(non_upper_case_globals)]
 pub const LUA_TOUNSIGNED: () = ();

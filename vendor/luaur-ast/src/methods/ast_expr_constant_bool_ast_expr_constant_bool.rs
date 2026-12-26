@@ -2,7 +2,6 @@ use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_constant_bool::AstExprConstantBool;
 use crate::records::ast_node::AstNode;
 use crate::records::location::Location;
-use crate::rtti::AstNodeClass;
 
 impl AstExprConstantBool {
     pub fn new(location: Location, value: bool) -> Self {

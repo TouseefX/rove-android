@@ -1,5 +1,3 @@
-use crate::macros::check_exp::check_exp;
-use crate::macros::ttisupval::ttisupval;
 
 #[macro_export]
 macro_rules! upvalue {

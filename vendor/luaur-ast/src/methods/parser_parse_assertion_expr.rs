@@ -1,7 +1,6 @@
 use crate::records::ast_expr::AstExpr;
 use crate::records::ast_expr_type_assertion::AstExprTypeAssertion;
 use crate::records::cst_expr_type_assertion::CstExprTypeAssertion;
-use crate::records::lexeme::Lexeme;
 use crate::records::location::Location;
 use crate::records::parser::Parser;
 

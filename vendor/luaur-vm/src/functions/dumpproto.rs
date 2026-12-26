@@ -1,7 +1,6 @@
 use crate::functions::dumpref::dumpref;
 use crate::functions::dumprefs::dumprefs;
 use crate::functions::dumpstringdata::dumpstringdata;
-use crate::macros::obj_2_gco::obj2gco;
 use crate::type_aliases::instruction::Instruction;
 use crate::type_aliases::loc_var::LocVar;
 use crate::type_aliases::proto::Proto;
