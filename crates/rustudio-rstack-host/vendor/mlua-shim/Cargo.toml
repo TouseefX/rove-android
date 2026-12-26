@@ -18,12 +18,11 @@ default = []
 luau = ["rustudio-vm/luau"]
 luau-jit = ["rustudio-vm/luau-jit"]
 # Every real-mlua feature name, mirrored so resolution succeeds for any
-# feature r-engine/r-interface request. Only luau/luau-jit forward to
+# feature r-engine/r-interface request. luau/luau-jit/async forward to
 # the facade; the rest are placeholders — real use sites (serde impls,
-# async API, send bounds) surface as compile errors to fix in the
-# facade itself (stage-1 probe).
+# send bounds) surface as compile errors to fix in the facade itself.
 anyhow = []
-async = []
+async = ["rustudio-vm/async"]
 error-send = []
 lua51 = []
 lua52 = []

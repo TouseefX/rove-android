@@ -335,6 +335,7 @@ impl Lua {
     /// backend's async machinery drives (the call yields its thread
     /// until the future completes), mirroring `mlua`'s
     /// `create_async_function` (requires both backends' async support).
+    #[cfg(feature = "async")]
     pub fn create_async_function<F, A, FR, R>(&self, func: F) -> Result<Function>
     where
         F: Fn(Lua, A) -> FR + crate::MaybeSend + 'static,

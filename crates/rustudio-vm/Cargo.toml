@@ -20,3 +20,4 @@ luau-jit = ["mlua_c/luau-jit", "luaur-rt/native-codegen"]
 # Selects which VM `Lua::new()` creates when RUSTUDIO_VM is unset.
 default-luaur = []
 native-codegen = ["luaur-rt/native-codegen"]
+async = ["mlua_c/async", "luaur-rt/async"]
