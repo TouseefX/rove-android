@@ -477,12 +477,16 @@ pub(crate) fn apply_ordered(
     let mut start = 0;
     // Splits below replay their changes at their exact wire position (the
     // signals queue in order), but the animator sync + Luau dispatch that
-    // replay ends with are deferred to one flush per chunk: during a join
+    // replay ends with are deferred across event splits: during a join
     // backlog a chunk splits dozens of times, and dispatching the whole
     // thread queue at every split turns catch-up into a multi-second
-    // frame. Handler execution order is unchanged (fire order is queue
-    // order); only the doc state a handler reads shifts from mid-chunk to
-    // chunk end, which the prefix applies already approximated.
+    // frame. The deferral ends early at state writes (attribute / sound /
+    // value / character splits): those flush BEFORE the write lands, so a
+    // queued handler still observes the value at its wire position — and
+    // a listener a prefix ChildAdded connects is in time for the write's
+    // own signal. Remote events write no doc state, so deferral across
+    // them cannot stale a handler's read; ordinary prefix writes keep the
+    // chunk-end approximation they already had.
     let mut deferred_slots: Vec<(Ref, usize)> = Vec::new();
     let mut deferred = false;
     let is_playing = game.play.is_some();
@@ -577,6 +581,17 @@ pub(crate) fn apply_ordered(
                     deferred_slots.extend(slots);
                     deferred = true;
                 }
+            }
+            // A state write lands only after everything queued before it
+            // has dispatched: handlers observe the value at their wire
+            // position, not the overwritten one (and a listener connected
+            // by a prefix ChildAdded is in time for this write's signal).
+            // Remote events write no doc state, so deferral across them
+            // stays safe; backlog chunks dispatch once per state write
+            // rather than per split.
+            if deferred && (attribute || sound_state || value_state || character_state) {
+                crate::live_bridge::flush_live(game, std::mem::take(&mut deferred_slots));
+                deferred = false;
             }
             changes.clear();
             start = index;
@@ -986,50 +1001,52 @@ impl Pending {
         self.queue.push_back(event);
     }
 
-    fn send_animation(&mut self, game: &mut crate::game::Game, event: AnimationEvent) {
-        if game.with_live_client(|rt| {
+    /// Delivers through the live runtime after draining the startup queue
+    /// ahead of `f` (queued-before-immediate). When the drain actually
+    /// delivered buffered events, dispatch once here — the handover
+    /// moment those events were retained for, and the only point their
+    /// wire order is observable; steady-state sends leave dispatch to
+    /// the caller's chunk-end flush. Returns false when no live runtime
+    /// exists (the caller buffers instead).
+    fn deliver_now(
+        &mut self,
+        game: &mut crate::game::Game,
+        f: impl FnOnce(&rustudio_engine::runtime::Runtime),
+    ) -> bool {
+        game.with_live_client(|rt| {
+            let drained = !self.queue.is_empty();
             while let Some(queued) = self.queue.pop_front() {
                 self.bytes -= queued.size();
                 queued.deliver(rt);
             }
-            event.deliver(rt);
-        }).is_none() {
+            f(rt);
+            if drained {
+                rt.dispatch();
+            }
+        })
+        .is_some()
+    }
+
+    fn send_animation(&mut self, game: &mut crate::game::Game, event: AnimationEvent) {
+        if !self.deliver_now(game, |rt| event.deliver(rt)) {
             self.push_buffered(BufferedEvent::Animation(event));
         }
     }
 
     fn send_tool(&mut self, game: &mut crate::game::Game, event: ToolEvent) {
-        if game.with_live_client(|rt| {
-            while let Some(queued) = self.queue.pop_front() {
-                self.bytes -= queued.size();
-                queued.deliver(rt);
-            }
-            event.deliver(rt);
-        }).is_none() {
+        if !self.deliver_now(game, |rt| event.deliver(rt)) {
             self.push_buffered(BufferedEvent::Tool(event));
         }
     }
 
     fn send_sound(&mut self, game: &mut crate::game::Game, event: SoundEvent) {
-        if game.with_live_client(|rt| {
-            while let Some(queued) = self.queue.pop_front() {
-                self.bytes -= queued.size();
-                queued.deliver(rt);
-            }
-            event.deliver(rt);
-        }).is_none() {
+        if !self.deliver_now(game, |rt| event.deliver(rt)) {
             self.push_buffered(BufferedEvent::Sound(event));
         }
     }
 
     fn send_schema_event(&mut self, game: &mut crate::game::Game, event: SchemaEvent) {
-        if game.with_live_client(|rt| {
-            while let Some(queued) = self.queue.pop_front() {
-                self.bytes -= queued.size();
-                queued.deliver(rt);
-            }
-            event.deliver(rt);
-        }).is_none() {
+        if !self.deliver_now(game, |rt| event.deliver(rt)) {
             self.push_buffered(BufferedEvent::Schema(event));
         }
     }
@@ -1050,13 +1067,7 @@ impl Pending {
     }
 
     pub(crate) fn send(&mut self, game: &mut crate::game::Game, mut event: Event, tuple: &Value) {
-        if game.with_live_client(|rt| {
-            while let Some(queued) = self.queue.pop_front() {
-                self.bytes -= queued.size();
-                queued.deliver(rt);
-            }
-            event.deliver(rt);
-        }).is_none() && event.reliable {
+        if !self.deliver_now(game, |rt| event.deliver(rt)) && event.reliable {
             // Exact same byte accounting and cap as before, but only on the
             // fallback path where the event actually enters the startup queue.
             event.size = tuple.to_string().len();
@@ -1065,13 +1076,7 @@ impl Pending {
     }
 
     pub(crate) fn send_client_invoke(&mut self, game: &mut crate::game::Game, mut invoke: ClientInvoke, tuple: &Value) {
-        if game.with_live_client(|rt| {
-            while let Some(queued) = self.queue.pop_front() {
-                self.bytes -= queued.size();
-                queued.deliver(rt);
-            }
-            invoke.deliver(rt);
-        }).is_none() {
+        if !self.deliver_now(game, |rt| invoke.deliver(rt)) {
             invoke.size = tuple.to_string().len();
             self.push_buffered(BufferedEvent::ClientInvoke(invoke));
         }
