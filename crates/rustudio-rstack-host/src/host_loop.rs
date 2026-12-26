@@ -161,6 +161,7 @@ fn run_loop(rx: Receiver<Command>, frame_tx: SyncSender<FrameOut>) -> Result<(),
     crate::simulation::install_simulation_hook(&engine, Rc::clone(&sim_log));
 
     let mut seq = 0u64;
+    let mut last_frame: Option<SceneFrame> = None;
     let mut output_seen = 0usize;
     let mut failures: Vec<String> = Vec::new();
     let mut commands = rx.iter();
@@ -176,8 +177,30 @@ fn run_loop(rx: Receiver<Command>, frame_tx: SyncSender<FrameOut>) -> Result<(),
         while let Ok(cmd) = rx.try_recv() {
             apply(&mut pump, &engine, cmd, &mut failures);
         }
-        let (frame, _) = pump.advance(1.0 / 60.0)?;
+        let (frame, _) = match pump.advance(1.0 / 60.0) {
+            Ok(pair) => pair,
+            Err(e) => {
+                // Surface the failure as evidence instead of exiting
+                // silently: the test thread is awaiting this frame,
+                // and a silent exit reads exactly like a wedge.
+                let msg = format!("advance failed: {e}");
+                eprintln!("run_loop: {msg}");
+                if let Some(frame) = last_frame.clone() {
+                    failures.push(msg);
+                    let mut lines: Vec<String> = failures.drain(..).collect();
+                    lines.extend(sim_log.borrow_mut().drain(..));
+                    seq += 1;
+                    let _ = frame_tx.try_send(FrameOut {
+                        seq,
+                        frame,
+                        output: lines,
+                    });
+                }
+                break;
+            }
+        };
         let frame = frame.clone();
+        last_frame = Some(frame.clone());
         seq += 1;
         let entries = pump.emulator().output();
         let mut lines: Vec<String> = failures.drain(..).collect();

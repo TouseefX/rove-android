@@ -140,6 +140,7 @@ pub fn install_simulation_hook(engine: &Rc<Engine>, log: Rc<RefCell<Vec<String>>
                 } else {
                     "non-string panic payload".to_owned()
                 };
+                eprintln!("simhook: panic caught: {text}");
                 state
                     .borrow()
                     .log
