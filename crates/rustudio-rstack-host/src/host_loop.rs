@@ -16,37 +16,42 @@
 //! step, all `Msg` construction (loopback/`Bridge`, the pair's own
 //! machinery) happens only there, and each frame publishes an owned
 //! `SceneFrame` snapshot plus new output lines. Commands are plain
-//! owned data: scripts to run on either side, normalized input labels
-//! (injected at `Phase::Input`), and step ticks. The loop is
+//! owned data: scripts to run on either side, normalized session input
+//! events (fed to the GUI layer's `Input` — held for the frame's
+//! `Phase::Input` step or dispatched, exactly as the session driver
+//! feeds them; §4.4's spike step), and step ticks. The loop is
 //! command-driven — one step per command batch — which keeps spike
 //! tests deterministic without wall-clock pacing.
 
-use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::thread::JoinHandle;
 
 use r_engine::lua::globals::Call;
 use r_engine::mount::ProjectSpec;
-use r_engine::scheduler::Phase;
 use r_engine::{Engine, Options, RunContext};
+use r_interface::engine::GuiEngine;
 use rustudio_scene_frame::SceneFrame;
 
 use crate::scene::FramePump;
 
 /// One plain-data command crossing INTO the engine thread (§4.3: owned
-/// and `Send` — scripts are source strings, input is normalized labels;
-/// no engine value ever crosses).
+/// and `Send` — scripts are source strings, input is session JSON
+/// events; no engine value ever crosses).
 #[derive(Debug, Clone)]
 pub enum Command {
     /// Run `source` as a script on the CLIENT engine.
     RunClientScript { name: String, source: String },
     /// Run `source` as a script on the SERVER peer (`Engine::run_on_server`).
     RunServerScript { name: String, source: String },
-    /// A normalized host-input label, injected at `Phase::Input` on the
-    /// next step (§4.4's injection point; the spike records its arrival
-    /// rather than feeding the GUI input state §4.4 owns).
-    Input(String),
+    /// One normalized session input event (the r-interface session JSON
+    /// format: `{"type":"key","key":"Space","down":true}`,
+    /// `{"type":"move","x":120,"y":80}`, ...), plain `Send` data. The
+    /// engine thread feeds it to the GUI layer's `Input` exactly as the
+    /// session driver does — held for the frame's `Phase::Input` step
+    /// when the event kind requires it, dispatched immediately
+    /// otherwise (§4.4's injection point).
+    Input(serde_json::Value),
     /// Advance one frame (the loop steps once per command batch
     /// regardless; this exists so a bare step needs no script).
     Step,
@@ -62,8 +67,6 @@ pub struct FrameOut {
     /// Output lines the client emulator produced (plus command failures)
     /// since the last publish.
     pub output: Vec<String>,
-    /// Input labels injected at `Phase::Input` so far (cumulative).
-    pub input_seen: Vec<String>,
 }
 
 /// The engine-thread host. [`finish`](EngineHost::finish) closes the
@@ -150,22 +153,6 @@ fn run_loop(rx: Receiver<Command>, frame_tx: SyncSender<FrameOut>) -> Result<(),
     let engine = client.engine.clone();
     let mut pump = FramePump::from_emulator(engine.clone(), client);
 
-    // Host input crosses here: labels queue engine-thread-side and the
-    // Phase::Input hook moves them into the seen log at injection time.
-    let pending_input: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
-    let seen_input: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
-    {
-        let pending = Rc::clone(&pending_input);
-        let seen = Rc::clone(&seen_input);
-        engine.state.borrow_mut().sched.add_hook(
-            Phase::Input,
-            Rc::new(move |_, _, _| {
-                seen.borrow_mut().append(&mut pending.borrow_mut());
-                Ok(())
-            }),
-        );
-    }
-
     let mut seq = 0u64;
     let mut output_seen = 0usize;
     let mut failures: Vec<String> = Vec::new();
@@ -178,15 +165,9 @@ fn run_loop(rx: Receiver<Command>, frame_tx: SyncSender<FrameOut>) -> Result<(),
         let Some(first) = commands.next() else {
             break;
         };
-        apply(
-            &mut pump,
-            &engine,
-            first,
-            &pending_input,
-            &mut failures,
-        );
+        apply(&mut pump, &engine, first, &mut failures);
         while let Ok(cmd) = rx.try_recv() {
-            apply(&mut pump, &engine, cmd, &pending_input, &mut failures);
+            apply(&mut pump, &engine, cmd, &mut failures);
         }
         let (frame, _) = pump.advance(1.0 / 60.0)?;
         let frame = frame.clone();
@@ -204,7 +185,6 @@ fn run_loop(rx: Receiver<Command>, frame_tx: SyncSender<FrameOut>) -> Result<(),
             seq,
             frame,
             output: lines,
-            input_seen: seen_input.borrow().clone(),
         };
         match frame_tx.try_send(out) {
             Ok(()) => {}
@@ -223,7 +203,6 @@ fn apply(
     pump: &mut FramePump,
     engine: &Rc<Engine>,
     command: Command,
-    pending_input: &Rc<RefCell<Vec<String>>>,
     failures: &mut Vec<String>,
 ) {
     match command {
@@ -233,7 +212,25 @@ fn apply(
         Command::RunServerScript { name, source } => {
             report(engine.run_on_server(&name, &source), &name, failures);
         }
-        Command::Input(label) => pending_input.borrow_mut().push(label),
+        Command::Input(event) => {
+            // The session driver's own feed: hold the event for the
+            // frame's Phase::Input step when its kind requires it,
+            // dispatch it now otherwise. Injection happens on this
+            // thread, where the input layer's hooks consume it.
+            let input = engine.input().borrow().clone();
+            match input {
+                Some(input) => {
+                    if !input.hold(engine, &event) {
+                        if let Err(e) = input.dispatch(&*pump.emulator().lua, engine, &event) {
+                            failures.push(format!("input dispatch failed: {e}"));
+                        }
+                    }
+                }
+                None => {
+                    failures.push("input event with no GUI input layer installed".into());
+                }
+            }
+        }
         Command::Step => {}
     }
 }
@@ -285,12 +282,28 @@ else
 end
 "#;
 
+    /// Client-side (§4.4 proof): observe the GUI input layer's UIS
+    /// signals. The injected key events must surface here as
+    /// InputBegan/InputEnded for Space.
+    const UIS_LISTEN: &str = r#"
+local uis = game:GetService("UserInputService")
+uis.InputBegan:Connect(function(input)
+    print("uis began " .. input.KeyCode.Name)
+end)
+uis.InputEnded:Connect(function(input)
+    print("uis ended " .. input.KeyCode.Name)
+end)
+print("uis listener ready")
+"#;
+
     /// The §4.3 loop end to end on the real pair: commands cross in as
     /// plain data, replication applies at the receive point (server
     /// creation reaches client extraction), the client→server remote
     /// round-trips (client fire stamps the server part, client extracts
-    /// x=9), and an input label is injected at Phase::Input — all with
-    /// the engine confined to its thread.
+    /// x=9), and a session key event (§4.4) fed through the command
+    /// journal reaches the real GUI input layer — the client's UIS
+    /// listener sees InputBegan/InputEnded — all with the engine
+    /// confined to its thread.
     #[test]
     fn engine_thread_loop_replicates_round_trip_and_injects_input() {
         let host = EngineHost::spawn(16, 8).expect("host spawns");
@@ -316,7 +329,23 @@ end
             "server-created part reached client extraction on the engine thread"
         );
 
-        host.send(Command::Input("jump".into())).unwrap();
+        // §4.4: plain-data session key events cross the journal; the
+        // engine thread feeds them to the GUI input layer (held for
+        // Phase::Input per the session driver's own rule), and the
+        // client's UIS listener observes the press and release.
+        host.send(Command::RunClientScript {
+            name: "UisListen".into(),
+            source: UIS_LISTEN.into(),
+        })
+        .unwrap();
+        host.send(Command::Input(serde_json::json!({
+            "type": "key", "key": "Space", "down": true
+        })))
+        .unwrap();
+        host.send(Command::Input(serde_json::json!({
+            "type": "key", "key": "Space", "down": false
+        })))
+        .unwrap();
         host.send(Command::RunClientScript {
             name: "ClientFire".into(),
             source: CLIENT_FIRE.into(),
@@ -324,25 +353,29 @@ end
         .unwrap();
 
         let mut stamped = false;
-        let mut input_seen = false;
+        let mut lines: Vec<String> = Vec::new();
         for _ in 0..16 {
             let out = host.recv_frame().expect("frame published");
-            if out.input_seen.iter().any(|l| l == "jump") {
-                input_seen = true;
-            }
+            lines.extend(out.output.iter().cloned());
             if let Some(p) = out.frame.node_by_name("SrvPart") {
                 if (p.world_cframe[0] - 9.0).abs() < 0.001 {
                     stamped = true;
                 }
             }
-            if stamped && input_seen {
+            let began = lines.iter().any(|l| l.contains("uis began Space"));
+            let ended = lines.iter().any(|l| l.contains("uis ended Space"));
+            if stamped && began && ended {
                 break;
             }
             host.send(Command::Step).unwrap();
         }
         assert!(
-            input_seen,
-            "input label injected at Phase::Input on the engine thread"
+            lines.iter().any(|l| l.contains("uis began Space")),
+            "UIS InputBegan observed for the injected Space press: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("uis ended Space")),
+            "UIS InputEnded observed for the injected Space release: {lines:?}"
         );
         assert!(
             stamped,

@@ -177,10 +177,22 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
       retained consumer applies, proven over a multi-frame Heartbeat
       stream on the real engine — which also caught the spike boot
       running edit context by default (display-paced beats made host
-      stepping nondeterministic; the boot is play mode now). Remaining
-      on this leg: joining the loop halves in one process, which is
-      the production host port's work (D5 facades).
-- [ ] Input pipeline (§4.4) — touch/IME/lock mapping.
+      stepping nondeterministic; the boot is play mode now). The loop
+      halves joined spike-side as the §4.3 host loop (`host_loop`): the
+      pair on its own engine thread behind bounded journals — commands
+      and input in as plain data, frames out as owned snapshots,
+      replication at the pair's receive point, back-pressure as
+      reported drops. Remaining on this leg: the production host port
+      (D5 facades, bridge journals) running that same shape.
+- [ ] Input pipeline (§4.4) — touch/IME/lock mapping. Spike side
+      landed: session input events (the r-interface JSON format —
+      key/pointer/wheel/text/paste) cross the host loop's command
+      journal as plain data, and the engine thread feeds them to the
+      real GUI `Input` exactly as the session driver does (`hold` for
+      the frame's `Phase::Input` step, `dispatch` otherwise); proven
+      in `host_loop` by a client UIS listener observing InputBegan/
+      InputEnded for an injected Space press/release. Remaining: the
+      production Android touch/IME/lock mapping feeding that journal.
 - [ ] UniversalApp host port (D3) in a **separate** engine instance under §4.5,
       negative isolation tests passing as part of the step. Spike-side
       isolation proof landed 2026-12-25 (`rustudio-rstack-host::isolation`):
