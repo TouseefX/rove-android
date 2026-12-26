@@ -342,7 +342,8 @@ impl Lua {
                     let mut facade_reg = UserDataRegistry::new_mlua(lua.clone(), reg, slot2);
                     f(&mut facade_reg);
                 });
-                match slot.borrow_mut().take() {
+                let taken = slot.borrow_mut().take();
+                match taken {
                     Some(err) => Err(err),
                     None => res.map_err(Error::from),
                 }
@@ -351,7 +352,8 @@ impl Lua {
                 let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
                 let mut facade_reg = UserDataRegistry::new_luaur(self.clone(), slot.clone());
                 f(&mut facade_reg);
-                match slot.borrow_mut().take() {
+                let taken = slot.borrow_mut().take();
+                match taken {
                     Some(err) => Err(err),
                     None => Ok(()),
                 }

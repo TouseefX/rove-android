@@ -717,7 +717,6 @@ unsafe fn intern_debug_name(name: *const c_char) -> *const c_char {
 }
 
 /// Pushes a C function with no upvalues (mlua-sys `lua_pushcfunction`).
-#[inline]
 /// Underscore alias matching mlua-sys's `luaL_tolstring_`.
 #[inline(always)]
 pub unsafe fn luaL_tolstring_(L: *mut lua_State, idx: c_int, len: *mut usize) -> *const c_char {
@@ -742,17 +741,18 @@ pub unsafe fn lua_callbacks(L: *mut lua_State) -> *mut lua_Callbacks {
 /// # Safety
 /// `fmt` must be a valid C string and any extra arguments must match
 /// its conversion specifiers.
-pub unsafe fn luaL_error(L: *mut lua_State, fmt: *const c_char, ...) -> ! {
+pub unsafe extern "C-unwind" fn luaL_error(L: *mut lua_State, fmt: *const c_char, _: ...) -> ! {
     if unsafe { backend_of(L) } == Backend::Mlua {
         mlua_c::ffi::luaL_error(L, fmt)
     } else {
         // luaur-vm's error formatter takes `fmt::Arguments`; r-engine's
         // call sites pass plain strings without conversions.
-        luaur_vm::functions::lua_l_error_l::lua_l_error_l(ls(L), fmt, core::fmt::Arguments::new(&[]));
+        luaur_vm::functions::lua_l_error_l::lua_l_error_l(ls(L), fmt, format_args!(""));
         unreachable!()
     }
 }
 
+#[inline]
 pub unsafe fn lua_pushcfunction(L: *mut lua_State, f: lua_CFunction) {
     unsafe { lua_pushcclosurek(L, f, c"".as_ptr(), 0, None) }
 }

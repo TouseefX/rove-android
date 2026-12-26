@@ -252,7 +252,7 @@ impl Chunk {
     pub fn set_compiler(mut self, compiler: Compiler) -> Self {
         self.inner = match (self.inner, compiler) {
             (ChunkInner::Mlua(c), Compiler::Mlua(comp)) => ChunkInner::Mlua(c.set_compiler(comp)),
-            (ChunkInner::Luaur(c), Compiler::Luaur(comp)) => ChunkInner::Luaur(c.set_compiler(comp)),
+            (ChunkInner::Luaur(c), Compiler::Luaur(comp)) => ChunkInner::Luaur(c.set_compiler(comp.applied())),
             (inner, _) => inner,
         };
         self
