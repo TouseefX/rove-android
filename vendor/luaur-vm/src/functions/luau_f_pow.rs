@@ -1,0 +1,27 @@
+use crate::enums::lua_type::lua_Type;
+use crate::macros::nvalue::nvalue;
+use crate::macros::setnvalue::setnvalue;
+use crate::macros::ttisnumber::ttisnumber;
+use crate::type_aliases::lua_state::LuaState;
+use crate::type_aliases::stk_id::StkId;
+use crate::type_aliases::t_value::TValue;
+
+#[allow(non_snake_case)]
+pub unsafe extern "C-unwind" fn luau_f_pow(
+    _l: *mut LuaState,
+    res: StkId,
+    arg0: *mut TValue,
+    nresults: core::ffi::c_int,
+    args: StkId,
+    nparams: core::ffi::c_int,
+) -> core::ffi::c_int {
+    if nparams >= 2 && nresults <= 1 && ttisnumber!(arg0) && ttisnumber!(args) {
+        let a1 = nvalue!(arg0);
+        let a2 = nvalue!(args);
+
+        setnvalue!(res, a1.powf(a2));
+        1
+    } else {
+        -1
+    }
+}

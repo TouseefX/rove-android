@@ -1,0 +1,25 @@
+[package]
+name = "luaur-vm"
+version = "0.1.8"
+edition = "2021"
+license = "MIT"
+authors = ["Pawel Jankiewicz <p.jankiewicz@gmail.com>"]
+repository = "https://github.com/TouseefX/luaur"
+description = "The Luau register virtual machine and standard library (Rust)."
+keywords = ["luau", "lua", "vm", "interpreter", "bytecode"]
+categories = ["compilers", "emulators"]
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+wasm-bindgen = { version = "0.2", optional = true }
+luaur-common = { path = "../luaur-common", version = "0.1.8" }
+
+[features]
+default = ["std"]
+std = []
+native = ["std"]
+cli = ["native"]
+native-codegen = ["native"]
+wasm = ["dep:wasm-bindgen"]

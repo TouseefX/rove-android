@@ -469,18 +469,20 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
    only; zero-stubs defensible), then flip `default-luaur` in the
    spike and census what remains. Instrumentation lands in
    TouseefX/luaur; the facade pin bumps per tranche.
-   **Tranche 1 prepared 2026-12-26:** all 17 thread/state-field
-   accessors ported storage-faithfully into luaur-vm (fields
+   **Tranche 1 landed 2026-12-26 by vendoring:** luaur is upstream
+   and this repo is the client (`luaur-rt` was already vendored), so
+   `luaur-vm` + `luaur-common`/`code-gen`/`compiler`/`ast`/`bytecode`
+   are now vendored under `vendor/` as path deps (see
+   `vendor/LUAUR-VENDORED.md`) instead of git pins — no cross-repo
+   push needed. All 17 thread/state-field accessors are ported
+   storage-faithfully into the vendored luaur-vm (fields
    `sgt`/`owner`/`floatmode`/`typeofnames`/`vectortypename`/
-   `safebase`, GC marking, thread inheritance), exported as
-   `patches/luaur/01-thread-state-fields.patch` against luaur
-   `b426352` — the sandbox token cannot push to TouseefX/luaur, so
-   the patch is applied there by hand (`git am`), CI'd, and the
-   facade pins (`luaur-vm`/`luaur-common`/`luaur-code-gen` in
-   `crates/rustudio-vm/Cargo.toml`) bump to the resulting SHA.
+   `safebase`, GC marking, thread inheritance; diff vs upstream
+   `b426352` preserved at `patches/luaur/01-thread-state-fields.patch`).
    Interpreter consumption (float-mode application, safeenv
    honoring, cfunction-kind tagging, light-userdata interning)
-   is deliberately not in tranche 1.
+   is deliberately not in tranche 1. Later tranches edit `vendor/luaur-*`
+   directly with per-tranche patch files under `patches/luaur/`.
 3. Humanoid/constraint physics scenarios still unmeasured vs Studio takes
    (design §9); StreamingEnabled adequacy open (D8).
 4. Doom-loop guard (rustport rule): if a slice fails CI three times on the same
