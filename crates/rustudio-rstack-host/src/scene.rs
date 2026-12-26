@@ -339,25 +339,16 @@ game:GetService("RunService").Heartbeat:Connect(function()
 end)
 "#;
 
-    /// Prints the tree with transforms — the census-adjacent diagnostic
-    /// of what the emulator actually holds at the final frame, so a
-    /// step-advancement failure reads as a stale CFrame here instead of
-    /// an opaque version mismatch.
+    /// Prints the animated nodes' final transforms — the diagnostic of
+    /// what the emulator actually holds at the last frame. Deliberately
+    /// narrow (three prints by name): walking the whole DataModel in
+    /// play mode (GUI layer included) outruns one run() slice and the
+    /// dump call stays yielded.
     const DUMP_ANIMATED_SCRIPT: &str = r#"
-local lines = {}
-local function walk(node, indent)
-    local s = indent .. node.ClassName .. " " .. node.Name
-          .. " cf=" .. tostring(node.CFrame)
-    if node:IsA("Bone") then
-        s = s .. " transform=" .. tostring(node.Transform)
-    end
-    table.insert(lines, s)
-    for _, child in ipairs(node:GetChildren()) do
-        walk(child, indent .. "  ")
-    end
-end
-walk(game, "")
-print(table.concat(lines, "\n"))
+local rig = workspace:FindFirstChild("AnimRig")
+print("AnimRig cf=" .. tostring(rig.CFrame))
+print("Hinge transform=" .. tostring(rig:FindFirstChild("Hinge").Transform))
+print("Mover cf=" .. tostring(workspace:FindFirstChild("Mover").CFrame))
 "#;
 
     #[test]
