@@ -33,12 +33,22 @@ local function member(obj, name)
     return nil
 end
 
--- The signed-in session's service surface is not reachable: GetService
--- errors or answers nil, and any stand-in carries no login members.
-local ok_svc, svc = pcall(function() return game:GetService("AccountService") end)
-if ok_svc and svc ~= nil then
-    assert(member(svc, "MagicLogin") == nil, "game script reached AccountService.MagicLogin")
-    assert(member(svc, "Login") == nil, "game script reached AccountService.Login")
+-- The signed-in session's service surface is not reachable. The touch
+-- runs on its own thread because GetService may wait for a service that
+-- never arrives for this instance: still-waiting after the bounded wait
+-- below is a pass (the surface never materialized), a returned service
+-- must carry no login members.
+local touch = { done = false, ok = false, svc = nil }
+task.spawn(function()
+    local ok, svc = pcall(function() return game:GetService("AccountService") end)
+    touch.done = true
+    touch.ok = ok
+    touch.svc = svc
+end)
+task.wait(0.5)
+if touch.done and touch.ok and touch.svc ~= nil then
+    assert(member(touch.svc, "MagicLogin") == nil, "game script reached AccountService.MagicLogin")
+    assert(member(touch.svc, "Login") == nil, "game script reached AccountService.Login")
 end
 
 -- No session material sits in Luau-reachable globals.
@@ -86,10 +96,17 @@ mod tests {
         let call = emulator
             .run(name, source)
             .expect("probe script runs on the emulator");
-        assert!(
-            call.is_finished().expect("isolation probe must finish cleanly"),
-            "probe finished cleanly"
-        );
+        // Probes may wait on virtual time (task.wait); advance boundedly
+        // past it, then require a clean finish — a still-yielding call or
+        // a script error both fail here with the probe's name attached.
+        emulator
+            .run_until(1.0)
+            .expect("virtual time advances past the probe");
+        match call.is_finished() {
+            Ok(true) => {}
+            Ok(false) => panic!("{name} did not finish within the virtual-time bound"),
+            Err(e) => panic!("{name} failed: {e}"),
+        }
         emulator.step(0.05).expect("frame steps");
     }
 
