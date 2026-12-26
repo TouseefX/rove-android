@@ -45,6 +45,15 @@ pub fn boot_client_engine() -> Result<Rc<Engine>, String> {
     let mut options = Options::default();
     options.run_context = RunContext::Client;
     options.studio = false;
+    // A joined game's client runs in play context. Options::default is
+    // Studio-flavored "edit", whose Heartbeat cadence is display-paced:
+    // beats accumulate across host steps (several to a render step, some
+    // steps none) and task timers ride that cadence, so host-side
+    // stepping is nondeterministic — a step may fire no Heartbeat at
+    // all, and a task.wait may not elapse inside a bounded run_until.
+    // Play mode steps one Heartbeat (timers due) per host frame, which
+    // is what the spike tests drive.
+    options.mode = "play".into();
     let engine = r_interface::engine::new_engine(options)?;
     let preset = client_profile::preset("phone")
         .ok_or_else(|| "r-engine has no \"phone\" client profile preset".to_owned())?;
