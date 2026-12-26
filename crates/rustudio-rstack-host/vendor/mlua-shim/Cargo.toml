@@ -17,10 +17,28 @@ rustudio-vm = { path = "../../../../crates/rustudio-vm", features = ["luau"] }
 default = []
 luau = ["rustudio-vm/luau"]
 luau-jit = ["rustudio-vm/luau-jit"]
-# r-engine requests these mlua features; the facade has no serde/async
-# surface yet — declared so resolution succeeds and any real use sites
-# surface as compile errors to fix in the facade (stage-1 probe).
-serde = []
+# Every real-mlua feature name, mirrored so resolution succeeds for any
+# feature r-engine/r-interface request. Only luau/luau-jit forward to
+# the facade; the rest are placeholders — real use sites (serde impls,
+# async API, send bounds) surface as compile errors to fix in the
+# facade itself (stage-1 probe).
+anyhow = []
 async = []
+error-send = []
+lua51 = []
+lua52 = []
+lua53 = []
+lua54 = []
+lua55 = []
+luajit = []
+luajit52 = []
+luau-vector4 = []
+macros = []
+module = []
+send = []
+serde = []
+serialize = []
+userdata-wrappers = []
+vendored = []
 default-luaur = ["rustudio-vm/default-luaur"]
 native-codegen = ["rustudio-vm/native-codegen"]
