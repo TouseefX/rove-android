@@ -1844,6 +1844,10 @@ mod tests {
         rt.run_script(script);
         rt.dispatch();
         event.deliver(&rt);
+        // deliver() only queues the invocation (Event::deliver contract:
+        // the caller owns dispatch — production paths flush at chunk
+        // end / queue drain); run the queue so the listener executes.
+        rt.dispatch();
         let output = rt.leave().output;
         assert!(output.iter().all(|(level, _)| *level != rustudio_core::log::Level::Error), "{output:?}");
         assert!(output.iter().any(|(_, text)| text.contains("REMOTE_RECEIVED") && text.contains("2.5")
