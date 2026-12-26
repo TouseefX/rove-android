@@ -17,6 +17,8 @@ mod error;
 pub mod function;
 pub mod state;
 mod string;
+#[cfg(feature = "serde")]
+mod serde_ext;
 mod table;
 pub mod thread;
 mod traits;
@@ -38,6 +40,8 @@ pub use crate::state::{
     LuaType, RegistryKey, WeakLua, COMPILE_TIME_DEFAULT,
 };
 pub use crate::string::LuaString;
+#[cfg(feature = "serde")]
+pub use crate::serde_ext::{DeserializeOptions, LuaSerdeExt, SerializeOptions};
 /// `mlua` 0.12 names the string handle `mlua::String`.
 pub use crate::string::LuaString as String;
 pub use crate::table::{Table, TablePairs, TableSequence};
@@ -76,6 +80,11 @@ pub mod prelude {
         Vector as LuaVector, VmState as LuaVmState, WeakLua,
     };
     pub use crate::chunk::{Chunk as LuaChunk, ChunkMode as LuaChunkMode};
+    #[cfg(feature = "serde")]
+    pub use crate::{
+        DeserializeOptions, DeserializeOptions as LuaDeserializeOptions, LuaSerdeExt,
+        SerializeOptions, SerializeOptions as LuaSerializeOptions,
+    };
 }
 
 pub use either::Either;

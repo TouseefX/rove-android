@@ -1118,13 +1118,13 @@ pub unsafe fn lua_pushstring_(L: *mut lua_State, s: *const c_char) -> *const c_c
 }
 
 #[inline(always)]
-pub unsafe fn lua_rawgeti_(L: *mut lua_State, idx: c_int, n: lua_Integer) -> c_int {
-    lua_rawgeti(L, idx, n)
+pub unsafe fn lua_rawgeti_(L: *mut lua_State, idx: c_int, n: c_int) -> c_int {
+    lua_rawgeti(L, idx, n as lua_Integer)
 }
 
 #[inline(always)]
-pub unsafe fn lua_rawseti_(L: *mut lua_State, idx: c_int, n: lua_Integer) {
-    lua_rawseti(L, idx, n)
+pub unsafe fn lua_rawseti_(L: *mut lua_State, idx: c_int, n: c_int) {
+    lua_rawseti(L, idx, n as lua_Integer)
 }
 
 /// `luaur` spells the destructor/c-function types as `Option<fn>` over

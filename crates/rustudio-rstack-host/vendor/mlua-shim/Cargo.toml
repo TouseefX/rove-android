@@ -18,9 +18,9 @@ default = []
 luau = ["rustudio-vm/luau"]
 luau-jit = ["rustudio-vm/luau-jit"]
 # Every real-mlua feature name, mirrored so resolution succeeds for any
-# feature r-engine/r-interface request. luau/luau-jit/async forward to
-# the facade; the rest are placeholders — real use sites (serde impls,
-# send bounds) surface as compile errors to fix in the facade itself.
+# feature r-engine/r-interface request. luau/luau-jit/async/serde/
+# serialize forward to the facade; the rest are placeholders — real
+# use sites surface as compile errors to fix in the facade itself.
 anyhow = []
 async = ["rustudio-vm/async"]
 error-send = []
@@ -35,8 +35,8 @@ luau-vector4 = []
 macros = []
 module = []
 send = []
-serde = []
-serialize = []
+serde = ["rustudio-vm/serde"]
+serialize = ["rustudio-vm/serialize"]
 userdata-wrappers = []
 vendored = []
 default-luaur = ["rustudio-vm/default-luaur"]

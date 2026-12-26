@@ -15,7 +15,8 @@ use crate::userdata::{
 };
 use crate::{
     AnyUserData, Buffer, Compiler, Debug, Error, FromLua, FromLuaMulti, Function, IntoLua,
-    IntoLuaMulti, LuaString, Number, Result, Table, Thread, UserData, Value, Vector, VmState,
+    IntoLuaMulti, LuaString, MaybeSend, MaybeSync, MultiValue, Number, Result, Table, Thread,
+    UserData, Value, Vector, VmState,
 };
 
 /// Raw state handle passed to [`Lua::exec_raw_lua`] closures (mirrors
@@ -28,6 +29,13 @@ impl RawLua {
         self.0
     }
 }
+
+/// Transparent holder registering an arbitrary value as luaur userdata
+/// (see `Lua::create_any_userdata`).
+#[repr(transparent)]
+struct AnyUd<T>(T);
+
+impl<T> luaur_rt::UserData for AnyUd<T> {}
 
 /// Which Luau VM implementation backs a [`Lua`] instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -955,6 +963,104 @@ impl Lua {
             })
         };
         slot.expect("exec_raw_lua: backend did not run the closure")
+    }
+
+    /// Returns a pointer to the underlying Lua state.
+    #[doc(hidden)]
+    pub fn state(&self) -> *mut ffi::lua_State {
+        self.exec_raw_lua(|raw| raw.state())
+    }
+
+    /// Converts a value that implements [`IntoLua`] into a [`Value`] instance.
+    #[inline]
+    pub fn pack(&self, t: impl IntoLua) -> Result<Value> {
+        t.into_lua(self)
+    }
+
+    /// Converts a [`Value`] instance into a value that implements [`FromLua`].
+    #[inline]
+    pub fn unpack<T: FromLua>(&self, value: Value) -> Result<T> {
+        T::from_lua(value, self)
+    }
+
+    /// Converts a value that implements [`IntoLua`] into a [`FromLua`] variant.
+    #[inline]
+    pub fn convert<U: FromLua>(&self, value: impl IntoLua) -> Result<U> {
+        U::from_lua(value.into_lua(self)?, self)
+    }
+
+    /// Converts a value that implements [`IntoLuaMulti`] into a [`MultiValue`] instance.
+    #[inline]
+    pub fn pack_multi(&self, t: impl IntoLuaMulti) -> Result<MultiValue> {
+        t.into_lua_multi(self)
+    }
+
+    /// Converts a [`MultiValue`] instance into a value that implements [`FromLuaMulti`].
+    #[inline]
+    pub fn unpack_multi<T: FromLuaMulti>(&self, value: MultiValue) -> Result<T> {
+        T::from_lua_multi(value, self)
+    }
+
+    /// Returns a traceback string for `msg` at `level` (mirrors
+    /// `mlua::Lua::traceback`).
+    pub fn traceback(&self, msg: Option<&str>, level: usize) -> Result<LuaString> {
+        match self {
+            Lua::Mlua(m) => m.traceback(msg, level).map(LuaString::Mlua).map_err(Error::from),
+            Lua::Luaur(l) => l.traceback(msg, level).map(LuaString::Luaur).map_err(Error::from),
+        }
+    }
+
+    /// Stops the garbage collector (mirrors `mlua::Lua::gc_stop`).
+    pub fn gc_stop(&self) {
+        match self {
+            Lua::Mlua(m) => m.gc_stop(),
+            Lua::Luaur(l) => l.gc_stop(),
+        }
+    }
+
+    /// Restarts the garbage collector (mirrors `mlua::Lua::gc_restart`).
+    pub fn gc_restart(&self) {
+        match self {
+            Lua::Mlua(m) => m.gc_restart(),
+            Lua::Luaur(l) => l.gc_restart(),
+        }
+    }
+
+    /// Sets the memory limit, returning the previous limit (mirrors
+    /// `mlua::Lua::set_memory_limit`).
+    pub fn set_memory_limit(&self, limit: usize) -> Result<usize> {
+        match self {
+            Lua::Mlua(m) => m.set_memory_limit(limit).map_err(Error::from),
+            Lua::Luaur(l) => l.set_memory_limit(limit).map_err(Error::from),
+        }
+    }
+
+    /// Creates an opaque userdata from any `Send`/`Sync` value (mirrors
+    /// `mlua::Lua::create_any_userdata`). On the luaur backend the value
+    /// is wrapped in a transparent holder so arbitrary types register
+    /// without a `UserData` impl.
+    pub fn create_any_userdata<T>(&self, data: T) -> Result<AnyUserData>
+    where
+        T: MaybeSend + MaybeSync + 'static,
+    {
+        match self {
+            Lua::Mlua(m) => m
+                .create_any_userdata(data)
+                .map(AnyUserData::Mlua)
+                .map_err(Error::from),
+            Lua::Luaur(l) => l
+                .create_userdata(AnyUd(data))
+                .map(AnyUserData::Luaur)
+                .map_err(Error::from),
+        }
+    }
+
+    /// Wraps a C function, creating a callable Lua function handle to it.
+    ///
+    /// # Safety
+    /// This function is unsafe because it provides a way to execute unsafe C function.
+    pub unsafe fn create_c_function(&self, func: ffi::lua_CFunction) -> Result<Function> {
+        unsafe { self.exec_raw::<Function>((), |s| ffi::lua_pushcfunction(s, func)) }
     }
 
     // -------------------------------------------- mlua raw-state extensions
