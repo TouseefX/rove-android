@@ -9,8 +9,8 @@ use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 
 use crate::{
-    Error, FromLua, FromLuaMulti, IntoLua, IntoLuaMulti, Lua, LuaString, MaybeSend, MetaMethod,
-    MultiValue, Result, Table, Value, WeakLua,
+    Error, FromLua, FromLuaMulti, IntoLua, IntoLuaMulti, Lua, LuaString, MaybeSend, MultiValue,
+    Result, Table, Value, WeakLua,
 };
 
 /// Transparent bridge registered with the backend VM. Because it is
@@ -912,4 +912,3 @@ impl AnyUserData {
     }
 }
 
-use crate::Function;

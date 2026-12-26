@@ -4,7 +4,7 @@
 //! translated field-by-field (the luaur backend's options have no
 //! `recursion_limit` field, so it is not forwarded there).
 
-use serde::{DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Serialize};
 
 use crate::{Error, Lua, Result, Table, Value};
 
@@ -190,8 +190,8 @@ fn ser_opts_mlua(o: &SerializeOptions) -> mlua_c::serde::SerializeOptions {
     opts
 }
 
-fn ser_opts_luaur(o: &SerializeOptions) -> luaur_rt::serde::SerializeOptions {
-    let mut opts = luaur_rt::serde::SerializeOptions::default();
+fn ser_opts_luaur(o: &SerializeOptions) -> luaur_rt::SerializeOptions {
+    let mut opts = luaur_rt::SerializeOptions::default();
     opts.set_array_metatable = o.set_array_metatable;
     opts.serialize_none_to_null = o.serialize_none_to_null;
     opts.serialize_unit_to_null = o.serialize_unit_to_null;
@@ -210,8 +210,8 @@ fn de_opts_mlua(o: &DeserializeOptions) -> mlua_c::serde::DeserializeOptions {
     opts
 }
 
-fn de_opts_luaur(o: &DeserializeOptions) -> luaur_rt::serde::DeserializeOptions {
-    let mut opts = luaur_rt::serde::DeserializeOptions::default();
+fn de_opts_luaur(o: &DeserializeOptions) -> luaur_rt::DeserializeOptions {
+    let mut opts = luaur_rt::DeserializeOptions::default();
     opts.deny_unsupported_types = o.deny_unsupported_types;
     opts.deny_recursive_tables = o.deny_recursive_tables;
     opts.sort_keys = o.sort_keys;
