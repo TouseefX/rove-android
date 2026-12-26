@@ -79,7 +79,6 @@ pub struct ValueRef;
 /// A Lua value on either backend. Reference variants wrap the backend handle
 /// directly (no Lua allocation or registry churn on conversion).
 #[derive(Clone)]
-#[non_exhaustive]
 pub enum Value {
     Nil,
     Boolean(bool),
