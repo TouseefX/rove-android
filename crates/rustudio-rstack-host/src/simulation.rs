@@ -125,69 +125,27 @@ pub fn install_simulation_hook(engine: &Rc<Engine>, log: Rc<RefCell<Vec<String>>
         log,
     }));
     let hook: PhaseHook = Rc::new(move |_lua, engine, delta| {
-        let mut guard = state.borrow_mut();
-        let SimState {
-            view,
-            parts,
-            cframe_name,
-            velocity_name,
-            log,
-        } = &mut *guard;
-
-        // Walk the DOM (view-layout ids), keeping BaseParts — the
-        // ones carrying an Anchored property.
-        let mut live: HashSet<u64> = HashSet::new();
-        let mut order: Vec<(u64, bool)> = Vec::new();
-        let mut stack = vec![view.root()];
-        while let Some(id) = stack.pop() {
-            if let Some(anchored) = view.anchored_of(id) {
-                live.insert(id);
-                order.push((id, anchored));
+        // A hook panic must not silently kill the engine thread (the
+        // host would wedge with no frames and no evidence): catch,
+        // log, and skip the rest of this frame's step.
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_hook(&state, engine, delta);
+        })) {
+            Ok(()) => {}
+            Err(payload) => {
+                let text = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_owned()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "non-string panic payload".to_owned()
+                };
+                state
+                    .borrow()
+                    .log
+                    .borrow_mut()
+                    .push(format!("simhook panic caught: {text}"));
             }
-            stack.extend(view.children_of(id));
-        }
-        parts.retain(|id, _| live.contains(id));
-
-        for (id, anchored) in order {
-            let pose = view.world_cframe(id);
-            let name = view.name_of(id);
-            let part = parts.entry(id).or_insert_with(SimPart::new);
-            if !part.adopted || pose != part.last_dom {
-                // Sync-out: an external write landed (receive-point
-                // remap before this phase, a script teleport, or
-                // gravity's step earlier in this phase) — adopt the
-                // DOM pose as the sim truth now, before stepping.
-                part.pos = [pose[0] as f64, pose[1] as f64, pose[2] as f64];
-                part.base = stored_cframe(engine, id, *cframe_name);
-                part.rot_rows = rotation_rows(&part.base);
-                part.last_dom = pose;
-                part.adopted = true;
-                if anchored {
-                    part.vel = [0.0; 3];
-                }
-                log.borrow_mut().push(format!("simhook adopt {name}"));
-            }
-            if anchored {
-                // Anchored: adoption is the whole return path — the
-                // DOM pose is final, never written back over.
-                continue;
-            }
-            if !part.seeded {
-                part.vel = [SEAM_DRIFT_X, 0.0, 0.0];
-                part.seeded = true;
-            }
-            part.vel[1] -= GRAVITY * delta;
-            part.pos = [
-                part.pos[0] + part.vel[0] * delta,
-                part.pos[1] + part.vel[1] * delta,
-                part.pos[2] + part.vel[2] * delta,
-            ];
-            write_back(engine, id, *cframe_name, *velocity_name, part);
-            part.last_dom = part.written_pose();
-            log.borrow_mut().push(format!(
-                "simhook step {name} y={:.2} vy={:.1}",
-                part.pos[1], part.vel[1]
-            ));
         }
         Ok(())
     });
@@ -199,6 +157,81 @@ pub fn install_simulation_hook(engine: &Rc<Engine>, log: Rc<RefCell<Vec<String>>
             skipped: None,
         },
     );
+}
+
+/// One frame of the return path: sync-out adoption, seam step, quiet
+/// write-back (§4.1 beats 1–3, in frame order).
+fn run_hook(state: &Rc<RefCell<SimState>>, engine: &Rc<Engine>, delta: f64) {
+    let mut guard = state.borrow_mut();
+    let SimState {
+        view,
+        parts,
+        cframe_name,
+        velocity_name,
+        log,
+    } = &mut *guard;
+
+    // Walk the DOM (view-layout ids), keeping BaseParts — the ones
+    // carrying an Anchored property.
+    let mut live: HashSet<u64> = HashSet::new();
+    let mut order: Vec<(u64, bool)> = Vec::new();
+    let mut stack = vec![view.root()];
+    let mut visited: HashSet<u64> = HashSet::new();
+    while let Some(id) = stack.pop() {
+        // The extractor guards its walk the same way: a repeated id
+        // must never spin the hook.
+        if !visited.insert(id) {
+            continue;
+        }
+        if let Some(anchored) = view.anchored_of(id) {
+            live.insert(id);
+            order.push((id, anchored));
+        }
+        stack.extend(view.children_of(id));
+    }
+    parts.retain(|id, _| live.contains(id));
+
+    for (id, anchored) in order {
+        let pose = view.world_cframe(id);
+        let name = view.name_of(id);
+        let part = parts.entry(id).or_insert_with(SimPart::new);
+        if !part.adopted || pose != part.last_dom {
+            // Sync-out: an external write landed (receive-point remap
+            // before this phase, a script teleport, or gravity's step
+            // earlier in this phase) — adopt the DOM pose as the sim
+            // truth now, before stepping.
+            part.pos = [pose[0] as f64, pose[1] as f64, pose[2] as f64];
+            part.base = stored_cframe(engine, id, *cframe_name);
+            part.rot_rows = rotation_rows(&part.base);
+            part.last_dom = pose;
+            part.adopted = true;
+            if anchored {
+                part.vel = [0.0; 3];
+            }
+            log.borrow_mut().push(format!("simhook adopt {name}"));
+        }
+        if anchored {
+            // Anchored: adoption is the whole return path — the DOM
+            // pose is final, never written back over.
+            continue;
+        }
+        if !part.seeded {
+            part.vel = [SEAM_DRIFT_X, 0.0, 0.0];
+            part.seeded = true;
+        }
+        part.vel[1] -= GRAVITY * delta;
+        part.pos = [
+            part.pos[0] + part.vel[0] * delta,
+            part.pos[1] + part.vel[1] * delta,
+            part.pos[2] + part.vel[2] * delta,
+        ];
+        write_back(engine, id, *cframe_name, *velocity_name, part);
+        part.last_dom = part.written_pose();
+        log.borrow_mut().push(format!(
+            "simhook step {name} y={:.2} vy={:.1}",
+            part.pos[1], part.vel[1]
+        ));
+    }
 }
 
 /// The part's stored (local) CFrame property, or identity if unreadable.
@@ -276,7 +309,7 @@ fn write_back(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host_loop::{Command, EngineHost};
+    use crate::host_loop::{Command, EngineHost, FrameOut};
 
     /// Server world: an anchored part to remap and a free part to
     /// drop, plus the Wire remote that stamps the anchored CFrame x.
@@ -325,6 +358,23 @@ workspace:FindFirstChild("RemapPart").CFrame = CFrame.new(7, 2, 3)
 print("teleported remap")
 "#;
 
+    /// Bounded frame receive: a wedged engine thread must fail this
+    /// test with evidence (the lines collected so far), never hang
+    /// the run. Frames publish per command batch, so 15 s of silence
+    /// after a queued command means the thread is stuck.
+    fn recv_bounded(host: &EngineHost, lines: &[String]) -> FrameOut {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            if let Some(out) = host.try_recv_frame() {
+                return out;
+            }
+            if std::time::Instant::now() > deadline {
+                panic!("no frame within 15s (engine thread wedged?); last lines: {lines:?}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
     /// Drains up to `steps` frames into `lines`, stopping early when
     /// `done` holds. Returns whether it held.
     fn drain(
@@ -334,7 +384,7 @@ print("teleported remap")
         done: &dyn Fn(&[String]) -> bool,
     ) -> bool {
         for _ in 0..steps {
-            let out = host.recv_frame().expect("frame published");
+            let out = recv_bounded(host, lines);
             lines.extend(out.output.iter().cloned());
             if done(lines) {
                 return true;
@@ -382,7 +432,7 @@ print("teleported remap")
         let mut lines: Vec<String> = Vec::new();
         let mut replicated = false;
         for _ in 0..16 {
-            let out = host.recv_frame().expect("frame published");
+            let out = recv_bounded(&host, &lines);
             lines.extend(out.output.iter().cloned());
             if out.frame.node_by_name("RemapPart").is_some()
                 && out.frame.node_by_name("DropPart").is_some()
