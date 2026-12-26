@@ -5414,6 +5414,7 @@ dependencies = [
  "luaur-rt",
  "luaur-vm",
  "mlua",
+ "serde",
 ]
 
 [[package]]
