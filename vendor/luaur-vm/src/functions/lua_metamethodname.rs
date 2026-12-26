@@ -26,8 +26,8 @@ unsafe fn selfof(cl: *mut Closure, ci: *mut CallInfo) -> *const TValue {
     let mut self_ = (*ci).func.add(1);
     if ttisfunction!(self_)
         && (*cl).nupvalues > 0
-        && ttisfunction!(&(*cl).inner.c.upvals[0])
-        && clvalue!(self_) == clvalue!(&(*cl).inner.c.upvals[0])
+        && ttisfunction!(core::ptr::addr_of!((*cl).inner.c.upvals[0]))
+        && clvalue!(self_) == clvalue!(core::ptr::addr_of!((*cl).inner.c.upvals[0]))
         && self_.add(1) < (*ci).top
     {
         self_ = self_.add(1);
@@ -51,7 +51,7 @@ unsafe fn metamethodof(
     if self_.is_null() {
         return core::ptr::null();
     }
-    let debugname = (*cl).inner.c.debugname;
+    let debugname = core::ptr::read(core::ptr::addr_of!((*cl).inner.c.debugname));
     if !debugname.is_null() && *debugname != 0 {
         return if *debugname == b'_' as c_char && *debugname.add(1) == b'_' as c_char {
             debugname

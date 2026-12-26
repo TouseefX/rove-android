@@ -26,5 +26,5 @@ unsafe fn setsafesandbox(p: *mut Proto) {
 pub unsafe fn lua_setsafesandbox(L: *mut lua_State, idx: c_int) {
     let o = index_2_addr(L, idx);
     api_check!(L, ttisfunction!(o) && (*clvalue!(o)).isC == 0);
-    setsafesandbox((*clvalue!(o)).inner.l.p);
+    setsafesandbox(core::ptr::read(core::ptr::addr_of!((*clvalue!(o)).inner.l.p)));
 }
