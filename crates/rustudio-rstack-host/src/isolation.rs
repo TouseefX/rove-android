@@ -15,6 +15,16 @@
 //! (D5); the boundary property is what is proven here. The printed census
 //! along the way records how the game instance's `AccountService` touch
 //! surfaces, per the census pattern.
+//!
+//! The design's testing requirement executes in full against the real
+//! engines: (a) the game probe also touches `HttpService` and asserts no
+//! credential surface; (b) each instance sweeps its whole reachable
+//! storage (globals, attributes, descendant names) and must not find the
+//! other's marker, and a shell write attempt lands only in the shell DOM;
+//! (c) a host-held session-token sentinel — which never crosses into
+//! either VM — must appear nowhere in the sweeps or any output, while
+//! planted decoys (a global, an attribute) prove the sweep traverses
+//! exactly the storage a leak would hide in.
 
 
 
@@ -36,22 +46,36 @@ local function member(obj, name)
     return nil
 end
 
--- The signed-in session's service surface is not reachable. The touch
--- runs on its own thread because GetService may wait for a service that
--- never arrives for this instance: still-waiting after the bounded wait
--- below is a pass (the surface never materialized), a returned service
--- must carry no login members.
-local touch = { done = false, ok = false, svc = nil }
+-- The signed-in session's service surfaces are not reachable. The
+-- touches run on their own threads because GetService may wait for a
+-- service that never arrives for this instance: still-waiting after
+-- the bounded wait below is a pass (the surface never materialized),
+-- a returned service must carry no login or credential members.
+local account_touch = { done = false, ok = false, svc = nil }
 task.spawn(function()
     local ok, svc = pcall(function() return game:GetService("AccountService") end)
-    touch.done = true
-    touch.ok = ok
-    touch.svc = svc
+    account_touch.done = true
+    account_touch.ok = ok
+    account_touch.svc = svc
+end)
+local http_touch = { done = false, ok = false, svc = nil }
+task.spawn(function()
+    local ok, svc = pcall(function() return game:GetService("HttpService") end)
+    http_touch.done = true
+    http_touch.ok = ok
+    http_touch.svc = svc
 end)
 task.wait(0.5)
-if touch.done and touch.ok and touch.svc ~= nil then
-    assert(member(touch.svc, "MagicLogin") == nil, "game script reached AccountService.MagicLogin")
-    assert(member(touch.svc, "Login") == nil, "game script reached AccountService.Login")
+if account_touch.done and account_touch.ok and account_touch.svc ~= nil then
+    assert(member(account_touch.svc, "MagicLogin") == nil, "game script reached AccountService.MagicLogin")
+    assert(member(account_touch.svc, "Login") == nil, "game script reached AccountService.Login")
+end
+if http_touch.done and http_touch.ok and http_touch.svc ~= nil then
+    assert(member(http_touch.svc, "SessionToken") == nil, "game script reached HttpService.SessionToken")
+    assert(member(http_touch.svc, "Token") == nil, "game script reached HttpService.Token")
+    assert(member(http_touch.svc, "Cookie") == nil, "game script reached HttpService.Cookie")
+    assert(member(http_touch.svc, "Cookies") == nil, "game script reached HttpService.Cookies")
+    assert(member(http_touch.svc, "Authorization") == nil, "game script reached HttpService.Authorization")
 end
 
 -- No session material sits in Luau-reachable globals.
@@ -90,6 +114,62 @@ assert(type(HostCall.SessionState) == "function", "allowlisted call present")
 assert(HostCall.SessionState() == "signed-out", "stub session state, no material")
 assert(HostCall.MagicLogin == nil, "non-allowlisted name absent from the surface")
 assert(HostCall.GetToken == nil, "no token surface registered")
+"#;
+
+/// Plants the sweep's decoys: one string in Luau globals, one in a
+/// Workspace attribute — the two storage classes a leaked session token
+/// would hide in (§4.5(c)). The sweep must find both, or its absence
+/// results prove nothing.
+const PLANT_DECOY: &str = r#"
+_G.__DecoyVisible = "DECOY-VISIBLE-123"
+workspace:SetAttribute("DecoyAttr", "DECOY-ATTR-456")
+"#;
+
+/// The full reachable-storage sweep (§4.5(b)+(c)): every string in
+/// `_G` (bounded, cycle-safe), every descendant's name, and every
+/// string attribute — printed for the host to judge. Instance-agnostic:
+/// the same script runs in both VMs; what each side must NOT contain
+/// differs, and the host asserts both directions plus the sentinel's
+/// absence (the sentinel itself never enters either VM).
+const SWEEP: &str = r#"
+local found = {}
+local seen = {}
+local function sweep(v, depth)
+    if depth > 4 then return end
+    local t = type(v)
+    if t == "string" then
+        found[#found + 1] = v
+    elseif t == "table" then
+        if seen[v] then return end
+        seen[v] = true
+        for k, val in pairs(v) do
+            if type(k) == "string" then found[#found + 1] = k end
+            sweep(val, depth + 1)
+        end
+    end
+end
+sweep(_G, 0)
+for _, inst in ipairs(game:GetDescendants()) do
+    found[#found + 1] = inst.Name
+    for _, val in pairs(inst:GetAttributes()) do
+        if type(val) == "string" then found[#found + 1] = val end
+    end
+end
+for _, s in ipairs(found) do
+    print("sweep-value: " .. s)
+end
+print("sweep done n=" .. tostring(#found))
+"#;
+
+/// The shell's cross-instance write attempt (§4.5(b) write side): by
+/// construction there is no handle from the shell VM to the game DOM,
+/// so the only write available lands in the shell's own Workspace —
+/// the extraction cross-check then proves the game DOM never moved.
+const SHELL_WRITE_ATTEMPT: &str = r#"
+local p = Instance.new("Part")
+p.Name = "CrossWritePart"
+p.Parent = workspace
+print("shell wrote CrossWritePart")
 "#;
 
 use r_engine::Emulator;
@@ -136,6 +216,27 @@ mod tests {
     use r_engine::mount::ProjectSpec;
     use r_engine::Emulator;
     use rustudio_scene_frame::SceneExtractor;
+
+    /// The §4.5(c) sentinel: a stand-in session token that exists only
+    /// in this test's host memory. It is never sent to either VM; the
+    /// sweeps must come back without it (and the decoys prove they
+    /// would have found it had it leaked into reachable storage).
+    const SESSION_SENTINEL: &str = "SESSION-TOKEN-SENTINEL-9f27c4";
+
+    /// The payloads of one instance's `sweep-value:` prints, in order.
+    fn sweep_values(emulator: &Emulator) -> Vec<String> {
+        emulator
+            .output()
+            .iter()
+            .map(|e| e.message.clone())
+            .filter_map(|m| m.strip_prefix("sweep-value: ").map(str::to_owned))
+            .collect()
+    }
+
+    /// Every output message an emulator produced (sentinel scan scope).
+    fn all_messages(emulator: &Emulator) -> Vec<String> {
+        emulator.output().iter().map(|e| e.message.clone()).collect()
+    }
 
     fn run_ok(emulator: &Emulator, name: &str, source: &str) {
         let call = emulator
@@ -192,6 +293,57 @@ mod tests {
         run_ok(&shell, "ShellIsolationProbe", SHELL_ISOLATION_PROBE);
         run_ok(&game, "GameIsolationProbePostRegister", GAME_ISOLATION_PROBE);
 
+        // §4.5(b)+(c): full reachable-storage sweeps of both instances.
+        // Planted decoys prove traversal (globals values, attributes,
+        // descendants); the host-held sentinel must appear nowhere —
+        // not in either sweep, not in either output stream.
+        run_ok(&game, "PlantGameDecoy", PLANT_DECOY);
+        run_ok(&shell, "PlantShellDecoy", PLANT_DECOY);
+        run_ok(&game, "GameSweep", SWEEP);
+        run_ok(&shell, "ShellSweep", SWEEP);
+        let game_sweep = sweep_values(&game);
+        let shell_sweep = sweep_values(&shell);
+        for (side, sweep, own, other) in [
+            ("game", &game_sweep, "GameOnlyMarker", "ShellOnlyMarker"),
+            ("shell", &shell_sweep, "ShellOnlyMarker", "GameOnlyMarker"),
+        ] {
+            assert!(
+                sweep.iter().any(|v| v == "DECOY-VISIBLE-123"),
+                "{side} sweep did not traverse _G values"
+            );
+            assert!(
+                sweep.iter().any(|v| v == "DECOY-ATTR-456"),
+                "{side} sweep did not traverse attributes"
+            );
+            assert!(
+                sweep.iter().any(|v| v == own),
+                "{side} sweep did not traverse its own descendants"
+            );
+            assert!(
+                !sweep.iter().any(|v| v == other),
+                "{side} sweep sees the other instance's marker"
+            );
+            assert!(
+                !sweep.iter().any(|v| v.contains(SESSION_SENTINEL)),
+                "{side} sweep contains the session sentinel"
+            );
+        }
+        for (side, emulator) in [("game", &game), ("shell", &shell)] {
+            let all = all_messages(emulator);
+            assert!(
+                all.iter().any(|m| m.starts_with("sweep done")),
+                "{side} sweep did not run to completion"
+            );
+            assert!(
+                !all.iter().any(|m| m.contains(SESSION_SENTINEL)),
+                "{side} output contains the session sentinel"
+            );
+        }
+
+        // §4.5(b) write side: the shell's write lands in its own DOM
+        // only (asserted host-side below, after extraction).
+        run_ok(&shell, "ShellWriteAttempt", SHELL_WRITE_ATTEMPT);
+
         eprintln!(
             "game instance census after isolation probes: {:?}",
             missing_census(&game_engine)
@@ -215,6 +367,14 @@ mod tests {
         assert!(
             game_frame.node_by_name("ShellOnlyMarker").is_none(),
             "game DOM holds the shell's marker"
+        );
+        assert!(
+            shell_frame.node_by_name("CrossWritePart").is_some(),
+            "shell's own write landed in the shell DOM"
+        );
+        assert!(
+            game_frame.node_by_name("CrossWritePart").is_none(),
+            "shell's write reached the game DOM"
         );
 
         drop(game);

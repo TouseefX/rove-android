@@ -213,7 +213,14 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
       too: the host registers `HostCall` (a stub `SessionState` only)
       on the shell VM's shared globals, the shell probe asserts exactly
       that surface, and the game probe rerun after registration still
-      sees nothing. Remaining: the port itself — production shell
+      sees nothing. The design's full negative-test requirement now
+      executes against the real engines: an `HttpService`
+      credential-surface check beside `AccountService`, decoy-controlled
+      sentinel sweeps of both VMs (globals, attributes, descendant
+      names — the host-held token sentinel appears in neither sweep
+      nor output, while planted decoys prove the traversal), cross-
+      instance sweep absence both ways, and a shell write attempt
+      landing only in the shell DOM. Remaining: the port itself — production shell
       hosting registering through facades (D5) instead of direct
       shared-table writes.
 - [ ] Terrain/audio bridges (fork subsystems fed from the r-engine DOM).
