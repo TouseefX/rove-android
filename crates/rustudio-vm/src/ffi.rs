@@ -1099,7 +1099,7 @@ pub unsafe fn lua_rawseti_(L: *mut lua_State, idx: c_int, n: lua_Integer) {
 /// its own state pointer; `mlua-sys` spells them as bare fn pointers
 /// over the C++ state. Same ABI — convert by transmuting the pointer.
 type LuaurDestructor = unsafe extern "C" fn(*mut LuaurState, *mut c_void);
-type LuaurCFunction = unsafe fn(*mut LuaurState) -> c_int;
+type LuaurCFunctionInner = unsafe fn(*mut LuaurState) -> c_int;
 
 #[inline(always)]
 pub unsafe fn lua_getuserdatadtor(L: *mut lua_State, tag: c_int) -> Option<lua_Destructor> {
@@ -1130,7 +1130,7 @@ pub unsafe fn lua_tocfunction(L: *mut lua_State, idx: c_int) -> Option<lua_CFunc
     } else {
         unsafe {
             l_tocfunction(ls(L), l_idx(idx))
-                .map(|f| std::mem::transmute::<LuaurCFunction, lua_CFunction>(f))
+                .map(|f| std::mem::transmute::<LuaurCFunctionInner, lua_CFunction>(f))
         }
     }
 }
