@@ -238,6 +238,58 @@ part.Transparency = 0.5
 workspace.Golden.Base:Destroy()
 "#;
 
+    /// Drives a Heartbeat animation: the mover Part glides +X each frame
+    /// and the Bone's Transform steps +X every frame too, so the world
+    /// and transformed frames advance deterministically with the
+    /// scripted clock (spike physics is off). After the binding lands,
+    /// frame N yields mover x = 100 + N and bone transformed x = N under
+    /// the identity rig.
+    const ANIMATED_TREE: &str = r#"
+local rig = Instance.new("MeshPart")
+rig.Name = "AnimRig"
+rig.Parent = game
+
+local bone = Instance.new("Bone")
+bone.Name = "Hinge"
+bone.Parent = rig
+
+local mover = Instance.new("Part")
+mover.Name = "Mover"
+mover.Size = Vector3.new(2, 2, 2)
+mover.CFrame = CFrame.new(100, 0, 0)
+mover.Anchored = true
+mover.Parent = game
+
+local frames = 0
+game:GetService("RunService").Heartbeat:Connect(function()
+    frames = frames + 1
+    if frames > 10 then return end
+    mover.CFrame = CFrame.new(100 + frames, 0, 0)
+    bone.Transform = CFrame.new(frames, 0, 0)
+end)
+"#;
+
+    /// Prints the tree with transforms — the census-adjacent diagnostic
+    /// of what the emulator actually holds at the final frame, so a
+    /// step-advancement failure reads as a stale CFrame here instead of
+    /// an opaque version mismatch.
+    const DUMP_ANIMATED_SCRIPT: &str = r#"
+local lines = {}
+local function walk(node, indent)
+    local s = indent .. node.ClassName .. " " .. node.Name
+          .. " cf=" .. tostring(node.CFrame)
+    if node:IsA("Bone") then
+        s = s .. " transform=" .. tostring(node.Transform)
+    end
+    table.insert(lines, s)
+    for _, child in ipairs(node:GetChildren()) do
+        walk(child, indent .. "  ")
+    end
+end
+walk(game, "")
+print(table.concat(lines, "\n"))
+"#;
+
     #[test]
     fn script_tree_extracts_to_golden_frame_and_tracks_versions() {
         let engine = boot_client_engine().expect("bare client engine boots");
@@ -354,6 +406,105 @@ workspace.Golden.Base:Destroy()
         assert!(
             delta.changed.contains(&folder_id),
             "folder child_version moved: {delta:?}"
+        );
+
+        drop(emulator);
+        engine.teardown();
+    }
+
+    /// Multi-frame stream: a Heartbeat-driven animation makes the mover
+    /// Part and the Bone's transformed frame advance one step per
+    /// virtual frame. Every refresh must report exactly the two moving
+    /// nodes changed (never the rig, never the Workspace), and the
+    /// extracted values must track the scripted clock — the §4.2
+    /// extractor→retained→sync loop's per-frame evidence, on the real
+    /// engine, over several frames.
+    #[test]
+    fn animated_tree_streams_per_frame_deltas() {
+        let engine = boot_client_engine().expect("bare client engine boots");
+        let emulator = Emulator::start(engine.clone(), &ProjectSpec::default())
+            .expect("emulator starts on an empty project");
+        let view = EngineDomView::new(engine.clone());
+        let mut extractor = SceneExtractor::new();
+
+        // Bind the Heartbeat handler, then take the baseline frame.
+        let call = emulator
+            .run("SceneAnimBuildProbe", ANIMATED_TREE)
+            .expect("build script runs");
+        assert!(call.is_finished().expect("build outcome readable"));
+        let (frame, _) = extractor.refresh(&view);
+        let rig_id = frame.node_by_name("AnimRig").expect("rig extracted").id;
+        let hinge_id = frame.node_by_name("Hinge").expect("bone extracted").id;
+        let mover_id = frame.node_by_name("Mover").expect("mover extracted").id;
+        let root_id = frame.nodes[0].id;
+        let mover_x = |f: &rustudio_scene_frame::SceneFrame| {
+            f.node_by_name("Mover").expect("mover present").world_cframe[0]
+        };
+        let hinge_x = |f: &rustudio_scene_frame::SceneFrame| {
+            f.node_by_name("Hinge")
+                .expect("bone present")
+                .transformed_cframe
+                .expect("bone transformed frame")[0]
+        };
+
+        // Drive five virtual frames: each Heartbeat lands the mover and
+        // the Bone one step further, and each refresh reports exactly
+        // those two nodes changed with values tracking the clock.
+        for expected in 1..=5u32 {
+            emulator
+                .step(1.0 / 60.0)
+                .expect("frame steps");
+            let (frame, delta) = extractor.refresh(&view);
+            let where_am_i = format!(
+                "frame {expected}: {}",
+                crate::missing_census(&engine)
+                    .iter()
+                    .map(|(member, count)| format!("{member} x{count}"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+            assert_eq!(
+                delta.changed.len(),
+                2,
+                "only mover and bone move per frame ({where_am_i}): {delta:?}"
+            );
+            assert!(delta.changed.contains(&mover_id), "mover changed: {delta:?}");
+            assert!(delta.changed.contains(&hinge_id), "bone changed: {delta:?}");
+            assert!(
+                !delta.changed.contains(&rig_id),
+                "rig untouched by the bone's Transform write: {delta:?}"
+            );
+            assert!(
+                !delta.changed.contains(&root_id),
+                "workspace untouched by property writes: {delta:?}"
+            );
+            assert!(delta.removed.is_empty(), "nothing removed mid-animation");
+            assert!(
+                (mover_x(&frame) - (100.0 + expected as f32)).abs() < 0.001,
+                "mover x tracks the clock at frame {expected}: {}",
+                mover_x(&frame)
+            );
+            assert!(
+                (hinge_x(&frame) - expected as f32).abs() < 0.001,
+                "bone transformed x tracks the clock at frame {expected}: {}",
+                hinge_x(&frame)
+            );
+        }
+
+        // Final-frame diagnostic: whatever the emulator holds, printed
+        // so a future failure reads as engine state, not guesswork.
+        let call = emulator
+            .run("SceneAnimDumpProbe", DUMP_ANIMATED_SCRIPT)
+            .expect("dump script runs");
+        assert!(call.is_finished().expect("dump outcome readable"));
+        eprintln!(
+            "{}",
+            emulator
+                .output()
+                .iter()
+                .map(|e| format!("[{}] {}", e.kind, e.message))
+                .collect::<Vec<_>>()
+                .join("\n")
         );
 
         drop(emulator);
