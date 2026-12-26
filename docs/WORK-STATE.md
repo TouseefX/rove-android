@@ -35,6 +35,11 @@ Mali-T760 GLES 3.2), material params moved to a storage buffer for the
   `DataModelPatch.rbxm` in the Ubuntu runner's absent Studio install, so
   an environment factor is likely). Needs a dedicated live-replication
   ordering fix; do not confuse with the hybrid scene-extraction slices.
+- Focused check red on `bridge::bridge_coroutine_enums_and_userdata`
+  (pre-existing, failing since at least `0830b03`): LUAU_ASSERT in the
+  luaur checkout (`udatamt[tag].is_null()`) aborts the
+  `rustudio-engine --lib` test binary. Unrelated to the spike slices;
+  needs its own look at the coroutine/userdata bridge test.
 - Issue 2 (cutscene camera through floor, `566c186`) and first-boot
   startup resilience (`af5ba51`, `4e77b33`): device retest pending.
 - BuilderIcons icons render as literal text if the face file is missing
