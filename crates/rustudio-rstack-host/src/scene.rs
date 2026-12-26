@@ -16,7 +16,8 @@ use std::rc::Rc;
 use r_engine::dom::InstanceId as EngineInstanceId;
 use r_engine::mount::ProjectSpec;
 use r_engine::reflection::NameId;
-use r_engine::{Call, Emulator, Engine, Value};
+use r_engine::lua::globals::Call;
+use r_engine::{Emulator, Engine, Value};
 use rustudio_scene_frame::{
     DomView, NodeVersions, SceneDelta, SceneExtractor, SceneFrame, SceneVersions,
 };
