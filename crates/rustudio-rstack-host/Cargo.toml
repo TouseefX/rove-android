@@ -38,12 +38,20 @@ license = "GPL-3.0-only"
 # procedure. Plain paths, this repo's usual `vendor/` convention.
 # One Luau stack serves both workspaces (PORT.md §9.1); the D5 VM
 # decision still owns how the production host facades onto r-engine.
+# The [patch.crates-io] below also swaps r-engine's mlua onto the
+# rustudio-vm facade (vendor/mlua-shim) — D5 stage 1: same C++ backend
+# behind the facade API, measuring r-engine's compile against it.
 
 [workspace]
 
 [patch.crates-io]
 luau0-src = { path = "../../vendor/luau0-src" }
 mlua-sys = { path = "../../vendor/mlua-sys" }
+# D5 swap stage 1: r-engine's mlua (=0.12.2) resolves onto the
+# rustudio-vm facade via the shim (vendor/mlua-shim). The facade still
+# defaults to the mlua/C++ backend, so behavior is unchanged; flipping
+# `default-luaur` is stage 2, gated on the cost-extern kernel (§9.2).
+mlua = { path = "vendor/mlua-shim" }
 
 [dependencies]
 rustudio-scene-frame = { path = "../rustudio-scene-frame" }

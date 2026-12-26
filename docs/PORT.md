@@ -374,6 +374,13 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
   the r-engine call-site shim onto these setters, and the 76-extern
   instrumentation kernel. Same day: the `live_remote` trio is fully
   resolved (`df6e5ef` + `16bdfc9`).
+- 2026-12-26 — D5 swap stage 1 in the spike: r-engine's `mlua`
+  resolves onto the rustudio-vm facade (`vendor/mlua-shim` patch in
+  the spike workspace; the facade's `mlua_c` edge is now a path dep
+  on `vendor/mlua` so the name patch cannot cycle). Backend stays
+  mlua/C++ — this stage measures r-engine's compile against the
+  facade API. Stage 2 (`default-luaur`) remains gated on the
+  76-extern kernel (a luaur state must never reach a C++ extern).
 - 2026-12-25 — `SignedInSession` gets a manual `Debug` impl redacting the
   secret; `OwnerRegistry` uses `BTreeMap` (deterministic iteration, rustport rule).
 

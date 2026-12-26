@@ -1,0 +1,26 @@
+[package]
+name = "mlua"
+version = "0.12.2"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "D5 swap shim: the rustudio-vm facade presented under the mlua package name r-engine pins"
+
+# D5 backend-swap stage 1 (see src/lib.rs): the spike workspace patches
+# crates-io `mlua` onto this package so r-engine compiles against the
+# dual-backend facade instead of vendoring r-engine's ~350 MB checkout.
+# The facade's own mlua_c edge is a path dep on vendor/mlua (not
+# crates-io), so this patch cannot cycle.
+[dependencies]
+rustudio-vm = { path = "../../../../crates/rustudio-vm", features = ["luau"] }
+
+[features]
+default = []
+luau = ["rustudio-vm/luau"]
+luau-jit = ["rustudio-vm/luau-jit"]
+# r-engine requests these mlua features; the facade has no serde/async
+# surface yet — declared so resolution succeeds and any real use sites
+# surface as compile errors to fix in the facade (stage-1 probe).
+serde = []
+async = []
+default-luaur = ["rustudio-vm/default-luaur"]
+native-codegen = ["rustudio-vm/native-codegen"]
