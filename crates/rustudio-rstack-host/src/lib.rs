@@ -40,6 +40,7 @@ use r_engine::{Engine, Options, RunContext};
 pub mod host_loop;
 pub mod isolation;
 pub mod scene;
+pub mod simulation;
 
 /// Boot a bare client engine: `RunContext::Client`, live (non-Studio)
 /// session, r-interface's `GuiLayer` installed, `phone` client profile

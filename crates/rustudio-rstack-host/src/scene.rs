@@ -30,7 +30,7 @@ fn pack(id: EngineInstanceId) -> u64 {
     ((id.generation as u64) << 32) | id.index as u64
 }
 
-fn unpack(packed: u64) -> EngineInstanceId {
+pub(crate) fn unpack(packed: u64) -> EngineInstanceId {
     EngineInstanceId {
         index: packed as u32,
         generation: (packed >> 32) as u32,

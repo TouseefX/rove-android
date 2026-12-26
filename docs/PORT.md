@@ -132,10 +132,19 @@ The design being applied is [docs/DESIGN-rstack-hybrid.md](DESIGN-rstack-hybrid.
 - [ ] Physics return path at `Phase::Simulation` (§4.1) on the rapier backend.
       Done so far: the network leg — bridge `Msg::Physics` poses decode
       in the session drain and ISR-send via `IsrWriter` (character root
-      refused there; `PhysicsWriter` owns its 0x85). Remaining: the
-      `Phase::Simulation` hook itself (sync-out dirty set → rapier step
-      → two-audience write-back) inside the engine host, which needs
-      the D5-shaped VM decision for where it lives.
+      refused there; `PhysicsWriter` owns its 0x85). Spike side the
+      hook itself landed (`rustudio-rstack-host::simulation`, installed
+      by the §4.3 host loop): dirty-set sync-out against the real DOM
+      at `Phase::Simulation` — receive-point remaps and script
+      teleports adopted the same frame, before Heartbeat reads — and
+      the quiet two-audience write-back through r-engine's own
+      `raw_set_unsignalled` (pose + reported velocity; no CFrame
+      Changed signal from write-back, Heartbeat observes post-step
+      state, anchored parts adopt-only), proven end to end on the
+      loopback pair. The spike stepper is a seam (gravity + a
+      signature drift so writes attribute to the hook); production
+      swaps in rapier, the world→local write-back conversion, and the
+      `Msg::Physics` network audience with the D5 host port.
 - [x] Scene-extraction adapter (§4.2): first step landed 2026-12-25.
       The contract is a new tiny crate, `rustudio-scene-frame` (serde-only,
       so the nested Spike B workspace can depend on it without dragging the

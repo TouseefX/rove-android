@@ -23,6 +23,7 @@
 //! command-driven — one step per command batch — which keeps spike
 //! tests deterministic without wall-clock pacing.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::thread::JoinHandle;
@@ -153,6 +154,12 @@ fn run_loop(rx: Receiver<Command>, frame_tx: SyncSender<FrameOut>) -> Result<(),
     let engine = client.engine.clone();
     let mut pump = FramePump::from_emulator(engine.clone(), client);
 
+    // §4.1: the Phase::Simulation return-path hook lives on the engine
+    // thread with everything else; its evidence lines drain into the
+    // frame output below.
+    let sim_log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    crate::simulation::install_simulation_hook(&engine, Rc::clone(&sim_log));
+
     let mut seq = 0u64;
     let mut output_seen = 0usize;
     let mut failures: Vec<String> = Vec::new();
@@ -174,6 +181,7 @@ fn run_loop(rx: Receiver<Command>, frame_tx: SyncSender<FrameOut>) -> Result<(),
         seq += 1;
         let entries = pump.emulator().output();
         let mut lines: Vec<String> = failures.drain(..).collect();
+        lines.extend(sim_log.borrow_mut().drain(..));
         lines.extend(
             entries
                 .iter()
